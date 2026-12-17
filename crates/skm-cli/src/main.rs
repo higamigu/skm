@@ -2,12 +2,20 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use skm_core::agents::{probe_agents, AgentState};
 use skm_core::config::{find_workspace_root, AppPaths, GlobalConfig};
-use skm_core::engine::plan::SyncOp;
-use skm_core::engine::{AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, SyncOptions};
+use skm_core::engine::plan::{RecipeAction, SyncOp};
+use skm_core::engine::{
+    AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
+    SyncOptions,
+};
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::LedgerScope;
-use skm_core::manifest::{derive_preset_id, GitMode, PresetSpec};
+use skm_core::manifest::{
+    derive_preset_id, AgentSelection, GitMode, HookEvent, HookKind, HookSpec, McpServerSpec,
+    McpTransport, PresetSpec,
+};
+use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::RegistryManager;
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
@@ -34,6 +42,169 @@ impl From<GitModeArg> for GitMode {
             GitModeArg::Vendored => GitMode::Vendored,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum McpTransportArg {
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl From<McpTransportArg> for McpTransport {
+    fn from(v: McpTransportArg) -> Self {
+        match v {
+            McpTransportArg::Stdio => McpTransport::Stdio,
+            McpTransportArg::Http => McpTransport::Http,
+            McpTransportArg::Sse => McpTransport::Sse,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HookEventArg {
+    PreToolUse,
+    PostToolUse,
+    UserPromptSubmit,
+    Stop,
+    SessionStart,
+}
+
+impl From<HookEventArg> for HookEvent {
+    fn from(v: HookEventArg) -> Self {
+        match v {
+            HookEventArg::PreToolUse => HookEvent::PreToolUse,
+            HookEventArg::PostToolUse => HookEvent::PostToolUse,
+            HookEventArg::UserPromptSubmit => HookEvent::UserPromptSubmit,
+            HookEventArg::Stop => HookEvent::Stop,
+            HookEventArg::SessionStart => HookEvent::SessionStart,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum McpCommands {
+    /// List configured MCP servers and their per-agent status
+    List {
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update an MCP server definition in the manifest
+    Add {
+        /// MCP server ID (e.g. postgres)
+        id: String,
+        /// Transport kind
+        #[arg(long, value_enum, default_value = "stdio")]
+        transport: McpTransportArg,
+        /// Command executable for stdio transport
+        #[arg(long)]
+        command: Option<String>,
+        /// Command arguments for stdio transport (repeatable)
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Remote endpoint URL for http/sse transport
+        #[arg(long)]
+        url: Option<String>,
+        /// Environment variable mapping KEY=VALUE (use ${ENV_VAR} for secrets)
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// HTTP header mapping KEY=VALUE (use ${ENV_VAR} for secrets)
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Target specific agent ID(s) (defaults to all)
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Write to global skm.toml
+        #[arg(long)]
+        global: bool,
+        /// Write to gitignored skm.local.toml
+        #[arg(long)]
+        local: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Remove an MCP server definition from the manifest and agent configs
+    Remove {
+        /// MCP server ID to remove
+        id: String,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        no_sync: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HookCommands {
+    /// List configured hooks (recipes and native command hooks)
+    List {
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List available external hook recipes and their binary/health status
+    Recipes {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable an external tool hook recipe (e.g. rtk)
+    AddRecipe {
+        /// Recipe ID (e.g. rtk)
+        recipe: String,
+        /// Optional custom hook ID in manifest (defaults to recipe ID)
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Add a declarative native command hook
+    Add {
+        /// Hook ID
+        id: String,
+        /// Lifecycle event
+        #[arg(long, value_enum)]
+        event: HookEventArg,
+        /// Shell command to execute
+        #[arg(long)]
+        command: String,
+        /// Optional tool matcher (e.g. Bash, Edit|Write)
+        #[arg(long)]
+        matcher: Option<String>,
+        /// Optional timeout in seconds
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Target specific agent ID(s) (defaults to all)
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Remove a hook from the manifest and agent configs
+    Remove {
+        /// Hook ID to remove
+        id: String,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        no_sync: bool,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -197,6 +368,16 @@ enum Commands {
         /// Output structured JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Manage unified MCP server configurations
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommands,
+    },
+    /// Manage external hook recipes and declarative native command hooks
+    Hooks {
+        #[command(subcommand)]
+        action: HookCommands,
     },
     /// Generate shell completion scripts
     Completions {
@@ -679,6 +860,257 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Some(Commands::Mcp { action }) => {
+            let engine = Engine::open(paths)?;
+            match action {
+                McpCommands::List { scope, json } => {
+                    let scopes = resolve_target_scopes(scope, workspace_root.as_deref())?;
+                    let mut reports = Vec::new();
+                    for sc in scopes {
+                        let ws = if sc == LedgerScope::Project {
+                            workspace_root.as_deref()
+                        } else {
+                            None
+                        };
+                        reports.push(engine.status(sc, ws)?);
+                    }
+                    if json {
+                        let rows: Vec<_> = reports.iter().flat_map(|r| r.mcp_rows.clone()).collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rows)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    } else {
+                        for report in &reports {
+                            print_mcp_section(report);
+                        }
+                    }
+                    Ok(0)
+                }
+                McpCommands::Add {
+                    id,
+                    transport,
+                    command,
+                    args,
+                    url,
+                    env,
+                    headers,
+                    agents,
+                    global,
+                    local,
+                    no_sync,
+                } => {
+                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let env_map = parse_kv_pairs(&env, "--env")?;
+                    let header_map = parse_kv_pairs(&headers, "--header")?;
+                    let selection = if agents.is_empty() {
+                        AgentSelection::All
+                    } else {
+                        AgentSelection::Only(agents)
+                    };
+                    let spec = McpServerSpec {
+                        transport: Some(transport.into()),
+                        command,
+                        args: if args.is_empty() { None } else { Some(args) },
+                        url,
+                        headers: if header_map.is_empty() {
+                            None
+                        } else {
+                            Some(header_map)
+                        },
+                        env: if env_map.is_empty() {
+                            None
+                        } else {
+                            Some(env_map)
+                        },
+                        agents: Some(selection),
+                        enabled: None,
+                    };
+                    engine.add_mcp(scope, ws, &id, &spec, local)?;
+                    println!("Added MCP server '{id}'");
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+                McpCommands::Remove {
+                    id,
+                    global,
+                    local,
+                    no_sync,
+                } => {
+                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    engine.remove_mcp(scope, ws, &id, local)?;
+                    println!("Removed MCP server '{id}'");
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+            }
+        }
+        Some(Commands::Hooks { action }) => {
+            let engine = Engine::open(paths)?;
+            match action {
+                HookCommands::List { scope, json } => {
+                    let scopes = resolve_target_scopes(scope, workspace_root.as_deref())?;
+                    let mut reports = Vec::new();
+                    for sc in scopes {
+                        let ws = if sc == LedgerScope::Project {
+                            workspace_root.as_deref()
+                        } else {
+                            None
+                        };
+                        reports.push(engine.status(sc, ws)?);
+                    }
+                    if json {
+                        let rows: Vec<_> =
+                            reports.iter().flat_map(|r| r.hook_rows.clone()).collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rows)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    } else {
+                        for report in &reports {
+                            print_hooks_section(report);
+                        }
+                    }
+                    Ok(0)
+                }
+                HookCommands::Recipes { json } => {
+                    let recipes = probe_recipes(&engine.paths)?;
+                    let health: Vec<_> = recipes
+                        .iter()
+                        .map(|r| check_recipe_health(r, workspace_root.as_deref()))
+                        .collect();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&health)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    } else if recipes.is_empty() {
+                        println!("No hook recipes found.");
+                    } else {
+                        println!(
+                            "{:<14} {:<12} {:<10} {:<12} DESCRIPTION",
+                            "RECIPE", "BINARY", "STATUS", "VERSION"
+                        );
+                        for (r, h) in recipes.iter().zip(health.iter()) {
+                            let st = if !h.binary_found {
+                                "missing"
+                            } else if !h.version_ok {
+                                "old"
+                            } else if h.status_ok == Some(false) {
+                                "warn"
+                            } else {
+                                "ready"
+                            };
+                            println!(
+                                "{:<14} {:<12} {:<10} {:<12} {}",
+                                r.descriptor.id,
+                                r.descriptor.binary,
+                                st,
+                                h.detected_version.as_deref().unwrap_or("-"),
+                                r.descriptor.description.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                HookCommands::AddRecipe {
+                    recipe,
+                    id,
+                    global,
+                    local,
+                    no_sync,
+                } => {
+                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let hook_id = id.unwrap_or_else(|| recipe.clone());
+                    let spec = HookSpec {
+                        kind: Some(HookKind::Recipe),
+                        recipe: Some(recipe),
+                        agents: Some(AgentSelection::All),
+                        ..Default::default()
+                    };
+                    engine.add_hook(scope, ws, &hook_id, &spec, local)?;
+                    println!("Added hook recipe '{hook_id}'");
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+                HookCommands::Add {
+                    id,
+                    event,
+                    command,
+                    matcher,
+                    timeout_secs,
+                    agents,
+                    global,
+                    local,
+                    no_sync,
+                } => {
+                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let selection = if agents.is_empty() {
+                        AgentSelection::All
+                    } else {
+                        AgentSelection::Only(agents)
+                    };
+                    let spec = HookSpec {
+                        kind: Some(HookKind::Command),
+                        event: Some(event.into()),
+                        matcher,
+                        command: Some(command),
+                        timeout_secs,
+                        agents: Some(selection),
+                        ..Default::default()
+                    };
+                    engine.add_hook(scope, ws, &id, &spec, local)?;
+                    println!("Added native hook '{id}'");
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+                HookCommands::Remove {
+                    id,
+                    global,
+                    local,
+                    no_sync,
+                } => {
+                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    engine.remove_hook(scope, ws, &id, local)?;
+                    println!("Removed hook '{id}'");
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+            }
+        }
     }
 }
 
@@ -733,31 +1165,39 @@ fn cmd_status(
             .filter(|a| a.state.visible_in_matrix())
             .collect();
 
-        if report.rows.is_empty() {
-            println!("  (no skills configured)");
+        if report.rows.is_empty() && report.mcp_rows.is_empty() && report.hook_rows.is_empty() {
+            println!("  (no skills, MCP servers, or hooks configured)");
             continue;
         }
 
-        print!("{:<28}", "SKILL");
-        for a in &visible_agents {
-            print!(" {:<10}", a.id());
-        }
-        println!();
-
-        for row in &report.rows {
-            print!("{:<28}", row.skill_id);
+        if !report.rows.is_empty() {
+            print!("{:<28}", "SKILL");
             for a in &visible_agents {
-                let glyph = match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
-                    CellStatus::Linked => "● linked",
-                    CellStatus::Copied => "◐ copy",
-                    CellStatus::InheritedShared => "⫘ shared",
-                    CellStatus::Conflict => "⚠ conflict",
-                    CellStatus::Missing => "◇ pending",
-                    CellStatus::Off => "○ off",
-                };
-                print!(" {:<10}", glyph);
+                print!(" {:<10}", a.id());
             }
             println!();
+
+            for row in &report.rows {
+                print!("{:<28}", row.skill_id);
+                for a in &visible_agents {
+                    let glyph = match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
+                        CellStatus::Linked => "● linked",
+                        CellStatus::Copied => "◐ copy",
+                        CellStatus::InheritedShared => "⫘ shared",
+                        CellStatus::Conflict => "⚠ conflict",
+                        CellStatus::Missing => "◇ pending",
+                        CellStatus::Off => "○ off",
+                    };
+                    print!(" {:<10}", glyph);
+                }
+                println!();
+            }
+        }
+        if !report.mcp_rows.is_empty() {
+            print_mcp_section(report);
+        }
+        if !report.hook_rows.is_empty() {
+            print_hooks_section(report);
         }
         println!(
             "Summary: {} pending, {} conflict(s)\n",
@@ -765,6 +1205,95 @@ fn cmd_status(
         );
     }
     Ok(0)
+}
+
+fn print_mcp_section(report: &skm_core::engine::StatusReport) {
+    let visible_agents: Vec<_> = report
+        .agents
+        .iter()
+        .filter(|a| a.state.visible_in_matrix())
+        .collect();
+    if report.mcp_rows.is_empty() {
+        println!("  (no MCP servers configured)");
+        return;
+    }
+    print!("{:<28}", "MCP SERVER");
+    for a in &visible_agents {
+        print!(" {:<10}", a.id());
+    }
+    println!();
+    for row in &report.mcp_rows {
+        print!("{:<28}", row.mcp_id);
+        for a in &visible_agents {
+            let glyph = match row.cells.get(a.id()).copied().unwrap_or(McpCellStatus::Off) {
+                McpCellStatus::Synced => "● synced",
+                McpCellStatus::Pending => "◇ pending",
+                McpCellStatus::Conflict => "⚠ conflict",
+                McpCellStatus::Unsupported => "— n/a",
+                McpCellStatus::Off => "○ off",
+            };
+            print!(" {:<10}", glyph);
+        }
+        println!();
+    }
+}
+
+fn print_hooks_section(report: &skm_core::engine::StatusReport) {
+    let visible_agents: Vec<_> = report
+        .agents
+        .iter()
+        .filter(|a| a.state.visible_in_matrix())
+        .collect();
+    if report.hook_rows.is_empty() {
+        println!("  (no hooks configured)");
+        return;
+    }
+    print!("{:<28}", "HOOK");
+    for a in &visible_agents {
+        print!(" {:<10}", a.id());
+    }
+    println!();
+    for row in &report.hook_rows {
+        let label = match row.kind {
+            HookKind::Recipe => format!("{} [recipe]", row.hook_id),
+            HookKind::Command => format!(
+                "{} [{}]",
+                row.hook_id,
+                row.event.map(|e| e.as_str()).unwrap_or("cmd")
+            ),
+        };
+        print!("{:<28}", label);
+        for a in &visible_agents {
+            let glyph = match row.cells.get(a.id()).copied().unwrap_or(HookCellStatus::Off) {
+                HookCellStatus::Synced => "● synced",
+                HookCellStatus::Pending => "◇ pending",
+                HookCellStatus::Conflict => "⚠ conflict",
+                HookCellStatus::UnsupportedDriver => "⊘ unsup",
+                HookCellStatus::Off => "○ off",
+            };
+            print!(" {:<10}", glyph);
+        }
+        println!();
+    }
+}
+
+fn parse_kv_pairs(raw: &[String], flag: &str) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(SkmError::InvalidArgument(format!(
+                "invalid {flag} value '{item}', expected KEY=VALUE"
+            )));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "invalid {flag} value '{item}': key cannot be empty"
+            )));
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
 }
 
 fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
@@ -829,6 +1358,42 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 exclude_file.display(),
                 entries.len()
             ),
+            SyncOp::PatchConfig {
+                artifact_kind,
+                artifact_ids,
+                agent_ids,
+                target,
+                format,
+                ..
+            } => println!(
+                "  ~ patch    [{artifact_kind:?}] {} [{}] -> {} ({format:?})",
+                artifact_ids.join(","),
+                agent_ids.join(","),
+                target.display()
+            ),
+            SyncOp::RunHookRecipe {
+                hook_id,
+                recipe_id,
+                action,
+                command,
+                ..
+            } => {
+                let verb = match action {
+                    RecipeAction::Install => "install",
+                    RecipeAction::Uninstall => "uninstall",
+                };
+                println!(
+                    "  > recipe   {verb} {hook_id} ({recipe_id}): {}",
+                    command.join(" ")
+                );
+            }
+            SyncOp::Notice {
+                artifact_id,
+                agent_id,
+                code,
+                message,
+                ..
+            } => println!("  i notice   {artifact_id} [{agent_id}] ({code}): {message}"),
         }
     }
 }
