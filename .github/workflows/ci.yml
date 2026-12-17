@@ -25,6 +25,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace --locked
+      - name: Test installer fallback
+        if: runner.os == 'Linux'
+        run: python3 tests/install_fallback_test.py
 
   clippy:
     name: Clippy
