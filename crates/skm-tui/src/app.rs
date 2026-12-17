@@ -1475,6 +1475,45 @@ impl App {
         }
     }
 
+    fn local_manifest_path(&self) -> Option<PathBuf> {
+        match self.scope {
+            LedgerScope::Global => Some(self.paths.global_local_manifest_file()),
+            LedgerScope::Project => self
+                .workspace_root
+                .as_ref()
+                .map(|ws| ws.join("skm.local.toml")),
+        }
+    }
+
+    /// Picks the manifest an edit to an existing `[mcp.<id>]` / `[hooks.<id>]` entry belongs in.
+    ///
+    /// Entries defined only in `skm.local.toml` must be edited there: writing a stub table
+    /// (just `agents = [...]`) into the shared `skm.toml` would give teammates, who don't
+    /// have the local file, an incomplete entry that fails their sync. Entries in the base
+    /// manifest, or coming from a preset (which teammates share), are edited in the base.
+    fn manifest_path_for_entry(&self, in_manifest: impl Fn(&Manifest) -> bool) -> Option<PathBuf> {
+        let base = self.base_manifest_path()?;
+        let in_base = Manifest::load(&base).map(|m| in_manifest(&m)).unwrap_or(false);
+        if in_base {
+            return Some(base);
+        }
+        if let Some(local) = self.local_manifest_path()
+            && local.is_file()
+            && Manifest::load(&local).map(|m| in_manifest(&m)).unwrap_or(false)
+        {
+            return Some(local);
+        }
+        Some(base)
+    }
+
+    fn mcp_manifest_path(&self, mcp_id: &str) -> Option<PathBuf> {
+        self.manifest_path_for_entry(|m| m.mcp.contains_key(mcp_id))
+    }
+
+    fn hook_manifest_path(&self, hook_id: &str) -> Option<PathBuf> {
+        self.manifest_path_for_entry(|m| m.hooks.contains_key(hook_id))
+    }
+
     fn push_undo_snapshot(&mut self, path: &Path) {
         let previous = std::fs::read(path).ok();
         self.undo_stack.push(UndoEntry {
@@ -2212,7 +2251,7 @@ impl App {
         if next == current {
             return;
         }
-        let Some(path) = self.base_manifest_path() else {
+        let Some(path) = self.mcp_manifest_path(&row.mcp_id) else {
             self.toast_error("No manifest available for the current scope");
             return;
         };
@@ -2251,7 +2290,7 @@ impl App {
         if next == current {
             return;
         }
-        let Some(path) = self.base_manifest_path() else {
+        let Some(path) = self.mcp_manifest_path(&row.mcp_id) else {
             self.toast_error("No manifest available for the current scope");
             return;
         };
@@ -2398,6 +2437,7 @@ impl App {
                 if next == current {
                     return;
                 }
+                let path = self.hook_manifest_path(&row.hook_id).unwrap_or(path);
                 self.push_undo_snapshot(&path);
                 if let Err(e) = set_hook_agents_in_manifest(&path, &row.hook_id, &next) {
                     self.undo_stack.pop();
@@ -2436,7 +2476,7 @@ impl App {
         if next == current {
             return;
         }
-        let Some(path) = self.base_manifest_path() else {
+        let Some(path) = self.hook_manifest_path(&row.hook_id) else {
             self.toast_error("No manifest available for the current scope");
             return;
         };
