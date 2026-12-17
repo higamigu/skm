@@ -481,8 +481,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
                 if let Some(mut resolved) = manager.resolve_source(&source).await? {
                     if let Some(requested) = skill.as_deref()
-                        && requested != resolved.entry.id
-                        && Some(requested) != resolved.entry.id.rsplit('/').next()
+                        && !requested.eq_ignore_ascii_case(&resolved.entry.id)
+                        && !resolved
+                            .entry
+                            .id
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
                     {
                         return Err(SkmError::UnknownSkill(requested.to_string()));
                     }

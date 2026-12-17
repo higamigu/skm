@@ -92,14 +92,19 @@ pub fn parse_explicit_registry_reference(source: &str) -> Result<Option<Registry
             "malformed registry reference '{source}', expected registry:<provider>/<skill-id>"
         )));
     };
-    if provider_id.trim().is_empty() || skill_id.trim().is_empty() {
+    let provider_id = provider_id.trim();
+    let skill_id = skill_id.trim();
+    if provider_id.is_empty()
+        || skill_id.is_empty()
+        || skill_id.split('/').any(|segment| segment.trim().is_empty())
+    {
         return Err(SkmError::InvalidArgument(format!(
             "malformed registry reference '{source}', expected registry:<provider>/<skill-id>"
         )));
     }
     Ok(Some(RegistryReference::Explicit {
-        provider_id: provider_id.trim().to_string(),
-        skill_id: skill_id.trim().to_string(),
+        provider_id: provider_id.to_string(),
+        skill_id: skill_id.to_string(),
     }))
 }
 
@@ -477,45 +482,75 @@ pub struct CommunityIndexProvider {
 #[derive(Debug, Clone, Deserialize, Default)]
 struct SkillsShSearchSkill {
     #[serde(default)]
-    id: String,
+    id: Option<String>,
     #[serde(default)]
-    source: String,
+    source: Option<String>,
     #[serde(default, rename = "skillId")]
-    skill_id: String,
+    skill_id: Option<String>,
     #[serde(default)]
-    name: String,
+    name: Option<String>,
 }
 
 impl SkillsShSearchSkill {
     fn into_registry_entry(self) -> Option<RegistryEntry> {
-        let id = if self.skill_id.trim().is_empty() {
-            self.id
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        } else {
-            self.skill_id.trim().to_string()
-        };
-        let source = self.source.trim();
-        if id.is_empty() || source.is_empty() {
+        let raw_id = self
+            .id
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('/');
+        let leaf_id = self
+            .skill_id
+            .as_deref()
+            .map(|s| s.trim().trim_matches('/'))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw_id
+                    .rsplit('/')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+        let source_trimmed = self
+            .source
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/');
+        if source_trimmed.is_empty() {
             return None;
         }
-        let id = format!("{}/{}", source.trim_end_matches('/'), id);
-        let name = if self.name.trim().is_empty() {
-            id.rsplit('/').next().unwrap_or_default().to_string()
-        } else {
-            self.name.trim().to_string()
-        };
-        let source = if source.starts_with("github:")
-            || source.starts_with("gitlab:")
-            || source.starts_with("git@")
-            || source.contains("://")
+        let has_scheme = source_trimmed.starts_with("github:")
+            || source_trimmed.starts_with("gitlab:")
+            || source_trimmed.starts_with("git@")
+            || source_trimmed.contains("://");
+        let id = if !has_scheme {
+            format!("{source_trimmed}/{leaf_id}")
+        } else if let Some(rest) = source_trimmed
+            .strip_prefix("github:")
+            .or_else(|| source_trimmed.strip_prefix("gitlab:"))
         {
-            source.to_string()
+            let rest = rest.trim_matches('/').trim_end_matches(".git");
+            if rest.is_empty() {
+                return None;
+            }
+            format!("{rest}/{leaf_id}")
+        } else if !raw_id.is_empty() && !raw_id.contains("://") && !raw_id.starts_with("git@") {
+            raw_id.to_string()
         } else {
-            format!("github:{source}")
+            format!("{source_trimmed}/{leaf_id}")
+        };
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(leaf_id))
+            .to_string();
+        let source = if has_scheme {
+            source_trimmed.to_string()
+        } else {
+            format!("github:{source_trimmed}")
         };
         Some(RegistryEntry {
             id,
@@ -529,11 +564,39 @@ impl SkillsShSearchSkill {
     }
 }
 
-fn community_entry_matches(entry: &RegistryEntry, requested: &str) -> bool {
-    entry.id == requested || (!requested.contains('/') && (
-        entry.id.rsplit('/').next() == Some(requested)
-            || entry.name.eq_ignore_ascii_case(requested)
-    ))
+fn community_entry_match_rank(entry: &RegistryEntry, requested: &str) -> Option<u8> {
+    if requested.contains('/') {
+        if entry.id == requested {
+            Some(0)
+        } else if entry.id.eq_ignore_ascii_case(requested) {
+            Some(1)
+        } else {
+            None
+        }
+    } else if entry.id == requested {
+        Some(0)
+    } else if entry.id.rsplit('/').next() == Some(requested) {
+        Some(1)
+    } else if entry
+        .id
+        .rsplit('/')
+        .next()
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(requested))
+    {
+        Some(2)
+    } else if entry.name.eq_ignore_ascii_case(requested) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn select_community_entry(entries: Vec<RegistryEntry>, requested: &str) -> Option<RegistryEntry> {
+    entries
+        .into_iter()
+        .filter_map(|entry| community_entry_match_rank(&entry, requested).map(|rank| (rank, entry)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, entry)| entry)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -668,6 +731,36 @@ impl CommunityIndexProvider {
             let _ = atomic_write(path, raw.as_bytes());
         }
     }
+    pub async fn resolve_entry(&self, skill_id: &str) -> Result<Option<RegistryEntry>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let requested = skill_id.trim();
+        if requested.is_empty() {
+            return Ok(None);
+        }
+        let leaf = requested.rsplit('/').next().unwrap_or(requested);
+        let mut queries = Vec::new();
+        if !leaf.is_empty() {
+            queries.push(leaf.to_string());
+        }
+        if requested.contains('/') {
+            let spaced = requested.replace('/', " ");
+            if !queries.iter().any(|q| q.eq_ignore_ascii_case(&spaced)) {
+                queries.push(spaced);
+            }
+            if !queries.iter().any(|q| q.eq_ignore_ascii_case(requested)) {
+                queries.push(requested.to_string());
+            }
+        }
+        for query in queries {
+            let entries = self.search(&query, 100).await?;
+            if let Some(found) = select_community_entry(entries, requested) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -723,10 +816,9 @@ impl RegistryProvider for CommunityIndexProvider {
     }
 
     async fn resolve(&self, skill_id: &str) -> Result<SkillSourceSpec> {
-        let results = self.search(skill_id.rsplit('/').next().unwrap_or(skill_id), 100).await?;
-        let found = results
-            .into_iter()
-            .find(|e| community_entry_matches(e, skill_id))
+        let found = self
+            .resolve_entry(skill_id)
+            .await?
             .ok_or_else(|| SkmError::UnknownSkill(skill_id.to_string()))?;
         Ok(SkillSourceSpec {
             id: found.id,
@@ -804,11 +896,7 @@ impl RegistryManager {
     ) -> Result<Option<RegistryEntry>> {
         match classify_provider_kind(source) {
             RegistryProviderKind::Community => {
-                let entries = self.community_provider(source)
-                    .search(skill_id.rsplit('/').next().unwrap_or(skill_id), 100).await?;
-                Ok(entries
-                    .into_iter()
-                    .find(|e| community_entry_matches(e, skill_id)))
+                self.community_provider(source).resolve_entry(skill_id).await
             }
             RegistryProviderKind::Static => {
                 let provider =
@@ -1045,6 +1133,9 @@ mod tests {
             })
         );
         assert!(classify_source_reference("registry:missing-slash").is_err());
+        assert!(classify_source_reference("registry:community/owner/repo/").is_err());
+        assert!(classify_source_reference("registry:community//caveman").is_err());
+        assert!(classify_source_reference("registry:community/owner//caveman").is_err());
         assert_eq!(
             classify_source_reference("registry:a/b/c").unwrap(),
             Some(RegistryReference::Explicit {
@@ -1404,9 +1495,10 @@ default_ref = "main"
         assert_eq!(entries[0].source, "github:juliusbrussee/caveman");
         assert_eq!(entries[1].id, "mattpocock/skills/caveman");
         assert_eq!(entries[1].source, "github:mattpocock/skills");
-        assert!(community_entry_matches(&entries[1], "mattpocock/skills/caveman"));
-        assert!(!community_entry_matches(&entries[0], "mattpocock/skills/caveman"));
-        assert!(community_entry_matches(&entries[1], "caveman"));
+        assert!(community_entry_match_rank(&entries[1], "mattpocock/skills/caveman").is_some());
+        assert!(community_entry_match_rank(&entries[1], "MattPocock/Skills/caveman").is_some());
+        assert!(community_entry_match_rank(&entries[0], "mattpocock/skills/caveman").is_none());
+        assert!(community_entry_match_rank(&entries[1], "caveman").is_some());
         assert_eq!(
             parse_explicit_registry_reference("registry:community/mattpocock/skills/caveman").unwrap(),
             Some(RegistryReference::Explicit {
@@ -1414,6 +1506,138 @@ default_ref = "main"
                 skill_id: "mattpocock/skills/caveman".into(),
             })
         );
+    }
+
+    #[test]
+    fn community_search_parser_handles_nulls_trailing_slashes_and_prefixed_sources() {
+        let body = serde_json::json!({
+            "skills": [
+                {
+                    "id": null,
+                    "source": "owner/repo/",
+                    "skillId": "caveman",
+                    "name": null
+                },
+                {
+                    "id": "org/tools/review",
+                    "source": "https://github.com/org/tools/",
+                    "skillId": "review",
+                    "name": "Review"
+                },
+                {
+                    "id": "org/git/deploy",
+                    "source": "github:org/git/",
+                    "skillId": "deploy",
+                    "name": "Deploy"
+                },
+                {
+                    "id": null,
+                    "source": null,
+                    "skillId": null,
+                    "name": "ignored"
+                }
+            ]
+        })
+        .to_string();
+
+        let entries = parse_community_search_response(&body, "community").unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, "owner/repo/caveman");
+        assert_eq!(entries[0].name, "caveman");
+        assert_eq!(entries[0].source, "github:owner/repo");
+        assert_eq!(entries[1].id, "org/tools/review");
+        assert_eq!(entries[1].source, "https://github.com/org/tools");
+        assert_eq!(entries[2].id, "org/git/deploy");
+        assert_eq!(entries[2].source, "github:org/git");
+
+        // Invalid envelope without "skills" key is rejected
+        assert!(parse_community_search_response(r#"{"other":[]}"#, "community").is_err());
+
+        // Exact leaf match takes precedence over display-name match
+        let picked = select_community_entry(
+            vec![
+                RegistryEntry {
+                    id: "other/repo/different".into(),
+                    name: "caveman".into(),
+                    description: None,
+                    tags: vec![],
+                    source: "github:other/repo".into(),
+                    subpath: None,
+                    default_ref: None,
+                },
+                entries[0].clone(),
+            ],
+            "caveman",
+        )
+        .unwrap();
+        assert_eq!(picked.id, "owner/repo/caveman");
+    }
+
+    #[tokio::test]
+    async fn manager_resolves_qualified_community_reference_with_fallback_query() {
+        let leaf_body = serde_json::json!({
+            "skills": [
+                {
+                    "id": "popular/repo/review",
+                    "source": "popular/repo",
+                    "skillId": "review",
+                    "name": "review"
+                }
+            ]
+        })
+        .to_string();
+        let qualified_body = serde_json::json!({
+            "skills": [
+                {
+                    "id": "acme/tools/review",
+                    "source": "acme/tools",
+                    "skillId": "review",
+                    "name": "review"
+                }
+            ]
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let body = if req.contains("q=acme") {
+                    &qualified_body
+                } else {
+                    &leaf_body
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mgr = manager(
+            &paths,
+            vec![source("community", "skills_sh", &format!("http://{addr}"))],
+            true,
+        );
+
+        let resolved = mgr
+            .resolve_source("registry:community/Acme/Tools/review")
+            .await
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(resolved.provider_id, "community");
+        assert_eq!(resolved.entry.id, "acme/tools/review");
+        assert_eq!(resolved.entry.source, "github:acme/tools");
     }
 
     #[tokio::test]
