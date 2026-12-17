@@ -1165,7 +1165,16 @@ impl Engine {
                 }
                 desired_mcp_keys.insert((target_file.clone(), managed_key.clone()));
 
-                let desired_val = render_mcp_entry(&entry.spec, adapter_name).ok();
+                let desired_val = validate_mcp_spec(mcp_id, &entry.spec)
+                    .ok()
+                    .and_then(|_| render_mcp_entry(&entry.spec, adapter_name).ok());
+                if desired_val.is_none() {
+                    // Sync skips this server for this agent (invalid spec or a value the
+                    // agent's config format cannot express).
+                    conflicts += 1;
+                    cells.insert(agent.id().to_string(), McpCellStatus::Conflict);
+                    continue;
+                }
                 let desired_hash = desired_val.as_ref().map(hash_json_value);
                 let disk_val = read_config_key(&target_file, format, &managed_key)
                     .ok()
@@ -3720,6 +3729,41 @@ status_cmd = ["{tool_str}", "status"]
             .unwrap();
         assert_eq!(uninstalled.applied_ops, 1);
         assert!(!ws.join(".fake-hook-installed").exists());
+    }
+
+    #[test]
+    fn invalid_mcp_server_is_skipped_without_failing_sync_or_removing_managed_key() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let manifest = |bad_value: &str| {
+            format!(
+                "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+                 [mcp.good]\ncommand = \"npx\"\nagents = [\"claude\"]\n\
+                 [mcp.other]\ncommand = \"npx\"\nenv = {{ MODE = \"{bad_value}\" }}\nagents = [\"claude\"]\n"
+            )
+        };
+        std::fs::write(ws.join("skm.toml"), manifest("ro")).unwrap();
+        let first = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(first.skipped_conflicts, 0);
+
+        // `other` now carries a raw token: only it is skipped, its managed key is kept.
+        std::fs::write(ws.join("skm.toml"), manifest("ghp_1234567890abcdef1234")).unwrap();
+        let second = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(second.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict { artifact_id, reason: ConflictReason::InvalidMcpServer { .. }, .. }
+                if artifact_id == "other"
+        )));
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ws.join(".mcp.json")).unwrap()).unwrap();
+        assert_eq!(json["mcpServers"]["good"]["command"], "npx");
+        assert_eq!(json["mcpServers"]["other"]["env"]["MODE"], "ro");
     }
 
     #[cfg(unix)]

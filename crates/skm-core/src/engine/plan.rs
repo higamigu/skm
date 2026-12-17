@@ -59,6 +59,9 @@ pub enum ConflictReason {
         found: String,
         required: String,
     },
+    /// The MCP server spec failed validation (missing fields, raw secret literal, or a value
+    /// the target agent's config format cannot express). Only this server is skipped.
+    InvalidMcpServer { message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
