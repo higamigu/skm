@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
 
-  build:
+  build-fast:
     name: Build ${{ matrix.target }}
     needs: preflight
     strategy:
@@ -41,10 +41,6 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
@@ -81,16 +77,17 @@ jobs:
             skm-*.zip
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
-    needs: build
+  publish-fast:
+    name: Publish fast release assets
+    needs: [preflight, build-fast]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: skm-*-*
           path: dist
           merge-multiple: true
-      - name: Generate checksums
+      - name: Generate fast-wave checksums
         run: |
           set -euo pipefail
           cd dist
@@ -112,3 +109,54 @@ jobs:
           else
             gh release create "$TAG" dist/* --verify-tag --title "skm $TAG" --notes-file release-notes.md
           fi
+
+  build-macos:
+    name: Build macOS archives
+    needs: preflight
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          VERSION="${GITHUB_REF_NAME#v}"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --bin skm --target "$target"
+            tar -czf "skm-${VERSION}-${target}.tar.gz" -C "target/${target}/release" skm
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: skm-macos
+          path: skm-*-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  publish-macos:
+    name: Publish macOS release assets
+    needs: [publish-fast, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: skm-*
+          path: dist
+          merge-multiple: true
+      - name: Generate complete checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload macOS assets and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/skm-*-apple-darwin.tar.gz dist/SHA256SUMS --clobber
