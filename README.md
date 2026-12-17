@@ -42,7 +42,7 @@ cargo build --release --locked --bin skm
 ./target/release/skm --help
 ```
 
-Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): bumping `[workspace.package].version` in `Cargo.toml` on `main`/`master`, pushing a matching `v*` tag, or running the workflow manually via `workflow_dispatch` builds archives for Linux `x86_64` / `aarch64`, macOS `aarch64` / `x86_64`, and Windows `x86_64`, generates `SHA256SUMS`, and publishes or updates the GitHub Release.
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag (for example `v0.1.0`) builds archives for Linux `x86_64` / `aarch64`, macOS `aarch64` / `x86_64`, and Windows `x86_64`, generates `SHA256SUMS`, and publishes the GitHub Release.
 
 ### Shell completions
 
