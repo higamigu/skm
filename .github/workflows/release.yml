@@ -83,8 +83,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            --jq .body > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "skm $TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" dist/* --verify-tag --generate-notes --title "skm $TAG"
+            gh release create "$TAG" dist/* --verify-tag --title "skm $TAG" --notes-file release-notes.md
           fi
