@@ -180,6 +180,7 @@ agents = "all"
 * **`skm.lock`** pins preset commits and skill Git commits plus `blake3` content hashes. Sync verifies pinned content before deploying.
 * **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
 * **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code and Antigravity, `${env:VAR}` for Cursor, `{env:VAR}` for OpenCode). Codex does not interpolate values, so `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`; anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex. An invalid server is skipped on its own and never blocks the rest of the sync.
+* **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
 
 ## Registries
 
@@ -287,7 +288,7 @@ Layout summary:
 | `skm init` | Scaffold project `skm.toml`; `--from-existing [adopt\|import]`, `--git-mode` |
 | `skm add <source>` | Add skill(s) or preset from Git, local path, or registry; flags include `--skill`, `--all`, `--ref`, `--preset`, `--preset-path`, `--global`, `--local`, `--no-sync` |
 | `skm remove <id>` | Unlink managed targets and remove from manifest; `--global`, `--local`, `--purge-store` |
-| `skm sync` | Reconcile disk against manifest + lockfile; `--scope`, `--dry-run`, `--agent`, `--all`, `--adopt`, `--force`, `--json` |
+| `skm sync` | Reconcile disk against manifest + lockfile; `--scope`, `--dry-run`, `--agent`, `--all`, `--adopt`, `--force`, `--trust-recipes`, `--json` |
 | `skm update [id]` | Fetch upstream changes, update lockfile, re-sync; `--check`, `--dry-run`, `--scope`, `--json` |
 | `skm status` | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `--json` |
 | `skm search <query>` | Search enabled registries; `--limit`, `--json` |
