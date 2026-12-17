@@ -444,6 +444,10 @@ async fn agents_tab_renders_catalog_and_worker_updates_overrides() {
     assert!(screen.contains("Ignored"));
 }
 
+fn toml_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn git_success(cwd: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(cwd)
@@ -476,15 +480,9 @@ fn create_bare_skill_repo(parent: &Path, skill_name: &str) -> (PathBuf, PathBuf)
     .unwrap();
     git_success(&work, &["add", "."]);
     git_success(&work, &["commit", "-m", "v1"]);
-    git_success(
-        parent,
-        &[
-            "clone",
-            "--bare",
-            work.to_string_lossy().as_ref(),
-            bare.to_string_lossy().as_ref(),
-        ],
-    );
+    let work_arg = toml_path(&work);
+    let bare_arg = toml_path(&bare);
+    git_success(parent, &["clone", "--bare", &work_arg, &bare_arg]);
     (bare, work)
 }
 
@@ -644,7 +642,7 @@ async fn discover_git_source_updates_and_update_indicator() {
 
     press(&mut app, KeyCode::Char('2'));
     ctrl(&mut app, 'u');
-    type_text(&mut app, bare.to_string_lossy().as_ref());
+    type_text(&mut app, &toml_path(&bare));
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
     assert!(
@@ -661,10 +659,7 @@ async fn discover_git_source_updates_and_update_indicator() {
     .unwrap();
     git_success(&work, &["add", "."]);
     git_success(&work, &["commit", "-m", "v2"]);
-    git_success(
-        &work,
-        &["push", bare.to_string_lossy().as_ref(), "main"],
-    );
+    git_success(&work, &["push", &toml_path(&bare), "main"]);
 
     app.set_tab(Tab::Matrix);
     press(&mut app, KeyCode::Char('U'));
@@ -715,7 +710,7 @@ provider = "static"
 url = "{}"
 enabled = true
 "#,
-            catalog.display()
+            toml_path(&catalog)
         ),
     )
     .unwrap();
@@ -802,6 +797,58 @@ async fn agents_tab_key_actions_pin_ignore_and_open_toml() {
 }
 
 #[tokio::test]
+async fn discover_preset_prefix_adds_locked_preset_skills() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "remote-skill");
+    let preset = format!(
+        r#"schema_version = 1
+name = "Team Bundle"
+
+[skills.remote-skill]
+source = "{}"
+subpath = "skills/remote-skill"
+ref = "main"
+agents = "all"
+"#,
+        toml_path(&bare)
+    );
+    std::fs::write(work.join("preset.toml"), preset).unwrap();
+    git_success(&work, &["add", "preset.toml"]);
+    git_success(&work, &["commit", "-m", "preset"]);
+    git_success(&work, &["push", &toml_path(&bare), "main"]);
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, &format!("preset:{}", toml_path(&bare)));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[presets.upstream]"), "manifest: {manifest}");
+    let lock = std::fs::read_to_string(env.ws.join("skm.lock")).unwrap();
+    assert!(lock.contains("[[presets]]"), "lock: {lock}");
+    assert!(env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file());
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("Added preset 'upstream'")),
+        "toast: {:?}",
+        app.toast
+    );
+
+    app.set_tab(Tab::Matrix);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("[preset]"), "screen: {screen}");
+    assert!(app.matrix_skill_rows().iter().any(|r| r.skill_id == "remote-skill"));
+}
+
+#[tokio::test]
 async fn scope_toggle_g_switches_global_and_project() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Scope");
@@ -858,7 +905,7 @@ project_dir = ".dummy/skills"
 layout = "flat"
 supports_symlinks = true
 "#,
-            global_dir.display()
+            toml_path(&global_dir)
         ),
     )
     .unwrap();

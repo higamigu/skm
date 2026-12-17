@@ -6,13 +6,11 @@ use skm_core::engine::{
     AddSourceOptions, ConflictResolution, DoctorReport, Engine, SourceSkillCandidate,
     StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
-use skm_core::git::GitClient;
 use skm_core::ledger::LedgerScope;
-use skm_core::manifest::{AgentSelection, Lockfile};
-use skm_core::registry::{
-    CommunityIndexProvider, RegistryEntry, RegistryProvider, StaticCatalogProvider,
-};
-use std::collections::{BTreeMap, HashSet};
+use skm_core::manifest::{AgentSelection, Lockfile, PresetSpec, derive_preset_id};
+use skm_core::registry::{RegistryEntry, RegistryManager};
+pub use skm_core::registry::RegistrySearchHit;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
@@ -67,9 +65,10 @@ pub struct AddOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct RegistrySearchHit {
-    pub provider_id: String,
-    pub entry: RegistryEntry,
+pub struct PresetAddOutcome {
+    pub preset_id: String,
+    pub report: SyncExecutionReport,
+    pub refresh: RefreshPayload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +137,12 @@ pub enum Command {
         provider_id: String,
         entry: RegistryEntry,
     },
+    AddPreset {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        source: String,
+    },
 }
 
 #[derive(Debug)]
@@ -183,6 +188,10 @@ pub enum Event {
     RegistrySkillAdded {
         request_id: u64,
         result: Result<AddOutcome, String>,
+    },
+    PresetAdded {
+        request_id: u64,
+        result: Result<PresetAddOutcome, String>,
     },
 }
 
@@ -467,6 +476,43 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             .await;
             vec![Event::RegistrySkillAdded { request_id, result }]
         }
+        Command::AddPreset {
+            request_id,
+            scope,
+            workspace_root,
+            source,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let preset_id = derive_preset_id(&source);
+                engine
+                    .add_preset(
+                        scope,
+                        workspace_root.as_deref(),
+                        &preset_id,
+                        &PresetSpec {
+                            source,
+                            ref_name: None,
+                            path: "preset.toml".to_string(),
+                        },
+                        false,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let report = engine
+                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+                    .map_err(|e| e.to_string())?;
+                let refresh = build_refresh(&paths, scope, workspace_root)
+                    .map_err(|e| e.to_string())?;
+                Ok(PresetAddOutcome {
+                    preset_id,
+                    report,
+                    refresh,
+                })
+            })
+            .await;
+            vec![Event::PresetAdded { request_id, result }]
+        }
     }
 }
 
@@ -625,127 +671,8 @@ async fn search_registries(
     query: &str,
 ) -> Result<Vec<RegistrySearchHit>, String> {
     let config = GlobalConfig::load(paths).map_err(|e| e.to_string())?;
-    let mut hits = Vec::new();
-    let mut errors = Vec::new();
-    let mut seen = HashSet::new();
-
-    for source in &config.registries.sources {
-        if !source.enabled {
-            continue;
-        }
-        let provider_kind = source.provider.to_ascii_lowercase();
-        if provider_kind == "skills_sh" || provider_kind == "community" || provider_kind == "community_index" {
-            let enabled = config.registries.enable_public;
-            let provider = match CommunityIndexProvider::new(
-                source.id.clone(),
-                source.url.clone(),
-                enabled,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    errors.push(format!("{}: {e}", source.id));
-                    continue;
-                }
-            };
-            if !enabled {
-                continue;
-            }
-            match provider.search(query, 20).await {
-                Ok(entries) => {
-                    for entry in entries {
-                        if seen.insert((source.id.clone(), entry.id.clone())) {
-                            hits.push(RegistrySearchHit {
-                                provider_id: source.id.clone(),
-                                entry,
-                            });
-                        }
-                    }
-                }
-                Err(e) => errors.push(format!("{}: {e}", source.id)),
-            }
-            continue;
-        }
-
-        let paths_clone = paths.clone();
-        let source_clone = source.clone();
-        let catalog = run_blocking(move || {
-            resolve_static_catalog(&paths_clone, &source_clone).map_err(|e| e.to_string())
-        })
-        .await;
-        match catalog {
-            Ok(catalog_path) => {
-                let provider = StaticCatalogProvider {
-                    provider_id: source.id.clone(),
-                    catalog_path,
-                };
-                match provider.search(query, 20).await {
-                    Ok(entries) => {
-                        for entry in entries {
-                            if seen.insert((source.id.clone(), entry.id.clone())) {
-                                hits.push(RegistrySearchHit {
-                                    provider_id: source.id.clone(),
-                                    entry,
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => errors.push(format!("{}: {e}", source.id)),
-                }
-            }
-            Err(e) => errors.push(format!("{}: {e}", source.id)),
-        }
-    }
-
-    if hits.is_empty() && !errors.is_empty() {
-        return Err(errors.join("; "));
-    }
-    Ok(hits)
-}
-
-fn resolve_static_catalog(
-    paths: &AppPaths,
-    source: &skm_core::config::RegistrySourceConfig,
-) -> skm_core::error::Result<PathBuf> {
-    let raw = source.url.trim();
-    let local_raw = raw.strip_prefix("file://").unwrap_or(raw);
-    let direct = expand_path(local_raw);
-    if direct.exists() {
-        if direct.is_dir() {
-            for name in ["catalog.json", "catalog.toml"] {
-                let candidate = direct.join(name);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-            return Err(skm_core::error::SkmError::InvalidArgument(format!(
-                "no catalog.json or catalog.toml found in {}",
-                direct.display()
-            )));
-        }
-        return Ok(direct);
-    }
-
-    let git = GitClient::new(paths.git_cache_dir());
-    let checkout = git.ensure_commit(raw, source.ref_name.as_deref(), None, true)?;
-    let mut last_err = None;
-    for file_name in ["catalog.json", "catalog.toml"] {
-        match git.show_file(&checkout.canonical_url, &checkout.resolved_commit, file_name) {
-            Ok(raw_catalog) => {
-                let cache_path = paths
-                    .registry_cache_dir()
-                    .join(format!("{}-{file_name}", source.id));
-                skm_core::config::atomic_write(&cache_path, raw_catalog.as_bytes())?;
-                return Ok(cache_path);
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        skm_core::error::SkmError::InvalidArgument(format!(
-            "catalog not found in {}",
-            source.url
-        ))
-    }))
+    let manager = RegistryManager::new(paths.clone(), &config);
+    manager.search(query, 20).await.map_err(|e| e.to_string())
 }
 
 fn open_with_os(path: &Path) -> std::io::Result<()> {

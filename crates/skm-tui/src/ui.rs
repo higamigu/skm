@@ -713,7 +713,7 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
         )));
     } else {
         source_lines.push(Line::from(Span::styled(
-            "Enter discovers candidates; single-skill sources add immediately.",
+            "Enter discovers skills; prefix `preset:<git-url>` adds a team preset bundle.",
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -1092,7 +1092,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
             Style::default().fg(Color::Yellow),
         )),
         Line::from(Span::styled(
-            "Discover tab: Ctrl+u toggles direct Git URL/local path input; Enter adds focused result",
+            "Discover tab: Ctrl+u toggles direct Git URL/local path input; Enter adds focused result; `preset:<url>` adds a preset bundle",
             Style::default().fg(Color::Yellow),
         )),
         Line::from(Span::styled(

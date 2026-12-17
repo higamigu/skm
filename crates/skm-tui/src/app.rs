@@ -393,6 +393,25 @@ impl App {
         }
         let id = self.next_id();
         self.discover.discover_request = Some(id);
+        if let Some(preset_source) = source.strip_prefix("preset:") {
+            let preset_source = preset_source.trim().to_string();
+            if preset_source.is_empty() {
+                self.discover.source_loading = false;
+                self.toast_error("Enter a Git URL after preset:");
+                return;
+            }
+            self.discover.discover_request = None;
+            self.discover.add_request = Some(id);
+            self.discover.add_loading = true;
+            self.discover.source_error = None;
+            self.commands.push_back(Command::AddPreset {
+                request_id: id,
+                scope: self.scope,
+                workspace_root: self.workspace_root.clone(),
+                source: preset_source,
+            });
+            return;
+        }
         self.discover.source_loading = true;
         self.discover.source_error = None;
         self.commands.push_back(Command::DiscoverSource {
@@ -494,11 +513,27 @@ impl App {
                 self.checking_updates = false;
                 match result {
                     Ok(items) => {
-                        self.update_available = items
-                            .iter()
-                            .filter(|i| i.has_update)
-                            .map(|i| i.skill_id.clone())
-                            .collect();
+                        let mut available: HashSet<String> = HashSet::new();
+                        let mut preset_updates: HashSet<String> = HashSet::new();
+                        for item in items.iter().filter(|i| i.has_update) {
+                            if let Some(preset_id) = item.skill_id.strip_prefix("preset:") {
+                                preset_updates.insert(preset_id.to_string());
+                            } else {
+                                available.insert(item.skill_id.clone());
+                            }
+                        }
+                        if !preset_updates.is_empty() {
+                            for (skill_id, detail) in &self.details {
+                                if detail
+                                    .from_preset
+                                    .as_ref()
+                                    .is_some_and(|p| preset_updates.contains(p))
+                                {
+                                    available.insert(skill_id.clone());
+                                }
+                            }
+                        }
+                        self.update_available = available;
                         self.updates_checked = true;
                         let count = self.update_available.len();
                         if count == 0 {
@@ -621,6 +656,35 @@ impl App {
                     Ok(outcome) => self.finish_add(outcome, "Added"),
                     Err(e) => {
                         self.toast_error(format!("Add failed: {e}"));
+                        self.request_refresh();
+                    }
+                }
+            }
+            Event::PresetAdded { request_id, result } => {
+                if self.discover.add_request.is_some_and(|id| id != request_id) {
+                    return;
+                }
+                self.discover.add_loading = false;
+                match result {
+                    Ok(outcome) => {
+                        let preset_id = outcome.preset_id.clone();
+                        let applied = outcome.report.applied_ops;
+                        let skipped = outcome.report.skipped_conflicts;
+                        self.apply_refresh(outcome.refresh);
+                        self.undo_stack.clear();
+                        self.update_available.clear();
+                        if skipped > 0 {
+                            self.toast_error(format!(
+                                "Added preset '{preset_id}' ({applied} op(s)); skipped {skipped} conflict(s)"
+                            ));
+                        } else {
+                            self.toast_info(format!(
+                                "Added preset '{preset_id}' ({applied} op(s) applied)"
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.toast_error(format!("Add preset failed: {e}"));
                         self.request_refresh();
                     }
                 }
