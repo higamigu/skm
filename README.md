@@ -25,7 +25,7 @@ Run `skm` in a terminal for the Ratatui **Skills × Agents** dashboard, or drive
 curl -fsSL https://raw.githubusercontent.com/higamigu/skm/main/install.sh | bash
 ```
 
-Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.1.1`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and prints a `PATH` hint if needed.
+Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.2.0`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and prints a `PATH` hint if needed.
 
 ### Windows
 
@@ -44,7 +44,7 @@ cargo build --release --locked --bin skm
 ./target/release/skm --help
 ```
 
-Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag (for example `v0.1.1`) builds archives for Linux `x86_64` / `aarch64`, macOS `aarch64` / `x86_64`, and Windows `x86_64`, generates `SHA256SUMS`, and publishes the GitHub Release with automatically generated release notes. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.2.0`) builds archives for Linux `x86_64` / `aarch64`, macOS `aarch64` / `x86_64`, and Windows `x86_64`, generates `SHA256SUMS`, and publishes the GitHub Release with automatically generated release notes. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
 
 ### Shell completions
 
