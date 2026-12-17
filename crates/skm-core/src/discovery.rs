@@ -1,5 +1,7 @@
 use crate::error::{Result, SkmError};
+use crate::git::GitClient;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -131,14 +133,168 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
         });
     }
 
-    found.sort_by(|a, b| a.name.cmp(&b.name).then(a.rel_subpath.cmp(&b.rel_subpath)));
-    Ok(found)
+    Ok(finalize_discovered(found))
+}
+
+/// Discovers skills directly from a Git commit without checking out the whole tree.
+/// Only `SKILL.md` blobs are read via one batched `git cat-file` call.
+pub fn discover_skills_git(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+) -> Result<Vec<DiscoveredSkill>> {
+    let bare_dir = git.cache_repo_path(canonical_url);
+    let bare_str = bare_dir.to_string_lossy().into_owned();
+    let raw_tree = crate::git::run_git(
+        &[
+            "--git-dir",
+            bare_str.as_str(),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            commit,
+        ],
+        None,
+        &[],
+    )?;
+
+    let mut skill_paths = Vec::new();
+    let mut rel_dirs = Vec::new();
+    let mut blob_oids = Vec::new();
+    for entry in raw_tree.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split(' ');
+        let mode = parts.next().unwrap_or("");
+        let _kind = parts.next();
+        let oid = parts.next().unwrap_or("");
+        // Regular files only: skip symlinks (120000) and submodules (160000).
+        if !matches!(mode, "100644" | "100755") {
+            continue;
+        }
+        if path.rsplit('/').next() != Some("SKILL.md") {
+            continue;
+        }
+        let rel_dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if rel_dir
+            .split('/')
+            .any(|component| SKIPPED_SCAN_DIRS.contains(&component))
+        {
+            continue;
+        }
+        skill_paths.push(path.to_string());
+        rel_dirs.push(rel_dir.to_string());
+        blob_oids.push(oid.to_string());
+    }
+
+    // Partial (treeless/blobless) caches can prefetch just the SKILL.md blobs in one request,
+    // avoiding one lazy network fetch per file.
+    if !blob_oids.is_empty()
+        && std::fs::read_to_string(bare_dir.join("config"))
+            .map(|cfg| cfg.contains("promisor = true"))
+            .unwrap_or(false)
+    {
+        blob_oids.sort();
+        blob_oids.dedup();
+        let _ = git.fetch_object_ids(canonical_url, &blob_oids);
+    }
+
+    let contents = git.read_files_at_commit(canonical_url, commit, &skill_paths)?;
+    let mut found = Vec::with_capacity(contents.len());
+    for ((path, rel_dir), raw) in skill_paths
+        .iter()
+        .zip(rel_dirs.iter())
+        .zip(contents)
+    {
+        let parsed = parse_skill_md_str(&raw, Path::new(path))?;
+        let rel_subpath = if rel_dir.is_empty() {
+            ".".to_string()
+        } else {
+            rel_dir.clone()
+        };
+        let leaf_dir = if rel_dir.is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(rel_dir)
+        };
+        found.push(DiscoveredSkill {
+            name: parsed.frontmatter.name,
+            description: parsed.frontmatter.description,
+            leaf_dir,
+            rel_subpath,
+            body: parsed.body,
+        });
+    }
+    Ok(finalize_discovered(found))
+}
+
+/// Deduplicates by skill name (the manifest key) and picks a deterministic canonical leaf:
+/// non-hidden paths win over hidden directories, then shallower paths, then lexical order.
+fn finalize_discovered(found: Vec<DiscoveredSkill>) -> Vec<DiscoveredSkill> {
+    let mut by_name: BTreeMap<String, DiscoveredSkill> = BTreeMap::new();
+    for candidate in found {
+        let replace = match by_name.get(&candidate.name) {
+            None => true,
+            Some(existing) => {
+                let rank = |s: &DiscoveredSkill| {
+                    (
+                        s.rel_subpath.split('/').any(|c| c.starts_with('.')),
+                        s.rel_subpath.matches('/').count(),
+                    )
+                };
+                let new_rank = rank(&candidate);
+                let old_rank = rank(existing);
+                new_rank < old_rank
+                    || (new_rank == old_rank && candidate.rel_subpath < existing.rel_subpath)
+            }
+        };
+        if replace {
+            by_name.insert(candidate.name.clone(), candidate);
+        }
+    }
+    by_name.into_values().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn discovery_dedupes_skill_names_preferring_non_hidden_canonical_paths() {
+        let tmp = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let dir = tmp.path().join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: banner-design\ndescription: {body}\n---\n{body}\n"),
+            )
+            .unwrap();
+        };
+        write(".claude/skills/banner-design", "hidden copy");
+        write("cli/assets/skills/banner-design", "canonical copy");
+
+        let unique = tmp.path().join("cli/assets/skills/unique");
+        std::fs::create_dir_all(&unique).unwrap();
+        std::fs::write(
+            unique.join("SKILL.md"),
+            "---\nname: unique-skill\ndescription: Unique\n---\n",
+        )
+        .unwrap();
+
+        let found = discover_skills(tmp.path()).unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["banner-design", "unique-skill"]);
+        let banner = &found[0];
+        assert_eq!(banner.rel_subpath, "cli/assets/skills/banner-design");
+        assert!(banner.description.as_deref().unwrap().contains("canonical"));
+    }
 
     #[test]
     fn parses_frontmatter_and_discovers_multi_skill_repo() {

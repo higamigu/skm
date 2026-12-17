@@ -208,6 +208,125 @@ impl GitClient {
         res
     }
 
+    /// Fetches specific object IDs (e.g. SKILL.md blobs) into the shared cache in one request.
+    pub fn fetch_object_ids(&self, canonical_url: &str, oids: &[String]) -> Result<()> {
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+        let mut args: Vec<&str> = vec![
+            "--git-dir",
+            bare_str.as_str(),
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--depth",
+            "1",
+            "--no-write-fetch-head",
+            "origin",
+        ];
+        for oid in oids {
+            args.push(oid.as_str());
+        }
+        run_git(&args, None, &[])?;
+        Ok(())
+    }
+
+    /// Reads multiple `path` files at `commit` using a single `git cat-file --batch` process.
+    pub fn read_files_at_commit(
+        &self,
+        canonical_url: &str,
+        commit: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>> {
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                SkmError::Git(format!("failed to invoke system git (cat-file): {e}"))
+            })?;
+
+        let input: String = paths
+            .iter()
+            .map(|p| format!("{commit}:{p}\n"))
+            .collect();
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SkmError::Git("failed to open git cat-file stdin".into()))?;
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        let output = child.wait_with_output().map_err(|e| {
+            SkmError::Git(format!("failed to read git cat-file output: {e}"))
+        })?;
+        let _ = writer.join();
+        if !output.status.success() {
+            return Err(SkmError::Git(format!(
+                "git cat-file exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let mut buf = output.stdout.as_slice();
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(nl) = buf.iter().position(|&b| b == b'\n') else {
+                return Err(SkmError::Git(format!(
+                    "invalid git cat-file output for {commit}:{path}"
+                )));
+            };
+            let header = String::from_utf8_lossy(&buf[..nl]).into_owned();
+            buf = &buf[nl + 1..];
+            if header.is_empty() || header.ends_with(" missing") {
+                return Err(SkmError::Git(format!(
+                    "git object missing for {commit}:{path}"
+                )));
+            }
+            let size: usize = header
+                .rsplit(' ')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| SkmError::Git(format!("invalid git cat-file header: {header}")))?;
+            if buf.len() < size {
+                return Err(SkmError::Git(format!(
+                    "truncated git cat-file content for {commit}:{path}"
+                )));
+            }
+            out.push(String::from_utf8_lossy(&buf[..size]).into_owned());
+            buf = &buf[size..];
+            if buf.first() == Some(&b'\n') {
+                buf = &buf[1..];
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads a single file (e.g. `preset.toml`) at `commit:file_path` from the shared bare cache.
     pub fn show_file(&self, canonical_url: &str, commit: &str, file_path: &str) -> Result<String> {
         let bare_dir = self.cache_repo_path(canonical_url);

@@ -4,7 +4,7 @@ pub mod plan;
 use crate::adapters::ArtifactAdapter;
 use crate::agents::{probe_agents, ResolvedAgent};
 use crate::config::{AppPaths, GlobalConfig};
-use crate::discovery::{discover_skills, parse_skill_md};
+use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md};
 use crate::engine::deployer::{
     deploy_target, is_broken_link, remove_existing_path_safely, remove_managed_target,
 };
@@ -284,6 +284,10 @@ impl Engine {
     ) -> Result<(HashMap<String, MaterializedSkill>, bool)> {
         let mut materialized = HashMap::new();
         let mut lock_dirty = false;
+        let mut checkout_cache: HashMap<
+            (String, Option<String>, Option<String>),
+            crate::git::GitCheckoutResult,
+        > = HashMap::new();
         let base_dir = match scope {
             LedgerScope::Project => workspace_root
                 .map(Path::to_path_buf)
@@ -390,12 +394,23 @@ impl Engine {
             let pinned_commit = existing_lock
                 .as_ref()
                 .and_then(|l| l.resolved_commit.as_deref());
-            let checkout = self.git.ensure_commit(
-                source,
-                entry.spec.ref_name.as_deref(),
-                pinned_commit,
-                force_fetch,
-            )?;
+            let cache_key = (
+                GitClient::normalize_source_url(source),
+                entry.spec.ref_name.clone(),
+                pinned_commit.map(str::to_string),
+            );
+            let checkout = if let Some(cached) = checkout_cache.get(&cache_key) {
+                cached.clone()
+            } else {
+                let fetched = self.git.ensure_commit(
+                    source,
+                    entry.spec.ref_name.as_deref(),
+                    pinned_commit,
+                    force_fetch,
+                )?;
+                checkout_cache.insert(cache_key, fetched.clone());
+                fetched
+            };
 
             let tmp_export = tempfile::TempDir::new()?;
             self.git.export_tree(
@@ -1265,12 +1280,13 @@ impl Engine {
             return Ok(ids);
         }
 
-        // Git source: fetch & scan for SKILL.md
+        // Git source: fetch commit tree and inspect SKILL.md blobs without a full checkout
         let checkout = self.git.ensure_commit(source, ref_name, None, true)?;
-        let tmp = tempfile::TempDir::new()?;
-        self.git
-            .export_tree(&checkout.canonical_url, &checkout.resolved_commit, None, tmp.path())?;
-        let discovered = discover_skills(tmp.path())?;
+        let discovered = discover_skills_git(
+            &self.git,
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+        )?;
         if discovered.is_empty() {
             return Err(SkmError::InvalidArgument(format!(
                 "no SKILL.md found in repository {source}"
@@ -1315,14 +1331,11 @@ impl Engine {
             discover_skills(&candidate_local)?
         } else {
             let checkout = self.git.ensure_commit(source, ref_name, None, true)?;
-            let tmp = tempfile::TempDir::new()?;
-            self.git.export_tree(
+            discover_skills_git(
+                &self.git,
                 &checkout.canonical_url,
                 &checkout.resolved_commit,
-                None,
-                tmp.path(),
-            )?;
-            discover_skills(tmp.path())?
+            )?
         };
         Ok(discovered
             .into_iter()
@@ -1332,6 +1345,74 @@ impl Engine {
                 rel_subpath: d.rel_subpath,
             })
             .collect())
+    }
+
+    /// Registers already-discovered skill candidates from a source without re-fetching or re-scanning.
+    pub fn add_source_candidates(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        source: &str,
+        ref_name: Option<&str>,
+        candidates: &[SourceSkillCandidate],
+        local_override_file: bool,
+    ) -> Result<Vec<String>> {
+        if candidates.is_empty() {
+            return Err(SkmError::InvalidArgument(
+                "no skills selected to add".into(),
+            ));
+        }
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+        let candidate_local = resolve_local_path(&base_dir, source);
+        let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        let mut ids = Vec::new();
+        for candidate in candidates {
+            validate_skill_id(&candidate.name)?;
+            let spec = if is_local_dir {
+                let path_str = if candidate.rel_subpath == "." {
+                    source.to_string()
+                } else {
+                    format!(
+                        "{}/{}",
+                        source.trim_end_matches('/'),
+                        candidate.rel_subpath
+                    )
+                };
+                SkillSpec {
+                    path: Some(path_str),
+                    link_mode: Some(LocalLinkMode::Direct),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                }
+            } else {
+                let subpath = if candidate.rel_subpath == "." {
+                    None
+                } else {
+                    Some(candidate.rel_subpath.clone())
+                };
+                SkillSpec {
+                    source: Some(source.to_string()),
+                    subpath,
+                    ref_name: ref_name.map(str::to_string),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                }
+            };
+            upsert_skill_in_manifest(&target_manifest, &candidate.name, &spec)?;
+            ids.push(candidate.name.clone());
+        }
+        Ok(ids)
     }
 
     /// Registers a registry catalog entry in the manifest (recording its registry origin).
@@ -1592,6 +1673,93 @@ mod tests {
         assert_eq!(names, vec!["alpha-skill", "beta-skill"]);
         assert_eq!(found[0].rel_subpath, "skills/alpha");
         assert!(found[0].description.as_deref().unwrap().contains("test skill"));
+    }
+
+    #[test]
+    fn git_discovery_dedupes_and_uses_fast_tree_listing() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        write_skill(
+            &work.join(".claude/skills/dup-skill"),
+            "dup-skill",
+            "# Hidden copy",
+        );
+        write_skill(
+            &work.join("cli/assets/skills/dup-skill"),
+            "dup-skill",
+            "# Canonical copy",
+        );
+        write_skill(
+            &work.join("cli/assets/skills/unique-skill"),
+            "unique-skill",
+            "# Unique",
+        );
+        std::fs::create_dir_all(work.join("assets")).unwrap();
+        std::fs::write(work.join("assets/large.bin"), vec![0u8; 8192]).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "skills"]);
+
+        let bare = tmp.path().join("bare.git");
+        let work_arg = work.to_string_lossy().replace('\\', "/");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let out = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["clone", "--bare", &work_arg, &bare_arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let found = engine
+            .discover_source(tmp.path(), &bare_arg, Some("main"))
+            .unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["dup-skill", "unique-skill"]);
+        assert_eq!(found[0].rel_subpath, "cli/assets/skills/dup-skill");
+        assert!(found[0].description.as_deref().unwrap().contains("dup-skill"));
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+        let added = engine
+            .add_source_candidates(
+                LedgerScope::Project,
+                Some(&ws),
+                &bare_arg,
+                Some("main"),
+                &found,
+                false,
+            )
+            .unwrap();
+        assert_eq!(added, vec!["dup-skill", "unique-skill"]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest.skills["dup-skill"].subpath.as_deref(),
+            Some("cli/assets/skills/dup-skill")
+        );
     }
 
     #[test]
