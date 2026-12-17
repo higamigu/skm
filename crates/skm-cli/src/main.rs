@@ -333,6 +333,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 } else {
                     Some(agents)
                 },
+                conflict_resolutions: Default::default(),
             };
 
             let mut reports = Vec::new();

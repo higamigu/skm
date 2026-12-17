@@ -212,6 +212,25 @@ pub fn load_descriptors(paths: &AppPaths) -> Result<Vec<(AgentDescriptor, bool)>
     Ok(map.into_values().collect())
 }
 
+/// Ensures `<config>/agents/<id>.toml` exists (seeding built-in raw TOML on first edit)
+/// and returns its path. Existing user overrides are never overwritten.
+pub fn ensure_user_descriptor_file(paths: &AppPaths, agent_id: &str) -> Result<PathBuf> {
+    let descriptors = load_descriptors(paths)?;
+    if !descriptors.iter().any(|(d, _)| d.id == agent_id) {
+        return Err(SkmError::UnknownAgent(agent_id.to_string()));
+    }
+    let path = paths.user_agents_dir().join(format!("{agent_id}.toml"));
+    if path.exists() {
+        return Ok(path);
+    }
+    if let Some((_, raw)) = BUILTIN_DESCRIPTORS.iter().find(|(name, _)| *name == agent_id) {
+        crate::config::atomic_write(&path, raw.as_bytes())?;
+        return Ok(path);
+    }
+    // Custom agent descriptors always exist as a file already; reach here only if removed concurrently.
+    Err(SkmError::UnknownAgent(agent_id.to_string()))
+}
+
 /// Probes all configured agents without spawning any subprocesses (zero-fork startup).
 pub fn probe_agents(
     paths: &AppPaths,
@@ -375,6 +394,33 @@ mod tests {
             agy.0.skills.shared_project_dir.as_deref(),
             Some(".agents/skills")
         );
+    }
+
+    #[test]
+    fn ensure_user_descriptor_writes_builtin_override_and_rejects_unknown() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let path = ensure_user_descriptor_file(&paths, "claude").unwrap();
+        assert_eq!(path, paths.user_agents_dir().join("claude.toml"));
+        assert!(path.is_file());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("id = \"claude\""));
+
+        // Existing valid file is preserved verbatim
+        let custom = "id = \"claude\"\nname = \"Custom Claude\"\n[skills]\nglobal_dir = \"~/custom/skills\"\nproject_dir = \".claude/skills\"\n";
+        std::fs::write(&path, custom).unwrap();
+        let path2 = ensure_user_descriptor_file(&paths, "claude").unwrap();
+        assert_eq!(path2, path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+
+        assert!(matches!(
+            ensure_user_descriptor_file(&paths, "nope"),
+            Err(SkmError::UnknownAgent(_))
+        ));
     }
 
     #[test]

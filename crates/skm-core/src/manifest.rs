@@ -122,6 +122,9 @@ pub struct SkillSpec {
     pub agents: Option<AgentSelection>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Registry provider ID when a skill was added from a registry catalog.
+    #[serde(default)]
+    pub registry: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +293,9 @@ fn apply_skill_overlay(
         }
         if overlay.enabled.is_some() {
             existing.spec.enabled = overlay.enabled;
+        }
+        if overlay.registry.is_some() {
+            existing.spec.registry = overlay.registry.clone();
         }
         if is_local {
             existing.is_local_override = true;
@@ -490,6 +496,9 @@ pub fn upsert_skill_in_manifest(path: &Path, id: &str, spec: &SkillSpec) -> Resu
     if let Some(enabled) = spec.enabled {
         entry_table["enabled"] = toml_edit::value(enabled);
     }
+    if let Some(registry) = &spec.registry {
+        entry_table["registry"] = toml_edit::value(registry.as_str());
+    }
 
     atomic_write(path, doc.to_string().as_bytes())
 }
@@ -540,6 +549,48 @@ pub fn remove_skill_from_manifest(path: &Path, id: &str) -> Result<bool> {
         atomic_write(path, doc.to_string().as_bytes())?;
     }
     Ok(removed)
+}
+
+fn ensure_skill_entry_table<'a>(
+    doc: &'a mut DocumentMut,
+    path: &Path,
+    id: &str,
+) -> Result<&'a mut toml_edit::Table> {
+    let skills_table = doc
+        .entry("skills")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: "[skills] is not a table".to_string(),
+        })?;
+    skills_table.set_implicit(true);
+    skills_table
+        .entry(id)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: format!("[skills.{id}] is not a table"),
+        })
+}
+
+/// Losslessly updates only `[skills.<id>].agents`, creating a minimal override table when needed.
+pub fn set_skill_agents_in_manifest(path: &Path, id: &str, selection: &AgentSelection) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry_table = ensure_skill_entry_table(&mut doc, path, id)?;
+    entry_table["agents"] = agent_selection_to_item(selection);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+/// Losslessly updates only `[skills.<id>].enabled`, creating a minimal override table when needed.
+pub fn set_skill_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry_table = ensure_skill_entry_table(&mut doc, path, id)?;
+    entry_table["enabled"] = toml_edit::value(enabled);
+    atomic_write(path, doc.to_string().as_bytes())
 }
 
 fn load_or_new_doc(path: &Path) -> Result<DocumentMut> {
@@ -624,6 +675,115 @@ transport = "stdio"
         let parsed = Manifest::load(&path).unwrap();
         assert!(parsed.skills.contains_key("my-skill"));
         assert!(parsed.mcp.contains_key("postgres"));
+    }
+
+    #[test]
+    fn minimal_skill_agents_override_preserves_comments_and_other_fields() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        let original = r#"# Team manifest
+schema_version = 1
+
+[project]
+git_mode = "local_exclude"
+
+# keep this comment
+[skills.alpha]
+source = "github:org/repo"
+subpath = "skills/alpha"
+agents = "all"
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        set_skill_agents_in_manifest(&path, "alpha", &AgentSelection::Only(vec!["claude".into()]))
+            .unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# Team manifest"));
+        assert!(updated.contains("# keep this comment"));
+        assert!(updated.contains("source = \"github:org/repo\""));
+        assert!(updated.contains("subpath = \"skills/alpha\""));
+
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(
+            parsed.skills["alpha"].agents,
+            Some(AgentSelection::Only(vec!["claude".into()]))
+        );
+        assert_eq!(parsed.skills["alpha"].subpath.as_deref(), Some("skills/alpha"));
+
+        // Creating a minimal override for a preset-provided skill adds ONLY `agents`
+        set_skill_agents_in_manifest(&path, "from-preset", &AgentSelection::Exclude(vec!["pi".into()]))
+            .unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("[skills.from-preset]"));
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(
+            parsed.skills["from-preset"].agents,
+            Some(AgentSelection::Exclude(vec!["pi".into()]))
+        );
+        assert!(parsed.skills["from-preset"].source.is_none());
+        assert!(parsed.skills["from-preset"].path.is_none());
+    }
+
+    #[test]
+    fn minimal_enabled_override_disables_preset_skill_without_touching_others() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        std::fs::write(&path, "# header\nschema_version = 1\n").unwrap();
+
+        set_skill_enabled_in_manifest(&path, "alpha", false).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# header"));
+        assert!(updated.contains("[skills.alpha]"));
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(parsed.skills["alpha"].enabled, Some(false));
+        assert!(parsed.skills["alpha"].agents.is_none());
+
+        // A preset skill with enabled=false in base is filtered out after resolution
+        let mut preset_skills = BTreeMap::new();
+        preset_skills.insert(
+            "alpha".into(),
+            SkillSpec {
+                source: Some("github:org/repo".into()),
+                ..Default::default()
+            },
+        );
+        let mut presets = BTreeMap::new();
+        presets.insert(
+            "team".into(),
+            PresetManifest {
+                schema_version: 1,
+                name: None,
+                skills: preset_skills,
+            },
+        );
+        let resolved = resolve_manifest(&parsed, None, &presets).unwrap();
+        assert!(!resolved.skills.contains_key("alpha"));
+    }
+
+    #[test]
+    fn registry_origin_field_roundtrips_in_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        upsert_skill_in_manifest(
+            &path,
+            "remote-skill",
+            &SkillSpec {
+                source: Some("https://example.com/repo.git".into()),
+                subpath: Some("skills/remote".into()),
+                ref_name: Some("main".into()),
+                registry: Some("community".into()),
+                agents: Some(AgentSelection::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("registry = \"community\""));
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(
+            parsed.skills["remote-skill"].registry.as_deref(),
+            Some("community")
+        );
     }
 
     #[test]

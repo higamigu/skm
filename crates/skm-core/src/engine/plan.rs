@@ -31,6 +31,15 @@ pub struct PlanContext {
     pub agent_filter: Option<Vec<String>>,
     pub adopt: bool,
     pub force: bool,
+    pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolution {
+    Adopt,
+    Replace,
+    Skip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,11 +204,23 @@ impl ArtifactAdapter for SkillAdapter {
             let mat = &ctx.materialized[&bucket.artifact_id];
             let ledger_entry = ledger.find_by_target(target_path);
             let exists_on_disk = std::fs::symlink_metadata(target_path).is_ok();
+            let resolution = ctx.conflict_resolutions.get(target_path).copied();
+            let resolution_forces = matches!(
+                resolution,
+                Some(ConflictResolution::Adopt | ConflictResolution::Replace)
+            );
 
             match ledger_entry {
                 None => {
                     if exists_on_disk {
-                        if ctx.adopt || ctx.force {
+                        if resolution == Some(ConflictResolution::Skip) {
+                            ops.push(SyncOp::SkipConflict {
+                                artifact_id: bucket.artifact_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                target: target_path.clone(),
+                                reason: ConflictReason::UnmanagedExisting,
+                            });
+                        } else if ctx.adopt || ctx.force || resolution_forces {
                             ops.push(SyncOp::Adopt {
                                 artifact_id: bucket.artifact_id.clone(),
                                 agent_ids: bucket.agent_ids.clone(),
@@ -255,7 +276,9 @@ impl ArtifactAdapter for SkillAdapter {
                     if existing.strategy == DeployedStrategy::Copy {
                         let actual_hash = hash_directory(target_path)?;
                         if actual_hash != existing.content_hash {
-                            if ctx.force {
+                            let force_this = resolution != Some(ConflictResolution::Skip)
+                                && (ctx.force || resolution_forces);
+                            if force_this {
                                 ops.push(SyncOp::Update {
                                     artifact_id: bucket.artifact_id.clone(),
                                     agent_ids: bucket.agent_ids.clone(),
@@ -330,10 +353,21 @@ impl ArtifactAdapter for SkillAdapter {
                 }
             }
             if !desired_buckets.contains_key(&entry.target_path) {
+                let resolution = ctx.conflict_resolutions.get(&entry.target_path).copied();
+                let resolution_forces = matches!(
+                    resolution,
+                    Some(ConflictResolution::Adopt | ConflictResolution::Replace)
+                );
                 // Guard local edits on managed copy before removal unless forced
-                if entry.strategy == DeployedStrategy::Copy && entry.target_path.exists()
-                    && let Ok(actual_hash) = hash_directory(&entry.target_path)
-                        && actual_hash != entry.content_hash && !ctx.force {
+                let drifted = entry.strategy == DeployedStrategy::Copy
+                    && entry.target_path.exists()
+                    && hash_directory(&entry.target_path)
+                        .map(|actual| actual != entry.content_hash)
+                        .unwrap_or(false);
+                if drifted
+                    && (resolution == Some(ConflictResolution::Skip)
+                        || !(ctx.force || resolution_forces))
+                {
                             ops.push(SyncOp::SkipConflict {
                                 artifact_id: entry.artifact_id.clone(),
                                 agent_ids: entry.agent_ids.clone(),

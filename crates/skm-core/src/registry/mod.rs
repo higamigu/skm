@@ -126,6 +126,7 @@ impl CommunityIndexProvider {
     pub fn new(provider_id: String, base_url: String, enabled: bool) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(format!("skm/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(8))
             .build()
             .map_err(|e| SkmError::Other(e.into()))?;
         Ok(Self {

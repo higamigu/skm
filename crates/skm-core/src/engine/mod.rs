@@ -9,9 +9,11 @@ use crate::engine::deployer::{
     deploy_target, is_broken_link, remove_existing_path_safely, remove_managed_target,
 };
 use crate::engine::plan::{MaterializedSkill, PlanContext, SkillAdapter, SyncOp, SyncPlan};
+pub use crate::engine::plan::{ConflictReason, ConflictResolution};
 use crate::error::{Result, SkmError};
 use crate::git::{
-    resolve_git_exclude_file, workspace_fence_key, write_fenced_exclude_block, GitClient,
+    fenced_exclude_needs_update, resolve_git_exclude_file, workspace_fence_key,
+    write_fenced_exclude_block, GitClient,
 };
 use crate::ledger::{
     ArtifactKind, DeployedStrategy, LedgerEntry, LedgerScope, OwnershipLedger, StateLock,
@@ -34,6 +36,7 @@ pub struct SyncOptions {
     pub force: bool,
     pub force_fetch: bool,
     pub agent_filter: Option<Vec<String>>,
+    pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +132,13 @@ pub struct AddSourceOptions<'a> {
     pub all_skills: bool,
     pub ref_name: Option<&'a str>,
     pub local_override_file: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSkillCandidate {
+    pub name: String,
+    pub description: Option<String>,
+    pub rel_subpath: String,
 }
 
 pub struct Engine {
@@ -493,21 +503,25 @@ impl Engine {
             agent_filter: opts.agent_filter.clone(),
             adopt: opts.adopt,
             force: opts.force,
+            conflict_resolutions: opts.conflict_resolutions.clone(),
         };
 
         let adapter = SkillAdapter;
         let mut ops = adapter.plan(&resolved, &agents, &ledger, &ctx)?;
 
-        // Compute project Git exclude op if applicable
+        // Compute project Git exclude op only when the fenced block would actually change
         if scope == LedgerScope::Project
             && let Some(ws) = workspace_root
                 && let Some(exclude_file) = resolve_git_exclude_file(ws, git_mode)? {
                     let entries = compute_desired_exclude_entries(ws, &ledger, &ops);
-                    ops.push(SyncOp::UpdateGitExclude {
-                        exclude_file,
-                        workspace_key: workspace_fence_key(ws),
-                        entries,
-                    });
+                    let workspace_key = workspace_fence_key(ws);
+                    if fenced_exclude_needs_update(&exclude_file, &workspace_key, &entries)? {
+                        ops.push(SyncOp::UpdateGitExclude {
+                            exclude_file,
+                            workspace_key,
+                            entries,
+                        });
+                    }
                 }
 
         let plan = SyncPlan {
@@ -884,6 +898,21 @@ impl Engine {
             if entry.strategy == DeployedStrategy::Copy
                 && let Ok(actual) = hash_directory(&entry.target_path)
                     && actual != entry.content_hash {
+                        let mut fixed = false;
+                        if fix
+                            && let Some(blob) = &entry.store_path
+                                && blob.is_dir()
+                                && deploy_target(
+                                    blob,
+                                    &entry.target_path,
+                                    crate::config::DeployStrategy::Copy,
+                                    true,
+                                    true,
+                                )
+                                .is_ok()
+                                {
+                                    fixed = true;
+                                }
                         diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: "copy_drift".into(),
@@ -892,7 +921,7 @@ impl Engine {
                                 entry.artifact_id
                             ),
                             path: Some(entry.target_path.clone()),
-                            fixed: false,
+                            fixed,
                         });
                     }
 
@@ -1215,6 +1244,75 @@ impl Engine {
         Ok(ids)
     }
 
+    /// Discovers skill candidates from a local path or Git source without mutating the manifest.
+    pub fn discover_source(
+        &self,
+        base_dir: &Path,
+        source: &str,
+        ref_name: Option<&str>,
+    ) -> Result<Vec<SourceSkillCandidate>> {
+        let candidate_local = resolve_local_path(base_dir, source);
+        let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        let discovered = if is_local_dir {
+            discover_skills(&candidate_local)?
+        } else {
+            let checkout = self.git.ensure_commit(source, ref_name, None, true)?;
+            let tmp = tempfile::TempDir::new()?;
+            self.git.export_tree(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                None,
+                tmp.path(),
+            )?;
+            discover_skills(tmp.path())?
+        };
+        Ok(discovered
+            .into_iter()
+            .map(|d| SourceSkillCandidate {
+                name: d.name,
+                description: d.description,
+                rel_subpath: d.rel_subpath,
+            })
+            .collect())
+    }
+
+    /// Registers a registry catalog entry in the manifest (recording its registry origin).
+    pub fn add_registry_skill(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        provider_id: &str,
+        entry: &crate::registry::RegistryEntry,
+        local_override_file: bool,
+    ) -> Result<String> {
+        validate_skill_id(&entry.id)?;
+        if entry.source.trim().is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "registry entry '{}' has an empty source",
+                entry.id
+            )));
+        }
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        upsert_skill_in_manifest(
+            &target_manifest,
+            &entry.id,
+            &SkillSpec {
+                source: Some(entry.source.clone()),
+                subpath: entry.subpath.clone(),
+                ref_name: entry.default_ref.clone(),
+                agents: Some(AgentSelection::All),
+                registry: Some(provider_id.to_string()),
+                ..Default::default()
+            },
+        )?;
+        Ok(entry.id.clone())
+    }
+
     /// Removes a skill from the manifest, unlinks all managed targets for it, and optionally purges its store blob.
     pub fn remove_skill(
         &self,
@@ -1366,3 +1464,304 @@ pub fn cleanup_path(path: &Path) -> Result<()> {
     remove_existing_path_safely(path)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppPaths;
+    use crate::registry::RegistryEntry;
+    use tempfile::TempDir;
+
+    fn test_env() -> (TempDir, AppPaths) {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"codex\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        (tmp, paths)
+    }
+
+    fn write_skill(dir: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} test skill\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn engine_discovers_local_source_skills() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let repo = tmp.path().join("skills-repo");
+        write_skill(&repo.join("skills/beta"), "beta-skill", "# Beta");
+        write_skill(&repo.join("skills/alpha"), "alpha-skill", "# Alpha");
+
+        let found = engine.discover_source(tmp.path(), "./skills-repo", None).unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha-skill", "beta-skill"]);
+        assert_eq!(found[0].rel_subpath, "skills/alpha");
+        assert!(found[0].description.as_deref().unwrap().contains("test skill"));
+    }
+
+    #[test]
+    fn engine_add_registry_skill_records_registry_origin() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+
+        let entry = RegistryEntry {
+            id: "remote-one".into(),
+            name: "Remote One".into(),
+            description: Some("From catalog".into()),
+            tags: vec!["ci".into()],
+            source: "github:org/repo".into(),
+            subpath: Some("skills/remote-one".into()),
+            default_ref: Some("main".into()),
+        };
+        let added = engine
+            .add_registry_skill(LedgerScope::Project, Some(&ws), "community", &entry, false)
+            .unwrap();
+        assert_eq!(added, "remote-one");
+        let raw = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
+        assert!(raw.contains("registry = \"community\""));
+        let parsed = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(parsed.skills["remote-one"].source.as_deref(), Some("github:org/repo"));
+        assert_eq!(parsed.skills["remote-one"].subpath.as_deref(), Some("skills/remote-one"));
+    }
+
+    #[test]
+    fn conflict_resolutions_adopt_and_replace_per_target() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "safe-skill", "# Canonical");
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.safe-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+
+        // Pre-create unmanaged target
+        let target = ws.join(".claude/skills/safe-skill");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("CUSTOM.txt"), "keep me").unwrap();
+
+        let dry = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict {
+                reason: ConflictReason::UnmanagedExisting,
+                ..
+            }
+        )));
+
+        let mut resolutions = BTreeMap::new();
+        resolutions.insert(target.clone(), ConflictResolution::Adopt);
+        let opts = SyncOptions {
+            dry_run: true,
+            conflict_resolutions: resolutions.clone(),
+            ..Default::default()
+        };
+        let dry_adopt = engine.sync(LedgerScope::Project, Some(&ws), &opts).unwrap();
+        assert!(!dry_adopt.plan.ops.iter().any(|op| matches!(op, SyncOp::SkipConflict { .. })));
+        assert!(dry_adopt.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Adopt { target: t, .. } if t == &target
+        )));
+
+        let applied = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    conflict_resolutions: resolutions,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(applied.skipped_conflicts, 0);
+        assert!(target.join("SKILL.md").is_file());
+        assert!(!target.join("CUSTOM.txt").exists());
+
+        // Local edit to the managed copy triggers LocalEditsDetected unless replaced
+        std::fs::write(
+            target.join("SKILL.md"),
+            "---\nname: safe-skill\n---\nlocal edit\n",
+        )
+        .unwrap();
+        let dry_drift = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry_drift.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict {
+                reason: ConflictReason::LocalEditsDetected,
+                ..
+            }
+        )));
+
+        let mut replace = BTreeMap::new();
+        replace.insert(target.clone(), ConflictResolution::Replace);
+        let dry_replace = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    conflict_resolutions: replace.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry_replace.plan.ops.iter().any(|op| matches!(op, SyncOp::Update { .. })));
+
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    conflict_resolutions: replace,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(target.join("SKILL.md"))
+                .unwrap()
+                .contains("Canonical")
+        );
+    }
+
+    #[test]
+    fn doctor_fix_repairs_drifted_managed_copy() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "fix-skill", "# Canonical");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.fix-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/skills/fix-skill/SKILL.md");
+        std::fs::write(&target, "---\nname: fix-skill\n---\nlocal edit\n").unwrap();
+
+        let before = engine.doctor(Some(&ws), false).unwrap();
+        assert!(before.diagnostics.iter().any(|d| d.code == "copy_drift" && !d.fixed));
+
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        let drift = fixed
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "copy_drift")
+            .expect("copy_drift diagnostic present during fix");
+        assert!(drift.fixed, "copy drift should be marked fixed");
+        assert!(std::fs::read_to_string(&target).unwrap().contains("Canonical"));
+
+        let after = engine.doctor(Some(&ws), false).unwrap();
+        assert!(!after.diagnostics.iter().any(|d| d.code == "copy_drift"));
+    }
+
+    #[test]
+    fn project_plan_omits_noop_git_exclude_operation() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        write_skill(&ws.join("src-skill"), "git-skill", "# Git skill");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[skills.git-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+
+        let first = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(first.plan.ops.iter().any(|op| matches!(op, SyncOp::UpdateGitExclude { .. })));
+
+        let second = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !second
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::UpdateGitExclude { .. })),
+            "expected no-op exclude op to be omitted, got {:?}",
+            second.plan.ops
+        );
+        assert!(second.plan.ops.is_empty(), "ops: {:?}", second.plan.ops);
+    }
+}

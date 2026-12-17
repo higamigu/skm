@@ -380,20 +380,11 @@ pub fn workspace_fence_key(workspace_root: &Path) -> String {
     hash[..8].to_string()
 }
 
-/// Updates only the fenced block for `workspace_key` in `exclude_file`, preserving all other lines.
-pub fn write_fenced_exclude_block(
-    exclude_file: &Path,
-    workspace_key: &str,
-    entries: &[String],
-) -> Result<bool> {
+/// Renders the file contents with only this workspace's fenced block updated,
+/// preserving all other lines (including other worktrees' blocks and user rules).
+pub fn render_fenced_exclude(existing: &str, workspace_key: &str, entries: &[String]) -> String {
     let start_marker = format!("# >>> skm managed ({workspace_key}) >>>");
     let end_marker = format!("# <<< skm managed ({workspace_key}) <<<");
-
-    let existing = if exclude_file.exists() {
-        std::fs::read_to_string(exclude_file)?
-    } else {
-        String::new()
-    };
 
     let mut preserved_lines: Vec<String> = Vec::new();
     let mut in_block = false;
@@ -436,11 +427,38 @@ pub fn write_fenced_exclude_block(
     } else if !output.is_empty() {
         output.push('\n');
     }
+    output
+}
 
+/// Returns true when updating the fenced block for `workspace_key` would change the file.
+pub fn fenced_exclude_needs_update(
+    exclude_file: &Path,
+    workspace_key: &str,
+    entries: &[String],
+) -> Result<bool> {
+    let existing = if exclude_file.exists() {
+        std::fs::read_to_string(exclude_file)?
+    } else {
+        String::new()
+    };
+    Ok(render_fenced_exclude(&existing, workspace_key, entries) != existing)
+}
+
+/// Updates only the fenced block for `workspace_key` in `exclude_file`, preserving all other lines.
+pub fn write_fenced_exclude_block(
+    exclude_file: &Path,
+    workspace_key: &str,
+    entries: &[String],
+) -> Result<bool> {
+    let existing = if exclude_file.exists() {
+        std::fs::read_to_string(exclude_file)?
+    } else {
+        String::new()
+    };
+    let output = render_fenced_exclude(&existing, workspace_key, entries);
     if output == existing {
         return Ok(false);
     }
-
     atomic_write(exclude_file, output.as_bytes())?;
     Ok(true)
 }
@@ -482,6 +500,34 @@ mod tests {
         assert!(!updated.contains("ws111111"));
         assert!(updated.contains("ws222222"));
         assert!(updated.contains("*.log"));
+    }
+
+    #[test]
+    fn fenced_exclude_render_matches_writer_and_detects_noop() {
+        let existing = "*.log\n# user rule\n";
+        let entries = vec![".claude/skills/a".to_string()];
+        let rendered = render_fenced_exclude(existing, "ws1", &entries);
+        assert!(rendered.contains("*.log"));
+        assert!(rendered.contains(".claude/skills/a"));
+
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("exclude");
+        std::fs::write(&file, existing).unwrap();
+        assert!(write_fenced_exclude_block(&file, "ws1", &entries).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), rendered);
+        assert!(!fenced_exclude_needs_update(&file, "ws1", &entries).unwrap());
+        assert!(
+            fenced_exclude_needs_update(
+                &file,
+                "ws1",
+                &[".claude/skills/a".to_string(), ".claude/skills/b".to_string()]
+            )
+            .unwrap()
+        );
+
+        // Missing file with no entries requires no update
+        let missing = tmp.path().join("missing");
+        assert!(!fenced_exclude_needs_update(&missing, "ws1", &[]).unwrap());
     }
 
     #[test]
