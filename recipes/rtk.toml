@@ -1,0 +1,15 @@
+schema_version = 1
+id = "rtk"
+name = "RTK (Rust Token Killer)"
+description = "Condenses CLI command output for AI coding agents via rtk's native installer"
+binary = "rtk"
+min_version = "0.1.0"
+version_args = ["--version"]
+install_cmd = ["rtk", "init"]
+global_install_cmd = ["rtk", "init", "--global"]
+project_install_cmd = ["rtk", "init"]
+uninstall_cmd = ["rtk", "init", "--uninstall"]
+global_uninstall_cmd = ["rtk", "init", "--global", "--uninstall"]
+project_uninstall_cmd = ["rtk", "init", "--uninstall"]
+status_cmd = ["rtk", "init", "--show"]
+supported_agents = ["agy", "claude", "codex", "cursor", "opencode"]

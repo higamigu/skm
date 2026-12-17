@@ -127,6 +127,128 @@ pub struct SkillSpec {
     pub registry: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl McpTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            McpTransport::Stdio => "stdio",
+            McpTransport::Http => "http",
+            McpTransport::Sse => "sse",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct McpServerSpec {
+    #[serde(default)]
+    pub transport: Option<McpTransport>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub agents: Option<AgentSelection>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookKind {
+    Recipe,
+    Command,
+}
+
+impl HookKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HookKind::Recipe => "recipe",
+            HookKind::Command => "command",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    PreToolUse,
+    PostToolUse,
+    UserPromptSubmit,
+    Stop,
+    SessionStart,
+}
+
+impl HookEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HookEvent::PreToolUse => "pre_tool_use",
+            HookEvent::PostToolUse => "post_tool_use",
+            HookEvent::UserPromptSubmit => "user_prompt_submit",
+            HookEvent::Stop => "stop",
+            HookEvent::SessionStart => "session_start",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HookSpec {
+    #[serde(default)]
+    pub kind: Option<HookKind>,
+    #[serde(default)]
+    pub recipe: Option<String>,
+    #[serde(default)]
+    pub binary: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub install_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub uninstall_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub status_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub event: Option<HookEvent>,
+    #[serde(default)]
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub agents: Option<AgentSelection>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl HookSpec {
+    pub fn resolved_kind(&self) -> Option<HookKind> {
+        if let Some(k) = self.kind {
+            return Some(k);
+        }
+        if self.recipe.is_some() || self.binary.is_some() || self.install_cmd.is_some() {
+            return Some(HookKind::Recipe);
+        }
+        if self.event.is_some() || self.command.is_some() {
+            return Some(HookKind::Command);
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default = "default_schema_version")]
@@ -138,9 +260,9 @@ pub struct Manifest {
     #[serde(default)]
     pub skills: BTreeMap<String, SkillSpec>,
     #[serde(default)]
-    pub mcp: BTreeMap<String, toml::Value>,
+    pub mcp: BTreeMap<String, McpServerSpec>,
     #[serde(default)]
-    pub hooks: BTreeMap<String, toml::Value>,
+    pub hooks: BTreeMap<String, HookSpec>,
 }
 
 impl Default for Manifest {
@@ -177,6 +299,10 @@ pub struct PresetManifest {
     pub name: Option<String>,
     #[serde(default)]
     pub skills: BTreeMap<String, SkillSpec>,
+    #[serde(default)]
+    pub mcp: BTreeMap<String, McpServerSpec>,
+    #[serde(default)]
+    pub hooks: BTreeMap<String, HookSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,9 +315,29 @@ pub struct ResolvedSkillEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResolvedMcpEntry {
+    pub id: String,
+    pub spec: McpServerSpec,
+    pub agents: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedHookEntry {
+    pub id: String,
+    pub spec: HookSpec,
+    pub agents: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResolvedManifest {
     pub project: ProjectSection,
     pub skills: BTreeMap<String, ResolvedSkillEntry>,
+    pub mcp: BTreeMap<String, ResolvedMcpEntry>,
+    pub hooks: BTreeMap<String, ResolvedHookEntry>,
     pub presets: BTreeMap<String, PresetSpec>,
 }
 
@@ -258,9 +404,63 @@ pub fn resolve_manifest(
     // 4. Filter out explicitly disabled skills
     merged.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
 
+    // 5. Resolve MCP servers (presets -> base -> local, filter enabled=false)
+    let mut merged_mcp: BTreeMap<String, ResolvedMcpEntry> = BTreeMap::new();
+    for (preset_id, preset_manifest) in expanded_presets {
+        for (mcp_id, spec) in &preset_manifest.mcp {
+            merged_mcp.insert(
+                mcp_id.clone(),
+                ResolvedMcpEntry {
+                    id: mcp_id.clone(),
+                    agents: spec.agents.clone().unwrap_or(AgentSelection::All),
+                    spec: spec.clone(),
+                    from_preset: Some(preset_id.clone()),
+                    is_local_override: false,
+                },
+            );
+        }
+    }
+    for (mcp_id, spec) in &base.mcp {
+        apply_mcp_overlay(&mut merged_mcp, mcp_id, spec, false);
+    }
+    if let Some(local_m) = local {
+        for (mcp_id, spec) in &local_m.mcp {
+            apply_mcp_overlay(&mut merged_mcp, mcp_id, spec, true);
+        }
+    }
+    merged_mcp.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+
+    // 6. Resolve Hooks (presets -> base -> local, filter enabled=false)
+    let mut merged_hooks: BTreeMap<String, ResolvedHookEntry> = BTreeMap::new();
+    for (preset_id, preset_manifest) in expanded_presets {
+        for (hook_id, spec) in &preset_manifest.hooks {
+            merged_hooks.insert(
+                hook_id.clone(),
+                ResolvedHookEntry {
+                    id: hook_id.clone(),
+                    agents: spec.agents.clone().unwrap_or(AgentSelection::All),
+                    spec: spec.clone(),
+                    from_preset: Some(preset_id.clone()),
+                    is_local_override: false,
+                },
+            );
+        }
+    }
+    for (hook_id, spec) in &base.hooks {
+        apply_hook_overlay(&mut merged_hooks, hook_id, spec, false);
+    }
+    if let Some(local_m) = local {
+        for (hook_id, spec) in &local_m.hooks {
+            apply_hook_overlay(&mut merged_hooks, hook_id, spec, true);
+        }
+    }
+    merged_hooks.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+
     Ok(ResolvedManifest {
         project,
         skills: merged,
+        mcp: merged_mcp,
+        hooks: merged_hooks,
         presets: merged_preset_specs(base, local),
     })
 }
@@ -343,6 +543,119 @@ fn apply_skill_overlay(
             skill_id.to_string(),
             ResolvedSkillEntry {
                 id: skill_id.to_string(),
+                agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
+                spec: overlay.clone(),
+                from_preset: None,
+                is_local_override: is_local,
+            },
+        );
+    }
+}
+
+fn apply_mcp_overlay(
+    merged: &mut BTreeMap<String, ResolvedMcpEntry>,
+    mcp_id: &str,
+    overlay: &McpServerSpec,
+    is_local: bool,
+) {
+    if let Some(existing) = merged.get_mut(mcp_id) {
+        if overlay.transport.is_some() {
+            existing.spec.transport = overlay.transport;
+        }
+        if overlay.command.is_some() {
+            existing.spec.command = overlay.command.clone();
+        }
+        if overlay.args.is_some() {
+            existing.spec.args = overlay.args.clone();
+        }
+        if overlay.url.is_some() {
+            existing.spec.url = overlay.url.clone();
+        }
+        if overlay.headers.is_some() {
+            existing.spec.headers = overlay.headers.clone();
+        }
+        if overlay.env.is_some() {
+            existing.spec.env = overlay.env.clone();
+        }
+        if let Some(agents) = &overlay.agents {
+            existing.spec.agents = Some(agents.clone());
+            existing.agents = agents.clone();
+        }
+        if overlay.enabled.is_some() {
+            existing.spec.enabled = overlay.enabled;
+        }
+        if is_local {
+            existing.is_local_override = true;
+        }
+    } else {
+        merged.insert(
+            mcp_id.to_string(),
+            ResolvedMcpEntry {
+                id: mcp_id.to_string(),
+                agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
+                spec: overlay.clone(),
+                from_preset: None,
+                is_local_override: is_local,
+            },
+        );
+    }
+}
+
+fn apply_hook_overlay(
+    merged: &mut BTreeMap<String, ResolvedHookEntry>,
+    hook_id: &str,
+    overlay: &HookSpec,
+    is_local: bool,
+) {
+    if let Some(existing) = merged.get_mut(hook_id) {
+        if overlay.kind.is_some() {
+            existing.spec.kind = overlay.kind;
+        }
+        if overlay.recipe.is_some() {
+            existing.spec.recipe = overlay.recipe.clone();
+        }
+        if overlay.binary.is_some() {
+            existing.spec.binary = overlay.binary.clone();
+        }
+        if overlay.min_version.is_some() {
+            existing.spec.min_version = overlay.min_version.clone();
+        }
+        if overlay.install_cmd.is_some() {
+            existing.spec.install_cmd = overlay.install_cmd.clone();
+        }
+        if overlay.uninstall_cmd.is_some() {
+            existing.spec.uninstall_cmd = overlay.uninstall_cmd.clone();
+        }
+        if overlay.status_cmd.is_some() {
+            existing.spec.status_cmd = overlay.status_cmd.clone();
+        }
+        if overlay.event.is_some() {
+            existing.spec.event = overlay.event;
+        }
+        if overlay.matcher.is_some() {
+            existing.spec.matcher = overlay.matcher.clone();
+        }
+        if overlay.command.is_some() {
+            existing.spec.command = overlay.command.clone();
+        }
+        if overlay.timeout_secs.is_some() {
+            existing.spec.timeout_secs = overlay.timeout_secs;
+        }
+        if let Some(agents) = &overlay.agents {
+            existing.spec.agents = Some(agents.clone());
+            existing.agents = agents.clone();
+        }
+        if overlay.enabled.is_some() {
+            existing.spec.enabled = overlay.enabled;
+        }
+        if is_local {
+            existing.is_local_override = true;
+        }
+    } else {
+        merged.insert(
+            hook_id.to_string(),
+            ResolvedHookEntry {
+                id: hook_id.to_string(),
                 agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
                 spec: overlay.clone(),
                 from_preset: None,
@@ -682,6 +995,249 @@ pub fn set_skill_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Re
     atomic_write(path, doc.to_string().as_bytes())
 }
 
+fn ensure_section_entry_table<'a>(
+    doc: &'a mut DocumentMut,
+    path: &Path,
+    section: &str,
+    id: &str,
+) -> Result<&'a mut toml_edit::Table> {
+    let section_table = doc
+        .entry(section)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: format!("[{section}] is not a table"),
+        })?;
+    section_table.set_implicit(true);
+    section_table
+        .entry(id)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: format!("[{section}.{id}] is not a table"),
+        })
+}
+
+fn string_vec_to_item(items: &[String]) -> Item {
+    let mut arr = Array::new();
+    for item in items {
+        arr.push(item.as_str());
+    }
+    toml_edit::value(Value::Array(arr))
+}
+
+fn string_map_to_item(map: &BTreeMap<String, String>) -> Item {
+    let mut tbl = InlineTable::new();
+    for (k, v) in map {
+        tbl.insert(k, Value::from(v.as_str()));
+    }
+    toml_edit::value(Value::InlineTable(tbl))
+}
+
+/// Losslessly writes `[mcp.<id>]` into `skm.toml` or `skm.local.toml`.
+pub fn upsert_mcp_in_manifest(path: &Path, id: &str, spec: &McpServerSpec) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "mcp", id)?;
+
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    entry["transport"] = toml_edit::value(transport.as_str());
+    match transport {
+        McpTransport::Stdio => {
+            if let Some(cmd) = &spec.command {
+                entry["command"] = toml_edit::value(cmd.as_str());
+            } else {
+                entry.remove("command");
+            }
+            if let Some(args) = &spec.args
+                && !args.is_empty()
+            {
+                entry["args"] = string_vec_to_item(args);
+            } else {
+                entry.remove("args");
+            }
+            entry.remove("url");
+            entry.remove("headers");
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            if let Some(url) = &spec.url {
+                entry["url"] = toml_edit::value(url.as_str());
+            } else {
+                entry.remove("url");
+            }
+            if let Some(headers) = &spec.headers
+                && !headers.is_empty()
+            {
+                entry["headers"] = string_map_to_item(headers);
+            } else {
+                entry.remove("headers");
+            }
+            entry.remove("command");
+            entry.remove("args");
+        }
+    }
+    if let Some(env) = &spec.env
+        && !env.is_empty()
+    {
+        entry["env"] = string_map_to_item(env);
+    } else {
+        entry.remove("env");
+    }
+    if let Some(agents) = &spec.agents {
+        entry["agents"] = agent_selection_to_item(agents);
+    }
+    if let Some(enabled) = spec.enabled {
+        entry["enabled"] = toml_edit::value(enabled);
+    }
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn remove_mcp_from_manifest(path: &Path, id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = load_or_new_doc(path)?;
+    let removed = if let Some(mcp) = doc.get_mut("mcp").and_then(Item::as_table_mut) {
+        mcp.remove(id).is_some()
+    } else {
+        false
+    };
+    if removed {
+        atomic_write(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
+}
+
+pub fn set_mcp_agents_in_manifest(path: &Path, id: &str, selection: &AgentSelection) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "mcp", id)?;
+    entry["agents"] = agent_selection_to_item(selection);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn set_mcp_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "mcp", id)?;
+    entry["enabled"] = toml_edit::value(enabled);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+/// Losslessly writes `[hooks.<id>]` into `skm.toml` or `skm.local.toml`.
+pub fn upsert_hook_in_manifest(path: &Path, id: &str, spec: &HookSpec) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "hooks", id)?;
+
+    if let Some(kind) = spec.resolved_kind() {
+        entry["kind"] = toml_edit::value(kind.as_str());
+        match kind {
+            HookKind::Recipe => {
+                if let Some(recipe) = &spec.recipe {
+                    entry["recipe"] = toml_edit::value(recipe.as_str());
+                } else {
+                    entry.remove("recipe");
+                }
+                if let Some(bin) = &spec.binary {
+                    entry["binary"] = toml_edit::value(bin.as_str());
+                } else {
+                    entry.remove("binary");
+                }
+                if let Some(mv) = &spec.min_version {
+                    entry["min_version"] = toml_edit::value(mv.as_str());
+                } else {
+                    entry.remove("min_version");
+                }
+                if let Some(cmd) = &spec.install_cmd {
+                    entry["install_cmd"] = string_vec_to_item(cmd);
+                } else {
+                    entry.remove("install_cmd");
+                }
+                if let Some(cmd) = &spec.uninstall_cmd {
+                    entry["uninstall_cmd"] = string_vec_to_item(cmd);
+                } else {
+                    entry.remove("uninstall_cmd");
+                }
+                if let Some(cmd) = &spec.status_cmd {
+                    entry["status_cmd"] = string_vec_to_item(cmd);
+                } else {
+                    entry.remove("status_cmd");
+                }
+                entry.remove("event");
+                entry.remove("matcher");
+                entry.remove("command");
+                entry.remove("timeout_secs");
+            }
+            HookKind::Command => {
+                if let Some(event) = spec.event {
+                    entry["event"] = toml_edit::value(event.as_str());
+                }
+                if let Some(matcher) = &spec.matcher {
+                    entry["matcher"] = toml_edit::value(matcher.as_str());
+                } else {
+                    entry.remove("matcher");
+                }
+                if let Some(cmd) = &spec.command {
+                    entry["command"] = toml_edit::value(cmd.as_str());
+                }
+                if let Some(t) = spec.timeout_secs {
+                    entry["timeout_secs"] = toml_edit::value(t as i64);
+                } else {
+                    entry.remove("timeout_secs");
+                }
+                entry.remove("recipe");
+                entry.remove("binary");
+                entry.remove("min_version");
+                entry.remove("install_cmd");
+                entry.remove("uninstall_cmd");
+                entry.remove("status_cmd");
+            }
+        }
+    }
+    if let Some(agents) = &spec.agents {
+        entry["agents"] = agent_selection_to_item(agents);
+    }
+    if let Some(enabled) = spec.enabled {
+        entry["enabled"] = toml_edit::value(enabled);
+    }
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn remove_hook_from_manifest(path: &Path, id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = load_or_new_doc(path)?;
+    let removed = if let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) {
+        hooks.remove(id).is_some()
+    } else {
+        false
+    };
+    if removed {
+        atomic_write(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
+}
+
+pub fn set_hook_agents_in_manifest(path: &Path, id: &str, selection: &AgentSelection) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "hooks", id)?;
+    entry["agents"] = agent_selection_to_item(selection);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn set_hook_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "hooks", id)?;
+    entry["enabled"] = toml_edit::value(enabled);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
 fn load_or_new_doc(path: &Path) -> Result<DocumentMut> {
     if !path.exists() {
         return Ok(DocumentMut::new());
@@ -843,6 +1399,8 @@ agents = "all"
                 schema_version: 1,
                 name: None,
                 skills: preset_skills,
+                mcp: BTreeMap::new(),
+                hooks: BTreeMap::new(),
             },
         );
         let resolved = resolve_manifest(&parsed, None, &presets).unwrap();
@@ -951,6 +1509,8 @@ agents = "all"
                 schema_version: 1,
                 name: None,
                 skills: p1_skills,
+                mcp: BTreeMap::new(),
+                hooks: BTreeMap::new(),
             },
         );
         presets.insert(
@@ -959,6 +1519,8 @@ agents = "all"
                 schema_version: 1,
                 name: None,
                 skills: p2_skills,
+                mcp: BTreeMap::new(),
+                hooks: BTreeMap::new(),
             },
         );
 

@@ -12,6 +12,19 @@ pub enum SkmError {
     #[error("unknown skill id: {0}")]
     UnknownSkill(String),
 
+    #[error("unknown MCP server id: {0}")]
+    UnknownMcp(String),
+
+    #[error("unknown hook id: {0}")]
+    UnknownHook(String),
+
+    #[error("secret literal detected in '{artifact_id}' ({field}): {reason}; use ${{ENV_VAR}} indirection instead")]
+    SecretLiteral {
+        artifact_id: String,
+        field: String,
+        reason: String,
+    },
+
     #[error("unsafe path or identifier '{value}': {reason}")]
     UnsafePath { value: String, reason: String },
 
@@ -56,6 +69,8 @@ impl SkmError {
             SkmError::InvalidArgument(_)
             | SkmError::UnknownAgent(_)
             | SkmError::UnknownSkill(_)
+            | SkmError::UnknownMcp(_)
+            | SkmError::UnknownHook(_)
             | SkmError::UnsafePath { .. } => 3,
             _ => 1,
         }

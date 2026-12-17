@@ -1,0 +1,335 @@
+use crate::config::AppPaths;
+use crate::error::{Result, SkmError};
+use crate::ledger::LedgerScope;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BUILTIN_RECIPES: &[(&str, &str)] = &[("rtk", include_str!("../../../recipes/rtk.toml"))];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecipeDescriptor {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub binary: String,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default = "default_version_args")]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub install_cmd: Vec<String>,
+    #[serde(default)]
+    pub global_install_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_install_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub uninstall_cmd: Vec<String>,
+    #[serde(default)]
+    pub global_uninstall_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_uninstall_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub status_cmd: Vec<String>,
+    #[serde(default)]
+    pub supported_agents: Vec<String>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_version_args() -> Vec<String> {
+    vec!["--version".to_string()]
+}
+
+impl RecipeDescriptor {
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn install_command_for(&self, scope: LedgerScope) -> Vec<String> {
+        match scope {
+            LedgerScope::Global => self
+                .global_install_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.install_cmd.clone()),
+            LedgerScope::Project => self
+                .project_install_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.install_cmd.clone()),
+        }
+    }
+
+    pub fn uninstall_command_for(&self, scope: LedgerScope) -> Vec<String> {
+        match scope {
+            LedgerScope::Global => self
+                .global_uninstall_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.uninstall_cmd.clone()),
+            LedgerScope::Project => self
+                .project_uninstall_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.uninstall_cmd.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedRecipe {
+    pub descriptor: RecipeDescriptor,
+    pub binary_path: Option<PathBuf>,
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeHealth {
+    pub recipe_id: String,
+    pub binary_found: bool,
+    pub binary_path: Option<PathBuf>,
+    pub detected_version: Option<String>,
+    pub version_ok: bool,
+    pub status_ok: Option<bool>,
+    pub status_output: Option<String>,
+}
+
+/// Loads embedded built-in hook recipes merged with user overrides in `<config>/recipes/*.toml`.
+pub fn load_recipes(paths: &AppPaths) -> Result<Vec<(RecipeDescriptor, bool)>> {
+    let mut map: BTreeMap<String, (RecipeDescriptor, bool)> = BTreeMap::new();
+
+    for (name, raw) in BUILTIN_RECIPES {
+        let desc: RecipeDescriptor = toml::from_str(raw).map_err(|e| SkmError::Manifest {
+            path: PathBuf::from(format!("builtin:recipes/{name}.toml")),
+            message: e.to_string(),
+        })?;
+        map.insert(desc.id.clone(), (desc, false));
+    }
+
+    let user_dir = paths.user_recipes_dir();
+    if user_dir.is_dir() {
+        for entry in std::fs::read_dir(&user_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)?;
+            let desc: RecipeDescriptor = toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
+            crate::store::validate_skill_id(&desc.id)?;
+            map.insert(desc.id.clone(), (desc, true));
+        }
+    }
+
+    Ok(map.into_values().collect())
+}
+
+/// Zero-fork detection of all available recipes (uses `which` only).
+pub fn probe_recipes(paths: &AppPaths) -> Result<Vec<ResolvedRecipe>> {
+    let loaded = load_recipes(paths)?;
+    let mut out = Vec::with_capacity(loaded.len());
+    for (descriptor, is_custom) in loaded {
+        let binary_path = which::which(&descriptor.binary).ok();
+        out.push(ResolvedRecipe {
+            descriptor,
+            binary_path,
+            is_custom,
+        });
+    }
+    Ok(out)
+}
+
+/// Runs version and status checks for a recipe (used by `skm doctor` and `skm hooks recipes`).
+pub fn check_recipe_health(
+    recipe: &ResolvedRecipe,
+    working_dir: Option<&Path>,
+) -> RecipeHealth {
+    let binary_found = recipe.binary_path.is_some();
+    if !binary_found {
+        return RecipeHealth {
+            recipe_id: recipe.descriptor.id.clone(),
+            binary_found: false,
+            binary_path: None,
+            detected_version: None,
+            version_ok: false,
+            status_ok: None,
+            status_output: None,
+        };
+    }
+
+    let detected_version = probe_binary_version(
+        &recipe.descriptor.binary,
+        &recipe.descriptor.version_args,
+    );
+    let version_ok = match (&recipe.descriptor.min_version, &detected_version) {
+        (Some(req), Some(found)) => compare_semver(found, req)
+            .map(|ord| ord != std::cmp::Ordering::Less)
+            .unwrap_or(true),
+        (Some(_), None) => true,
+        (None, _) => true,
+    };
+
+    let (status_ok, status_output) = if recipe.descriptor.status_cmd.is_empty() {
+        (None, None)
+    } else {
+        match run_recipe_command(&recipe.descriptor.status_cmd, working_dir) {
+            Ok(out) => (Some(true), if out.is_empty() { None } else { Some(out) }),
+            Err(err) => (Some(false), Some(err.to_string())),
+        }
+    };
+
+    RecipeHealth {
+        recipe_id: recipe.descriptor.id.clone(),
+        binary_found: true,
+        binary_path: recipe.binary_path.clone(),
+        detected_version,
+        version_ok,
+        status_ok,
+        status_output,
+    }
+}
+
+pub fn probe_binary_version(binary: &str, version_args: &[String]) -> Option<String> {
+    let args = if version_args.is_empty() {
+        vec!["--version".to_string()]
+    } else {
+        version_args.to_vec()
+    };
+    let output = Command::new(binary).args(&args).output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    extract_semver(&combined)
+}
+
+pub fn run_recipe_command(cmd: &[String], working_dir: Option<&Path>) -> Result<String> {
+    let Some((prog, args)) = cmd.split_first() else {
+        return Err(SkmError::InvalidArgument("empty recipe command".into()));
+    };
+    let mut command = Command::new(prog);
+    command.args(args);
+    if let Some(dir) = working_dir {
+        command.current_dir(dir);
+    }
+    let output = command.output().map_err(|e| {
+        SkmError::Other(anyhow::anyhow!(
+            "failed to run recipe command '{}': {e}",
+            cmd.join(" ")
+        ))
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "recipe command '{}' failed: {detail}",
+            cmd.join(" ")
+        )));
+    }
+    Ok(if !stdout.is_empty() { stdout } else { stderr })
+}
+
+/// Extracts the first `MAJOR.MINOR.PATCH` (or `MAJOR.MINOR`) version token from output text.
+pub fn extract_semver(text: &str) -> Option<String> {
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-') {
+        let trimmed = token.trim_start_matches('v').trim_start_matches('V');
+        let core = trimmed.split('-').next().unwrap_or(trimmed);
+        let parts: Vec<&str> = core.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(if parts.len() == 2 {
+                format!("{}.{}.0", parts[0], parts[1])
+            } else {
+                core.to_string()
+            });
+        }
+    }
+    None
+}
+
+pub fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parse = |s: &str| -> Option<(u64, u64, u64)> {
+        let core = s.trim_start_matches('v').split('-').next()?;
+        let parts: Vec<u64> = core
+            .split('.')
+            .map(|p| p.parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        match parts.as_slice() {
+            [maj, min] => Some((*maj, *min, 0)),
+            [maj, min, pat] => Some((*maj, *min, *pat)),
+            _ => None,
+        }
+    };
+    Some(parse(a)?.cmp(&parse(b)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn loads_builtin_rtk_recipe_and_allows_user_override() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let recipes = load_recipes(&paths).unwrap();
+        assert!(recipes.iter().any(|(r, custom)| r.id == "rtk" && !custom));
+
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        std::fs::write(
+            paths.user_recipes_dir().join("custom-tool.toml"),
+            r#"
+schema_version = 1
+id = "custom-tool"
+name = "Custom Tool"
+binary = "custom-tool"
+install_cmd = ["custom-tool", "install"]
+uninstall_cmd = ["custom-tool", "uninstall"]
+status_cmd = ["custom-tool", "status"]
+"#,
+        )
+        .unwrap();
+        let recipes2 = load_recipes(&paths).unwrap();
+        assert!(recipes2
+            .iter()
+            .any(|(r, custom)| r.id == "custom-tool" && *custom));
+    }
+
+    #[test]
+    fn semver_extraction_and_comparison() {
+        assert_eq!(extract_semver("rtk 0.23.4 (abc123)"), Some("0.23.4".into()));
+        assert_eq!(extract_semver("tool v1.2"), Some("1.2.0".into()));
+        assert_eq!(
+            compare_semver("0.23.4", "0.1.0"),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            compare_semver("0.1.0", "0.2.0"),
+            Some(std::cmp::Ordering::Less)
+        );
+    }
+}
