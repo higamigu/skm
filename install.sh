@@ -58,17 +58,19 @@ curl -fsSL "${base_url}/${asset}" -o "${tmp}/${asset}" \
 
 if curl -fsSL "${base_url}/SHA256SUMS" -o "${tmp}/SHA256SUMS" 2>/dev/null; then
   expected="$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "${tmp}/SHA256SUMS")"
-  if [ -n "$expected" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      actual="$(sha256sum "${tmp}/${asset}" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')"
-    else
-      actual=""
-    fi
-    if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
-      fail "checksum verification failed for ${asset}"
-    fi
+  if [ -z "$expected" ]; then
+    fail "checksum entry for ${asset} not found in SHA256SUMS"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${tmp}/${asset}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')"
+  else
+    actual=""
+    echo "skm installer: warning: neither sha256sum nor shasum found; skipping checksum verification" >&2
+  fi
+  if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+    fail "checksum verification failed for ${asset}"
   fi
 else
   echo "skm installer: warning: SHA256SUMS not available; skipping checksum verification" >&2
