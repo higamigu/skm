@@ -17,6 +17,22 @@ Run `skm` in a terminal for the Ratatui **Skills × Agents** dashboard, or drive
 
 ## Installation
 
+### Linux & macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/higamigu/skm/main/install.sh | bash
+```
+
+Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.1.0`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and prints a `PATH` hint if needed.
+
+### Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/higamigu/skm/main/install.ps1 | iex"
+```
+
+Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin`. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
+
 ### From source
 
 Requires a recent stable Rust toolchain (edition 2024) and the system `git` binary on `PATH`.
@@ -26,13 +42,7 @@ cargo build --release --locked --bin skm
 ./target/release/skm --help
 ```
 
-Prebuilt release archives can be published for:
-
-* Linux `x86_64` / `aarch64`
-* macOS `aarch64` / `x86_64`
-* Windows `x86_64`
-
-Tagging `v*` triggers `.github/workflows/release.yml`, which builds archives plus `SHA256SUMS`.
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): bumping `[workspace.package].version` in `Cargo.toml` on `main`/`master`, pushing a matching `v*` tag, or running the workflow manually via `workflow_dispatch` builds archives for Linux `x86_64` / `aarch64`, macOS `aarch64` / `x86_64`, and Windows `x86_64`, generates `SHA256SUMS`, and publishes or updates the GitHub Release.
 
 ### Shell completions
 

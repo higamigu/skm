@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="${SKM_REPO:-higamigu/skm}"
+INSTALL_DIR="${SKM_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
+GITHUB="${SKM_GITHUB_URL:-https://github.com}"
+API="${SKM_API_URL:-https://api.github.com}"
+
+fail() {
+  echo "skm installer: $*" >&2
+  exit 1
+}
+
+command -v curl >/dev/null 2>&1 || fail "curl is required"
+command -v tar >/dev/null 2>&1 || fail "tar is required"
+
+case "$(uname -s)" in
+  Linux) os_part="unknown-linux-gnu" ;;
+  Darwin) os_part="apple-darwin" ;;
+  *) fail "unsupported OS '$(uname -s)'; on Windows use install.ps1" ;;
+esac
+
+case "$(uname -m)" in
+  x86_64 | amd64) arch_part="x86_64" ;;
+  arm64 | aarch64) arch_part="aarch64" ;;
+  *) fail "unsupported architecture '$(uname -m)'" ;;
+esac
+
+target="${arch_part}-${os_part}"
+
+if [ -n "${SKM_VERSION:-}" ]; then
+  version="${SKM_VERSION#v}"
+  tag="v${version}"
+else
+  latest_url="${GITHUB}/${REPO}/releases/latest"
+  effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+  tag="${effective##*/}"
+  if ! printf '%s' "$tag" | grep -q '^v'; then
+    tag="$(curl -fsSL "${API}/repos/${REPO}/releases/latest" 2>/dev/null \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      | head -n 1 || true)"
+  fi
+  case "$tag" in
+    v*) ;;
+    *) fail "could not determine latest release tag for ${REPO}" ;;
+  esac
+  version="${tag#v}"
+fi
+
+asset="skm-${version}-${target}.tar.gz"
+base_url="${GITHUB}/${REPO}/releases/download/${tag}"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/skm-install.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Downloading ${asset} (${tag})..."
+curl -fsSL "${base_url}/${asset}" -o "${tmp}/${asset}" \
+  || fail "failed to download ${base_url}/${asset}"
+
+if curl -fsSL "${base_url}/SHA256SUMS" -o "${tmp}/SHA256SUMS" 2>/dev/null; then
+  expected="$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "${tmp}/SHA256SUMS")"
+  if [ -n "$expected" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual="$(sha256sum "${tmp}/${asset}" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')"
+    else
+      actual=""
+    fi
+    if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+      fail "checksum verification failed for ${asset}"
+    fi
+  fi
+else
+  echo "skm installer: warning: SHA256SUMS not available; skipping checksum verification" >&2
+fi
+
+tar -xzf "${tmp}/${asset}" -C "$tmp"
+[ -f "${tmp}/skm" ] || fail "archive did not contain skm binary"
+
+mkdir -p "$INSTALL_DIR"
+if command -v install >/dev/null 2>&1; then
+  install -m 0755 "${tmp}/skm" "${INSTALL_DIR}/skm"
+else
+  cp "${tmp}/skm" "${INSTALL_DIR}/skm"
+  chmod 0755 "${INSTALL_DIR}/skm"
+fi
+
+echo "Installed skm ${tag} to ${INSTALL_DIR}/skm"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo "Add ${INSTALL_DIR} to your PATH to run 'skm' directly:"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
+"${INSTALL_DIR}/skm" --version || true
