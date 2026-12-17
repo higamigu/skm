@@ -178,6 +178,75 @@ impl ResolvedAgent {
             }
         }
     }
+
+    /// Resolves the target MCP config file for this agent in the given scope, if supported.
+    pub fn target_mcp_file(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let mcp = self.descriptor.mcp.as_ref()?;
+        match scope {
+            LedgerScope::Global => mcp
+                .global_file
+                .as_deref()
+                .map(|raw| resolve_agent_global_file(&self.descriptor, raw)),
+            LedgerScope::Project => {
+                let ws = workspace_root?;
+                mcp.project_file.as_deref().map(|rel| ws.join(rel))
+            }
+        }
+    }
+
+    pub fn mcp_format(&self) -> Option<crate::adapters::patcher::ConfigFormat> {
+        let raw = self.descriptor.mcp.as_ref()?.format.as_deref()?;
+        crate::adapters::patcher::ConfigFormat::parse_format(raw).ok()
+    }
+
+    pub fn mcp_root_key(&self) -> Option<&str> {
+        self.descriptor.mcp.as_ref()?.root_key.as_deref()
+    }
+
+    pub fn mcp_adapter_name(&self) -> Option<&str> {
+        self.descriptor.mcp.as_ref()?.adapter.as_deref()
+    }
+
+    pub fn supports_mcp(&self) -> bool {
+        self.descriptor
+            .mcp
+            .as_ref()
+            .is_some_and(|m| m.global_file.is_some() || m.project_file.is_some())
+    }
+
+    /// Resolves the target native hooks config file for this agent in the given scope, if any.
+    pub fn target_hooks_file(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let hooks = self.descriptor.hooks.as_ref()?;
+        match scope {
+            LedgerScope::Global => hooks
+                .global_file
+                .as_deref()
+                .map(|raw| resolve_agent_global_file(&self.descriptor, raw)),
+            LedgerScope::Project => {
+                let ws = workspace_root?;
+                hooks.project_file.as_deref().map(|rel| ws.join(rel))
+            }
+        }
+    }
+
+    pub fn hooks_driver(&self) -> Option<&str> {
+        self.descriptor.hooks.as_ref()?.driver.as_deref()
+    }
+
+    pub fn supports_native_hooks(&self) -> bool {
+        matches!(
+            self.hooks_driver(),
+            Some("claude_settings" | "hooks_json" | "cursor_hooks" | "codex_hooks")
+        )
+    }
 }
 
 /// Loads embedded built-in descriptors merged with user overrides in `<config>/agents/*.toml`.
@@ -279,6 +348,25 @@ fn resolve_agent_global_dir(desc: &AgentDescriptor) -> PathBuf {
                 return PathBuf::from(home_override).join("skills");
             }
     expand_path(&desc.skills.global_dir)
+}
+
+fn resolve_agent_global_file(desc: &AgentDescriptor, raw_file: &str) -> PathBuf {
+    if let Some(env_var) = &desc.detect.env_home
+        && let Ok(home_override) = std::env::var(env_var)
+        && !home_override.trim().is_empty()
+    {
+        let expanded_file = expand_path(raw_file);
+        for cfg_dir in &desc.detect.config_dirs {
+            let expanded_cfg = expand_path(cfg_dir);
+            if let Ok(rel) = expanded_file.strip_prefix(&expanded_cfg) {
+                return PathBuf::from(&home_override).join(rel);
+            }
+        }
+        if let Some(fname) = expanded_file.file_name() {
+            return PathBuf::from(home_override).join(fname);
+        }
+    }
+    expand_path(raw_file)
 }
 
 fn detect_agent_state(

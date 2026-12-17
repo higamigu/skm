@@ -64,6 +64,10 @@ impl AppPaths {
         self.config_dir.join("agents")
     }
 
+    pub fn user_recipes_dir(&self) -> PathBuf {
+        self.config_dir.join("recipes")
+    }
+
     pub fn store_blobs_dir(&self) -> PathBuf {
         self.data_dir.join("store").join("blobs")
     }
