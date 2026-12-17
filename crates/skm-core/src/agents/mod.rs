@@ -1,0 +1,407 @@
+use crate::config::{expand_path, AppPaths, GlobalConfig, LinkMode};
+use crate::error::{Result, SkmError};
+use crate::ledger::LedgerScope;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const BUILTIN_DESCRIPTORS: &[(&str, &str)] = &[
+    ("agy", include_str!("../../../../agents/agy.toml")),
+    ("claude", include_str!("../../../../agents/claude.toml")),
+    ("codex", include_str!("../../../../agents/codex.toml")),
+    ("cursor", include_str!("../../../../agents/cursor.toml")),
+    ("opencode", include_str!("../../../../agents/opencode.toml")),
+    ("pi", include_str!("../../../../agents/pi.toml")),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppPathsDetect {
+    #[serde(default)]
+    pub macos: Vec<String>,
+    #[serde(default)]
+    pub windows: Vec<String>,
+    #[serde(default)]
+    pub linux: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentDetectConfig {
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    #[serde(default)]
+    pub config_dirs: Vec<String>,
+    #[serde(default)]
+    pub env_home: Option<String>,
+    #[serde(default)]
+    pub app_paths: AppPathsDetect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSkillsConfig {
+    pub global_dir: String,
+    pub project_dir: String,
+    #[serde(default)]
+    pub shared_project_dir: Option<String>,
+    #[serde(default)]
+    pub shared_root_only: bool,
+    #[serde(default = "default_layout")]
+    pub layout: String,
+    #[serde(default = "default_true")]
+    pub supports_symlinks: bool,
+}
+
+fn default_layout() -> String {
+    "flat".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentMcpConfig {
+    #[serde(default)]
+    pub global_file: Option<String>,
+    #[serde(default)]
+    pub project_file: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub root_key: Option<String>,
+    #[serde(default)]
+    pub adapter: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentHooksConfig {
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub global_file: Option<String>,
+    #[serde(default)]
+    pub project_file: Option<String>,
+    #[serde(default)]
+    pub global_plugins_dir: Option<String>,
+    #[serde(default)]
+    pub project_plugins_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentDescriptor {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub detect: AgentDetectConfig,
+    pub skills: AgentSkillsConfig,
+    #[serde(default)]
+    pub mcp: Option<AgentMcpConfig>,
+    #[serde(default)]
+    pub hooks: Option<AgentHooksConfig>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Active,
+    ConfigOnly,
+    ProjectVisible,
+    NotFound,
+    Pinned,
+    Ignored,
+}
+
+impl AgentState {
+    pub fn included_in_sync(&self) -> bool {
+        matches!(self, AgentState::Active | AgentState::Pinned)
+    }
+
+    pub fn visible_in_matrix(&self) -> bool {
+        matches!(
+            self,
+            AgentState::Active | AgentState::Pinned | AgentState::ProjectVisible
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedAgent {
+    pub descriptor: AgentDescriptor,
+    pub state: AgentState,
+    pub matched_probe: Option<String>,
+    pub resolved_global_skills_dir: PathBuf,
+    pub resolved_project_skills_dir: Option<PathBuf>,
+    pub resolved_shared_project_skills_dir: Option<PathBuf>,
+    pub is_custom: bool,
+}
+
+impl ResolvedAgent {
+    pub fn id(&self) -> &str {
+        &self.descriptor.id
+    }
+
+    /// Resolves the target skills root directory for this agent in the given scope & link_mode.
+    pub fn target_skills_dir(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        link_mode: LinkMode,
+    ) -> Option<PathBuf> {
+        match scope {
+            LedgerScope::Global => Some(self.resolved_global_skills_dir.clone()),
+            LedgerScope::Project => {
+                let ws = workspace_root?;
+                if self.descriptor.skills.shared_root_only {
+                    let rel = self
+                        .descriptor
+                        .skills
+                        .shared_project_dir
+                        .as_deref()
+                        .unwrap_or(&self.descriptor.skills.project_dir);
+                    return Some(ws.join(rel));
+                }
+                match link_mode {
+                    LinkMode::SharedRoot => {
+                        if let Some(shared) = &self.descriptor.skills.shared_project_dir {
+                            Some(ws.join(shared))
+                        } else {
+                            Some(ws.join(&self.descriptor.skills.project_dir))
+                        }
+                    }
+                    LinkMode::Isolated => Some(ws.join(&self.descriptor.skills.project_dir)),
+                }
+            }
+        }
+    }
+}
+
+/// Loads embedded built-in descriptors merged with user overrides in `<config>/agents/*.toml`.
+pub fn load_descriptors(paths: &AppPaths) -> Result<Vec<(AgentDescriptor, bool)>> {
+    let mut map: BTreeMap<String, (AgentDescriptor, bool)> = BTreeMap::new();
+
+    for (name, raw) in BUILTIN_DESCRIPTORS {
+        let desc: AgentDescriptor = toml::from_str(raw).map_err(|e| SkmError::Manifest {
+            path: PathBuf::from(format!("builtin:agents/{name}.toml")),
+            message: e.to_string(),
+        })?;
+        map.insert(desc.id.clone(), (desc, false));
+    }
+
+    let user_dir = paths.user_agents_dir();
+    if user_dir.is_dir() {
+        for entry in std::fs::read_dir(&user_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)?;
+            let desc: AgentDescriptor = toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
+            map.insert(desc.id.clone(), (desc, true));
+        }
+    }
+
+    Ok(map.into_values().collect())
+}
+
+/// Probes all configured agents without spawning any subprocesses (zero-fork startup).
+pub fn probe_agents(
+    paths: &AppPaths,
+    config: &GlobalConfig,
+    workspace_root: Option<&Path>,
+) -> Result<Vec<ResolvedAgent>> {
+    let descriptors = load_descriptors(paths)?;
+    let mut resolved = Vec::with_capacity(descriptors.len());
+
+    for (desc, is_custom) in descriptors {
+        let global_dir = resolve_agent_global_dir(&desc);
+        let project_dir = workspace_root.map(|ws| ws.join(&desc.skills.project_dir));
+        let shared_project_dir = workspace_root.and_then(|ws| {
+            desc.skills
+                .shared_project_dir
+                .as_ref()
+                .map(|s| ws.join(s))
+        });
+
+        let (state, matched_probe) = detect_agent_state(
+            &desc,
+            config,
+            project_dir.as_deref(),
+            shared_project_dir.as_deref(),
+        );
+
+        resolved.push(ResolvedAgent {
+            descriptor: desc,
+            state,
+            matched_probe,
+            resolved_global_skills_dir: global_dir,
+            resolved_project_skills_dir: project_dir,
+            resolved_shared_project_skills_dir: shared_project_dir,
+            is_custom,
+        });
+    }
+
+    Ok(resolved)
+}
+
+fn resolve_agent_global_dir(desc: &AgentDescriptor) -> PathBuf {
+    if let Some(env_var) = &desc.detect.env_home
+        && let Ok(home_override) = std::env::var(env_var)
+            && !home_override.trim().is_empty() {
+                return PathBuf::from(home_override).join("skills");
+            }
+    expand_path(&desc.skills.global_dir)
+}
+
+fn detect_agent_state(
+    desc: &AgentDescriptor,
+    config: &GlobalConfig,
+    project_dir: Option<&Path>,
+    shared_project_dir: Option<&Path>,
+) -> (AgentState, Option<String>) {
+    if config.agents.overrides.ignored.iter().any(|id| id == &desc.id) {
+        return (AgentState::Ignored, Some("override: ignored".into()));
+    }
+    if config.agents.overrides.pinned.iter().any(|id| id == &desc.id) {
+        let probe = find_binary_or_app_probe(desc).unwrap_or_else(|| "override: pinned".into());
+        return (AgentState::Pinned, Some(probe));
+    }
+
+    if let Some(probe) = find_binary_or_app_probe(desc) {
+        return (AgentState::Active, Some(probe));
+    }
+
+    // Check env_home or config_dirs
+    if let Some(env_var) = &desc.detect.env_home
+        && let Ok(val) = std::env::var(env_var) {
+            let p = PathBuf::from(&val);
+            if !val.trim().is_empty() && p.exists() {
+                return (
+                    AgentState::ConfigOnly,
+                    Some(format!("env_home: ${env_var} ({})", p.display())),
+                );
+            }
+        }
+    for cfg_dir in &desc.detect.config_dirs {
+        let expanded = expand_path(cfg_dir);
+        if expanded.exists() {
+            return (
+                AgentState::ConfigOnly,
+                Some(format!("config_dir: {}", expanded.display())),
+            );
+        }
+    }
+
+    // Check project dir visibility
+    if let Some(proj) = project_dir
+        && proj.exists() {
+            return (
+                AgentState::ProjectVisible,
+                Some(format!("project_dir: {}", proj.display())),
+            );
+        }
+    if let Some(shared) = shared_project_dir
+        && shared.exists() {
+            return (
+                AgentState::ProjectVisible,
+                Some(format!("shared_project_dir: {}", shared.display())),
+            );
+        }
+
+    (AgentState::NotFound, None)
+}
+
+fn find_binary_or_app_probe(desc: &AgentDescriptor) -> Option<String> {
+    for bin in &desc.detect.binaries {
+        if let Ok(found) = which::which(bin) {
+            return Some(format!("binary: {}", found.display()));
+        }
+    }
+
+    let os_paths = current_os_app_paths(&desc.detect.app_paths);
+    for raw in os_paths {
+        let expanded = expand_path(raw);
+        if expanded.exists() {
+            return Some(format!("app_path: {}", expanded.display()));
+        }
+    }
+
+    None
+}
+
+fn current_os_app_paths(app_paths: &AppPathsDetect) -> &[String] {
+    #[cfg(target_os = "macos")]
+    {
+        &app_paths.macos
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &app_paths.windows
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        &app_paths.linux
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn loads_all_six_builtin_descriptors() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let ids: Vec<&str> = descs.iter().map(|(d, _)| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["agy", "claude", "codex", "cursor", "opencode", "pi"]);
+
+        let agy = descs.iter().find(|(d, _)| d.id == "agy").unwrap();
+        assert!(agy.0.skills.shared_root_only);
+        assert_eq!(
+            agy.0.skills.shared_project_dir.as_deref(),
+            Some(".agents/skills")
+        );
+    }
+
+    #[test]
+    fn user_descriptor_overrides_builtin() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(paths.user_agents_dir()).unwrap();
+        std::fs::write(
+            paths.user_agents_dir().join("claude.toml"),
+            r#"
+schema_version = 1
+id = "claude"
+name = "Claude Custom"
+[skills]
+global_dir = "~/custom-claude/skills"
+project_dir = ".custom-claude/skills"
+"#,
+        )
+        .unwrap();
+
+        let descs = load_descriptors(&paths).unwrap();
+        let (claude, is_custom) = descs.iter().find(|(d, _)| d.id == "claude").unwrap();
+        assert!(is_custom);
+        assert_eq!(claude.name, "Claude Custom");
+    }
+}

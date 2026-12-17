@@ -1,0 +1,517 @@
+use crate::config::atomic_write;
+use crate::error::{Result, SkmError};
+use crate::manifest::GitMode;
+use crate::store::validate_subpath;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct GitCheckoutResult {
+    pub canonical_url: String,
+    pub resolved_commit: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitClient {
+    pub cache_dir: PathBuf,
+}
+
+impl GitClient {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self { cache_dir }
+    }
+
+    /// Expands shorthands like `github:owner/repo` into canonical Git remote URLs.
+    pub fn normalize_source_url(source: &str) -> String {
+        if let Some(rest) = source.strip_prefix("github:") {
+            let trimmed = rest.trim_end_matches(".git");
+            return format!("https://github.com/{trimmed}.git");
+        }
+        if let Some(rest) = source.strip_prefix("gitlab:") {
+            let trimmed = rest.trim_end_matches(".git");
+            return format!("https://gitlab.com/{trimmed}.git");
+        }
+        source.to_string()
+    }
+
+    pub fn cache_repo_path(&self, canonical_url: &str) -> PathBuf {
+        let hash = blake3::hash(canonical_url.as_bytes()).to_hex();
+        self.cache_dir.join(&hash[..16])
+    }
+
+    /// Ensures the shared bare cache repo for `canonical_url` has `target` fetched,
+    /// returning the resolved 40-char commit SHA.
+    pub fn ensure_commit(
+        &self,
+        raw_source: &str,
+        ref_name: Option<&str>,
+        pinned_commit: Option<&str>,
+        force_fetch: bool,
+    ) -> Result<GitCheckoutResult> {
+        let canonical_url = Self::normalize_source_url(raw_source);
+        let bare_dir = self.cache_repo_path(&canonical_url);
+
+        if !bare_dir.exists() {
+            std::fs::create_dir_all(&bare_dir)?;
+            run_git(
+                &[
+                    "init",
+                    "--bare",
+                    "--quiet",
+                    bare_dir.to_string_lossy().as_ref(),
+                ],
+                None,
+                &[],
+            )?;
+            run_git(
+                &[
+                    "--git-dir",
+                    bare_dir.to_string_lossy().as_ref(),
+                    "remote",
+                    "add",
+                    "origin",
+                    &canonical_url,
+                ],
+                None,
+                &[],
+            )?;
+        }
+
+        // Fast-path: pinned commit already present locally and no forced refresh
+        if let Some(sha) = pinned_commit {
+            if !force_fetch && commit_exists(&bare_dir, sha) {
+                return Ok(GitCheckoutResult {
+                    canonical_url,
+                    resolved_commit: sha.to_string(),
+                });
+            }
+            // Try direct SHA fetch (shallow + blobless first, then plain)
+            if fetch_ref(&bare_dir, sha).is_ok() && commit_exists(&bare_dir, sha) {
+                return Ok(GitCheckoutResult {
+                    canonical_url,
+                    resolved_commit: sha.to_string(),
+                });
+            }
+            // Fallback: fetch declared ref (or HEAD) in case remote disallows unadvertised SHA wants
+            let fallback_ref = ref_name.unwrap_or("HEAD");
+            fetch_full_ref(&bare_dir, fallback_ref)?;
+            if commit_exists(&bare_dir, sha) {
+                return Ok(GitCheckoutResult {
+                    canonical_url,
+                    resolved_commit: sha.to_string(),
+                });
+            }
+            return Err(SkmError::Git(format!(
+                "pinned commit {sha} could not be fetched from {canonical_url}"
+            )));
+        }
+
+        // Unpinned: fetch requested ref (or HEAD)
+        let target_ref = ref_name.unwrap_or("HEAD");
+        fetch_ref(&bare_dir, target_ref)?;
+        let resolved_commit = run_git(
+            &[
+                "--git-dir",
+                bare_dir.to_string_lossy().as_ref(),
+                "rev-parse",
+                "FETCH_HEAD^{commit}",
+            ],
+            None,
+            &[],
+        )?
+        .trim()
+        .to_string();
+
+        Ok(GitCheckoutResult {
+            canonical_url,
+            resolved_commit,
+        })
+    }
+
+    /// Exports `commit` (optionally scoped to `subpath`) into `dest_dir` with `-c core.autocrlf=false`
+    /// and zero mutation of the shared bare cache's HEAD or index.
+    pub fn export_tree(
+        &self,
+        canonical_url: &str,
+        commit: &str,
+        subpath: Option<&str>,
+        dest_dir: &Path,
+    ) -> Result<()> {
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        std::fs::create_dir_all(dest_dir)?;
+
+        let clean_sub = match subpath {
+            Some(s) if !s.trim().is_empty() && s.trim() != "." => Some(validate_subpath(s)?),
+            _ => None,
+        };
+
+        let tree_spec = match &clean_sub {
+            Some(rel) => {
+                let rel_slash = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel_slash.is_empty() {
+                    commit.to_string()
+                } else {
+                    format!("{commit}:{rel_slash}")
+                }
+            }
+            None => commit.to_string(),
+        };
+
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_index = bare_dir.join(format!("skm-index-{pid}-{nanos}"));
+        let idx_str = tmp_index.to_string_lossy().into_owned();
+        let envs = [("GIT_INDEX_FILE", idx_str.as_str())];
+
+        let res = (|| -> Result<()> {
+            run_git(
+                &[
+                    "--git-dir",
+                    bare_dir.to_string_lossy().as_ref(),
+                    "read-tree",
+                    &tree_spec,
+                ],
+                None,
+                &envs,
+            )?;
+            run_git(
+                &[
+                    "-c",
+                    "core.autocrlf=false",
+                    "--git-dir",
+                    bare_dir.to_string_lossy().as_ref(),
+                    "--work-tree",
+                    dest_dir.to_string_lossy().as_ref(),
+                    "checkout-index",
+                    "-a",
+                    "-f",
+                ],
+                None,
+                &envs,
+            )?;
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&tmp_index);
+        res
+    }
+
+    /// Reads a single file (e.g. `preset.toml`) at `commit:file_path` from the shared bare cache.
+    pub fn show_file(&self, canonical_url: &str, commit: &str, file_path: &str) -> Result<String> {
+        let bare_dir = self.cache_repo_path(canonical_url);
+        let clean = validate_subpath(file_path)?;
+        let rel_slash = clean
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        run_git(
+            &[
+                "--git-dir",
+                bare_dir.to_string_lossy().as_ref(),
+                "show",
+                &format!("{commit}:{rel_slash}"),
+            ],
+            None,
+            &[],
+        )
+    }
+}
+
+fn commit_exists(bare_dir: &Path, sha: &str) -> bool {
+    run_git(
+        &[
+            "--git-dir",
+            bare_dir.to_string_lossy().as_ref(),
+            "cat-file",
+            "-e",
+            &format!("{sha}^{{commit}}"),
+        ],
+        None,
+        &[],
+    )
+    .is_ok()
+}
+
+fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
+    // Try treeless shallow fetch first; fall back to standard shallow fetch if remote doesn't support partial clone
+    let bare_str = bare_dir.to_string_lossy();
+    let fast = run_git(
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "--git-dir",
+            bare_str.as_ref(),
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "origin",
+            ref_spec,
+        ],
+        None,
+        &[],
+    );
+    if fast.is_ok() {
+        return Ok(());
+    }
+    run_git(
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "--git-dir",
+            bare_str.as_ref(),
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            "origin",
+            ref_spec,
+        ],
+        None,
+        &[],
+    )?;
+    Ok(())
+}
+
+fn fetch_full_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
+    let bare_str = bare_dir.to_string_lossy();
+    run_git(
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "--git-dir",
+            bare_str.as_ref(),
+            "fetch",
+            "--quiet",
+            "origin",
+            ref_spec,
+        ],
+        None,
+        &[],
+    )?;
+    Ok(())
+}
+
+pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args);
+
+    let output = cmd.output().map_err(|e| {
+        SkmError::Git(format!(
+            "failed to invoke system git ({}): {e}",
+            args.join(" ")
+        ))
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(SkmError::Git(format!(
+            "git {} exited with {}: {}",
+            args.join(" "),
+            output.status,
+            stderr
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Worktree-safe `.git/info/exclude` & `.gitignore` fenced block manager
+// ---------------------------------------------------------------------------
+
+/// Resolves the target ignore/exclude file for a workspace (worktree & submodule safe).
+pub fn resolve_git_exclude_file(workspace_root: &Path, git_mode: GitMode) -> Result<Option<PathBuf>> {
+    match git_mode {
+        GitMode::Vendored => Ok(None),
+        GitMode::Gitignore => Ok(Some(workspace_root.join(".gitignore"))),
+        GitMode::LocalExclude => {
+            if !workspace_root.join(".git").exists() {
+                // Also support running inside a subdirectory of a git repo
+                if run_git(&["rev-parse", "--is-inside-work-tree"], Some(workspace_root), &[]).is_err()
+                {
+                    return Ok(None);
+                }
+            }
+            let raw = run_git(
+                &["rev-parse", "--git-path", "info/exclude"],
+                Some(workspace_root),
+                &[],
+            )?;
+            let trimmed = raw.trim();
+            let p = PathBuf::from(trimmed);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                workspace_root.join(p)
+            };
+            Ok(Some(abs))
+        }
+    }
+}
+
+/// Computes a stable short key identifying a workspace root (for multi-worktree safety).
+pub fn workspace_fence_key(workspace_root: &Path) -> String {
+    let canonical = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let hash = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
+    hash[..8].to_string()
+}
+
+/// Updates only the fenced block for `workspace_key` in `exclude_file`, preserving all other lines.
+pub fn write_fenced_exclude_block(
+    exclude_file: &Path,
+    workspace_key: &str,
+    entries: &[String],
+) -> Result<bool> {
+    let start_marker = format!("# >>> skm managed ({workspace_key}) >>>");
+    let end_marker = format!("# <<< skm managed ({workspace_key}) <<<");
+
+    let existing = if exclude_file.exists() {
+        std::fs::read_to_string(exclude_file)?
+    } else {
+        String::new()
+    };
+
+    let mut preserved_lines: Vec<String> = Vec::new();
+    let mut in_block = false;
+    for line in existing.lines() {
+        if line.trim() == start_marker {
+            in_block = true;
+            continue;
+        }
+        if line.trim() == end_marker {
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            preserved_lines.push(line.to_string());
+        }
+    }
+
+    // Trim trailing blank lines before re-appending
+    while preserved_lines.last().is_some_and(|l| l.is_empty()) {
+        preserved_lines.pop();
+    }
+
+    let mut sorted: Vec<String> = entries.to_vec();
+    sorted.sort();
+    sorted.dedup();
+
+    let mut output = preserved_lines.join("\n");
+    if !sorted.is_empty() {
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str(&start_marker);
+        output.push('\n');
+        for item in &sorted {
+            output.push_str(item);
+            output.push('\n');
+        }
+        output.push_str(&end_marker);
+        output.push('\n');
+    } else if !output.is_empty() {
+        output.push('\n');
+    }
+
+    if output == existing {
+        return Ok(false);
+    }
+
+    atomic_write(exclude_file, output.as_bytes())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn fenced_exclude_block_preserves_other_worktrees_and_user_rules() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("exclude");
+        std::fs::write(&file, "*.log\n# user rule\n").unwrap();
+
+        assert!(write_fenced_exclude_block(
+            &file,
+            "ws111111",
+            &[".claude/skills/foo".into(), "skm.local.toml".into()]
+        )
+        .unwrap());
+        assert!(write_fenced_exclude_block(
+            &file,
+            "ws222222",
+            &[".agents/skills/bar".into()]
+        )
+        .unwrap());
+
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.contains("*.log"));
+        assert!(content.contains("# >>> skm managed (ws111111) >>>"));
+        assert!(content.contains(".claude/skills/foo"));
+        assert!(content.contains("# >>> skm managed (ws222222) >>>"));
+        assert!(content.contains(".agents/skills/bar"));
+
+        // Clearing ws1 keeps ws2 and user lines intact
+        write_fenced_exclude_block(&file, "ws111111", &[]).unwrap();
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert!(!updated.contains("ws111111"));
+        assert!(updated.contains("ws222222"));
+        assert!(updated.contains("*.log"));
+    }
+
+    #[test]
+    fn resolve_git_exclude_works_in_git_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let main_repo = tmp.path().join("main");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        run_git(&["init", "-b", "main"], Some(&main_repo), &[]).unwrap();
+        run_git(&["config", "user.email", "test@example.com"], Some(&main_repo), &[]).unwrap();
+        run_git(&["config", "user.name", "Test"], Some(&main_repo), &[]).unwrap();
+        std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "."], Some(&main_repo), &[]).unwrap();
+        run_git(&["commit", "-m", "init"], Some(&main_repo), &[]).unwrap();
+
+        let wt = tmp.path().join("wt1");
+        run_git(
+            &["worktree", "add", "-b", "feat", wt.to_string_lossy().as_ref()],
+            Some(&main_repo),
+            &[],
+        )
+        .unwrap();
+
+        // In a worktree `.git` is a file, not a directory
+        assert!(wt.join(".git").is_file());
+        let exclude = resolve_git_exclude_file(&wt, GitMode::LocalExclude)
+            .unwrap()
+            .expect("should resolve info/exclude");
+        assert!(exclude.ends_with("info/exclude"));
+        write_fenced_exclude_block(&exclude, &workspace_fence_key(&wt), &[".claude/skills/a".into()])
+            .unwrap();
+        assert!(exclude.is_file());
+    }
+}

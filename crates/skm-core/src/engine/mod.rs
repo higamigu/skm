@@ -1,0 +1,1368 @@
+pub mod deployer;
+pub mod plan;
+
+use crate::adapters::ArtifactAdapter;
+use crate::agents::{probe_agents, ResolvedAgent};
+use crate::config::{AppPaths, GlobalConfig};
+use crate::discovery::{discover_skills, parse_skill_md};
+use crate::engine::deployer::{
+    deploy_target, is_broken_link, remove_existing_path_safely, remove_managed_target,
+};
+use crate::engine::plan::{MaterializedSkill, PlanContext, SkillAdapter, SyncOp, SyncPlan};
+use crate::error::{Result, SkmError};
+use crate::git::{
+    resolve_git_exclude_file, workspace_fence_key, write_fenced_exclude_block, GitClient,
+};
+use crate::ledger::{
+    ArtifactKind, DeployedStrategy, LedgerEntry, LedgerScope, OwnershipLedger, StateLock,
+};
+use crate::manifest::{
+    init_manifest_file, resolve_manifest, upsert_skill_in_manifest, AgentSelection, GitMode,
+    LocalLinkMode, LockedPreset, LockedSkill, LockedSourceKind, Lockfile, Manifest, PresetManifest,
+    ResolvedManifest, SkillSpec,
+};
+use crate::store::{hash_directory, validate_leaf_tree_no_escape, validate_skill_id, ContentStore};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    pub dry_run: bool,
+    pub adopt: bool,
+    pub force: bool,
+    pub force_fetch: bool,
+    pub agent_filter: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncExecutionReport {
+    pub scope: LedgerScope,
+    pub workspace_root: Option<PathBuf>,
+    pub dry_run: bool,
+    pub plan: SyncPlan,
+    pub applied_ops: usize,
+    pub skipped_conflicts: usize,
+    pub lockfile_updated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellStatus {
+    Linked,
+    Copied,
+    InheritedShared,
+    Conflict,
+    Missing,
+    Off,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillStatusRow {
+    pub skill_id: String,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+    pub locked_commit: Option<String>,
+    pub cells: BTreeMap<String, CellStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub scope: LedgerScope,
+    pub workspace_root: Option<PathBuf>,
+    pub agents: Vec<ResolvedAgent>,
+    pub rows: Vec<SkillStatusRow>,
+    pub pending_ops: usize,
+    pub conflicts: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: DiagnosticSeverity,
+    pub code: String,
+    pub message: String,
+    pub path: Option<PathBuf>,
+    pub fixed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl DoctorReport {
+    pub fn has_issues(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| !d.fixed && matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub pruned_workspaces: usize,
+    pub removed_blobs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckItem {
+    pub skill_id: String,
+    pub current_commit: Option<String>,
+    pub latest_commit: String,
+    pub has_update: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AddSourceOptions<'a> {
+    pub source: &'a str,
+    pub skill_filter: Option<&'a str>,
+    pub all_skills: bool,
+    pub ref_name: Option<&'a str>,
+    pub local_override_file: bool,
+}
+
+pub struct Engine {
+    pub paths: AppPaths,
+    pub config: GlobalConfig,
+    pub store: ContentStore,
+    pub git: GitClient,
+}
+
+impl Engine {
+    pub fn open(paths: AppPaths) -> Result<Self> {
+        let config = GlobalConfig::load(&paths)?;
+        let store = ContentStore::new(paths.store_blobs_dir());
+        let git = GitClient::new(paths.git_cache_dir());
+        Ok(Self {
+            paths,
+            config,
+            store,
+            git,
+        })
+    }
+
+    pub fn manifest_paths(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Result<(PathBuf, PathBuf, PathBuf)> {
+        match scope {
+            LedgerScope::Global => Ok((
+                self.paths.global_manifest_file(),
+                self.paths.global_local_manifest_file(),
+                self.paths.global_lock_file(),
+            )),
+            LedgerScope::Project => {
+                let ws = workspace_root.ok_or_else(|| {
+                    SkmError::InvalidArgument(
+                        "project scope requested outside a workspace with skm.toml".into(),
+                    )
+                })?;
+                Ok((
+                    ws.join("skm.toml"),
+                    ws.join("skm.local.toml"),
+                    ws.join("skm.lock"),
+                ))
+            }
+        }
+    }
+
+    /// Loads base manifest, optional `skm.local.toml`, expands any presets (locking commits),
+    /// and returns the merged `ResolvedManifest` alongside the updated `Lockfile`.
+    pub fn load_and_resolve_manifest(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        force_fetch_presets: bool,
+    ) -> Result<(ResolvedManifest, Lockfile, bool)> {
+        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        let base = Manifest::load(&base_path)?;
+        let local = if local_path.exists() {
+            Some(Manifest::load(&local_path)?)
+        } else {
+            None
+        };
+        let mut lockfile = Lockfile::load(&lock_path)?;
+        let mut lock_dirty = false;
+
+        let mut expanded_presets: BTreeMap<String, PresetManifest> = BTreeMap::new();
+        for (preset_id, preset_spec) in &base.presets {
+            let pinned_sha = if force_fetch_presets {
+                None
+            } else {
+                lockfile
+                    .find_preset(preset_id)
+                    .map(|p| p.resolved_commit.clone())
+            };
+
+            let checkout = self.git.ensure_commit(
+                &preset_spec.source,
+                preset_spec.ref_name.as_deref(),
+                pinned_sha.as_deref(),
+                force_fetch_presets,
+            )?;
+
+            let raw_preset = self.git.show_file(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                &preset_spec.path,
+            )?;
+            let actual_hash = format!("blake3:{}", blake3::hash(raw_preset.as_bytes()).to_hex());
+
+            if !force_fetch_presets
+                && let Some(locked) = lockfile.find_preset(preset_id)
+                    && locked.content_hash != actual_hash {
+                        return Err(SkmError::IntegrityMismatch {
+                            skill_id: format!("preset:{preset_id}"),
+                            expected: locked.content_hash.clone(),
+                            actual: actual_hash,
+                        });
+                    }
+
+            let parsed: PresetManifest = toml::from_str(&raw_preset).map_err(|e| {
+                SkmError::Manifest {
+                    path: PathBuf::from(format!("preset:{preset_id}:{}", preset_spec.path)),
+                    message: e.to_string(),
+                }
+            })?;
+
+            let new_locked = LockedPreset {
+                id: preset_id.clone(),
+                source: checkout.canonical_url,
+                path: preset_spec.path.clone(),
+                resolved_commit: checkout.resolved_commit,
+                content_hash: actual_hash,
+            };
+            if lockfile.find_preset(preset_id) != Some(&new_locked) {
+                lockfile.upsert_preset(new_locked);
+                lock_dirty = true;
+            }
+            expanded_presets.insert(preset_id.clone(), parsed);
+        }
+
+        let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
+        Ok((resolved, lockfile, lock_dirty))
+    }
+
+    /// Materializes every skill in `resolved` into the content-addressed store (or direct path),
+    /// verifying `skm.lock` hashes when locked and updating `lockfile` for newly added/updated skills.
+    pub fn materialize_skills(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        resolved: &ResolvedManifest,
+        lockfile: &mut Lockfile,
+        force_fetch: bool,
+    ) -> Result<(HashMap<String, MaterializedSkill>, bool)> {
+        let mut materialized = HashMap::new();
+        let mut lock_dirty = false;
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
+        for (skill_id, entry) in &resolved.skills {
+            validate_skill_id(skill_id)?;
+
+            if let Some(local_raw) = &entry.spec.path {
+                let resolved_path = resolve_local_path(&base_dir, local_raw);
+                if !resolved_path.is_dir() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "local skill '{skill_id}' path does not exist: {}",
+                        resolved_path.display()
+                    )));
+                }
+                let skill_md = resolved_path.join("SKILL.md");
+                let parsed = parse_skill_md(&skill_md)?;
+                validate_leaf_tree_no_escape(&resolved_path)?;
+
+                let mode = entry.spec.link_mode.unwrap_or(LocalLinkMode::Direct);
+                match mode {
+                    LocalLinkMode::Direct => {
+                        let content_hash = hash_directory(&resolved_path)?;
+                        materialized.insert(
+                            skill_id.clone(),
+                            MaterializedSkill {
+                                id: skill_id.clone(),
+                                skill_name: parsed.frontmatter.name,
+                                source_dir: resolved_path,
+                                store_blob_path: None,
+                                content_hash,
+                                is_local_direct: true,
+                            },
+                        );
+                    }
+                    LocalLinkMode::Snapshot => {
+                        let blob = self.store.ingest_directory(&resolved_path)?;
+                        if !entry.is_local_override {
+                            let new_locked = LockedSkill {
+                                id: skill_id.clone(),
+                                source_kind: LockedSourceKind::LocalSnapshot,
+                                source: local_raw.clone(),
+                                subpath: None,
+                                resolved_commit: None,
+                                content_hash: blob.content_hash.clone(),
+                                skill_name: parsed.frontmatter.name.clone(),
+                                from_preset: entry.from_preset.clone(),
+                            };
+                            if lockfile.find_skill(skill_id) != Some(&new_locked) {
+                                lockfile.upsert_skill(new_locked);
+                                lock_dirty = true;
+                            }
+                        }
+                        materialized.insert(
+                            skill_id.clone(),
+                            MaterializedSkill {
+                                id: skill_id.clone(),
+                                skill_name: parsed.frontmatter.name,
+                                source_dir: blob.blob_path.clone(),
+                                store_blob_path: Some(blob.blob_path),
+                                content_hash: blob.content_hash,
+                                is_local_direct: false,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let source = entry.spec.source.as_deref().ok_or_else(|| {
+                SkmError::InvalidArgument(format!(
+                    "skill '{skill_id}' must specify either 'source' or 'path'"
+                ))
+            })?;
+
+            let existing_lock = if force_fetch {
+                None
+            } else {
+                lockfile.find_skill(skill_id).cloned()
+            };
+
+            // Fast offline path: if locked and blob already exists with matching hash, skip git!
+            if let Some(locked) = &existing_lock {
+                let candidate_blob = self.store.blob_path_for_hash(&locked.content_hash);
+                if self.store.verify_blob(&candidate_blob, &locked.content_hash)? {
+                    materialized.insert(
+                        skill_id.clone(),
+                        MaterializedSkill {
+                            id: skill_id.clone(),
+                            skill_name: locked.skill_name.clone(),
+                            source_dir: candidate_blob.clone(),
+                            store_blob_path: Some(candidate_blob),
+                            content_hash: locked.content_hash.clone(),
+                            is_local_direct: false,
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            let pinned_commit = existing_lock
+                .as_ref()
+                .and_then(|l| l.resolved_commit.as_deref());
+            let checkout = self.git.ensure_commit(
+                source,
+                entry.spec.ref_name.as_deref(),
+                pinned_commit,
+                force_fetch,
+            )?;
+
+            let tmp_export = tempfile::TempDir::new()?;
+            self.git.export_tree(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                entry.spec.subpath.as_deref(),
+                tmp_export.path(),
+            )?;
+
+            let skill_md_path = tmp_export.path().join("SKILL.md");
+            let parsed = parse_skill_md(&skill_md_path)?;
+            let blob = self.store.ingest_directory(tmp_export.path())?;
+
+            // Verify integrity against lockfile when pinned
+            if let Some(locked) = &existing_lock
+                && locked.content_hash != blob.content_hash {
+                    return Err(SkmError::IntegrityMismatch {
+                        skill_id: skill_id.clone(),
+                        expected: locked.content_hash.clone(),
+                        actual: blob.content_hash,
+                    });
+                }
+
+            if !entry.is_local_override {
+                let new_locked = LockedSkill {
+                    id: skill_id.clone(),
+                    source_kind: LockedSourceKind::Git,
+                    source: checkout.canonical_url,
+                    subpath: entry.spec.subpath.clone(),
+                    resolved_commit: Some(checkout.resolved_commit),
+                    content_hash: blob.content_hash.clone(),
+                    skill_name: parsed.frontmatter.name.clone(),
+                    from_preset: entry.from_preset.clone(),
+                };
+                if lockfile.find_skill(skill_id) != Some(&new_locked) {
+                    lockfile.upsert_skill(new_locked);
+                    lock_dirty = true;
+                }
+            }
+
+            materialized.insert(
+                skill_id.clone(),
+                MaterializedSkill {
+                    id: skill_id.clone(),
+                    skill_name: parsed.frontmatter.name,
+                    source_dir: blob.blob_path.clone(),
+                    store_blob_path: Some(blob.blob_path),
+                    content_hash: blob.content_hash,
+                    is_local_direct: false,
+                },
+            );
+        }
+
+        // Prune lockfile entries removed from manifest (excluding local overrides)
+        let before_len = lockfile.skills.len();
+        lockfile
+            .skills
+            .retain(|s| resolved.skills.contains_key(&s.id));
+        if lockfile.skills.len() != before_len {
+            lock_dirty = true;
+        }
+
+        Ok((materialized, lock_dirty))
+    }
+
+    /// Runs the full Plan -> Apply pipeline for a scope.
+    pub fn sync(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        opts: &SyncOptions,
+    ) -> Result<SyncExecutionReport> {
+        let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+        if let Some(filter) = &opts.agent_filter {
+            for req in filter {
+                if !agents.iter().any(|a| a.id() == req) {
+                    return Err(SkmError::UnknownAgent(req.clone()));
+                }
+            }
+        }
+
+        let (resolved, mut lockfile, preset_lock_dirty) =
+            self.load_and_resolve_manifest(scope, workspace_root, opts.force_fetch)?;
+        let (materialized, skill_lock_dirty) = self.materialize_skills(
+            scope,
+            workspace_root,
+            &resolved,
+            &mut lockfile,
+            opts.force_fetch,
+        )?;
+        let lock_dirty = preset_lock_dirty || skill_lock_dirty;
+
+        let link_mode = resolved
+            .project
+            .link_mode
+            .unwrap_or(self.config.deploy.link_mode);
+        let git_mode = resolved.project.git_mode;
+
+        let _lock = if !opts.dry_run {
+            Some(StateLock::acquire(&self.paths.ledger_lock_file())?)
+        } else {
+            None
+        };
+        let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+
+        let ctx = PlanContext {
+            scope,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            link_mode,
+            deploy_strategy: self.config.deploy.default_strategy,
+            git_mode,
+            materialized,
+            agent_filter: opts.agent_filter.clone(),
+            adopt: opts.adopt,
+            force: opts.force,
+        };
+
+        let adapter = SkillAdapter;
+        let mut ops = adapter.plan(&resolved, &agents, &ledger, &ctx)?;
+
+        // Compute project Git exclude op if applicable
+        if scope == LedgerScope::Project
+            && let Some(ws) = workspace_root
+                && let Some(exclude_file) = resolve_git_exclude_file(ws, git_mode)? {
+                    let entries = compute_desired_exclude_entries(ws, &ledger, &ops);
+                    ops.push(SyncOp::UpdateGitExclude {
+                        exclude_file,
+                        workspace_key: workspace_fence_key(ws),
+                        entries,
+                    });
+                }
+
+        let plan = SyncPlan {
+            scope: Some(scope),
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            ops: ops.clone(),
+        };
+
+        let skipped_conflicts = plan
+            .ops
+            .iter()
+            .filter(|op| matches!(op, SyncOp::SkipConflict { .. }))
+            .count();
+
+        if opts.dry_run {
+            return Ok(SyncExecutionReport {
+                scope,
+                workspace_root: workspace_root.map(Path::to_path_buf),
+                dry_run: true,
+                plan,
+                applied_ops: 0,
+                skipped_conflicts,
+                lockfile_updated: false,
+            });
+        }
+
+        let mut applied_ops = 0usize;
+        for op in &ops {
+            match op {
+                SyncOp::Install {
+                    artifact_id,
+                    agent_ids,
+                    target,
+                    source_dir,
+                    store_path,
+                    content_hash,
+                    strategy,
+                    supports_symlinks,
+                    force_copy,
+                }
+                | SyncOp::Update {
+                    artifact_id,
+                    agent_ids,
+                    target,
+                    source_dir,
+                    store_path,
+                    new_hash: content_hash,
+                    strategy,
+                    supports_symlinks,
+                    force_copy,
+                    ..
+                }
+                | SyncOp::Adopt {
+                    artifact_id,
+                    agent_ids,
+                    target,
+                    source_dir,
+                    store_path,
+                    content_hash,
+                    strategy,
+                    supports_symlinks,
+                    force_copy,
+                } => {
+                    let deployed = deploy_target(
+                        source_dir,
+                        target,
+                        *strategy,
+                        *supports_symlinks,
+                        *force_copy,
+                    )?;
+                    ledger.upsert(LedgerEntry {
+                        scope,
+                        workspace_root: workspace_root.map(Path::to_path_buf),
+                        artifact_kind: ArtifactKind::Skill,
+                        artifact_id: artifact_id.clone(),
+                        agent_ids: agent_ids.clone(),
+                        target_path: target.clone(),
+                        store_path: store_path.clone(),
+                        strategy: deployed,
+                        content_hash: content_hash.clone(),
+                        updated_at: Utc::now(),
+                    });
+                    applied_ops += 1;
+                }
+                SyncOp::Remove {
+                    target,
+                    previous_strategy,
+                    ..
+                } => {
+                    remove_managed_target(target, *previous_strategy)?;
+                    ledger.remove_by_target(target);
+                    applied_ops += 1;
+                }
+                SyncOp::UpdateGitExclude {
+                    exclude_file,
+                    workspace_key,
+                    entries,
+                } => {
+                    if write_fenced_exclude_block(exclude_file, workspace_key, entries)? {
+                        applied_ops += 1;
+                    }
+                }
+                SyncOp::SkipConflict { .. } => {}
+            }
+        }
+
+        ledger.save_atomic(&self.paths.ledger_file())?;
+
+        let (_, _, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        if lock_dirty || (!lock_path.exists() && !lockfile.skills.is_empty()) {
+            lockfile.save_atomic(&lock_path)?;
+        }
+
+        Ok(SyncExecutionReport {
+            scope,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            dry_run: false,
+            plan,
+            applied_ops,
+            skipped_conflicts,
+            lockfile_updated: lock_dirty,
+        })
+    }
+
+    /// Computes the Skills x Agents status matrix for `skm status` and the TUI.
+    pub fn status(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Result<StatusReport> {
+        let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        let base = Manifest::load(&base_path)?;
+        let local = if local_path.exists() {
+            Some(Manifest::load(&local_path)?)
+        } else {
+            None
+        };
+        let lockfile = Lockfile::load(&lock_path)?;
+        let ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+
+        // Load presets without forcing network fetch (best effort from cache)
+        let mut expanded_presets = BTreeMap::new();
+        for (preset_id, preset_spec) in &base.presets {
+            if let Some(locked) = lockfile.find_preset(preset_id)
+                && let Ok(raw) = self.git.show_file(
+                    &locked.source,
+                    &locked.resolved_commit,
+                    &preset_spec.path,
+                )
+                    && let Ok(parsed) = toml::from_str::<PresetManifest>(&raw) {
+                        expanded_presets.insert(preset_id.clone(), parsed);
+                    }
+        }
+        let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
+        let link_mode = resolved
+            .project
+            .link_mode
+            .unwrap_or(self.config.deploy.link_mode);
+
+        let visible_agents: Vec<&ResolvedAgent> = agents
+            .iter()
+            .filter(|a| a.state.visible_in_matrix())
+            .collect();
+
+        let mut rows = Vec::new();
+        let mut conflicts = 0usize;
+        let mut pending_ops = 0usize;
+
+        for (skill_id, entry) in &resolved.skills {
+            let locked_commit = lockfile
+                .find_skill(skill_id)
+                .and_then(|l| l.resolved_commit.clone());
+
+            // Check if skill is materialized in shared `.agents/skills/<skill_id>` in Project scope
+            let shared_materialized = if scope == LedgerScope::Project {
+                workspace_root
+                    .map(|ws| ws.join(".agents/skills").join(skill_id).exists())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            let mut cells = BTreeMap::new();
+            for agent in &visible_agents {
+                let desired_for_agent =
+                    agent.state.included_in_sync() && entry.agents.matches(agent.id());
+                let target = agent
+                    .target_skills_dir(scope, workspace_root, link_mode)
+                    .map(|d| d.join(skill_id));
+
+                let cell = match target {
+                    Some(t) => {
+                        let on_disk = std::fs::symlink_metadata(&t).is_ok();
+                        let led = ledger.find_by_target(&t);
+                        match (desired_for_agent, led, on_disk) {
+                            (true, Some(l), true) => {
+                                if is_broken_link(&t) {
+                                    conflicts += 1;
+                                    CellStatus::Conflict
+                                } else if l.strategy == DeployedStrategy::Copy {
+                                    let drifted = hash_directory(&t)
+                                        .map(|h| h != l.content_hash)
+                                        .unwrap_or(true);
+                                    if drifted {
+                                        conflicts += 1;
+                                        CellStatus::Conflict
+                                    } else {
+                                        CellStatus::Copied
+                                    }
+                                } else {
+                                    CellStatus::Linked
+                                }
+                            }
+                            (true, None, true) => {
+                                conflicts += 1;
+                                CellStatus::Conflict
+                            }
+                            (true, _, false) => {
+                                pending_ops += 1;
+                                CellStatus::Missing
+                            }
+                            (false, _, _) => {
+                                // Show shared-root inheritance glyph if agent scans `.agents/skills`
+                                if shared_materialized
+                                    && agent.descriptor.skills.shared_project_dir.is_some()
+                                {
+                                    CellStatus::InheritedShared
+                                } else {
+                                    CellStatus::Off
+                                }
+                            }
+                        }
+                    }
+                    None => CellStatus::Off,
+                };
+                cells.insert(agent.id().to_string(), cell);
+            }
+
+            rows.push(SkillStatusRow {
+                skill_id: skill_id.clone(),
+                from_preset: entry.from_preset.clone(),
+                is_local_override: entry.is_local_override,
+                locked_commit,
+                cells,
+            });
+        }
+
+        Ok(StatusReport {
+            scope,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            agents,
+            rows,
+            pending_ops,
+            conflicts,
+        })
+    }
+
+    /// Checks upstream commits for Git-sourced skills without mutating disk (`skm update --check`).
+    pub fn check_updates(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_filter: Option<&str>,
+    ) -> Result<Vec<UpdateCheckItem>> {
+        let (resolved, lockfile, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        if let Some(id) = skill_filter
+            && !resolved.skills.contains_key(id) {
+                return Err(SkmError::UnknownSkill(id.to_string()));
+            }
+
+        let mut items = Vec::new();
+        for (skill_id, entry) in &resolved.skills {
+            if let Some(filter) = skill_filter
+                && skill_id != filter {
+                    continue;
+                }
+            let Some(source) = entry.spec.source.as_deref() else {
+                continue;
+            };
+            let latest = self.git.ensure_commit(
+                source,
+                entry.spec.ref_name.as_deref(),
+                None,
+                true,
+            )?;
+            let current = lockfile
+                .find_skill(skill_id)
+                .and_then(|l| l.resolved_commit.clone());
+            let has_update = current.as_deref() != Some(latest.resolved_commit.as_str());
+            items.push(UpdateCheckItem {
+                skill_id: skill_id.clone(),
+                current_commit: current,
+                latest_commit: latest.resolved_commit,
+                has_update,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Runs `skm doctor` diagnostics across ledger, targets, frontmatter, shadowing, and duplicates.
+    pub fn doctor(&self, workspace_root: Option<&Path>, fix: bool) -> Result<DoctorReport> {
+        let _lock = if fix {
+            Some(StateLock::acquire(&self.paths.ledger_lock_file())?)
+        } else {
+            None
+        };
+        let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+        let mut diagnostics = Vec::new();
+        let mut ledger_dirty = false;
+
+        // 1. Stale workspaces in state.json
+        let stale: Vec<LedgerEntry> = ledger
+            .entries
+            .iter()
+            .filter(|e| {
+                e.scope == LedgerScope::Project
+                    && e.workspace_root.as_ref().is_some_and(|ws| !ws.exists())
+            })
+            .cloned()
+            .collect();
+        if !stale.is_empty() {
+            if fix {
+                ledger.prune_stale_workspaces();
+                ledger_dirty = true;
+            }
+            for entry in stale {
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "stale_workspace".into(),
+                    message: format!(
+                        "ledger references deleted workspace for skill '{}'",
+                        entry.artifact_id
+                    ),
+                    path: entry.workspace_root,
+                    fixed: fix,
+                });
+            }
+        }
+
+        // 2. Broken links, drifted managed copies, invalid SKILL.md, name mismatch
+        for entry in &ledger.entries {
+            let meta = std::fs::symlink_metadata(&entry.target_path);
+            let missing_or_broken = meta.is_err() || is_broken_link(&entry.target_path);
+            if missing_or_broken {
+                let mut fixed = false;
+                if fix
+                    && let Some(blob) = &entry.store_path
+                        && blob.is_dir() {
+                            let strat = match entry.strategy {
+                                DeployedStrategy::Symlink => crate::config::DeployStrategy::Symlink,
+                                DeployedStrategy::Junction => {
+                                    crate::config::DeployStrategy::Junction
+                                }
+                                DeployedStrategy::Copy => crate::config::DeployStrategy::Copy,
+                            };
+                            if deploy_target(blob, &entry.target_path, strat, true, false).is_ok() {
+                                fixed = true;
+                            }
+                        }
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "broken_target".into(),
+                    message: format!(
+                        "managed target for skill '{}' is missing or broken",
+                        entry.artifact_id
+                    ),
+                    path: Some(entry.target_path.clone()),
+                    fixed,
+                });
+                continue;
+            }
+
+            if entry.strategy == DeployedStrategy::Copy
+                && let Ok(actual) = hash_directory(&entry.target_path)
+                    && actual != entry.content_hash {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "copy_drift".into(),
+                            message: format!(
+                                "managed copy for '{}' has local modifications (run `skm sync --force` to overwrite)",
+                                entry.artifact_id
+                            ),
+                            path: Some(entry.target_path.clone()),
+                            fixed: false,
+                        });
+                    }
+
+            let skill_md = entry.target_path.join("SKILL.md");
+            match parse_skill_md(&skill_md) {
+                Err(e) => {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "invalid_skill_md".into(),
+                        message: format!("invalid SKILL.md for '{}': {e}", entry.artifact_id),
+                        path: Some(skill_md),
+                        fixed: false,
+                    });
+                }
+                Ok(parsed) => {
+                    if parsed.frontmatter.name != entry.artifact_id {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Info,
+                            code: "skill_name_mismatch".into(),
+                            message: format!(
+                                "deployed folder '{}' differs from SKILL.md frontmatter name '{}'",
+                                entry.artifact_id, parsed.frontmatter.name
+                            ),
+                            path: Some(entry.target_path.clone()),
+                            fixed: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Duplicate shared-root collisions in project workspace (`.agents/skills/<id>` + private dir)
+        if let Some(ws) = workspace_root {
+            let shared_root = ws.join(".agents/skills");
+            if shared_root.is_dir() {
+                let mut shared_ids = HashSet::new();
+                if let Ok(rd) = std::fs::read_dir(&shared_root) {
+                    for e in rd.flatten() {
+                        if let Some(name) = e.file_name().to_str() {
+                            shared_ids.insert(name.to_string());
+                        }
+                    }
+                }
+                let agents = probe_agents(&self.paths, &self.config, Some(ws))?;
+                for agent in &agents {
+                    if agent.descriptor.skills.shared_root_only
+                        || agent.descriptor.skills.shared_project_dir.is_none()
+                    {
+                        continue;
+                    }
+                    let priv_dir = ws.join(&agent.descriptor.skills.project_dir);
+                    if !priv_dir.is_dir() {
+                        continue;
+                    }
+                    for sid in &shared_ids {
+                        let dup = priv_dir.join(sid);
+                        if std::fs::symlink_metadata(&dup).is_ok() {
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: "duplicate_shared_root".into(),
+                                message: format!(
+                                    "skill '{sid}' exists in both .agents/skills and {} ({})",
+                                    agent.descriptor.skills.project_dir,
+                                    agent.id()
+                                ),
+                                path: Some(dup),
+                                fixed: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 4. Global vs project skill shadowing
+            let global_m = Manifest::load(&self.paths.global_manifest_file())?;
+            let proj_m = Manifest::load(&ws.join("skm.toml"))?;
+            for skill_id in proj_m.skills.keys() {
+                if global_m.skills.contains_key(skill_id) {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        code: "scope_shadowing".into(),
+                        message: format!(
+                            "skill '{skill_id}' is defined in both global and project skm.toml"
+                        ),
+                        path: Some(ws.join("skm.toml")),
+                        fixed: false,
+                    });
+                }
+            }
+
+            // 5. Out-of-sync lockfile check
+            let lock = Lockfile::load(&ws.join("skm.lock"))?;
+            for (skill_id, spec) in &proj_m.skills {
+                if spec.source.is_some() && lock.find_skill(skill_id).is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "unlocked_skill".into(),
+                        message: format!(
+                            "skill '{skill_id}' is in skm.toml but missing from skm.lock (run `skm sync`)"
+                        ),
+                        path: Some(ws.join("skm.lock")),
+                        fixed: false,
+                    });
+                }
+            }
+        }
+
+        if ledger_dirty {
+            ledger.save_atomic(&self.paths.ledger_file())?;
+        }
+
+        Ok(DoctorReport { diagnostics })
+    }
+
+    /// Garbage-collects dead workspaces from `state.json` and unreferenced blobs in `store/blobs/`.
+    pub fn gc(&self, dry_run: bool) -> Result<GcReport> {
+        let _lock = if !dry_run {
+            Some(StateLock::acquire(&self.paths.ledger_lock_file())?)
+        } else {
+            None
+        };
+        let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+        let pruned = ledger.prune_stale_workspaces();
+        let referenced = ledger.referenced_store_paths();
+        let removed_blobs = self.store.garbage_collect(&referenced, dry_run)?;
+        if !dry_run && !pruned.is_empty() {
+            ledger.save_atomic(&self.paths.ledger_file())?;
+        }
+        Ok(GcReport {
+            dry_run,
+            pruned_workspaces: pruned.len(),
+            removed_blobs,
+        })
+    }
+
+    /// Scaffolds a project-local `skm.toml`, optionally adopting or importing existing agent skills.
+    pub fn init_project(
+        &self,
+        workspace_root: &Path,
+        git_mode: GitMode,
+        from_existing: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let manifest_path = workspace_root.join("skm.toml");
+        if !manifest_path.exists() {
+            init_manifest_file(&manifest_path, git_mode, true)?;
+        }
+
+        let Some(mode) = from_existing else {
+            return Ok(Vec::new());
+        };
+        if mode != "adopt" && mode != "import" {
+            return Err(SkmError::InvalidArgument(format!(
+                "invalid --from-existing mode '{mode}', expected 'adopt' or 'import'"
+            )));
+        }
+
+        let agents = probe_agents(&self.paths, &self.config, Some(workspace_root))?;
+        let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
+
+        for agent in &agents {
+            let mut candidate_dirs = vec![workspace_root.join(&agent.descriptor.skills.project_dir)];
+            if let Some(shared) = &agent.descriptor.skills.shared_project_dir {
+                candidate_dirs.push(workspace_root.join(shared));
+            }
+            for dir in candidate_dirs {
+                if !dir.is_dir() {
+                    continue;
+                }
+                for skill in discover_skills(&dir)? {
+                    let skill_id = skill
+                        .leaf_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&skill.name)
+                        .to_string();
+                    discovered_by_id
+                        .entry(skill_id)
+                        .and_modify(|(_, ags)| {
+                            if !ags.iter().any(|a| a == agent.id()) {
+                                ags.push(agent.id().to_string());
+                            }
+                        })
+                        .or_insert_with(|| (skill.leaf_dir, vec![agent.id().to_string()]));
+                }
+            }
+        }
+
+        let mut added = Vec::new();
+        for (skill_id, (leaf_dir, _ags)) in discovered_by_id {
+            validate_skill_id(&skill_id)?;
+            let rel = leaf_dir
+                .strip_prefix(workspace_root)
+                .unwrap_or(&leaf_dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel_path = if rel.starts_with("./") {
+                rel
+            } else {
+                format!("./{rel}")
+            };
+
+            let link_mode = if mode == "import" {
+                LocalLinkMode::Snapshot
+            } else {
+                LocalLinkMode::Direct
+            };
+
+            upsert_skill_in_manifest(
+                &manifest_path,
+                &skill_id,
+                &SkillSpec {
+                    path: Some(rel_path),
+                    link_mode: Some(link_mode),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                },
+            )?;
+            added.push(skill_id);
+        }
+
+        Ok(added)
+    }
+
+    /// Discovers skills inside a Git or local source and registers them into the target manifest.
+    pub fn add_source(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        opts: &AddSourceOptions<'_>,
+    ) -> Result<Vec<String>> {
+        let source = opts.source;
+        let skill_filter = opts.skill_filter;
+        let all_skills = opts.all_skills;
+        let ref_name = opts.ref_name;
+        let local_override_file = opts.local_override_file;
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
+        // Detect whether `source` is a local directory path
+        let candidate_local = resolve_local_path(&base_dir, source);
+        let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+
+        if is_local_dir {
+            let discovered = discover_skills(&candidate_local)?;
+            if discovered.is_empty() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no SKILL.md found under {}",
+                    candidate_local.display()
+                )));
+            }
+            let selected = select_discovered(&discovered, skill_filter, all_skills)?;
+            let mut ids = Vec::new();
+            for sk in selected {
+                validate_skill_id(&sk.name)?;
+                let path_str = if sk.rel_subpath == "." {
+                    source.to_string()
+                } else {
+                    format!("{}/{}", source.trim_end_matches('/'), sk.rel_subpath)
+                };
+                upsert_skill_in_manifest(
+                    &target_manifest,
+                    &sk.name,
+                    &SkillSpec {
+                        path: Some(path_str),
+                        link_mode: Some(LocalLinkMode::Direct),
+                        agents: Some(AgentSelection::All),
+                        ..Default::default()
+                    },
+                )?;
+                ids.push(sk.name.clone());
+            }
+            return Ok(ids);
+        }
+
+        // Git source: fetch & scan for SKILL.md
+        let checkout = self.git.ensure_commit(source, ref_name, None, true)?;
+        let tmp = tempfile::TempDir::new()?;
+        self.git
+            .export_tree(&checkout.canonical_url, &checkout.resolved_commit, None, tmp.path())?;
+        let discovered = discover_skills(tmp.path())?;
+        if discovered.is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "no SKILL.md found in repository {source}"
+            )));
+        }
+
+        let selected = select_discovered(&discovered, skill_filter, all_skills)?;
+        let mut ids = Vec::new();
+        for sk in selected {
+            validate_skill_id(&sk.name)?;
+            let subpath = if sk.rel_subpath == "." {
+                None
+            } else {
+                Some(sk.rel_subpath.clone())
+            };
+            upsert_skill_in_manifest(
+                &target_manifest,
+                &sk.name,
+                &SkillSpec {
+                    source: Some(source.to_string()),
+                    subpath,
+                    ref_name: ref_name.map(str::to_string),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                },
+            )?;
+            ids.push(sk.name.clone());
+        }
+        Ok(ids)
+    }
+
+    /// Removes a skill from the manifest, unlinks all managed targets for it, and optionally purges its store blob.
+    pub fn remove_skill(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_id: &str,
+        local_override_file: bool,
+        purge_store: bool,
+    ) -> Result<usize> {
+        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            &local_path
+        } else {
+            &base_path
+        };
+
+        let removed_from_manifest =
+            crate::manifest::remove_skill_from_manifest(target_manifest, skill_id)?;
+
+        let _lock = StateLock::acquire(&self.paths.ledger_lock_file())?;
+        let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+
+        let matching: Vec<LedgerEntry> = ledger
+            .entries_for_scope(scope, workspace_root, ArtifactKind::Skill)
+            .into_iter()
+            .filter(|e| e.artifact_id == skill_id)
+            .cloned()
+            .collect();
+
+        if !removed_from_manifest && matching.is_empty() {
+            return Err(SkmError::UnknownSkill(skill_id.to_string()));
+        }
+
+        let mut unlinked = 0usize;
+        for entry in &matching {
+            remove_managed_target(&entry.target_path, entry.strategy)?;
+            ledger.remove_by_target(&entry.target_path);
+            unlinked += 1;
+        }
+        ledger.save_atomic(&self.paths.ledger_file())?;
+
+        if lock_path.exists() {
+            let mut lockfile = Lockfile::load(&lock_path)?;
+            lockfile.remove_skill(skill_id);
+            lockfile.save_atomic(&lock_path)?;
+        }
+
+        // Refresh git exclude block if in project scope
+        if scope == LedgerScope::Project
+            && let Some(ws) = workspace_root {
+                let manifest = Manifest::load(&base_path)?;
+                if let Some(exclude_file) =
+                    resolve_git_exclude_file(ws, manifest.project.git_mode)?
+                {
+                    let entries = compute_desired_exclude_entries(ws, &ledger, &[]);
+                    let _ = write_fenced_exclude_block(
+                        &exclude_file,
+                        &workspace_fence_key(ws),
+                        &entries,
+                    );
+                }
+            }
+
+        if purge_store {
+            let referenced = ledger.referenced_store_paths();
+            let _ = self.store.garbage_collect(&referenced, false)?;
+        }
+
+        Ok(unlinked)
+    }
+}
+
+fn select_discovered<'a>(
+    discovered: &'a [crate::discovery::DiscoveredSkill],
+    skill_filter: Option<&str>,
+    all_skills: bool,
+) -> Result<Vec<&'a crate::discovery::DiscoveredSkill>> {
+    if let Some(name) = skill_filter {
+        let found = discovered
+            .iter()
+            .find(|d| d.name == name || d.rel_subpath == name)
+            .ok_or_else(|| SkmError::UnknownSkill(name.to_string()))?;
+        return Ok(vec![found]);
+    }
+    if discovered.len() == 1 || all_skills {
+        return Ok(discovered.iter().collect());
+    }
+    let names: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
+    Err(SkmError::InvalidArgument(format!(
+        "multi-skill source contains {} skills ({}); pass --skill <name> or --all",
+        discovered.len(),
+        names.join(", ")
+    )))
+}
+
+fn resolve_local_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let expanded = crate::config::expand_path(raw);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        base_dir.join(expanded)
+    }
+}
+
+fn compute_desired_exclude_entries(
+    workspace_root: &Path,
+    ledger: &OwnershipLedger,
+    ops: &[SyncOp],
+) -> Vec<String> {
+    let mut targets: HashSet<PathBuf> = ledger
+        .entries_for_scope(LedgerScope::Project, Some(workspace_root), ArtifactKind::Skill)
+        .into_iter()
+        .map(|e| e.target_path.clone())
+        .collect();
+
+    for op in ops {
+        match op {
+            SyncOp::Install { target, .. }
+            | SyncOp::Update { target, .. }
+            | SyncOp::Adopt { target, .. } => {
+                targets.insert(target.clone());
+            }
+            SyncOp::Remove { target, .. } => {
+                targets.remove(target);
+            }
+            _ => {}
+        }
+    }
+
+    let mut entries: Vec<String> = targets
+        .into_iter()
+        .filter_map(|p| {
+            p.strip_prefix(workspace_root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+
+    if !entries.is_empty() || workspace_root.join("skm.local.toml").exists() {
+        entries.push("skm.local.toml".to_string());
+    }
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+/// Helper exposed for tests/CLI to safely clean an existing path.
+pub fn cleanup_path(path: &Path) -> Result<()> {
+    remove_existing_path_safely(path)
+}
+

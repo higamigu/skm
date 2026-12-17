@@ -1,0 +1,25 @@
+schema_version = 1
+id = "pi"
+name = "Pi"
+
+[detect]
+binaries = ["pi"]
+config_dirs = ["~/.pi/agent"]
+
+[detect.app_paths]
+macos = []
+windows = []
+linux = []
+
+[skills]
+global_dir = "~/.pi/agent/skills"
+project_dir = ".pi/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+[hooks]
+driver = "plugin_dir"
+global_plugins_dir = "~/.pi/agent/extensions"
+project_plugins_dir = ".pi/extensions"

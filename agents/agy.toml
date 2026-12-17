@@ -1,0 +1,35 @@
+schema_version = 1
+id = "agy"
+name = "Google Antigravity"
+
+[detect]
+binaries = ["agy"]
+config_dirs = ["~/.gemini/config"]
+env_home = "AGY_HOME"
+
+[detect.app_paths]
+macos = ["/Applications/Antigravity.app"]
+windows = ["%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe"]
+linux = ["/usr/bin/agy", "~/.local/share/applications/antigravity.desktop"]
+
+[skills]
+global_dir = "~/.gemini/config/skills"
+project_dir = ".agents/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = true
+layout = "flat"
+supports_symlinks = true
+
+[mcp]
+global_file = "~/.gemini/config/mcp_config.json"
+project_file = ".agents/mcp_config.json"
+format = "json"
+root_key = "mcpServers"
+adapter = "standard_mcp"
+
+[hooks]
+driver = "hooks_json"
+global_file = "~/.gemini/config/hooks.json"
+project_file = ".agents/hooks.json"
+global_plugins_dir = "~/.gemini/config/plugins"
+project_plugins_dir = ".agents/plugins"

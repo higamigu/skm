@@ -1,0 +1,11 @@
+[package]
+name = "skm-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ratatui dashboard for skm"
+
+[dependencies]
+anyhow.workspace = true
+skm-core = { path = "../skm-core" }
+tokio.workspace = true

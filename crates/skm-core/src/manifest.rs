@@ -1,0 +1,685 @@
+use crate::config::{atomic_write, LinkMode};
+use crate::error::{Result, SkmError};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GitMode {
+    #[default]
+    LocalExclude,
+    Gitignore,
+    Vendored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalLinkMode {
+    #[default]
+    Direct,
+    Snapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectSection {
+    #[serde(default)]
+    pub git_mode: GitMode,
+    #[serde(default)]
+    pub link_mode: Option<LinkMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
+pub enum AgentSelection {
+    #[default]
+    All,
+    Only(Vec<String>),
+    Exclude(Vec<String>),
+}
+
+
+impl AgentSelection {
+    pub fn matches(&self, agent_id: &str) -> bool {
+        match self {
+            AgentSelection::All => true,
+            AgentSelection::Only(list) => list.iter().any(|a| a == agent_id),
+            AgentSelection::Exclude(list) => !list.iter().any(|a| a == agent_id),
+        }
+    }
+}
+
+impl Serialize for AgentSelection {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            AgentSelection::All => serializer.serialize_str("all"),
+            AgentSelection::Only(list) => list.serialize(serializer),
+            AgentSelection::Exclude(list) => {
+                #[derive(Serialize)]
+                struct Ex<'a> {
+                    exclude: &'a [String],
+                }
+                Ex { exclude: list }.serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentSelection {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Str(String),
+            List(Vec<String>),
+            Exclude { exclude: Vec<String> },
+        }
+
+        match Raw::deserialize(deserializer)? {
+            Raw::Str(s) if s == "all" => Ok(AgentSelection::All),
+            Raw::Str(other) => Err(serde::de::Error::custom(format!(
+                "invalid agents string '{other}', expected \"all\" or array of agent IDs"
+            ))),
+            Raw::List(v) => Ok(AgentSelection::Only(v)),
+            Raw::Exclude { exclude } => Ok(AgentSelection::Exclude(exclude)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetSpec {
+    pub source: String,
+    #[serde(rename = "ref", default)]
+    pub ref_name: Option<String>,
+    #[serde(default = "default_preset_path")]
+    pub path: String,
+}
+
+fn default_preset_path() -> String {
+    "preset.toml".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillSpec {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub subpath: Option<String>,
+    #[serde(rename = "ref", default)]
+    pub ref_name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub link_mode: Option<LocalLinkMode>,
+    #[serde(default)]
+    pub agents: Option<AgentSelection>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub project: ProjectSection,
+    #[serde(default)]
+    pub presets: BTreeMap<String, PresetSpec>,
+    #[serde(default)]
+    pub skills: BTreeMap<String, SkillSpec>,
+    #[serde(default)]
+    pub mcp: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub hooks: BTreeMap<String, toml::Value>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            project: ProjectSection::default(),
+            presets: BTreeMap::new(),
+            skills: BTreeMap::new(),
+            mcp: BTreeMap::new(),
+            hooks: BTreeMap::new(),
+        }
+    }
+}
+
+impl Manifest {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub skills: BTreeMap<String, SkillSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedSkillEntry {
+    pub id: String,
+    pub spec: SkillSpec,
+    pub agents: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedManifest {
+    pub project: ProjectSection,
+    pub skills: BTreeMap<String, ResolvedSkillEntry>,
+    pub presets: BTreeMap<String, PresetSpec>,
+}
+
+/// Applies Revision 1 precedence rules:
+/// 1. Expand presets in lexical order by preset ID.
+/// 2. Duplicate skill ID across two presets without an explicit override in `base` or `local` errors.
+/// 3. `base` `[skills.<id>]` overrides preset fields.
+/// 4. `local` (`skm.local.toml`) overrides `base` and presets.
+/// 5. Skills with `enabled = false` are excluded.
+pub fn resolve_manifest(
+    base: &Manifest,
+    local: Option<&Manifest>,
+    expanded_presets: &BTreeMap<String, PresetManifest>,
+) -> Result<ResolvedManifest> {
+    let explicit_override_ids: HashSet<&str> = base
+        .skills
+        .keys()
+        .map(String::as_str)
+        .chain(local.into_iter().flat_map(|l| l.skills.keys().map(String::as_str)))
+        .collect();
+
+    let mut merged: BTreeMap<String, ResolvedSkillEntry> = BTreeMap::new();
+
+    // 1. Expand presets in lexical order
+    for (preset_id, preset_manifest) in expanded_presets {
+        for (skill_id, spec) in &preset_manifest.skills {
+            if let Some(existing) = merged.get(skill_id)
+                && !explicit_override_ids.contains(skill_id.as_str()) {
+                    return Err(SkmError::PresetCollision {
+                        skill_id: skill_id.clone(),
+                        first: existing.from_preset.clone().unwrap_or_default(),
+                        second: preset_id.clone(),
+                    });
+                }
+            merged.insert(
+                skill_id.clone(),
+                ResolvedSkillEntry {
+                    id: skill_id.clone(),
+                    agents: spec.agents.clone().unwrap_or(AgentSelection::All),
+                    spec: spec.clone(),
+                    from_preset: Some(preset_id.clone()),
+                    is_local_override: false,
+                },
+            );
+        }
+    }
+
+    // 2. Apply base manifest skills (override or add)
+    for (skill_id, spec) in &base.skills {
+        apply_skill_overlay(&mut merged, skill_id, spec, false);
+    }
+
+    // 3. Apply skm.local.toml skills (override or add)
+    let mut project = base.project.clone();
+    if let Some(local_m) = local {
+        if local_m.project.link_mode.is_some() {
+            project.link_mode = local_m.project.link_mode;
+        }
+        for (skill_id, spec) in &local_m.skills {
+            apply_skill_overlay(&mut merged, skill_id, spec, true);
+        }
+    }
+
+    // 4. Filter out explicitly disabled skills
+    merged.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+
+    Ok(ResolvedManifest {
+        project,
+        skills: merged,
+        presets: base.presets.clone(),
+    })
+}
+
+fn apply_skill_overlay(
+    merged: &mut BTreeMap<String, ResolvedSkillEntry>,
+    skill_id: &str,
+    overlay: &SkillSpec,
+    is_local: bool,
+) {
+    if let Some(existing) = merged.get_mut(skill_id) {
+        if overlay.source.is_some() {
+            existing.spec.source = overlay.source.clone();
+        }
+        if overlay.subpath.is_some() {
+            existing.spec.subpath = overlay.subpath.clone();
+        }
+        if overlay.ref_name.is_some() {
+            existing.spec.ref_name = overlay.ref_name.clone();
+        }
+        if overlay.path.is_some() {
+            existing.spec.path = overlay.path.clone();
+        }
+        if overlay.link_mode.is_some() {
+            existing.spec.link_mode = overlay.link_mode;
+        }
+        if let Some(agents) = &overlay.agents {
+            existing.spec.agents = Some(agents.clone());
+            existing.agents = agents.clone();
+        }
+        if overlay.enabled.is_some() {
+            existing.spec.enabled = overlay.enabled;
+        }
+        if is_local {
+            existing.is_local_override = true;
+        }
+    } else {
+        merged.insert(
+            skill_id.to_string(),
+            ResolvedSkillEntry {
+                id: skill_id.to_string(),
+                agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
+                spec: overlay.clone(),
+                from_preset: None,
+                is_local_override: is_local,
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockedSourceKind {
+    Git,
+    LocalSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedPreset {
+    pub id: String,
+    pub source: String,
+    pub path: String,
+    pub resolved_commit: String,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedSkill {
+    pub id: String,
+    pub source_kind: LockedSourceKind,
+    pub source: String,
+    #[serde(default)]
+    pub subpath: Option<String>,
+    #[serde(default)]
+    pub resolved_commit: Option<String>,
+    pub content_hash: String,
+    pub skill_name: String,
+    #[serde(default)]
+    pub from_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lockfile {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_generated_by")]
+    pub generated_by: String,
+    #[serde(default)]
+    pub presets: Vec<LockedPreset>,
+    #[serde(default)]
+    pub skills: Vec<LockedSkill>,
+}
+
+impl Default for Lockfile {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            generated_by: default_generated_by(),
+            presets: Vec::new(),
+            skills: Vec::new(),
+        }
+    }
+}
+
+impl Lockfile {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })
+    }
+
+    pub fn save_atomic(&mut self, path: &Path) -> Result<()> {
+        self.presets.sort_by(|a, b| a.id.cmp(&b.id));
+        self.skills.sort_by(|a, b| a.id.cmp(&b.id));
+        let serialized = toml::to_string_pretty(self)
+            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to serialize skm.lock: {e}")))?;
+        atomic_write(path, serialized.as_bytes())
+    }
+
+    pub fn find_skill(&self, id: &str) -> Option<&LockedSkill> {
+        self.skills.iter().find(|s| s.id == id)
+    }
+
+    pub fn upsert_skill(&mut self, entry: LockedSkill) {
+        if let Some(slot) = self.skills.iter_mut().find(|s| s.id == entry.id) {
+            *slot = entry;
+        } else {
+            self.skills.push(entry);
+        }
+    }
+
+    pub fn remove_skill(&mut self, id: &str) {
+        self.skills.retain(|s| s.id != id);
+    }
+
+    pub fn find_preset(&self, id: &str) -> Option<&LockedPreset> {
+        self.presets.iter().find(|p| p.id == id)
+    }
+
+    pub fn upsert_preset(&mut self, entry: LockedPreset) {
+        if let Some(slot) = self.presets.iter_mut().find(|p| p.id == entry.id) {
+            *slot = entry;
+        } else {
+            self.presets.push(entry);
+        }
+    }
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_generated_by() -> String {
+    format!("skm {}", env!("CARGO_PKG_VERSION"))
+}
+
+// ---------------------------------------------------------------------------
+// Lossless `toml_edit` writers for skm.toml & config.toml (Revision 1 v1 req)
+// ---------------------------------------------------------------------------
+
+pub fn init_manifest_file(path: &Path, git_mode: GitMode, is_project: bool) -> Result<()> {
+    let mut doc = DocumentMut::new();
+    doc["schema_version"] = toml_edit::value(1);
+    if is_project {
+        let mut proj = Table::new();
+        let gm = match git_mode {
+            GitMode::LocalExclude => "local_exclude",
+            GitMode::Gitignore => "gitignore",
+            GitMode::Vendored => "vendored",
+        };
+        proj["git_mode"] = toml_edit::value(gm);
+        proj["link_mode"] = toml_edit::value("isolated");
+        doc["project"] = Item::Table(proj);
+    }
+    let skills = Table::new();
+    doc["skills"] = Item::Table(skills);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn upsert_skill_in_manifest(path: &Path, id: &str, spec: &SkillSpec) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+
+    let skills_table = doc
+        .entry("skills")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: "[skills] is not a table".to_string(),
+        })?;
+    skills_table.set_implicit(true);
+
+    let entry_table = skills_table
+        .entry(id)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: format!("[skills.{id}] is not a table"),
+        })?;
+
+    if let Some(src) = &spec.source {
+        entry_table["source"] = toml_edit::value(src.as_str());
+    }
+    if let Some(sub) = &spec.subpath {
+        entry_table["subpath"] = toml_edit::value(sub.as_str());
+    }
+    if let Some(r) = &spec.ref_name {
+        entry_table["ref"] = toml_edit::value(r.as_str());
+    }
+    if let Some(p) = &spec.path {
+        entry_table["path"] = toml_edit::value(p.as_str());
+    }
+    if let Some(lm) = spec.link_mode {
+        let s = match lm {
+            LocalLinkMode::Direct => "direct",
+            LocalLinkMode::Snapshot => "snapshot",
+        };
+        entry_table["link_mode"] = toml_edit::value(s);
+    }
+    if let Some(agents) = &spec.agents {
+        entry_table["agents"] = agent_selection_to_item(agents);
+    }
+    if let Some(enabled) = spec.enabled {
+        entry_table["enabled"] = toml_edit::value(enabled);
+    }
+
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn upsert_preset_in_manifest(path: &Path, id: &str, spec: &PresetSpec) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+
+    let presets_table = doc
+        .entry("presets")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: "[presets] is not a table".to_string(),
+        })?;
+    presets_table.set_implicit(true);
+
+    let entry_table = presets_table
+        .entry(id)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: format!("[presets.{id}] is not a table"),
+        })?;
+
+    entry_table["source"] = toml_edit::value(spec.source.as_str());
+    if let Some(r) = &spec.ref_name {
+        entry_table["ref"] = toml_edit::value(r.as_str());
+    }
+    entry_table["path"] = toml_edit::value(spec.path.as_str());
+
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn remove_skill_from_manifest(path: &Path, id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = load_or_new_doc(path)?;
+    let removed = if let Some(skills) = doc.get_mut("skills").and_then(Item::as_table_mut) {
+        skills.remove(id).is_some()
+    } else {
+        false
+    };
+    if removed {
+        atomic_write(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
+}
+
+fn load_or_new_doc(path: &Path) -> Result<DocumentMut> {
+    if !path.exists() {
+        return Ok(DocumentMut::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    raw.parse::<DocumentMut>().map_err(|e| SkmError::Manifest {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })
+}
+
+fn ensure_schema_version(doc: &mut DocumentMut) {
+    if !doc.contains_key("schema_version") {
+        doc["schema_version"] = toml_edit::value(1);
+    }
+}
+
+fn agent_selection_to_item(sel: &AgentSelection) -> Item {
+    match sel {
+        AgentSelection::All => toml_edit::value("all"),
+        AgentSelection::Only(list) => {
+            let mut arr = Array::new();
+            for item in list {
+                arr.push(item.as_str());
+            }
+            toml_edit::value(Value::Array(arr))
+        }
+        AgentSelection::Exclude(list) => {
+            let mut tbl = InlineTable::new();
+            let mut arr = Array::new();
+            for item in list {
+                arr.push(item.as_str());
+            }
+            tbl.insert("exclude", Value::Array(arr));
+            toml_edit::value(Value::InlineTable(tbl))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn lossless_toml_edit_preserves_comments_and_reserved_sections() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        let original = r#"# Team skills manifest
+schema_version = 1
+
+[project]
+git_mode = "local_exclude"
+
+# Reserved MCP section
+[mcp.postgres]
+transport = "stdio"
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        upsert_skill_in_manifest(
+            &path,
+            "my-skill",
+            &SkillSpec {
+                source: Some("github:org/repo".into()),
+                subpath: Some("skills/my-skill".into()),
+                ref_name: Some("main".into()),
+                agents: Some(AgentSelection::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# Team skills manifest"));
+        assert!(updated.contains("# Reserved MCP section"));
+        assert!(updated.contains("[mcp.postgres]"));
+        assert!(updated.contains("[skills.my-skill]"));
+
+        let parsed = Manifest::load(&path).unwrap();
+        assert!(parsed.skills.contains_key("my-skill"));
+        assert!(parsed.mcp.contains_key("postgres"));
+    }
+
+    #[test]
+    fn preset_collision_errors_without_explicit_override() {
+        let mut p1_skills = BTreeMap::new();
+        p1_skills.insert(
+            "deploy".into(),
+            SkillSpec {
+                source: Some("github:a/b".into()),
+                ..Default::default()
+            },
+        );
+        let mut p2_skills = BTreeMap::new();
+        p2_skills.insert(
+            "deploy".into(),
+            SkillSpec {
+                source: Some("github:c/d".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut presets = BTreeMap::new();
+        presets.insert(
+            "alpha".into(),
+            PresetManifest {
+                schema_version: 1,
+                name: None,
+                skills: p1_skills,
+            },
+        );
+        presets.insert(
+            "beta".into(),
+            PresetManifest {
+                schema_version: 1,
+                name: None,
+                skills: p2_skills,
+            },
+        );
+
+        let base = Manifest::default();
+        let err = resolve_manifest(&base, None, &presets).unwrap_err();
+        assert!(matches!(err, SkmError::PresetCollision { .. }));
+
+        // Adding explicit override resolves the collision
+        let mut base_with_override = Manifest::default();
+        base_with_override.skills.insert(
+            "deploy".into(),
+            SkillSpec {
+                agents: Some(AgentSelection::Only(vec!["claude".into()])),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_manifest(&base_with_override, None, &presets).unwrap();
+        assert_eq!(
+            resolved.skills["deploy"].agents,
+            AgentSelection::Only(vec!["claude".into()])
+        );
+    }
+}

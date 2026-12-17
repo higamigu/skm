@@ -1,0 +1,31 @@
+schema_version = 1
+id = "cursor"
+name = "Cursor"
+
+[detect]
+binaries = ["cursor"]
+config_dirs = ["~/.cursor"]
+
+[detect.app_paths]
+macos = ["/Applications/Cursor.app"]
+windows = ["%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe"]
+linux = ["/usr/bin/cursor", "~/.local/share/applications/cursor.desktop"]
+
+[skills]
+global_dir = "~/.cursor/skills"
+project_dir = ".cursor/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+[mcp]
+global_file = "~/.cursor/mcp.json"
+project_file = ".cursor/mcp.json"
+format = "json"
+root_key = "mcpServers"
+adapter = "standard_mcp"
+
+[hooks]
+driver = "cursor_hooks"
+global_file = "~/.cursor/hooks.json"
+project_file = ".cursor/hooks.json"

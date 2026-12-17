@@ -1,0 +1,279 @@
+use crate::config::DeployStrategy;
+use crate::error::{Result, SkmError};
+use crate::ledger::DeployedStrategy;
+use crate::store::copy_dir_recursive;
+use std::path::Path;
+
+/// Deploys a skill directory from `source_dir` (canonical blob or local direct path) to `target_path`.
+/// Follows the cross-OS fallback chain: Symlink -> Windows Junction -> Managed Copy.
+pub fn deploy_target(
+    source_dir: &Path,
+    target_path: &Path,
+    preferred: DeployStrategy,
+    agent_supports_symlinks: bool,
+    force_copy: bool,
+) -> Result<DeployedStrategy> {
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let effective = if force_copy || !agent_supports_symlinks {
+        DeployStrategy::Copy
+    } else {
+        preferred
+    };
+
+    match effective {
+        DeployStrategy::Copy => {
+            replace_with_copy(source_dir, target_path)?;
+            Ok(DeployedStrategy::Copy)
+        }
+        DeployStrategy::Symlink => {
+            replace_with_symlink(source_dir, target_path)?;
+            Ok(DeployedStrategy::Symlink)
+        }
+        DeployStrategy::Junction => {
+            #[cfg(windows)]
+            {
+                replace_with_junction(source_dir, target_path)?;
+                Ok(DeployedStrategy::Junction)
+            }
+            #[cfg(not(windows))]
+            {
+                // Junction is Windows-only; fall back cleanly to symlink on Unix
+                replace_with_symlink(source_dir, target_path)?;
+                Ok(DeployedStrategy::Symlink)
+            }
+        }
+        DeployStrategy::Auto => {
+            if replace_with_symlink(source_dir, target_path).is_ok() {
+                return Ok(DeployedStrategy::Symlink);
+            }
+            #[cfg(windows)]
+            {
+                if replace_with_junction(source_dir, target_path).is_ok() {
+                    return Ok(DeployedStrategy::Junction);
+                }
+            }
+            replace_with_copy(source_dir, target_path)?;
+            Ok(DeployedStrategy::Copy)
+        }
+    }
+}
+
+/// Safely removes a previously materialized target without ever traversing a symlink/junction into the store.
+pub fn remove_managed_target(target_path: &Path, strategy: DeployedStrategy) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(target_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(SkmError::Io(e)),
+    };
+
+    match strategy {
+        DeployedStrategy::Symlink => remove_link_entry(target_path, &meta),
+        DeployedStrategy::Junction => {
+            #[cfg(windows)]
+            {
+                // Always use junction::delete / remove_dir — NEVER remove_dir_all
+                if junction::exists(target_path).unwrap_or(false) {
+                    junction::delete(target_path).map_err(SkmError::Io)?;
+                    return Ok(());
+                }
+                if meta.is_dir() || meta.file_type().is_symlink() {
+                    std::fs::remove_dir(target_path)?;
+                    return Ok(());
+                }
+                std::fs::remove_file(target_path)?;
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                remove_link_entry(target_path, &meta)
+            }
+        }
+        DeployedStrategy::Copy => {
+            if meta.file_type().is_symlink() {
+                remove_link_entry(target_path, &meta)
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(target_path)?;
+                Ok(())
+            } else {
+                std::fs::remove_file(target_path)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Removes an arbitrary existing path when replacing it (used on `--force` or after conflict approval).
+pub fn remove_existing_path_safely(target_path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(target_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(SkmError::Io(e)),
+    };
+
+    #[cfg(windows)]
+    {
+        if junction::exists(target_path).unwrap_or(false) {
+            junction::delete(target_path).map_err(SkmError::Io)?;
+            return Ok(());
+        }
+    }
+
+    if meta.file_type().is_symlink() {
+        remove_link_entry(target_path, &meta)
+    } else if meta.is_dir() {
+        std::fs::remove_dir_all(target_path)?;
+        Ok(())
+    } else {
+        std::fs::remove_file(target_path)?;
+        Ok(())
+    }
+}
+
+fn remove_link_entry(target_path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = meta;
+        if std::fs::remove_file(target_path).is_ok() {
+            return Ok(());
+        }
+        std::fs::remove_dir(target_path)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        if junction::exists(target_path).unwrap_or(false) {
+            junction::delete(target_path).map_err(SkmError::Io)?;
+            return Ok(());
+        }
+        if meta.is_dir() {
+            std::fs::remove_dir(target_path)?;
+        } else {
+            std::fs::remove_file(target_path)?;
+        }
+        Ok(())
+    }
+}
+
+fn replace_with_symlink(source_dir: &Path, target_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = target_path.parent().ok_or_else(|| {
+            SkmError::InvalidArgument(format!("target has no parent: {}", target_path.display()))
+        })?;
+        std::fs::create_dir_all(parent)?;
+
+        let existing_is_real_dir = std::fs::symlink_metadata(target_path)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+
+        if existing_is_real_dir {
+            std::fs::remove_dir_all(target_path)?;
+        }
+
+        // Atomic symlink replacement on POSIX: create temp link in same dir, then rename
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_link = parent.join(format!(".skm-link-{pid}-{nanos}"));
+        std::os::unix::fs::symlink(source_dir, &tmp_link)?;
+        if let Err(e) = std::fs::rename(&tmp_link, target_path) {
+            let _ = std::fs::remove_file(&tmp_link);
+            return Err(SkmError::Io(e));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        remove_existing_path_safely(target_path)?;
+        std::os::windows::fs::symlink_dir(source_dir, target_path)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn replace_with_junction(source_dir: &Path, target_path: &Path) -> Result<()> {
+    remove_existing_path_safely(target_path)?;
+    junction::create(source_dir, target_path).map_err(SkmError::Io)?;
+    Ok(())
+}
+
+fn replace_with_copy(source_dir: &Path, target_path: &Path) -> Result<()> {
+    let parent = target_path.parent().ok_or_else(|| {
+        SkmError::InvalidArgument(format!("target has no parent: {}", target_path.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = parent.join(format!(".skm-copy-{pid}-{nanos}"));
+    copy_dir_recursive(source_dir, &staging)?;
+
+    remove_existing_path_safely(target_path)?;
+    if let Err(e) = std::fs::rename(&staging, target_path) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(SkmError::Io(e));
+    }
+    Ok(())
+}
+
+/// Checks whether a target path currently exists as a symlink/junction pointing to `expected_dest`.
+pub fn link_points_to(target_path: &Path, expected_dest: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(target_path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+
+    #[cfg(windows)]
+    {
+        if let Ok(target) = junction::get_target(target_path) {
+            let a = target.canonicalize().unwrap_or(target);
+            let b = expected_dest
+                .canonicalize()
+                .unwrap_or_else(|_| expected_dest.to_path_buf());
+            return a == b;
+        }
+    }
+
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    match std::fs::read_link(target_path) {
+        Ok(link_dest) => {
+            if link_dest == expected_dest {
+                return true;
+            }
+            match (target_path.canonicalize(), expected_dest.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns true if `target_path` is a broken symlink / missing link target.
+pub fn is_broken_link(target_path: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(target_path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if meta.file_type().is_symlink() {
+        return !target_path.exists();
+    }
+    #[cfg(windows)]
+    {
+        if junction::exists(target_path).unwrap_or(false) {
+            return !target_path.exists();
+        }
+    }
+    false
+}
