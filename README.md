@@ -44,7 +44,7 @@ cargo build --release --locked --bin skm
 ./target/release/skm --help
 ```
 
-Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.2.0`) builds archives for Linux `x86_64` / `aarch64`, macOS `aarch64` / `x86_64`, and Windows `x86_64`, generates `SHA256SUMS`, and publishes the GitHub Release with automatically generated release notes. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.2.0`) builds Linux `x86_64` / `aarch64` and Windows `x86_64` archives, publishes them immediately with checksums and automatically generated release notes, then builds both macOS `aarch64` / `x86_64` archives sequentially in one `macos-latest` job and uploads them in a second wave with a complete `SHA256SUMS`. While the latest release lacks a compatible archive or checksum entry, `install.sh` falls back to the newest published release that has one. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
 
 ### Shell completions
 
