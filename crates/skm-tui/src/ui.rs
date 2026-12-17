@@ -327,14 +327,22 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
     let mut header_cells = vec![ratatui::widgets::Cell::from("Skill")];
     let mut has_repo_badge = false;
     let mut label_widths: Vec<u16> = Vec::new();
-    for agent in &visible {
+    for (col_idx, agent) in visible.iter().enumerate() {
+        let is_focused_col = col_idx == app.selected_agent;
+        let focus_mod = if is_focused_col {
+            Modifier::UNDERLINED
+        } else {
+            Modifier::empty()
+        };
         match agent.state {
             skm_core::agents::AgentState::Pinned => {
                 let label = format!("{}*", agent.id());
                 label_widths.push(label.chars().count() as u16);
                 header_cells.push(ratatui::widgets::Cell::from(Span::styled(
                     label,
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD | focus_mod),
                 )));
             }
             skm_core::agents::AgentState::ProjectVisible => {
@@ -343,7 +351,10 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 let width = id.chars().count().max("[repo]".len()) as u16;
                 label_widths.push(width);
                 header_cells.push(ratatui::widgets::Cell::from(Text::from(vec![
-                    Line::from(Span::styled(id, Style::default().fg(Color::DarkGray))),
+                    Line::from(Span::styled(
+                        id,
+                        Style::default().fg(Color::DarkGray).add_modifier(focus_mod),
+                    )),
                     Line::from(Span::styled(
                         "[repo]",
                         Style::default().fg(Color::DarkGray),
@@ -355,7 +366,9 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 label_widths.push(id.chars().count() as u16);
                 header_cells.push(ratatui::widgets::Cell::from(Span::styled(
                     id,
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD | focus_mod),
                 )));
             }
         }
@@ -384,16 +397,19 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 Modifier::empty()
             }),
         ))];
-        for agent in &visible {
+        for (col_idx, agent) in visible.iter().enumerate() {
             let base = row
                 .cells
                 .get(agent.id())
                 .copied()
                 .unwrap_or(skm_core::engine::CellStatus::Off);
             let glyph = app.cell_glyph_with_base(&row.skill_id, agent.id(), base);
+            let mut style = glyph_style(glyph);
+            if idx == app.selected_skill && col_idx == app.selected_agent {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
             cells.push(ratatui::widgets::Cell::from(
-                Line::from(Span::styled(glyph.symbol().to_string(), glyph_style(glyph)))
-                    .centered(),
+                Line::from(Span::styled(glyph.symbol().to_string(), style)).centered(),
             ));
         }
         let mut table_row = Row::new(cells);
@@ -1126,7 +1142,7 @@ fn render_quit_modal(frame: &mut Frame, app: &App, area: Rect) {
             "{} staged operation(s) have not been applied (+{adds} ~{updates} -{removes} ⚠{conflicts}).",
             app.plan.ops.len()
         )),
-        Line::from("Quit and discard staged changes?"),
+        Line::from("Quit without applying? (skm.toml edits are already saved)"),
         Line::from(""),
         Line::from(Span::styled(
             "[y] Quit    [n / Esc] Stay",

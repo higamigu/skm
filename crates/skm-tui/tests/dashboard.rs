@@ -980,3 +980,112 @@ fn key_helpers_compile() {
     let _ = render_text(&app, 80, 20);
     let _ = Path::new(".");
 }
+
+#[tokio::test]
+async fn scope_toggle_clears_stale_details_and_scopes_undo_and_matrix_highlights_focused_cell() {
+    let env = TuiEnv::all_ignored_except(&["claude", "codex"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Body");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Render with TestBackend and verify focused cell (0, 0) has REVERSED modifier
+    let backend = TestBackend::new(140, 35);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| ui::render(frame, &app)).unwrap();
+    let buf = terminal.backend().buffer();
+    let has_reversed_glyph = (0..buf.area.height).any(|y| {
+        (0..buf.area.width).any(|x| {
+            let cell = &buf[(x, y)];
+            matches!(cell.symbol(), "◇" | "●" | "◐" | "○")
+                && cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+        })
+    });
+    assert!(has_reversed_glyph, "focused matrix cell should be visually highlighted");
+
+    // Stage a change in Project scope, then switch to Global scope
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert!(app.details.contains_key("demo-skill"));
+    let project_manifest_after_toggle = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Global);
+    assert!(
+        !app.details.contains_key("demo-skill"),
+        "project details must not leak into global scope"
+    );
+
+    // Pressing `u` in Global scope must NOT undo Project scope's manifest
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        project_manifest_after_toggle
+    );
+}
+
+#[tokio::test]
+async fn discover_enter_researches_when_query_edited_instead_of_installing_stale_hit() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, _work) = create_bare_skill_repo(&root, "remote-skill");
+    let catalog = root.join("catalog.json");
+    let catalog_json = serde_json::json!({
+        "schema_version": 1,
+        "name": "Test Catalog",
+        "skills": [{
+            "id": "remote-skill",
+            "name": "Remote Skill",
+            "description": "From static catalog",
+            "tags": ["test"],
+            "source": toml_path(&bare),
+            "subpath": "skills/remote-skill",
+            "default_ref": "main"
+        }]
+    });
+    std::fs::write(&catalog, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+
+[registries]
+enable_public = false
+
+[[registries.sources]]
+id = "testcat"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+            toml_path(&catalog)
+        ),
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "remote");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.discover.results.len(), 1);
+
+    // Edit query without waiting for debounce and immediately hit Enter:
+    // must search for "remotezzz" (0 hits) instead of installing "remote-skill"
+    type_text(&mut app, "zzz");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(app.discover.results.is_empty());
+    assert!(!env.ws.join(".claude/skills/remote-skill").exists());
+}
