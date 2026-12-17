@@ -176,29 +176,19 @@ fn detect_secret_literal(key: &str, value: &str) -> Option<String> {
         return Some("authorization header contains a raw credential literal".into());
     }
 
-    // 3. Check known high-confidence token prefixes
-    let secret_prefixes = [
-        "ghp_",
-        "github_pat_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "sk-",
-        "sk_live_",
-        "sk_test_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "glpat-",
-        "npm_",
-        "pypi-",
-    ];
-    for prefix in secret_prefixes {
-        if trimmed.contains(prefix) && extract_env_var_refs(trimmed).is_empty() {
-            return Some(format!("value appears to contain a raw secret token ('{prefix}...')"));
+    // 3. Check known high-confidence token prefixes. Match each prefix only at the start of
+    //    a token and require a long, random-looking remainder, so ordinary values such as
+    //    "my-task-queue" or "ASIA-EAST1" are not mistaken for credentials.
+    if extract_env_var_refs(trimmed).is_empty() {
+        for token in trimmed
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .filter(|t| !t.is_empty())
+        {
+            if let Some(prefix) = match_secret_token(token) {
+                return Some(format!(
+                    "value appears to contain a raw secret token ('{prefix}...')"
+                ));
+            }
         }
     }
     // JWT literal (`eyJ... . eyJ... . ...`)
@@ -209,33 +199,111 @@ fn detect_secret_literal(key: &str, value: &str) -> Option<String> {
         return Some("value appears to contain a raw JWT token".into());
     }
 
-    // 4. Sensitive key name must use `${ENV_VAR}` indirection
-    let upper_key = key.to_ascii_uppercase();
-    let sensitive_markers = [
-        "SECRET",
-        "TOKEN",
-        "PASSWORD",
-        "PASSWD",
-        "API_KEY",
-        "APIKEY",
-        "PRIVATE_KEY",
-        "CREDENTIAL",
-        "AUTH",
-        "DATABASE_URL",
-        "DB_URL",
-        "CONNECTION_STRING",
-        "DSN",
-        "COOKIE",
-    ];
-    if sensitive_markers.iter().any(|m| upper_key.contains(m))
-        && extract_env_var_refs(trimmed).is_empty()
-    {
+    // 4. Sensitive key name must use `${ENV_VAR}` indirection. Key names are compared word by
+    //    word (split on `_`, `-`, `.` and camelCase boundaries), so `OAUTH_SCOPES` or `AUTHOR`
+    //    do not trip the `AUTH` marker.
+    if is_sensitive_key(key) && extract_env_var_refs(trimmed).is_empty() {
+        let upper_key = key.to_ascii_uppercase().replace(['-', '.'], "_");
         return Some(format!(
             "sensitive field '{key}' must reference an environment variable (e.g. \"${{{upper_key}}}\")"
         ));
     }
 
     None
+}
+
+/// Returns the matched prefix when `token` looks like a well-known credential format.
+fn match_secret_token(token: &str) -> Option<&'static str> {
+    // AWS access key IDs: exactly 20 uppercase alphanumerics starting with AKIA/ASIA.
+    for prefix in ["AKIA", "ASIA"] {
+        if token.len() == 20
+            && token.starts_with(prefix)
+            && token
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            return Some(prefix);
+        }
+    }
+    const PREFIXES: [&str; 15] = [
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "sk_live_",
+        "sk_test_",
+        "sk-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AIza",
+        "glpat-",
+        "npm_",
+        "pypi-",
+    ];
+    PREFIXES.into_iter().find(|prefix| {
+        token.strip_prefix(prefix).is_some_and(|rest| {
+            rest.len() >= 16 && rest.chars().any(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+/// Splits a key name into upper-cased words on `_`, `-`, `.`, whitespace and camelCase boundaries.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if c == '_' || c == '-' || c == '.' || c.is_whitespace() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_uppercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    const SINGLE: [&str; 15] = [
+        "SECRET",
+        "SECRETS",
+        "TOKEN",
+        "TOKENS",
+        "PASSWORD",
+        "PASSWORDS",
+        "PASSWD",
+        "APIKEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "AUTHORIZATION",
+        "DSN",
+        "COOKIE",
+        "COOKIES",
+    ];
+    const PAIRS: [(&str, &str); 5] = [
+        ("API", "KEY"),
+        ("PRIVATE", "KEY"),
+        ("DATABASE", "URL"),
+        ("DB", "URL"),
+        ("CONNECTION", "STRING"),
+    ];
+    let words = key_words(key);
+    words.iter().any(|w| SINGLE.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|pair| PAIRS.iter().any(|(a, b)| pair[0] == *a && pair[1] == *b))
 }
 
 /// Lists all `${ENV_VAR}` references declared across an MCP server spec.
@@ -454,9 +522,37 @@ impl ArtifactAdapter for McpAdapter {
 
         let mut ops = Vec::new();
         let mut desired_buckets: BTreeMap<(PathBuf, String), DesiredMcpBucket> = BTreeMap::new();
+        // Servers skipped because their spec is invalid. Their existing managed keys are left
+        // alone (not removed) so a bad edit never tears down a working server.
+        let mut skipped_ids: BTreeSet<String> = BTreeSet::new();
+        let mut skipped_targets: BTreeSet<(PathBuf, String)> = BTreeSet::new();
 
         for (mcp_id, entry) in &desired.mcp {
-            validate_mcp_spec(mcp_id, &entry.spec)?;
+            if let Err(err) = validate_mcp_spec(mcp_id, &entry.spec) {
+                // One invalid server must not fail the whole sync (skills and other servers
+                // still deploy); report it as a per-server conflict instead.
+                let mut targets: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+                for agent in all_sync_agents.iter().filter(|a| entry.agents.matches(a.id())) {
+                    if let Some(t) = agent.target_mcp_file(ctx.scope, ctx.workspace_root.as_deref()) {
+                        targets.entry(t).or_default().push(agent.id().to_string());
+                    }
+                }
+                if targets.is_empty() {
+                    targets.insert(PathBuf::from(format!("mcp:{mcp_id}")), Vec::new());
+                }
+                for (target, agent_ids) in targets {
+                    ops.push(SyncOp::SkipConflict {
+                        artifact_id: mcp_id.clone(),
+                        agent_ids,
+                        target,
+                        reason: ConflictReason::InvalidMcpServer {
+                            message: err.to_string(),
+                        },
+                    });
+                }
+                skipped_ids.insert(mcp_id.clone());
+                continue;
+            }
 
             for agent in &all_sync_agents {
                 if !entry.agents.matches(agent.id()) {
@@ -483,7 +579,21 @@ impl ArtifactAdapter for McpAdapter {
                 let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
                 let adapter_name = agent.mcp_adapter_name().unwrap_or("standard_mcp");
                 let managed_key = encode_key_path(&[root_key, mcp_id]);
-                let rendered = render_mcp_entry(&entry.spec, adapter_name)?;
+                let rendered = match render_mcp_entry(&entry.spec, adapter_name) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        ops.push(SyncOp::SkipConflict {
+                            artifact_id: mcp_id.clone(),
+                            agent_ids: vec![agent.id().to_string()],
+                            target: target_file.clone(),
+                            reason: ConflictReason::InvalidMcpServer {
+                                message: err.to_string(),
+                            },
+                        });
+                        skipped_targets.insert((target_file, mcp_id.clone()));
+                        continue;
+                    }
+                };
                 let content_hash = hash_json_value(&rendered);
 
                 desired_buckets
@@ -691,7 +801,10 @@ impl ArtifactAdapter for McpAdapter {
                 }
             }
             let key_pair = (entry.target_path.clone(), managed_key.clone());
-            if desired_buckets.contains_key(&key_pair) {
+            if desired_buckets.contains_key(&key_pair)
+                || skipped_ids.contains(&entry.artifact_id)
+                || skipped_targets.contains(&(entry.target_path.clone(), entry.artifact_id.clone()))
+            {
                 continue;
             }
 
@@ -871,5 +984,49 @@ mod tests {
         assert_eq!(rendered["command"][0], "npx");
         assert_eq!(rendered["command"][1], "-y");
         assert_eq!(rendered["environment"]["DATABASE_URL"], "{env:TEAM_DB_URL}");
+    }
+
+    fn stdio_with_env(pairs: &[(&str, &str)]) -> McpServerSpec {
+        McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            env: Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn secret_hygiene_does_not_flag_ordinary_values_or_keys() {
+        let ok = stdio_with_env(&[
+            ("QUEUE", "my-task-queue"),
+            ("REGION", "ASIA-EAST1"),
+            ("PACKAGE", "npm_config_cache"),
+            ("TASK", "risk-assessment"),
+            ("OAUTH_SCOPES", "read write"),
+            ("AUTHOR", "jane"),
+            ("TOKENIZER_PATH", "/models/tok.json"),
+        ]);
+        assert!(validate_mcp_spec("srv", &ok).is_ok(), "{:?}", validate_mcp_spec("srv", &ok));
+
+        for (k, v) in [
+            ("MY_VAR", "ghp_1234567890abcdef1234"),
+            ("OPENAI", "sk-proj-abc123def456ghi789jkl"),
+            ("AWS", "AKIAIOSFODNN7EXAMPLE"),
+            ("GITHUB_TOKEN", "anything"),
+            ("x-api-key", "literal"),
+            ("Authorization", "Token abc"),
+            ("clientSecret", "abc"),
+        ] {
+            let bad = stdio_with_env(&[(k, v)]);
+            assert!(
+                matches!(validate_mcp_spec("srv", &bad), Err(SkmError::SecretLiteral { .. })),
+                "{k}={v} should be rejected"
+            );
+        }
     }
 }
