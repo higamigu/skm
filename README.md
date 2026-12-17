@@ -7,12 +7,14 @@ Run `skm` in a terminal for the Ratatui **Skills × Agents** dashboard, or drive
 ## Features
 
 * **One library, many agents:** built-in descriptors for `agy`, `claude`, `codex`, `cursor`, `opencode`, and `pi`; add custom agents with TOML — no Rust code required.
-* **Declarative & reproducible:** committed `skm.toml` + `skm.lock`; machine-local overrides in `skm.local.toml`; lossless `toml_edit` manifest edits that preserve comments and reserved `[mcp]` / `[hooks]` sections.
+* **Declarative & reproducible:** committed `skm.toml` + `skm.lock`; machine-local overrides in `skm.local.toml`; lossless `toml_edit` manifest edits that preserve comments and formatting across `[skills]`, `[mcp]`, and `[hooks]`.
+* **Unified MCP management:** declare `[mcp.<id>]` once with `${ENV_VAR}` secret indirection (validated against raw secret literals) and losslessly patch JSON, JSONC, and TOML agent configs while preserving user comments and manual entries.
+* **Two-tier Hooks:** orchestrate external tool recipes (e.g., built-in `rtk` + custom `<config>/recipes/*.toml`) and declarative native command hooks across compatible drivers (`claude`, `codex`, `cursor`, `agy`), with explicit `unsupported_driver` notices for plugin-only runtimes (`opencode`, `pi`).
 * **Cross-platform deployment:** symlinks on POSIX, directory junctions on Windows, and managed-copy fallback (`vendored` mode); worktree- and submodule-safe `git rev-parse --git-path info/exclude`.
-* **Safe reconciliation:** content-addressed `blake3` store, ownership ledger (`state.json`) with file locking, unmanaged-path and copy-drift conflict guards, per-conflict `Adopt` / `Replace` / `Skip` resolution.
+* **Safe reconciliation:** content-addressed `blake3` store, ownership ledger (`state.json`) with file locking, unmanaged-path/key and drift conflict guards, per-conflict `Adopt` / `Replace` / `Skip` resolution.
 * **Flexible sources:** Git URLs and shorthands, local paths, team presets, and registry references (`registry:<provider>/<skill-id>` or bare `<skill-id>`).
 * **Registries:** private/static `catalog.json` or `catalog.toml` catalogs from local files, Git repos, or HTTPS URLs, plus a TTL-cached public community index gated by `enable_public`.
-* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, and Doctor tabs, with non-blocking async I/O.
+* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, Doctor, MCP, and Hooks tabs, with non-blocking async I/O.
 * **CLI parity:** every operation is scriptable with `--json` output and stable exit codes.
 
 ## Installation
@@ -83,7 +85,7 @@ Run `skm` with no subcommand inside an interactive terminal to open the TUI. Out
 
 ## TUI dashboard
 
-Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`.
+Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Hooks`.
 
 Matrix tabs and panes show the filterable skill list, the interactive **Skills × Agents** grid, and the `SKILL.md` preview drawer.
 
@@ -115,7 +117,7 @@ Common keys:
 | `u` / `U` | Undo last staged edit / check upstream updates |
 | `g` | Toggle Global vs. Project scope |
 | `r` | Refresh filesystem scan and SyncPlan |
-| `Tab` / `1`–`4` | Switch tabs |
+| `Tab` / `1`–`6` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
 
 Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Enter` applies, `Esc` cancels.
@@ -125,6 +127,8 @@ Other tab keys:
 * **Discover:** type a query for live registry search; `↑/↓` select a result; `Enter` searches/adds; `Ctrl+u` focuses the direct source input (Git URL, local path, or `preset:<git-url>` for a team preset bundle).
 * **Agents:** `p` pin/unpin, `i` ignore/unignore, `o` open the user TOML override, `a` toggle undetected agents.
 * **Doctor:** `f` repair safe diagnostics (broken targets, copy drift, stale workspaces), `r` re-run.
+* **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` stage removal, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
+* **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` stage removal/uninstall.
 
 ## Manifest & lockfile
 
@@ -153,15 +157,29 @@ path = "./skills/repo-conventions"  # local skill
 link_mode = "direct"                # direct | snapshot
 agents = "all"
 
-# Reserved for future MCP / Hooks support and preserved losslessly
-[mcp]
-[hooks]
+[mcp.postgres]
+transport = "stdio"          # stdio | http | sse
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres"]
+env = { DATABASE_URL = "${TEAM_DB_URL}" }
+agents = ["claude", "cursor", "agy"]
+
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+
+[hooks.lint-guard]
+kind = "command"
+event = "pre_tool_use"       # pre_tool_use | post_tool_use | user_prompt_submit | stop | session_start
+matcher = "Bash"
+command = "./scripts/lint-guard.sh"
+agents = "all"
 ```
 
-* **`skm.local.toml`** is a gitignored personal override file merged on top of `skm.toml`; it can override skills and declare local presets.
+* **`skm.local.toml`** is a gitignored personal override file merged on top of `skm.toml`; it can override skills, MCP servers, hooks, and local presets.
 * **`skm.lock`** pins preset commits and skill Git commits plus `blake3` content hashes. Sync verifies pinned content before deploying.
-* **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters a skill out.
-* **Reserved blocks:** `[mcp]` and `[hooks]` are parsed and preserved by all programmatic manifest edits, ready for M4.
+* **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
+* **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`{env:VAR}` for OpenCode).
 
 ## Registries
 
@@ -276,6 +294,8 @@ Layout summary:
 | `skm agents` | List agents/detection/probes/paths and manage overrides; `--all`, `--pin`, `--ignore`, `--reset`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
+| `skm mcp <list\|add\|remove>` | Manage unified MCP servers with `${ENV_VAR}` secret hygiene and lossless config patching |
+| `skm hooks <list\|recipes\|add-recipe\|add\|remove>` | Manage external hook recipes (e.g. `rtk`) and declarative native command hooks |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Exit codes:
@@ -301,12 +321,13 @@ crates/
 ├── skm-tui/    # Ratatui dashboard, state machine, async worker
 └── skm-cli/    # Clap CLI binary + hermetic integration tests
 agents/         # embedded built-in agent descriptors
+recipes/        # embedded built-in external hook recipes (e.g. rtk.toml)
 docs/           # DESIGN.md and DESIGN-rev1.md architecture specifications
 ```
 
 CI runs the workspace test suite on Ubuntu, macOS, and Windows plus clippy with warnings denied ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-Architecture details and the roadmap (M4: MCP configuration management and two-tier Hooks support) are documented in [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md).
+Architecture details are documented in [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md).
 
 ## License
 
