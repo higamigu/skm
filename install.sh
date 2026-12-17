@@ -27,30 +27,73 @@ case "$(uname -m)" in
 esac
 
 target="${arch_part}-${os_part}"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/skm-install.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+latest_tag() {
+  local latest_url effective resolved
+  latest_url="${GITHUB}/${REPO}/releases/latest"
+  effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+  resolved="${effective##*/}"
+  if ! printf '%s' "$resolved" | grep -q '^v'; then
+    resolved="$(curl -fsSL "${API}/repos/${REPO}/releases/latest" 2>/dev/null \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      | head -n 1 || true)"
+  fi
+  printf '%s' "$resolved"
+}
+
+release_supports_target() {
+  local tag="$1"
+  local version="${tag#v}"
+  local asset="skm-${version}-${target}.tar.gz"
+  local sums="${tmp}/SHA256SUMS.${tag}"
+
+  curl -fsSLI -o /dev/null "${GITHUB}/${REPO}/releases/download/${tag}/${asset}" 2>/dev/null || return 1
+
+  if curl -fsSL "${GITHUB}/${REPO}/releases/download/${tag}/SHA256SUMS" -o "$sums" 2>/dev/null; then
+    awk -v f="$asset" '$2 == f || $2 == ("*" f) { found=1 } END { exit !found }' "$sums" || return 1
+  fi
+  return 0
+}
 
 if [ -n "${SKM_VERSION:-}" ]; then
   version="${SKM_VERSION#v}"
   tag="v${version}"
 else
-  latest_url="${GITHUB}/${REPO}/releases/latest"
-  effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
-  tag="${effective##*/}"
-  if ! printf '%s' "$tag" | grep -q '^v'; then
-    tag="$(curl -fsSL "${API}/repos/${REPO}/releases/latest" 2>/dev/null \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-      | head -n 1 || true)"
-  fi
+  tag="$(latest_tag)"
   case "$tag" in
     v*) ;;
     *) fail "could not determine latest release tag for ${REPO}" ;;
   esac
+  if ! release_supports_target "$tag"; then
+    compatible=""
+    while IFS= read -r candidate; do
+      case "$candidate" in
+        v*) ;;
+        *) continue ;;
+      esac
+      if [ "$candidate" = "$tag" ]; then
+        continue
+      fi
+      if release_supports_target "$candidate"; then
+        compatible="$candidate"
+        break
+      fi
+    done <<EOF
+$(curl -fsSL "${API}/repos/${REPO}/releases?per_page=20" 2>/dev/null \
+  | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+EOF
+    if [ -z "$compatible" ]; then
+      fail "no published release contains an artifact for ${target}"
+    fi
+    tag="$compatible"
+  fi
   version="${tag#v}"
 fi
 
 asset="skm-${version}-${target}.tar.gz"
 base_url="${GITHUB}/${REPO}/releases/download/${tag}"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/skm-install.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading ${asset} (${tag})..."
 curl -fsSL "${base_url}/${asset}" -o "${tmp}/${asset}" \
