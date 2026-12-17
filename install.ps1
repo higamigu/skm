@@ -37,14 +37,15 @@ try {
     $SumsPath = $null
   }
   if ($SumsPath -and (Test-Path $SumsPath)) {
-    $SumPattern = '\s' + [regex]::Escape($Asset) + '$'
+    $SumPattern = '\s\*?' + [regex]::Escape($Asset) + '$'
     $Line = Get-Content $SumsPath | Where-Object { $_ -match $SumPattern } | Select-Object -First 1
-    if ($Line) {
-      $Expected = ($Line -split '\s+')[0].ToLowerInvariant()
-      $Actual = (Get-FileHash -Algorithm SHA256 -Path $Zip).Hash.ToLowerInvariant()
-      if ($Expected -ne $Actual) {
-        throw "checksum verification failed for $Asset"
-      }
+    if (-not $Line) {
+      throw "checksum entry for $Asset not found in SHA256SUMS"
+    }
+    $Expected = ($Line -split '\s+')[0].ToLowerInvariant()
+    $Actual = (Get-FileHash -Algorithm SHA256 -Path $Zip).Hash.ToLowerInvariant()
+    if ($Expected -ne $Actual) {
+      throw "checksum verification failed for $Asset"
     }
   } else {
     Write-Warning "SHA256SUMS not available; skipping checksum verification"
