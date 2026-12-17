@@ -2385,17 +2385,51 @@ impl Engine {
         entry: &crate::registry::RegistryEntry,
     ) -> Result<Option<String>> {
         let candidates = self.discover_source(base_dir, &entry.source, entry.default_ref.as_deref())?;
-        let matches_entry = |candidate: &SourceSkillCandidate| {
-            let leaf = candidate.rel_subpath.rsplit('/').next().unwrap_or_default();
-            [entry.id.rsplit('/').next().unwrap_or(&entry.id), entry.name.as_str()].iter().any(|wanted| {
-                !wanted.is_empty()
-                    && (candidate.name.eq_ignore_ascii_case(wanted)
-                        || leaf.eq_ignore_ascii_case(wanted))
-            })
+        let leaf_id = entry.id.rsplit('/').next().unwrap_or(&entry.id).trim();
+        let entry_name = entry.name.trim();
+        let match_rank = |candidate: &SourceSkillCandidate| -> Option<(u8, bool, usize)> {
+            let dir_leaf = if candidate.rel_subpath == "." {
+                ""
+            } else {
+                candidate.rel_subpath.rsplit('/').next().unwrap_or_default()
+            };
+            let tier = if !leaf_id.is_empty() && candidate.name == leaf_id {
+                0
+            } else if !leaf_id.is_empty() && candidate.name.eq_ignore_ascii_case(leaf_id) {
+                1
+            } else if !leaf_id.is_empty() && dir_leaf == leaf_id {
+                2
+            } else if !leaf_id.is_empty() && dir_leaf.eq_ignore_ascii_case(leaf_id) {
+                3
+            } else if !entry_name.is_empty() && candidate.name == entry_name {
+                4
+            } else if !entry_name.is_empty() && candidate.name.eq_ignore_ascii_case(entry_name) {
+                5
+            } else if !entry_name.is_empty() && dir_leaf == entry_name {
+                6
+            } else if !entry_name.is_empty() && dir_leaf.eq_ignore_ascii_case(entry_name) {
+                7
+            } else {
+                return None;
+            };
+            let is_hidden = candidate
+                .rel_subpath
+                .split('/')
+                .any(|c| c != "." && c.starts_with('.'));
+            let depth = if candidate.rel_subpath == "." {
+                0
+            } else {
+                candidate.rel_subpath.matches('/').count() + 1
+            };
+            Some((tier, is_hidden, depth))
         };
         let selected = candidates
             .iter()
-            .find(|candidate| matches_entry(candidate))
+            .filter_map(|candidate| match_rank(candidate).map(|rank| (rank, candidate)))
+            .min_by(|(r1, c1), (r2, c2)| {
+                r1.cmp(r2).then_with(|| c1.rel_subpath.cmp(&c2.rel_subpath))
+            })
+            .map(|(_, candidate)| candidate)
             .ok_or_else(|| SkmError::UnknownSkill(entry.id.clone()))?;
         Ok(if selected.rel_subpath == "." {
             None
@@ -3003,6 +3037,7 @@ mod tests {
         git(&["init", "-b", "main"]);
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "Test"]);
+        write_skill(&work.join("examples/caveman"), "a-caveman-demo", "# Demo");
         write_skill(&work.join("skills/caveman"), "caveman", "# Caveman");
         write_skill(&work.join("skills/other"), "other", "# Other");
         git(&["add", "."]);
