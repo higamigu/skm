@@ -66,6 +66,11 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// TOML-friendly path string (forward slashes work across Git and OS path APIs).
+fn toml_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// Creates a local bare Git repo containing two skills (`alpha-skill` and `beta-skill`)
 /// plus a `preset.toml` referencing `alpha-skill`.
 fn create_multi_skill_bare_repo(parent: &Path) -> (PathBuf, PathBuf) {
@@ -96,31 +101,23 @@ fn create_multi_skill_bare_repo(parent: &Path) -> (PathBuf, PathBuf) {
     git(&work, &["add", "."]);
     git(&work, &["commit", "-m", "v1"]);
 
-    git(
-        parent,
-        &[
-            "clone",
-            "--bare",
-            work.to_string_lossy().as_ref(),
-            bare.to_string_lossy().as_ref(),
-        ],
-    );
+    let work_arg = toml_path(&work);
+    let bare_arg = toml_path(&bare);
+    git(parent, &["clone", "--bare", &work_arg, &bare_arg]);
 
     // Add preset.toml referencing the bare repo itself
     std::fs::write(
         work.join("preset.toml"),
         format!(
             "schema_version = 1\nname = \"Team Core\"\n\n[skills.alpha-skill]\nsource = \"{}\"\nsubpath = \"skills/alpha-skill\"\nref = \"main\"\nagents = \"all\"\n",
-            bare.display()
+            toml_path(&bare)
         ),
     )
     .unwrap();
     git(&work, &["add", "preset.toml"]);
     git(&work, &["commit", "-m", "add preset"]);
-    git(
-        &work,
-        &["push", bare.to_string_lossy().as_ref(), "main"],
-    );
+    let bare_push = toml_path(&bare);
+    git(&work, &["push", &bare_push, "main"]);
 
     (bare, work)
 }
@@ -160,7 +157,8 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     assert!(ws.path().join("skm.toml").is_file());
 
     // 2. skm add multi-skill repo without --skill or --all fails with exit 3
-    let out = env.skm(ws.path(), &["add", bare.to_string_lossy().as_ref()]);
+    let bare_arg = toml_path(&bare);
+    let out = env.skm(ws.path(), &["add", &bare_arg]);
     assert_eq!(out.status.code(), Some(3));
 
     // 3. skm add --skill alpha-skill
@@ -168,7 +166,7 @@ ignored = ["agy", "cursor", "opencode", "pi"]
         ws.path(),
         &[
             "add",
-            bare.to_string_lossy().as_ref(),
+            &bare_arg,
             "--skill",
             "alpha-skill",
             "--ref",
@@ -201,10 +199,8 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     .unwrap();
     git(&upstream_work, &["add", "."]);
     git(&upstream_work, &["commit", "-m", "v2"]);
-    git(
-        &upstream_work,
-        &["push", bare.to_string_lossy().as_ref(), "main"],
-    );
+    let bare_push = toml_path(&bare);
+    git(&upstream_work, &["push", &bare_push, "main"]);
 
     let out = env.skm(ws.path(), &["update", "--check"]);
     assert_eq!(out.status.code(), Some(2));
@@ -215,9 +211,9 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     let deployed = std::fs::read_to_string(ws.path().join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
     assert!(deployed.contains("# Alpha v2"));
 
-    // 7. Offline sync: delete upstream bare repo completely, remove symlink, re-sync from store/cache
+    // 7. Offline sync: delete upstream bare repo completely, remove symlink/junction, re-sync from store/cache
     std::fs::remove_dir_all(&bare).unwrap();
-    std::fs::remove_file(ws.path().join(".claude/skills/alpha-skill")).unwrap();
+    skm_core::engine::cleanup_path(&ws.path().join(".claude/skills/alpha-skill")).unwrap();
     let out = env.skm(ws.path(), &["sync"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
@@ -363,10 +359,8 @@ ignored = ["claude", "cursor", "pi"]
 
     // Create a git worktree where `.git` is a file
     let wt = tmp.path().join("wt-feature");
-    git(
-        &main_repo,
-        &["worktree", "add", "-b", "feat", wt.to_string_lossy().as_ref()],
-    );
+    let wt_arg = toml_path(&wt);
+    git(&main_repo, &["worktree", "add", "-b", "feat", &wt_arg]);
     assert!(wt.join(".git").is_file());
 
     let skill_src = wt.join("local-skills/shared-one");
@@ -439,7 +433,7 @@ ignored = ["agy", "cursor", "opencode", "pi"]
         ws.path().join("skm.toml"),
         format!(
             "schema_version = 1\n[presets.team-core]\nsource = \"{}\"\nref = \"main\"\npath = \"preset.toml\"\n",
-            bare.display()
+            toml_path(&bare)
         ),
     )
     .unwrap();
@@ -467,4 +461,293 @@ fn unknown_agent_exits_with_code_3() {
     let ws = TempDir::new().unwrap();
     let out = env.skm(ws.path(), &["agents", "--pin", "nonexistent-agent"]);
     assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn registry_search_and_add_uses_static_catalog_references() {
+    let env = TestEnv::new();
+    let repos = TempDir::new().unwrap();
+    let (bare, _work) = create_multi_skill_bare_repo(repos.path());
+    let catalog_path = repos.path().join("catalog.json");
+    let catalog_json = serde_json::json!({
+        "schema_version": 1,
+        "name": "Company Catalog",
+        "skills": [
+            {
+                "id": "alpha-skill",
+                "name": "Alpha Skill",
+                "description": "Alpha from catalog",
+                "tags": ["deploy"],
+                "source": toml_path(&bare),
+                "subpath": "skills/alpha-skill",
+                "default_ref": "main"
+            },
+            {
+                "id": "beta-skill",
+                "name": "Beta Skill",
+                "description": "Beta from catalog",
+                "tags": ["review"],
+                "source": toml_path(&bare),
+                "subpath": "skills/beta-skill",
+                "default_ref": "main"
+            }
+        ]
+    });
+    std::fs::write(&catalog_path, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    env.write_config(&format!(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex"]
+ignored = ["agy", "cursor", "opencode", "pi"]
+
+[registries]
+enable_public = false
+
+[[registries.sources]]
+id = "company"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+        toml_path(&catalog_path)
+    ));
+
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let out = env.skm(ws.path(), &["init"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Search JSON + human output
+    let out = env.skm(ws.path(), &["search", "alpha", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hits = hits.as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["provider_id"], "company");
+    assert_eq!(hits[0]["entry"]["id"], "alpha-skill");
+
+    let out = env.skm(ws.path(), &["search", "review"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("beta-skill"), "stdout: {stdout}");
+
+    let out = env.skm(ws.path(), &["search", "does-not-exist"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No matching skills found"));
+
+    // Explicit registry reference
+    let out = env.skm(ws.path(), &["add", "registry:company/alpha-skill"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(ws.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("registry = \"company\""), "manifest: {manifest}");
+    assert!(manifest.contains("subpath = \"skills/alpha-skill\""));
+
+    // Bare skill-id reference resolved against enabled registries
+    let out = env.skm(ws.path(), &["add", "beta-skill"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws.path().join(".claude/skills/beta-skill/SKILL.md").is_file());
+    assert!(std::fs::read_to_string(ws.path().join("skm.toml"))
+        .unwrap()
+        .contains("[skills.beta-skill]"));
+
+    // Unknown/malformed references exit 3
+    let out = env.skm(ws.path(), &["add", "missing-skill"]);
+    assert_eq!(out.status.code(), Some(3));
+    let out = env.skm(ws.path(), &["add", "registry:company/missing-skill"]);
+    assert_eq!(out.status.code(), Some(3));
+    let out = env.skm(ws.path(), &["add", "registry:unknown-provider/alpha-skill"]);
+    assert_eq!(out.status.code(), Some(3));
+    let out = env.skm(ws.path(), &["add", "registry:malformed"]);
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn preset_add_locks_expands_local_override_and_tamper_check() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex"]
+ignored = ["agy", "cursor", "opencode", "pi"]
+"#,
+    );
+    let repos = TempDir::new().unwrap();
+    let (bare, _work) = create_multi_skill_bare_repo(repos.path());
+
+    // 1. Base manifest preset add + locked expansion
+    let ws_base = TempDir::new().unwrap();
+    init_git_workspace(ws_base.path());
+    let out = env.skm(ws_base.path(), &["init"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = env.skm(
+        ws_base.path(),
+        &["add", toml_path(&bare).as_str(), "--preset", "--ref", "main"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let manifest = std::fs::read_to_string(ws_base.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[presets.upstream]"), "manifest: {manifest}");
+    let lock = std::fs::read_to_string(ws_base.path().join("skm.lock")).unwrap();
+    assert!(lock.contains("[[presets]]"), "lock: {lock}");
+    assert!(lock.contains("id = \"upstream\""));
+    assert!(lock.contains("from_preset = \"upstream\""));
+    assert!(ws_base.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(ws_base.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+    assert!(!ws_base.path().join(".claude/skills/beta-skill").exists());
+
+    // 2. Local manifest preset add + skm.local.toml skill override merging
+    let ws_local = TempDir::new().unwrap();
+    init_git_workspace(ws_local.path());
+    let out = env.skm(ws_local.path(), &["init"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = env.skm(
+        ws_local.path(),
+        &["add", toml_path(&bare).as_str(), "--preset", "--local", "--ref", "main"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let local_manifest = std::fs::read_to_string(ws_local.path().join("skm.local.toml")).unwrap();
+    assert!(local_manifest.contains("[presets.upstream]"));
+    assert!(!std::fs::read_to_string(ws_local.path().join("skm.toml"))
+        .unwrap()
+        .contains("[presets.upstream]"));
+    let lock = std::fs::read_to_string(ws_local.path().join("skm.lock")).unwrap();
+    assert!(lock.contains("[[presets]]"));
+    assert!(ws_local.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(ws_local.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+
+    // Narrow the preset skill via skm.local.toml override -> codex target removed
+    let mut updated_local = local_manifest;
+    updated_local.push_str("\n[skills.alpha-skill]\nagents = [\"claude\"]\n");
+    std::fs::write(ws_local.path().join("skm.local.toml"), updated_local).unwrap();
+    let out = env.skm(ws_local.path(), &["sync"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws_local.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(!ws_local.path().join(".codex/skills/alpha-skill").exists());
+
+    // 3. Tampered preset lock content hash fails integrity check with exit 1
+    let lock_path = ws_local.path().join("skm.lock");
+    let original_lock = std::fs::read_to_string(&lock_path).unwrap();
+    let tampered = original_lock.replacen(
+        "content_hash = \"blake3:",
+        "content_hash = \"blake3:0000000000000000",
+        1,
+    );
+    assert_ne!(tampered, original_lock);
+    std::fs::write(&lock_path, tampered).unwrap();
+    let out = env.skm(ws_local.path(), &["sync"]);
+    assert_eq!(out.status.code(), Some(1));
+    std::fs::write(&lock_path, &original_lock).unwrap();
+
+    // 4. Doctor reports presets missing from skm.lock
+    std::fs::remove_file(&lock_path).unwrap();
+    let out = env.skm(ws_local.path(), &["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "unlocked_preset"));
+    std::fs::write(&lock_path, original_lock).unwrap();
+
+    // 5. Removing the local preset prunes it from skm.lock and removes deployed targets
+    std::fs::write(
+        ws_local.path().join("skm.local.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+    let out = env.skm(ws_local.path(), &["sync"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ws_local.path().join(".claude/skills/alpha-skill").exists());
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(!lock.contains("[[presets]]"), "lock: {lock}");
+}
+
+#[test]
+fn preset_update_check_and_update_picks_up_new_preset_revision() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let repos = TempDir::new().unwrap();
+    let (bare, work) = create_multi_skill_bare_repo(repos.path());
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let out = env.skm(ws.path(), &["init"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = env.skm(
+        ws.path(),
+        &["add", toml_path(&bare).as_str(), "--preset", "--ref", "main"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(!ws.path().join(".claude/skills/beta-skill").exists());
+
+    // Upstream preset revision adds beta-skill
+    let preset_v2 = format!(
+        r#"schema_version = 1
+name = "Team Core v2"
+
+[skills.alpha-skill]
+source = "{bare}"
+subpath = "skills/alpha-skill"
+ref = "main"
+agents = "all"
+
+[skills.beta-skill]
+source = "{bare}"
+subpath = "skills/beta-skill"
+ref = "main"
+agents = "all"
+"#,
+        bare = toml_path(&bare)
+    );
+    std::fs::write(work.join("preset.toml"), preset_v2).unwrap();
+    git(&work, &["add", "preset.toml"]);
+    git(&work, &["commit", "-m", "preset v2"]);
+    git(
+        &work,
+        &["push", toml_path(&bare).as_str(), "main"],
+    );
+
+    let out = env.skm(ws.path(), &["update", "--check", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(items.as_array().unwrap().iter().any(|item| {
+        item["skill_id"] == "preset:upstream" && item["has_update"] == true
+    }));
+
+    let out = env.skm(ws.path(), &["update"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws.path().join(".claude/skills/beta-skill/SKILL.md").is_file());
+    let lock = std::fs::read_to_string(ws.path().join("skm.lock")).unwrap();
+    assert!(lock.contains("from_preset = \"upstream\""));
+}
+
+#[test]
+fn completions_generate_for_supported_shells() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let out = env.skm(ws.path(), &["completions", shell]);
+        assert!(
+            out.status.success(),
+            "completions {shell} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.to_ascii_lowercase().contains("skm"),
+            "completions {shell} unexpectedly short: {stdout}"
+        );
+    }
 }

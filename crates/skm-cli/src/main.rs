@@ -6,9 +6,10 @@ use skm_core::engine::plan::SyncOp;
 use skm_core::engine::{AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, SyncOptions};
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::LedgerScope;
-use skm_core::manifest::{upsert_preset_in_manifest, GitMode, PresetSpec};
+use skm_core::manifest::{derive_preset_id, GitMode, PresetSpec};
+use skm_core::registry::RegistryManager;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -147,6 +148,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Search enabled skill registries
+    Search {
+        /// Search query (skill id, name, description, or tag)
+        query: String,
+        /// Maximum results per registry
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List agents, detection states, matched probes, and manage overrides
     Agents {
         /// Show all agents including NotFound and Ignored
@@ -265,29 +277,51 @@ async fn run(cli: Cli) -> Result<i32> {
                 let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
                 let target_manifest = if local { local_path } else { base_path };
                 let preset_id = skill.clone().unwrap_or_else(|| derive_preset_id(&source));
-                upsert_preset_in_manifest(
-                    &target_manifest,
+                engine.add_preset(
+                    scope,
+                    ws,
                     &preset_id,
                     &PresetSpec {
                         source: source.clone(),
                         ref_name: ref_name.clone(),
                         path: preset_path,
                     },
+                    local,
                 )?;
                 println!("Added preset '{preset_id}' to {}", target_manifest.display());
             } else {
-                let added = engine.add_source(
-                    scope,
-                    ws,
-                    &AddSourceOptions {
-                        source: &source,
-                        skill_filter: skill.as_deref(),
-                        all_skills: all,
-                        ref_name: ref_name.as_deref(),
-                        local_override_file: local,
-                    },
-                )?;
-                println!("Added {} skill(s): {}", added.len(), added.join(", "));
+                let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
+                if let Some(mut resolved) = manager.resolve_source(&source).await? {
+                    if let Some(requested) = skill.as_deref()
+                        && requested != resolved.entry.id
+                    {
+                        return Err(SkmError::UnknownSkill(requested.to_string()));
+                    }
+                    if let Some(override_ref) = &ref_name {
+                        resolved.entry.default_ref = Some(override_ref.clone());
+                    }
+                    let added = engine.add_registry_skill(
+                        scope,
+                        ws,
+                        &resolved.provider_id,
+                        &resolved.entry,
+                        local,
+                    )?;
+                    println!("Added 1 skill(s): {added}");
+                } else {
+                    let added = engine.add_source(
+                        scope,
+                        ws,
+                        &AddSourceOptions {
+                            source: &source,
+                            skill_filter: skill.as_deref(),
+                            all_skills: all,
+                            ref_name: ref_name.as_deref(),
+                            local_override_file: local,
+                        },
+                    )?;
+                    println!("Added {} skill(s): {}", added.len(), added.join(", "));
+                }
             }
 
             if !no_sync {
@@ -453,6 +487,35 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::Status { scope, json }) => {
             let engine = Engine::open(paths)?;
             cmd_status(&engine, scope, workspace_root.as_deref(), json)
+        }
+        Some(Commands::Search { query, limit, json }) => {
+            let engine = Engine::open(paths)?;
+            let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
+            let hits = manager.search(&query, limit).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&hits)
+                        .map_err(|e| SkmError::Other(e.into()))?
+                );
+            } else if hits.is_empty() {
+                println!("No matching skills found.");
+            } else {
+                println!(
+                    "{:<12} {:<28} {:<24} DESCRIPTION",
+                    "PROVIDER", "SKILL ID", "NAME"
+                );
+                for hit in &hits {
+                    println!(
+                        "{:<12} {:<28} {:<24} {}",
+                        hit.provider_id,
+                        hit.entry.id,
+                        hit.entry.name,
+                        hit.entry.description.clone().unwrap_or_default()
+                    );
+                }
+            }
+            Ok(0)
         }
         Some(Commands::Agents {
             all,
@@ -790,19 +853,3 @@ fn validate_known_agent(
     }
 }
 
-fn derive_preset_id(source: &str) -> String {
-    let tail = PathBuf::from(source)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("preset")
-        .to_string();
-    let cleaned: String = tail
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    if cleaned.is_empty() {
-        "preset".into()
-    } else {
-        cleaned
-    }
-}

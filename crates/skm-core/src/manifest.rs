@@ -261,8 +261,46 @@ pub fn resolve_manifest(
     Ok(ResolvedManifest {
         project,
         skills: merged,
-        presets: base.presets.clone(),
+        presets: merged_preset_specs(base, local),
     })
+}
+
+/// Merges base `[presets.*]` with `skm.local.toml` presets (local overrides same preset ID).
+pub fn merged_preset_specs(
+    base: &Manifest,
+    local: Option<&Manifest>,
+) -> BTreeMap<String, PresetSpec> {
+    let mut presets = base.presets.clone();
+    if let Some(local) = local {
+        for (id, spec) in &local.presets {
+            presets.insert(id.clone(), spec.clone());
+        }
+    }
+    presets
+}
+
+/// Derives a safe preset ID from a source URL/path.
+pub fn derive_preset_id(source: &str) -> String {
+    let tail = std::path::Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("preset")
+        .to_string();
+    let cleaned: String = tail
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "preset".into()
+    } else {
+        cleaned
+    }
 }
 
 fn apply_skill_overlay(

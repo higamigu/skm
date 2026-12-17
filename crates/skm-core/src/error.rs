@@ -32,6 +32,9 @@ pub enum SkmError {
     #[error("git command failed: {0}")]
     Git(String),
 
+    #[error("registry error: {0}")]
+    Registry(String),
+
     #[error("manifest error in {path}: {message}")]
     Manifest { path: PathBuf, message: String },
 

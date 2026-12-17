@@ -19,9 +19,9 @@ use crate::ledger::{
     ArtifactKind, DeployedStrategy, LedgerEntry, LedgerScope, OwnershipLedger, StateLock,
 };
 use crate::manifest::{
-    init_manifest_file, resolve_manifest, upsert_skill_in_manifest, AgentSelection, GitMode,
-    LocalLinkMode, LockedPreset, LockedSkill, LockedSourceKind, Lockfile, Manifest, PresetManifest,
-    ResolvedManifest, SkillSpec,
+    init_manifest_file, merged_preset_specs, resolve_manifest, upsert_skill_in_manifest,
+    AgentSelection, GitMode, LocalLinkMode, LockedPreset, LockedSkill, LockedSourceKind, Lockfile,
+    Manifest, PresetManifest, PresetSpec, ResolvedManifest, SkillSpec,
 };
 use crate::store::{hash_directory, validate_leaf_tree_no_escape, validate_skill_id, ContentStore};
 use chrono::Utc;
@@ -206,7 +206,8 @@ impl Engine {
         let mut lock_dirty = false;
 
         let mut expanded_presets: BTreeMap<String, PresetManifest> = BTreeMap::new();
-        for (preset_id, preset_spec) in &base.presets {
+        let merged_presets = merged_preset_specs(&base, local.as_ref());
+        for (preset_id, preset_spec) in &merged_presets {
             let pinned_sha = if force_fetch_presets {
                 None
             } else {
@@ -258,6 +259,13 @@ impl Engine {
                 lock_dirty = true;
             }
             expanded_presets.insert(preset_id.clone(), parsed);
+        }
+
+        // Prune locked presets that were removed from the manifest.
+        let preset_count = lockfile.presets.len();
+        lockfile.presets.retain(|p| merged_presets.contains_key(&p.id));
+        if lockfile.presets.len() != preset_count {
+            lock_dirty = true;
         }
 
         let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
@@ -665,8 +673,8 @@ impl Engine {
 
         // Load presets without forcing network fetch (best effort from cache)
         let mut expanded_presets = BTreeMap::new();
-        for (preset_id, preset_spec) in &base.presets {
-            if let Some(locked) = lockfile.find_preset(preset_id)
+        for (preset_id, preset_spec) in merged_preset_specs(&base, local.as_ref()) {
+            if let Some(locked) = lockfile.find_preset(&preset_id)
                 && let Ok(raw) = self.git.show_file(
                     &locked.source,
                     &locked.resolved_commit,
@@ -788,10 +796,14 @@ impl Engine {
         skill_filter: Option<&str>,
     ) -> Result<Vec<UpdateCheckItem>> {
         let (resolved, lockfile, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
-        if let Some(id) = skill_filter
-            && !resolved.skills.contains_key(id) {
+        if let Some(id) = skill_filter {
+            let preset_id = id.strip_prefix("preset:").unwrap_or(id);
+            let known_skill = resolved.skills.contains_key(id);
+            let known_preset = resolved.presets.contains_key(preset_id);
+            if !known_skill && !known_preset {
                 return Err(SkmError::UnknownSkill(id.to_string()));
             }
+        }
 
         let mut items = Vec::new();
         for (skill_id, entry) in &resolved.skills {
@@ -814,6 +826,30 @@ impl Engine {
             let has_update = current.as_deref() != Some(latest.resolved_commit.as_str());
             items.push(UpdateCheckItem {
                 skill_id: skill_id.clone(),
+                current_commit: current,
+                latest_commit: latest.resolved_commit,
+                has_update,
+            });
+        }
+        for (preset_id, spec) in &resolved.presets {
+            if let Some(filter) = skill_filter {
+                let wanted = filter == preset_id || filter == format!("preset:{preset_id}");
+                if !wanted {
+                    continue;
+                }
+            }
+            let latest = self.git.ensure_commit(
+                &spec.source,
+                spec.ref_name.as_deref(),
+                None,
+                true,
+            )?;
+            let current = lockfile
+                .find_preset(preset_id)
+                .map(|p| p.resolved_commit.clone());
+            let has_update = current.as_deref() != Some(latest.resolved_commit.as_str());
+            items.push(UpdateCheckItem {
+                skill_id: format!("preset:{preset_id}"),
                 current_commit: current,
                 latest_commit: latest.resolved_commit,
                 has_update,
@@ -1013,14 +1049,36 @@ impl Engine {
             }
 
             // 5. Out-of-sync lockfile check
+            let local_m = if ws.join("skm.local.toml").is_file() {
+                Some(Manifest::load(&ws.join("skm.local.toml"))?)
+            } else {
+                None
+            };
             let lock = Lockfile::load(&ws.join("skm.lock"))?;
-            for (skill_id, spec) in &proj_m.skills {
+            for (skill_id, spec) in proj_m
+                .skills
+                .iter()
+                .chain(local_m.iter().flat_map(|l| l.skills.iter()))
+            {
                 if spec.source.is_some() && lock.find_skill(skill_id).is_none() {
                     diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
                         code: "unlocked_skill".into(),
                         message: format!(
                             "skill '{skill_id}' is in skm.toml but missing from skm.lock (run `skm sync`)"
+                        ),
+                        path: Some(ws.join("skm.lock")),
+                        fixed: false,
+                    });
+                }
+            }
+            for (preset_id, _) in merged_preset_specs(&proj_m, local_m.as_ref()) {
+                if lock.find_preset(&preset_id).is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "unlocked_preset".into(),
+                        message: format!(
+                            "preset '{preset_id}' is in manifest but missing from skm.lock (run `skm sync`)"
                         ),
                         path: Some(ws.join("skm.lock")),
                         fixed: false,
@@ -1311,6 +1369,31 @@ impl Engine {
             },
         )?;
         Ok(entry.id.clone())
+    }
+
+    /// Registers a preset (`[presets.<id>]`) in the target manifest without syncing.
+    pub fn add_preset(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        preset_id: &str,
+        spec: &PresetSpec,
+        local_override_file: bool,
+    ) -> Result<String> {
+        validate_skill_id(preset_id)?;
+        if spec.source.trim().is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "preset '{preset_id}' has an empty source"
+            )));
+        }
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        crate::manifest::upsert_preset_in_manifest(&target_manifest, preset_id, spec)?;
+        Ok(preset_id.to_string())
     }
 
     /// Removes a skill from the manifest, unlinks all managed targets for it, and optionally purges its store blob.

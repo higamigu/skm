@@ -1,7 +1,14 @@
+use crate::config::{atomic_write, expand_path, AppPaths, GlobalConfig, RegistriesConfig, RegistrySourceConfig};
 use crate::error::{Result, SkmError};
+use crate::git::GitClient;
 use async_trait::async_trait;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::time::Duration;
+
+pub const DEFAULT_COMMUNITY_CACHE_TTL_SECS: i64 = 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryEntry {
@@ -24,6 +31,110 @@ pub struct SkillSourceSpec {
     pub source: String,
     pub subpath: Option<String>,
     pub ref_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistrySearchHit {
+    pub provider_id: String,
+    pub entry: RegistryEntry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedRegistrySkill {
+    pub provider_id: String,
+    pub entry: RegistryEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryReference {
+    Explicit { provider_id: String, skill_id: String },
+    Bare { skill_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryProviderKind {
+    Community,
+    Static,
+}
+
+pub fn classify_provider_kind(source: &RegistrySourceConfig) -> RegistryProviderKind {
+    match source.provider.to_ascii_lowercase().as_str() {
+        "skills_sh" | "community" | "community_index" => RegistryProviderKind::Community,
+        _ => RegistryProviderKind::Static,
+    }
+}
+
+/// True for sources that should be resolved via local filesystem / Git rather than a registry lookup.
+pub fn looks_like_git_or_local(source: &str) -> bool {
+    let s = source.trim();
+    s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('/')
+        || s.starts_with('~')
+        || s.starts_with("file://")
+        || s.contains("://")
+        || s.starts_with("git@")
+        || s.starts_with("github:")
+        || s.starts_with("gitlab:")
+        || s.contains('/')
+        || s.contains('\\')
+}
+
+/// Parses explicit `registry:<provider>/<skill-id>` syntax (error on malformed prefix).
+pub fn parse_explicit_registry_reference(source: &str) -> Result<Option<RegistryReference>> {
+    let Some(rest) = source.trim().strip_prefix("registry:") else {
+        return Ok(None);
+    };
+    let Some((provider_id, skill_id)) = rest.split_once('/') else {
+        return Err(SkmError::InvalidArgument(format!(
+            "malformed registry reference '{source}', expected registry:<provider>/<skill-id>"
+        )));
+    };
+    if provider_id.trim().is_empty() || skill_id.trim().is_empty() || skill_id.contains('/') {
+        return Err(SkmError::InvalidArgument(format!(
+            "malformed registry reference '{source}', expected registry:<provider>/<skill-id>"
+        )));
+    }
+    Ok(Some(RegistryReference::Explicit {
+        provider_id: provider_id.trim().to_string(),
+        skill_id: skill_id.trim().to_string(),
+    }))
+}
+
+/// Classifies an `skm add` source as a registry reference or a Git/local source.
+pub fn classify_source_reference(source: &str) -> Result<Option<RegistryReference>> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(SkmError::InvalidArgument(
+            "source cannot be empty".to_string(),
+        ));
+    }
+    if let Some(explicit) = parse_explicit_registry_reference(trimmed)? {
+        return Ok(Some(explicit));
+    }
+    if looks_like_git_or_local(trimmed) {
+        return Ok(None);
+    }
+    Ok(Some(RegistryReference::Bare {
+        skill_id: trimmed.to_string(),
+    }))
+}
+
+pub fn safe_cache_name(id: &str) -> String {
+    let mut out = String::new();
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.starts_with('.') {
+        format!("registry_{out}")
+    } else {
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,12 +166,12 @@ pub struct StaticCatalogProvider {
 impl StaticCatalogProvider {
     pub fn load_entries(&self) -> Result<Vec<RegistryEntry>> {
         let raw = std::fs::read_to_string(&self.catalog_path)?;
-        let parsed: StaticCatalogFile = if self
+        let is_toml = self
             .catalog_path
             .extension()
             .and_then(|e| e.to_str())
-            == Some("toml")
-        {
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        let parsed: StaticCatalogFile = if is_toml {
             toml::from_str(&raw).map_err(|e| SkmError::Manifest {
                 path: self.catalog_path.clone(),
                 message: e.to_string(),
@@ -71,7 +182,28 @@ impl StaticCatalogProvider {
                 message: e.to_string(),
             })?
         };
+        if parsed.schema_version != 1 {
+            return Err(SkmError::Registry(format!(
+                "unsupported catalog schema_version {} in {}",
+                parsed.schema_version,
+                self.catalog_path.display()
+            )));
+        }
         Ok(parsed.skills)
+    }
+
+    pub fn find_entry(&self, id_or_name: &str) -> Result<RegistryEntry> {
+        let entries = self.load_entries()?;
+        entries
+            .iter()
+            .find(|e| e.id == id_or_name)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(id_or_name))
+            })
+            .cloned()
+            .ok_or_else(|| SkmError::UnknownSkill(id_or_name.to_string()))
     }
 }
 
@@ -82,7 +214,7 @@ impl RegistryProvider for StaticCatalogProvider {
     }
 
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistryEntry>> {
-        let q = query.to_ascii_lowercase();
+        let q = query.trim().to_ascii_lowercase();
         let entries = self.load_entries()?;
         Ok(entries
             .into_iter()
@@ -100,11 +232,7 @@ impl RegistryProvider for StaticCatalogProvider {
     }
 
     async fn resolve(&self, skill_id: &str) -> Result<SkillSourceSpec> {
-        let entries = self.load_entries()?;
-        let found = entries
-            .into_iter()
-            .find(|e| e.id == skill_id)
-            .ok_or_else(|| SkmError::UnknownSkill(skill_id.to_string()))?;
+        let found = self.find_entry(skill_id)?;
         Ok(SkillSourceSpec {
             id: found.id,
             source: found.source,
@@ -114,27 +242,253 @@ impl RegistryProvider for StaticCatalogProvider {
     }
 }
 
+/// Materializes a configured static catalog from a local file/dir, HTTPS URL, or Git repo
+/// and caches remote snapshots under `<cache>/registries/<provider-id>.{json,toml}`.
+pub async fn materialize_static_catalog(
+    paths: &AppPaths,
+    source: &RegistrySourceConfig,
+) -> Result<StaticCatalogProvider> {
+    let raw_url = source.url.trim();
+    if raw_url.is_empty() {
+        return Err(SkmError::InvalidArgument(format!(
+            "registry source '{}' has an empty url",
+            source.id
+        )));
+    }
+
+    let local_raw = raw_url.strip_prefix("file://").unwrap_or(raw_url);
+    let local = expand_path(local_raw);
+    if local.exists() {
+        if local.is_dir() {
+            if let Some(catalog_path) = ["catalog.json", "catalog.toml"]
+                .iter()
+                .map(|name| local.join(name))
+                .find(|p| p.is_file())
+            {
+                return Ok(StaticCatalogProvider {
+                    provider_id: source.id.clone(),
+                    catalog_path,
+                });
+            }
+            let is_git_repo = local.join("HEAD").is_file() || local.join(".git").exists();
+            if !is_git_repo {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no catalog.json or catalog.toml found in {}",
+                    local.display()
+                )));
+            }
+            // Local Git repo without a root catalog: fall through to Git checkout below.
+        } else {
+            return Ok(StaticCatalogProvider {
+                provider_id: source.id.clone(),
+                catalog_path: local,
+            });
+        }
+    }
+
+    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        let ext = if raw_url.to_ascii_lowercase().ends_with(".toml") {
+            "toml"
+        } else {
+            "json"
+        };
+        let cache_path = paths
+            .registry_cache_dir()
+            .join(format!("{}.{ext}", safe_cache_name(&source.id)));
+        match fetch_http_text(raw_url).await {
+            Ok(body) => {
+                atomic_write(&cache_path, body.as_bytes())?;
+                return Ok(StaticCatalogProvider {
+                    provider_id: source.id.clone(),
+                    catalog_path: cache_path,
+                });
+            }
+            Err(e) => {
+                if cache_path.is_file() {
+                    return Ok(StaticCatalogProvider {
+                        provider_id: source.id.clone(),
+                        catalog_path: cache_path,
+                    });
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    let paths_clone = paths.clone();
+    let source_clone = source.clone();
+    let fetched = tokio::task::spawn_blocking(move || {
+        materialize_git_catalog(&paths_clone, &source_clone)
+    })
+    .await
+    .map_err(|e| SkmError::Registry(format!("catalog fetch task failed: {e}")))?;
+
+    match fetched {
+        Ok(catalog_path) => Ok(StaticCatalogProvider {
+            provider_id: source.id.clone(),
+            catalog_path,
+        }),
+        Err(e) => {
+            for ext in ["json", "toml"] {
+                let cache_path = paths
+                    .registry_cache_dir()
+                    .join(format!("{}.{ext}", safe_cache_name(&source.id)));
+                if cache_path.is_file() {
+                    return Ok(StaticCatalogProvider {
+                        provider_id: source.id.clone(),
+                        catalog_path: cache_path,
+                    });
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn fetch_http_text(url: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("skm/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| SkmError::Registry(format!("failed to create HTTP client: {e}")))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| SkmError::Registry(format!("failed to fetch {url}: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(SkmError::Registry(format!(
+            "catalog URL {url} returned HTTP {}",
+            resp.status()
+        )));
+    }
+    resp.text()
+        .await
+        .map_err(|e| SkmError::Registry(format!("failed to read catalog body from {url}: {e}")))
+}
+
+fn materialize_git_catalog(paths: &AppPaths, source: &RegistrySourceConfig) -> Result<PathBuf> {
+    let git = GitClient::new(paths.git_cache_dir());
+    let checkout = git.ensure_commit(&source.url, source.ref_name.as_deref(), None, true)?;
+    for file_name in ["catalog.json", "catalog.toml"] {
+        if let Ok(raw) = git.show_file(&checkout.canonical_url, &checkout.resolved_commit, file_name)
+        {
+            let ext = if file_name.ends_with(".toml") {
+                "toml"
+            } else {
+                "json"
+            };
+            let cache_path = paths
+                .registry_cache_dir()
+                .join(format!("{}.{ext}", safe_cache_name(&source.id)));
+            atomic_write(&cache_path, raw.as_bytes())?;
+            return Ok(cache_path);
+        }
+    }
+    Err(SkmError::Registry(format!(
+        "no catalog.json or catalog.toml found in registry repo {}",
+        source.url
+    )))
+}
+
 /// Public community index provider (e.g., `skills.sh`), gated by `registries.enable_public`.
 pub struct CommunityIndexProvider {
     pub provider_id: String,
     pub base_url: String,
     pub enabled: bool,
+    pub cache_path: Option<PathBuf>,
+    pub cache_ttl_secs: i64,
     client: reqwest::Client,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedQuery {
+    fetched_at: i64,
+    entries: Vec<RegistryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct CommunityCacheFile {
+    #[serde(default)]
+    queries: BTreeMap<String, CachedQuery>,
 }
 
 impl CommunityIndexProvider {
     pub fn new(provider_id: String, base_url: String, enabled: bool) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(format!("skm/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(Duration::from_secs(8))
             .build()
             .map_err(|e| SkmError::Other(e.into()))?;
         Ok(Self {
             provider_id,
             base_url: base_url.trim_end_matches('/').to_string(),
             enabled,
+            cache_path: None,
+            cache_ttl_secs: DEFAULT_COMMUNITY_CACHE_TTL_SECS,
             client,
         })
+    }
+
+    pub fn with_cache(mut self, cache_path: PathBuf, ttl_secs: i64) -> Self {
+        self.cache_path = Some(cache_path);
+        self.cache_ttl_secs = ttl_secs;
+        self
+    }
+
+    fn cache_key(query: &str) -> String {
+        query.trim().to_ascii_lowercase()
+    }
+
+    fn read_cache(&self) -> CommunityCacheFile {
+        let Some(path) = &self.cache_path else {
+            return CommunityCacheFile::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn cached_search(&self, query: &str, limit: usize) -> Option<Vec<RegistryEntry>> {
+        let path = self.cache_path.as_ref()?;
+        let raw = std::fs::read_to_string(path).ok()?;
+        let cache: CommunityCacheFile = serde_json::from_str(&raw).ok()?;
+        let entry = cache.queries.get(&Self::cache_key(query))?;
+        if self.cache_ttl_secs <= 0 {
+            return None;
+        }
+        let age = Utc::now().timestamp().saturating_sub(entry.fetched_at);
+        if age > self.cache_ttl_secs {
+            return None;
+        }
+        Some(entry.entries.iter().take(limit).cloned().collect())
+    }
+
+    fn store_cache(&self, query: &str, entries: &[RegistryEntry]) {
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        let mut cache = self.read_cache();
+        cache.queries.insert(
+            Self::cache_key(query),
+            CachedQuery {
+                fetched_at: Utc::now().timestamp(),
+                entries: entries.to_vec(),
+            },
+        );
+        if cache.queries.len() > 64
+            && let Some(oldest) = cache
+                .queries
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.queries.remove(&oldest);
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(&cache) {
+            let _ = atomic_write(path, raw.as_bytes());
+        }
     }
 }
 
@@ -148,16 +502,20 @@ impl RegistryProvider for CommunityIndexProvider {
         if !self.enabled {
             return Ok(Vec::new());
         }
+        if let Some(cached) = self.cached_search(query, limit) {
+            return Ok(cached);
+        }
         let url = format!("{}/api/search", self.base_url);
+        let request_limit = limit.max(20);
         let resp = self
             .client
             .get(&url)
-            .query(&[("q", query), ("limit", &limit.to_string())])
+            .query(&[("q", query), ("limit", &request_limit.to_string())])
             .send()
             .await
-            .map_err(|e| SkmError::Other(e.into()))?;
+            .map_err(|e| SkmError::Registry(format!("registry '{}' request failed: {e}", self.provider_id)))?;
         if !resp.status().is_success() {
-            return Err(SkmError::Other(anyhow::anyhow!(
+            return Err(SkmError::Registry(format!(
                 "registry '{}' returned HTTP {}",
                 self.provider_id,
                 resp.status()
@@ -166,7 +524,8 @@ impl RegistryProvider for CommunityIndexProvider {
         let entries: Vec<RegistryEntry> = resp
             .json()
             .await
-            .map_err(|e| SkmError::Other(e.into()))?;
+            .map_err(|e| SkmError::Registry(format!("registry '{}' returned invalid JSON: {e}", self.provider_id)))?;
+        self.store_cache(query, &entries);
         Ok(entries.into_iter().take(limit).collect())
     }
 
@@ -174,7 +533,7 @@ impl RegistryProvider for CommunityIndexProvider {
         let results = self.search(skill_id, 20).await?;
         let found = results
             .into_iter()
-            .find(|e| e.id == skill_id || e.name == skill_id)
+            .find(|e| e.id == skill_id || e.name.eq_ignore_ascii_case(skill_id))
             .ok_or_else(|| SkmError::UnknownSkill(skill_id.to_string()))?;
         Ok(SkillSourceSpec {
             id: found.id,
@@ -182,5 +541,613 @@ impl RegistryProvider for CommunityIndexProvider {
             subpath: found.subpath,
             ref_name: found.default_ref,
         })
+    }
+}
+
+/// Unified registry manager shared by CLI and TUI.
+pub struct RegistryManager {
+    pub paths: AppPaths,
+    pub registries: RegistriesConfig,
+}
+
+impl RegistryManager {
+    pub fn new(paths: AppPaths, config: &GlobalConfig) -> Self {
+        Self {
+            paths,
+            registries: config.registries.clone(),
+        }
+    }
+
+    pub fn source_enabled(&self, source: &RegistrySourceConfig) -> bool {
+        if !source.enabled {
+            return false;
+        }
+        match classify_provider_kind(source) {
+            RegistryProviderKind::Community => self.registries.enable_public,
+            RegistryProviderKind::Static => true,
+        }
+    }
+
+    fn community_provider(&self, source: &RegistrySourceConfig) -> Result<CommunityIndexProvider> {
+        let provider = CommunityIndexProvider::new(
+            source.id.clone(),
+            source.url.clone(),
+            self.source_enabled(source),
+        )?;
+        let cache_path = self
+            .paths
+            .registry_cache_dir()
+            .join(format!("{}.json", safe_cache_name(&source.id)));
+        Ok(provider.with_cache(cache_path, DEFAULT_COMMUNITY_CACHE_TTL_SECS))
+    }
+
+    async fn search_source(
+        &self,
+        source: &RegistrySourceConfig,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RegistryEntry>> {
+        match classify_provider_kind(source) {
+            RegistryProviderKind::Community => {
+                self.community_provider(source)?.search(query, limit).await
+            }
+            RegistryProviderKind::Static => {
+                materialize_static_catalog(&self.paths, source)
+                    .await?
+                    .search(query, limit)
+                    .await
+            }
+        }
+    }
+
+    async fn resolve_in_source(
+        &self,
+        source: &RegistrySourceConfig,
+        skill_id: &str,
+    ) -> Result<Option<RegistryEntry>> {
+        match classify_provider_kind(source) {
+            RegistryProviderKind::Community => {
+                let entries = self.community_provider(source)?.search(skill_id, 20).await?;
+                Ok(entries
+                    .into_iter()
+                    .find(|e| e.id == skill_id || e.name.eq_ignore_ascii_case(skill_id)))
+            }
+            RegistryProviderKind::Static => {
+                let provider = materialize_static_catalog(&self.paths, source).await?;
+                match provider.find_entry(skill_id) {
+                    Ok(entry) => Ok(Some(entry)),
+                    Err(SkmError::UnknownSkill(_)) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Searches all enabled registries in configured priority order.
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistrySearchHit>> {
+        let mut hits = Vec::new();
+        let mut errors = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for source in &self.registries.sources {
+            if !self.source_enabled(source) {
+                continue;
+            }
+            match self.search_source(source, query, limit).await {
+                Ok(entries) => {
+                    for entry in entries {
+                        if seen.insert((source.id.clone(), entry.id.clone())) {
+                            hits.push(RegistrySearchHit {
+                                provider_id: source.id.clone(),
+                                entry,
+                            });
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", source.id)),
+            }
+        }
+        if hits.is_empty() && !errors.is_empty() {
+            return Err(SkmError::Registry(errors.join("; ")));
+        }
+        Ok(hits)
+    }
+
+    pub async fn resolve_reference(&self, reference: RegistryReference) -> Result<ResolvedRegistrySkill> {
+        match reference {
+            RegistryReference::Explicit {
+                provider_id,
+                skill_id,
+            } => {
+                let source = self
+                    .registries
+                    .sources
+                    .iter()
+                    .find(|s| s.id == provider_id)
+                    .ok_or_else(|| {
+                        SkmError::InvalidArgument(format!(
+                            "unknown registry provider '{provider_id}'"
+                        ))
+                    })?;
+                if !self.source_enabled(source) {
+                    return Err(SkmError::Registry(format!(
+                        "registry provider '{provider_id}' is disabled"
+                    )));
+                }
+                match self.resolve_in_source(source, &skill_id).await? {
+                    Some(entry) => Ok(ResolvedRegistrySkill {
+                        provider_id: source.id.clone(),
+                        entry,
+                    }),
+                    None => Err(SkmError::UnknownSkill(skill_id)),
+                }
+            }
+            RegistryReference::Bare { skill_id } => {
+                let mut errors = Vec::new();
+                for source in &self.registries.sources {
+                    if !self.source_enabled(source) {
+                        continue;
+                    }
+                    match self.resolve_in_source(source, &skill_id).await {
+                        Ok(Some(entry)) => {
+                            return Ok(ResolvedRegistrySkill {
+                                provider_id: source.id.clone(),
+                                entry,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(e) => errors.push(format!("{}: {e}", source.id)),
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(SkmError::Registry(format!(
+                        "could not resolve registry skill '{skill_id}': {}",
+                        errors.join("; ")
+                    )));
+                }
+                Err(SkmError::UnknownSkill(skill_id))
+            }
+        }
+    }
+
+    /// Resolves a source if it is a registry reference, returning `None` for Git/local sources.
+    pub async fn resolve_source(&self, raw: &str) -> Result<Option<ResolvedRegistrySkill>> {
+        match classify_source_reference(raw)? {
+            None => Ok(None),
+            Some(reference) => Ok(Some(self.resolve_reference(reference).await?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RegistriesConfig;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn test_paths(tmp: &TempDir) -> AppPaths {
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.cache_dir).unwrap();
+        paths
+    }
+
+    fn source(id: &str, provider: &str, url: &str) -> RegistrySourceConfig {
+        RegistrySourceConfig {
+            id: id.into(),
+            provider: provider.into(),
+            url: url.into(),
+            ref_name: None,
+            enabled: true,
+        }
+    }
+
+    fn manager(paths: &AppPaths, sources: Vec<RegistrySourceConfig>, enable_public: bool) -> RegistryManager {
+        let config = GlobalConfig {
+            registries: RegistriesConfig {
+                enable_public,
+                sources,
+            },
+            ..Default::default()
+        };
+        RegistryManager::new(paths.clone(), &config)
+    }
+
+    fn entry(id: &str, source_url: &str) -> RegistryEntry {
+        RegistryEntry {
+            id: id.into(),
+            name: format!("{id} name"),
+            description: Some(format!("{id} description")),
+            tags: vec!["test".into()],
+            source: source_url.into(),
+            subpath: Some(format!("skills/{id}")),
+            default_ref: Some("main".into()),
+        }
+    }
+
+    fn write_catalog(path: &Path, entries: &[RegistryEntry]) {
+        let doc = StaticCatalogFile {
+            schema_version: 1,
+            name: "Test Catalog".into(),
+            skills: entries.to_vec(),
+        };
+        std::fs::write(path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    }
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .output()
+            .expect("git failed to start");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn make_bare_catalog_repo(root: &Path, entries: &[RegistryEntry]) -> PathBuf {
+        let work = root.join("catalog-work");
+        let bare = root.join("catalog.git");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.email", "test@example.com"]);
+        git(&work, &["config", "user.name", "Test"]);
+        write_catalog(&work.join("catalog.json"), entries);
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "catalog"]);
+        git(
+            root,
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().replace('\\', "/").as_str(),
+                bare.to_string_lossy().replace('\\', "/").as_str(),
+            ],
+        );
+        bare
+    }
+
+    #[test]
+    fn classifies_registry_references_and_git_or_local_sources() {
+        assert_eq!(
+            classify_source_reference("registry:company/internal-deploy").unwrap(),
+            Some(RegistryReference::Explicit {
+                provider_id: "company".into(),
+                skill_id: "internal-deploy".into(),
+            })
+        );
+        assert_eq!(
+            classify_source_reference("internal-deploy").unwrap(),
+            Some(RegistryReference::Bare {
+                skill_id: "internal-deploy".into(),
+            })
+        );
+        assert!(classify_source_reference("registry:missing-slash").is_err());
+        assert!(classify_source_reference("registry:a/b/c").is_err());
+        assert!(classify_source_reference("").is_err());
+        for raw in [
+            "./skills/foo",
+            "../foo",
+            "/abs/path",
+            "~/skill",
+            "github:org/repo",
+            "gitlab:org/repo",
+            "https://example.com/repo.git",
+            "git@github.com:org/repo.git",
+            "foo/bar",
+        ] {
+            assert_eq!(classify_source_reference(raw).unwrap(), None, "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_searches_and_resolves_local_static_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.json");
+        write_catalog(
+            &catalog_path,
+            &[
+                entry("internal-deploy", "github:org/deploy"),
+                entry("code-review", "github:org/review"),
+            ],
+        );
+        let mgr = manager(
+            &paths,
+            vec![source("company", "static", catalog_path.to_string_lossy().as_ref())],
+            false,
+        );
+
+        let hits = mgr.search("deploy", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].provider_id, "company");
+        assert_eq!(hits[0].entry.id, "internal-deploy");
+
+        let resolved = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "code-review".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.provider_id, "company");
+        assert_eq!(resolved.entry.source, "github:org/review");
+
+        let err = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "missing".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SkmError::UnknownSkill(_)));
+        assert!(mgr.resolve_source("github:org/repo").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn static_catalog_supports_toml_files() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.toml");
+        std::fs::write(
+            &catalog_path,
+            r#"
+schema_version = 1
+name = "TOML Catalog"
+
+[[skills]]
+id = "toml-skill"
+name = "TOML Skill"
+description = "Loaded from toml"
+source = "github:org/toml-skill"
+subpath = "skills/toml-skill"
+default_ref = "main"
+"#,
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source("tomlcat", "static", catalog_path.to_string_lossy().as_ref())],
+            false,
+        );
+        let hits = mgr.search("toml", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.id, "toml-skill");
+        let resolved = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "TOML Skill".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.entry.id, "toml-skill");
+    }
+
+    #[tokio::test]
+    async fn manager_resolves_bare_references_by_config_order() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let first = tmp.path().join("first.json");
+        let second = tmp.path().join("second.json");
+        write_catalog(&first, &[entry("shared-skill", "github:first/skill")]);
+        write_catalog(&second, &[entry("shared-skill", "github:second/skill")]);
+
+        let mgr = manager(
+            &paths,
+            vec![
+                source("first", "static", first.to_string_lossy().as_ref()),
+                source("second", "static", second.to_string_lossy().as_ref()),
+            ],
+            false,
+        );
+        let bare = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "shared-skill".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bare.provider_id, "first");
+        assert_eq!(bare.entry.source, "github:first/skill");
+
+        let explicit = mgr
+            .resolve_reference(RegistryReference::Explicit {
+                provider_id: "second".into(),
+                skill_id: "shared-skill".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(explicit.provider_id, "second");
+        assert_eq!(explicit.entry.source, "github:second/skill");
+
+        // Disabling the first provider makes bare lookup fall through to the second
+        let mut first_disabled = source("first", "static", first.to_string_lossy().as_ref());
+        first_disabled.enabled = false;
+        let mgr2 = manager(
+            &paths,
+            vec![
+                first_disabled,
+                source("second", "static", second.to_string_lossy().as_ref()),
+            ],
+            false,
+        );
+        let bare2 = mgr2
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "shared-skill".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bare2.provider_id, "second");
+
+        let bad_provider = mgr
+            .resolve_reference(RegistryReference::Explicit {
+                provider_id: "nope".into(),
+                skill_id: "x".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_provider, SkmError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn static_git_catalog_caches_snapshot_and_falls_back_offline() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let bare = make_bare_catalog_repo(tmp.path(), &[entry("cached-skill", "github:org/cached")]);
+        let mut src = source(
+            "company",
+            "static_git",
+            &bare.to_string_lossy().replace('\\', "/"),
+        );
+        src.ref_name = Some("main".into());
+        let mgr = manager(&paths, vec![src], false);
+
+        let hits = mgr.search("cached", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let cache_path = paths.registry_cache_dir().join("company.json");
+        assert!(cache_path.is_file(), "expected cached snapshot at {}", cache_path.display());
+
+        // Delete upstream entirely; snapshot fallback still resolves from cache
+        std::fs::remove_dir_all(&bare).unwrap();
+        let offline = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "cached-skill".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(offline.entry.id, "cached-skill");
+    }
+
+    #[tokio::test]
+    async fn static_http_catalog_caches_snapshot_and_falls_back_offline() {
+        let entries = vec![entry("http-skill", "github:org/http-skill")];
+        let doc = StaticCatalogFile {
+            schema_version: 1,
+            name: "HTTP Catalog".into(),
+            skills: entries,
+        };
+        let body = serde_json::to_string(&doc).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "httpcat",
+                "static",
+                &format!("http://{addr}/catalog.json"),
+            )],
+            false,
+        );
+        let hits = mgr.search("http", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        server.join().unwrap();
+        let cache_path = paths.registry_cache_dir().join("httpcat.json");
+        assert!(cache_path.is_file());
+
+        // Server is gone: snapshot cache answers resolution offline
+        let resolved = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "http-skill".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.entry.id, "http-skill");
+    }
+
+    #[tokio::test]
+    async fn community_provider_caches_search_responses_within_ttl() {
+        let entries = vec![entry("community-skill", "github:org/community")];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::to_string(&entries).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let cache_path = tmp.path().join("community.json");
+        let provider = CommunityIndexProvider::new(
+            "community".into(),
+            format!("http://{addr}"),
+            true,
+        )
+        .unwrap()
+        .with_cache(cache_path.clone(), 3600);
+
+        let first = provider.search("deploy", 10).await.unwrap();
+        assert_eq!(first.len(), 1);
+        server.join().unwrap();
+
+        // With the mock server gone, a second call must be served from the TTL cache
+        let second = provider.search("deploy", 10).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "community-skill");
+
+        // Expiring the cache forces a network attempt, which now fails
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        value["queries"]["deploy"]["fetched_at"] = serde_json::json!(1);
+        std::fs::write(&cache_path, serde_json::to_string(&value).unwrap()).unwrap();
+        assert!(provider.search("deploy", 10).await.is_err());
+
+        // Disabled provider never touches network/cache
+        let disabled = CommunityIndexProvider::new(
+            "community".into(),
+            format!("http://{addr}"),
+            false,
+        )
+        .unwrap();
+        assert!(disabled.search("deploy", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn community_sources_respect_enable_public() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mgr = manager(
+            &paths,
+            vec![source("community", "skills_sh", "http://127.0.0.1:1")],
+            false,
+        );
+        // Disabled public registry should not try the unreachable port
+        let hits = mgr.search("anything", 5).await.unwrap();
+        assert!(hits.is_empty());
+        let err = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "anything".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SkmError::UnknownSkill(_)));
     }
 }
