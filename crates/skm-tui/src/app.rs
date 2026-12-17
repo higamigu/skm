@@ -423,7 +423,12 @@ impl App {
         });
     }
 
-    fn request_add_source_skills(&mut self, source: String, ref_name: Option<String>, skill_names: Vec<String>) {
+    fn request_add_source_skills(
+        &mut self,
+        source: String,
+        ref_name: Option<String>,
+        skills: Vec<skm_core::engine::SourceSkillCandidate>,
+    ) {
         let id = self.next_id();
         self.discover.add_request = Some(id);
         self.discover.add_loading = true;
@@ -433,7 +438,7 @@ impl App {
             workspace_root: self.workspace_root.clone(),
             source,
             ref_name,
-            skill_names,
+            skills,
         });
     }
 
@@ -608,9 +613,9 @@ impl App {
                         if candidates.is_empty() {
                             self.toast_error(format!("No skills found in {source}"));
                         } else if candidates.len() == 1 {
-                            let name = candidates[0].name.clone();
-                            self.toast_info(format!("Adding skill '{name}'"));
-                            self.request_add_source_skills(source, None, vec![name]);
+                            let candidate = candidates[0].clone();
+                            self.toast_info(format!("Adding skill '{}'", candidate.name));
+                            self.request_add_source_skills(source, None, vec![candidate]);
                         } else {
                             let chosen: BTreeSet<usize> = (0..candidates.len()).collect();
                             self.source_picker = Some(SourcePicker {
@@ -1499,16 +1504,16 @@ impl App {
                     return;
                 }
                 let source = picker.source.clone();
-                let names: Vec<String> = picker
+                let selected: Vec<skm_core::engine::SourceSkillCandidate> = picker
                     .candidates
                     .iter()
                     .enumerate()
                     .filter(|(idx, _)| picker.chosen.contains(idx))
-                    .map(|(_, c)| c.name.clone())
+                    .map(|(_, c)| c.clone())
                     .collect();
                 self.source_picker = None;
                 self.modal = None;
-                self.request_add_source_skills(source, None, names);
+                self.request_add_source_skills(source, None, selected);
             }
             _ => {}
         }

@@ -3,8 +3,8 @@ use skm_core::config::{expand_path, AppPaths, GlobalConfig};
 use skm_core::discovery::parse_skill_md_str;
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
-    AddSourceOptions, ConflictResolution, DoctorReport, Engine, SourceSkillCandidate,
-    StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
+    ConflictResolution, DoctorReport, Engine, SourceSkillCandidate, StatusReport,
+    SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{AgentSelection, Lockfile, PresetSpec, derive_preset_id};
@@ -128,7 +128,7 @@ pub enum Command {
         workspace_root: Option<PathBuf>,
         source: String,
         ref_name: Option<String>,
-        skill_names: Vec<String>,
+        skills: Vec<SourceSkillCandidate>,
     },
     AddRegistrySkill {
         request_id: u64,
@@ -407,28 +407,21 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             workspace_root,
             source,
             ref_name,
-            skill_names,
+            skills,
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let mut added = Vec::new();
-                for name in &skill_names {
-                    let ids = engine
-                        .add_source(
-                            scope,
-                            workspace_root.as_deref(),
-                            &AddSourceOptions {
-                                source: &source,
-                                skill_filter: Some(name.as_str()),
-                                all_skills: false,
-                                ref_name: ref_name.as_deref(),
-                                local_override_file: false,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
-                    added.extend(ids);
-                }
+                let added = engine
+                    .add_source_candidates(
+                        scope,
+                        workspace_root.as_deref(),
+                        &source,
+                        ref_name.as_deref(),
+                        &skills,
+                        false,
+                    )
+                    .map_err(|e| e.to_string())?;
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
                     .map_err(|e| e.to_string())?;

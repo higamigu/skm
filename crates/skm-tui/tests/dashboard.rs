@@ -280,6 +280,53 @@ async fn conflict_modal_adopts_unmanaged_target_per_conflict() {
 }
 
 #[tokio::test]
+async fn discover_source_dedupes_duplicate_skill_names() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let write = |rel: &str, desc: &str| {
+        let dir = env.ws.join("dup-source").join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: banner-design\ndescription: {desc}\n---\n{desc}\n"),
+        )
+        .unwrap();
+    };
+    write(".claude/skills/banner-design", "hidden copy");
+    write("cli/assets/skills/banner-design", "canonical copy");
+    let unique = env.ws.join("dup-source/cli/assets/skills/unique-skill");
+    std::fs::create_dir_all(&unique).unwrap();
+    std::fs::write(
+        unique.join("SKILL.md"),
+        "---\nname: unique-skill\ndescription: Unique\n---\n# Unique\n",
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, "./dup-source");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    let picker = app.source_picker.as_ref().expect("multi-skill picker opens");
+    let names: Vec<&str> = picker.candidates.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["banner-design", "unique-skill"]);
+
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    let deployed = std::fs::read_to_string(
+        env.ws.join(".claude/skills/banner-design/SKILL.md"),
+    )
+    .unwrap();
+    assert!(deployed.contains("canonical copy"), "deployed: {deployed}");
+    assert!(env.ws.join(".claude/skills/unique-skill/SKILL.md").is_file());
+}
+
+#[tokio::test]
 async fn discover_tab_picker_adds_selected_local_skills() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     std::fs::create_dir_all(env.ws.join("skills-pack/one")).unwrap();
