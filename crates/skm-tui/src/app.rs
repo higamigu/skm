@@ -153,6 +153,7 @@ pub struct Toast {
 
 #[derive(Debug, Clone)]
 pub struct UndoEntry {
+    pub scope: LedgerScope,
     pub path: PathBuf,
     pub previous: Option<Vec<u8>>,
 }
@@ -464,12 +465,28 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub fn apply_refresh(&mut self, payload: RefreshPayload) {
+        if self.scope != payload.scope {
+            self.details.clear();
+        }
         self.scope = payload.scope;
         self.status = Some(payload.status);
         self.all_agents = payload.all_agents;
         self.plan = payload.plan;
         self.plan_error = payload.plan_error;
         self.detail_error = payload.detail_error;
+
+        // Retain only active skills from the payload and ghost rows still staged for removal
+        let ghost_ids: HashSet<&str> = self
+            .plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                SyncOp::Remove { artifact_id, .. } => Some(artifact_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.details
+            .retain(|id, _| payload.details.contains_key(id) || ghost_ids.contains(id.as_str()));
         for (id, detail) in payload.details {
             self.details.insert(id, detail);
         }
@@ -676,7 +693,8 @@ impl App {
                         let applied = outcome.report.applied_ops;
                         let skipped = outcome.report.skipped_conflicts;
                         self.apply_refresh(outcome.refresh);
-                        self.undo_stack.clear();
+                        let scope = self.scope;
+                        self.undo_stack.retain(|e| e.scope != scope);
                         self.update_available.clear();
                         if skipped > 0 {
                             self.toast_error(format!(
@@ -701,7 +719,8 @@ impl App {
         let applied_ops = outcome.report.applied_ops;
         let skipped = outcome.report.skipped_conflicts;
         self.apply_refresh(outcome.refresh);
-        self.undo_stack.clear();
+        let scope = self.scope;
+        self.undo_stack.retain(|e| e.scope != scope);
         self.update_available.clear();
         if skipped > 0 {
             self.toast_error(format!(
@@ -722,7 +741,8 @@ impl App {
         let added = outcome.added.clone();
         let skipped = outcome.report.skipped_conflicts;
         self.apply_refresh(outcome.refresh);
-        self.undo_stack.clear();
+        let scope = self.scope;
+        self.undo_stack.retain(|e| e.scope != scope);
         self.update_available.clear();
         if skipped > 0 {
             self.toast_error(format!(
@@ -1046,6 +1066,7 @@ impl App {
     fn push_undo_snapshot(&mut self, path: &Path) {
         let previous = std::fs::read(path).ok();
         self.undo_stack.push(UndoEntry {
+            scope: self.scope,
             path: path.to_path_buf(),
             previous,
         });
@@ -1175,10 +1196,11 @@ impl App {
     }
 
     fn undo_last(&mut self) {
-        let Some(entry) = self.undo_stack.pop() else {
-            self.toast_info("Nothing to undo");
+        let Some(pos) = self.undo_stack.iter().rposition(|e| e.scope == self.scope) else {
+            self.toast_info("Nothing to undo in current scope");
             return;
         };
+        let entry = self.undo_stack.remove(pos);
         let restore = match entry.previous.as_ref() {
             Some(bytes) => atomic_write(&entry.path, bytes).map_err(|e| e.to_string()),
             None => {
@@ -1195,7 +1217,7 @@ impl App {
                 self.request_refresh();
             }
             Err(e) => {
-                self.undo_stack.push(entry);
+                self.undo_stack.insert(pos, entry);
                 self.toast_error(format!("Undo failed: {e}"));
             }
         }
@@ -1251,6 +1273,10 @@ impl App {
         };
         self.selected_skill = 0;
         self.selected_agent = 0;
+        self.details.clear();
+        self.update_available.clear();
+        self.updates_checked = false;
+        self.diff_modal.resolutions.clear();
         self.request_refresh();
         let label = match self.scope {
             LedgerScope::Global => "Global",
@@ -1574,7 +1600,9 @@ impl App {
             KeyCode::Enter => match self.discover.focus {
                 DiscoverFocus::Source => self.request_discover_source(),
                 DiscoverFocus::Search => {
-                    if self.discover.results.is_empty() {
+                    if self.discover.results.is_empty()
+                        || self.discover.last_sent_query != self.discover.query
+                    {
                         self.request_search();
                     } else if let Some(hit) =
                         self.discover.results.get(self.discover.selected_result).cloned()

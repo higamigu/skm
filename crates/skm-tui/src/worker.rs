@@ -207,10 +207,23 @@ impl Worker {
         let (evt_tx, evt_rx) = mpsc::channel::<Event>(64);
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                let events = process_command(&paths, cmd).await;
-                for event in events {
-                    if evt_tx.send(event).await.is_err() {
-                        return;
+                if is_concurrent_read_command(&cmd) {
+                    let paths = paths.clone();
+                    let evt_tx = evt_tx.clone();
+                    tokio::spawn(async move {
+                        let events = process_command(&paths, cmd).await;
+                        for event in events {
+                            if evt_tx.send(event).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                } else {
+                    let events = process_command(&paths, cmd).await;
+                    for event in events {
+                        if evt_tx.send(event).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -229,6 +242,16 @@ impl Worker {
     pub async fn recv(&mut self) -> Option<Event> {
         self.evt_rx.recv().await
     }
+}
+
+fn is_concurrent_read_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::SearchRegistries { .. }
+            | Command::DiscoverSource { .. }
+            | Command::CheckUpdates { .. }
+            | Command::OpenAgentToml { .. }
+    )
 }
 
 async fn run_blocking<T, F>(f: F) -> Result<T, String>
@@ -538,8 +561,8 @@ pub fn build_refresh(
     workspace_root: Option<PathBuf>,
 ) -> skm_core::error::Result<RefreshPayload> {
     let engine = Engine::open(paths.clone())?;
-    let all_agents = probe_agents(paths, &engine.config, workspace_root.as_deref())?;
     let status = engine.status(scope, workspace_root.as_deref())?;
+    let all_agents = status.agents.clone();
     let (_, _, lock_path) = engine.manifest_paths(scope, workspace_root.as_deref())?;
     let lockfile = Lockfile::load(&lock_path)?;
 
@@ -673,11 +696,11 @@ fn open_with_os(path: &Path) -> std::io::Result<()> {
     {
         std::process::Command::new("open").arg(path).spawn().map(|_| ())
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        let path_str = path.to_string_lossy().into_owned();
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", path_str.as_str()])
+        std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(path)
             .spawn()
             .map(|_| ())
     }
