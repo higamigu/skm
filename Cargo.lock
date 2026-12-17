@@ -1452,6 +1452,7 @@ dependencies = [
  "blake3",
  "chrono",
  "directories",
+ "futures-util",
  "junction",
  "reqwest",
  "serde",
