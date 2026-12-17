@@ -2,7 +2,8 @@ pub mod deployer;
 pub mod plan;
 
 use crate::adapters::hooks::{
-    recipe_managed_key, recipe_target_path, resolve_recipe_for_hook, HookAdapter,
+    recipe_content_hash, recipe_managed_key, recipe_target_path, render_native_hook,
+    resolve_recipe_for_hook, HookAdapter,
     StoredArrayHookMetadata,
 };
 use crate::adapters::mcp::{
@@ -1252,9 +1253,17 @@ impl Engine {
                         .is_some_and(|(_, bp)| bp.is_some());
                     let led = ledger.find_by_target_and_key(&target, &mkey);
                     let recipe_installed = led.is_some();
-                    if !binary_found {
+                    // Up to date only if the ledger hash matches what sync would install now.
+                    let recipe_current = match (led, &resolved_recipe) {
+                        (Some(l), Some((desc, _))) => {
+                            l.content_hash == recipe_content_hash(desc, scope)
+                        }
+                        _ => false,
+                    };
+                    let recipe_conflict = !binary_found;
+                    if recipe_conflict {
                         conflicts += 1;
-                    } else if !recipe_installed {
+                    } else if !recipe_current {
                         pending_ops += 1;
                     }
                     for agent in &visible_agents {
@@ -1262,9 +1271,9 @@ impl Engine {
                             || !agent.state.included_in_sync()
                         {
                             HookCellStatus::Off
-                        } else if !binary_found {
+                        } else if recipe_conflict {
                             HookCellStatus::Conflict
-                        } else if recipe_installed {
+                        } else if recipe_current {
                             HookCellStatus::Synced
                         } else {
                             HookCellStatus::Pending
@@ -1314,7 +1323,18 @@ impl Engine {
                         };
                         desired_hook_keys.insert((target_file.clone(), mkey.clone()));
                         let led = ledger.find_by_target_and_key(&target_file, &mkey);
+                        // What sync would write now; if it differs from what the ledger
+                        // recorded, the hook was edited in skm.toml and is pending.
+                        let desired_hash = entry.spec.event.and_then(|event| {
+                            render_native_hook(driver, hook_id, event, &entry.spec)
+                                .ok()
+                                .map(|(_, _, rendered, _)| hash_json_value(&rendered))
+                        });
                         let st = match led {
+                            Some(l) if desired_hash.as_deref() != Some(l.content_hash.as_str()) => {
+                                pending_ops += 1;
+                                HookCellStatus::Pending
+                            }
                             Some(l) => {
                                 if is_toml {
                                     let disk = read_config_key(&target_file, ConfigFormat::Toml, &mkey)
@@ -3827,5 +3847,68 @@ status_cmd = ["{tool_str}", "status"]
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
         assert_eq!(next.skipped_conflicts, 0);
+    }
+
+    #[test]
+    fn native_hook_status_is_pending_after_manifest_edit() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let manifest = |cmd: &str| {
+            format!(
+                "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+                 [hooks.lint-guard]\nkind = \"command\"\nevent = \"pre_tool_use\"\nmatcher = \"Bash\"\ncommand = \"{cmd}\"\n"
+            )
+        };
+        std::fs::write(ws.join("skm.toml"), manifest("./a.sh")).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let synced = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        assert_eq!(synced.hook_rows[0].cells["claude"], HookCellStatus::Synced);
+
+        std::fs::write(ws.join("skm.toml"), manifest("./b.sh")).unwrap();
+        let edited = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        assert_eq!(edited.hook_rows[0].cells["claude"], HookCellStatus::Pending);
+        assert!(edited.pending_ops >= 1);
+    }
+
+    #[test]
+    fn identical_hand_written_array_hook_is_a_conflict_not_silently_adopted() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(
+            ws.join(".claude/settings.json"),
+            r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./a.sh"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+             [hooks.lint-guard]\nkind = \"command\"\nevent = \"pre_tool_use\"\nmatcher = \"Bash\"\ncommand = \"./a.sh\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(report.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict { reason: ConflictReason::UnmanagedConfigKey { .. }, .. }
+        )));
+
+        let adopted = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    adopt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(adopted.skipped_conflicts, 0);
     }
 }

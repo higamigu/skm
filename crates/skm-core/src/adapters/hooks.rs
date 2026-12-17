@@ -120,6 +120,17 @@ pub fn resolve_recipe_for_hook(
     Ok((desc, binary_path))
 }
 
+
+/// Hash identifying what a recipe install would run; a change triggers a re-install.
+pub fn recipe_content_hash(desc: &RecipeDescriptor, scope: LedgerScope) -> String {
+    hash_json_value(&json!({
+        "recipe_id": desc.id,
+        "binary": desc.binary,
+        "install_cmd": desc.install_command_for(scope),
+        "scope": scope,
+    }))
+}
+
 fn claude_event_name(event: HookEvent) -> &'static str {
     match event {
         HookEvent::PreToolUse => "PreToolUse",
@@ -140,7 +151,7 @@ fn cursor_event_name(event: HookEvent) -> &'static str {
     }
 }
 
-fn render_native_hook(
+pub fn render_native_hook(
     driver: &str,
     hook_id: &str,
     event: HookEvent,
@@ -327,12 +338,7 @@ impl ArtifactAdapter for HookAdapter {
                         working_dir: working_dir.clone(),
                     };
                     let meta_json = serde_json::to_string(&meta).unwrap_or_default();
-                    let content_hash = hash_json_value(&json!({
-                        "recipe_id": desc.id,
-                        "binary": desc.binary,
-                        "install_cmd": install_cmd,
-                        "scope": ctx.scope,
-                    }));
+                    let content_hash = recipe_content_hash(&desc, ctx.scope);
 
                     let existing = ledger.find_by_target_and_key(&target, &mkey);
                     let needs_run = match existing {
@@ -464,8 +470,60 @@ impl ArtifactAdapter for HookAdapter {
                     .and_then(|raw| serde_json::from_str(raw).ok());
 
                 let needs_patch = match ledger_entry {
-                    None => !already_present || true,
+                    None => {
+                        // An identical hook the user wrote by hand: don't silently take
+                        // ownership (a later `hooks remove` would delete their entry).
+                        if already_present
+                            && (resolution == Some(ConflictResolution::Skip)
+                                || !(ctx.adopt || ctx.force || resolution_forces))
+                        {
+                            ops.push(SyncOp::SkipConflict {
+                                artifact_id: bucket.hook_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                target: target_file.clone(),
+                                reason: ConflictReason::UnmanagedConfigKey {
+                                    key: managed_key.clone(),
+                                },
+                            });
+                            continue;
+                        }
+                        true
+                    }
                     Some(existing) => {
+                        // Is the item skm last wrote still on disk? If not (and the desired item
+                        // isn't there either), the user edited or removed it: report drift.
+                        let prev_present = match &prev_meta {
+                            None => None,
+                            Some(pm) => {
+                                let arr = if pm.array_key == bucket.key_or_array_key {
+                                    existing_array.clone()
+                                } else {
+                                    read_config_key(target_file, bucket.format, &pm.array_key)?
+                                        .and_then(|v| v.as_array().cloned())
+                                };
+                                let prev_item: Option<JsonValue> =
+                                    serde_json::from_str(&pm.item_json).ok();
+                                Some(
+                                    arr.zip(prev_item)
+                                        .is_some_and(|(a, item)| a.contains(&item)),
+                                )
+                            }
+                        };
+                        if prev_present == Some(false) && !already_present {
+                            let force_this = resolution != Some(ConflictResolution::Skip)
+                                && (ctx.force || resolution_forces);
+                            if !force_this {
+                                ops.push(SyncOp::SkipConflict {
+                                    artifact_id: bucket.hook_id.clone(),
+                                    agent_ids: bucket.agent_ids.clone(),
+                                    target: target_file.clone(),
+                                    reason: ConflictReason::ConfigKeyDrift {
+                                        key: managed_key.clone(),
+                                    },
+                                });
+                                continue;
+                            }
+                        }
                         !already_present
                             || existing.content_hash != bucket.content_hash
                             || existing.agent_ids != bucket.agent_ids
