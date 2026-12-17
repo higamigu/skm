@@ -92,7 +92,7 @@ pub fn parse_explicit_registry_reference(source: &str) -> Result<Option<Registry
             "malformed registry reference '{source}', expected registry:<provider>/<skill-id>"
         )));
     };
-    if provider_id.trim().is_empty() || skill_id.trim().is_empty() || skill_id.contains('/') {
+    if provider_id.trim().is_empty() || skill_id.trim().is_empty() {
         return Err(SkmError::InvalidArgument(format!(
             "malformed registry reference '{source}', expected registry:<provider>/<skill-id>"
         )));
@@ -502,8 +502,9 @@ impl SkillsShSearchSkill {
         if id.is_empty() || source.is_empty() {
             return None;
         }
+        let id = format!("{}/{}", source.trim_end_matches('/'), id);
         let name = if self.name.trim().is_empty() {
-            id.clone()
+            id.rsplit('/').next().unwrap_or_default().to_string()
         } else {
             self.name.trim().to_string()
         };
@@ -526,6 +527,13 @@ impl SkillsShSearchSkill {
             default_ref: None,
         })
     }
+}
+
+fn community_entry_matches(entry: &RegistryEntry, requested: &str) -> bool {
+    entry.id == requested || (!requested.contains('/') && (
+        entry.id.rsplit('/').next() == Some(requested)
+            || entry.name.eq_ignore_ascii_case(requested)
+    ))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -715,10 +723,10 @@ impl RegistryProvider for CommunityIndexProvider {
     }
 
     async fn resolve(&self, skill_id: &str) -> Result<SkillSourceSpec> {
-        let results = self.search(skill_id, 20).await?;
+        let results = self.search(skill_id.rsplit('/').next().unwrap_or(skill_id), 100).await?;
         let found = results
             .into_iter()
-            .find(|e| e.id == skill_id || e.name.eq_ignore_ascii_case(skill_id))
+            .find(|e| community_entry_matches(e, skill_id))
             .ok_or_else(|| SkmError::UnknownSkill(skill_id.to_string()))?;
         Ok(SkillSourceSpec {
             id: found.id,
@@ -796,10 +804,11 @@ impl RegistryManager {
     ) -> Result<Option<RegistryEntry>> {
         match classify_provider_kind(source) {
             RegistryProviderKind::Community => {
-                let entries = self.community_provider(source).search(skill_id, 20).await?;
+                let entries = self.community_provider(source)
+                    .search(skill_id.rsplit('/').next().unwrap_or(skill_id), 100).await?;
                 Ok(entries
                     .into_iter()
-                    .find(|e| e.id == skill_id || e.name.eq_ignore_ascii_case(skill_id)))
+                    .find(|e| community_entry_matches(e, skill_id)))
             }
             RegistryProviderKind::Static => {
                 let provider =
@@ -1036,7 +1045,13 @@ mod tests {
             })
         );
         assert!(classify_source_reference("registry:missing-slash").is_err());
-        assert!(classify_source_reference("registry:a/b/c").is_err());
+        assert_eq!(
+            classify_source_reference("registry:a/b/c").unwrap(),
+            Some(RegistryReference::Explicit {
+                provider_id: "a".into(),
+                skill_id: "b/c".into(),
+            })
+        );
         assert!(classify_source_reference("").is_err());
         for raw in [
             "./skills/foo",
@@ -1384,11 +1399,21 @@ default_ref = "main"
         server.join().unwrap();
 
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].id, "caveman");
+        assert_eq!(entries[0].id, "juliusbrussee/caveman/caveman");
         assert_eq!(entries[0].name, "caveman");
         assert_eq!(entries[0].source, "github:juliusbrussee/caveman");
-        assert_eq!(entries[1].id, "caveman");
+        assert_eq!(entries[1].id, "mattpocock/skills/caveman");
         assert_eq!(entries[1].source, "github:mattpocock/skills");
+        assert!(community_entry_matches(&entries[1], "mattpocock/skills/caveman"));
+        assert!(!community_entry_matches(&entries[0], "mattpocock/skills/caveman"));
+        assert!(community_entry_matches(&entries[1], "caveman"));
+        assert_eq!(
+            parse_explicit_registry_reference("registry:community/mattpocock/skills/caveman").unwrap(),
+            Some(RegistryReference::Explicit {
+                provider_id: "community".into(),
+                skill_id: "mattpocock/skills/caveman".into(),
+            })
+        );
     }
 
     #[tokio::test]

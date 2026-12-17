@@ -2338,7 +2338,8 @@ impl Engine {
         entry: &crate::registry::RegistryEntry,
         local_override_file: bool,
     ) -> Result<String> {
-        validate_skill_id(&entry.id)?;
+        let skill_id = entry.id.rsplit('/').next().unwrap_or(&entry.id);
+        validate_skill_id(skill_id)?;
         if entry.source.trim().is_empty() {
             return Err(SkmError::InvalidArgument(format!(
                 "registry entry '{}' has an empty source",
@@ -2365,7 +2366,7 @@ impl Engine {
         };
         upsert_skill_in_manifest(
             &target_manifest,
-            &entry.id,
+            skill_id,
             &SkillSpec {
                 source: Some(entry.source.clone()),
                 subpath,
@@ -2375,7 +2376,7 @@ impl Engine {
                 ..Default::default()
             },
         )?;
-        Ok(entry.id.clone())
+        Ok(skill_id.to_string())
     }
 
     fn resolve_registry_subpath(
@@ -2386,7 +2387,7 @@ impl Engine {
         let candidates = self.discover_source(base_dir, &entry.source, entry.default_ref.as_deref())?;
         let matches_entry = |candidate: &SourceSkillCandidate| {
             let leaf = candidate.rel_subpath.rsplit('/').next().unwrap_or_default();
-            [entry.id.as_str(), entry.name.as_str()].iter().any(|wanted| {
+            [entry.id.rsplit('/').next().unwrap_or(&entry.id), entry.name.as_str()].iter().any(|wanted| {
                 !wanted.is_empty()
                     && (candidate.name.eq_ignore_ascii_case(wanted)
                         || leaf.eq_ignore_ascii_case(wanted))
@@ -2395,7 +2396,6 @@ impl Engine {
         let selected = candidates
             .iter()
             .find(|candidate| matches_entry(candidate))
-            .or_else(|| (candidates.len() == 1).then(|| &candidates[0]))
             .ok_or_else(|| SkmError::UnknownSkill(entry.id.clone()))?;
         Ok(if selected.rel_subpath == "." {
             None
@@ -3022,8 +3022,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
         let entry = RegistryEntry {
-            id: "caveman".into(),
-            name: "caveman".into(),
+            id: "owner/repository/caveman".into(),
+            name: "Caveman display name".into(),
             description: None,
             tags: vec![],
             source: bare_arg,
@@ -3039,6 +3039,19 @@ mod tests {
             parsed.skills["caveman"].subpath.as_deref(),
             Some("skills/caveman")
         );
+
+        let unrelated = RegistryEntry {
+            id: "missing".into(),
+            name: "missing".into(),
+            source: work.join("skills/other").to_string_lossy().into_owned(),
+            ..entry
+        };
+        assert!(matches!(
+            engine.add_registry_skill(
+                LedgerScope::Project, Some(&ws), "community", &unrelated, false
+            ),
+            Err(SkmError::UnknownSkill(_))
+        ));
     }
 
     #[test]
