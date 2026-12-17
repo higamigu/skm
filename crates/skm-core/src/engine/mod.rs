@@ -2351,12 +2351,24 @@ impl Engine {
         } else {
             base_path
         };
+        let subpath = match &entry.subpath {
+            Some(subpath) => Some(subpath.clone()),
+            None => {
+                let base_dir = match scope {
+                    LedgerScope::Project => workspace_root
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.paths.config_dir.clone()),
+                    LedgerScope::Global => self.paths.config_dir.clone(),
+                };
+                self.resolve_registry_subpath(&base_dir, entry)?
+            }
+        };
         upsert_skill_in_manifest(
             &target_manifest,
             &entry.id,
             &SkillSpec {
                 source: Some(entry.source.clone()),
-                subpath: entry.subpath.clone(),
+                subpath,
                 ref_name: entry.default_ref.clone(),
                 agents: Some(AgentSelection::All),
                 registry: Some(provider_id.to_string()),
@@ -2364,6 +2376,32 @@ impl Engine {
             },
         )?;
         Ok(entry.id.clone())
+    }
+
+    fn resolve_registry_subpath(
+        &self,
+        base_dir: &Path,
+        entry: &crate::registry::RegistryEntry,
+    ) -> Result<Option<String>> {
+        let candidates = self.discover_source(base_dir, &entry.source, entry.default_ref.as_deref())?;
+        let matches_entry = |candidate: &SourceSkillCandidate| {
+            let leaf = candidate.rel_subpath.rsplit('/').next().unwrap_or_default();
+            [entry.id.as_str(), entry.name.as_str()].iter().any(|wanted| {
+                !wanted.is_empty()
+                    && (candidate.name.eq_ignore_ascii_case(wanted)
+                        || leaf.eq_ignore_ascii_case(wanted))
+            })
+        };
+        let selected = candidates
+            .iter()
+            .find(|candidate| matches_entry(candidate))
+            .or_else(|| (candidates.len() == 1).then(|| &candidates[0]))
+            .ok_or_else(|| SkmError::UnknownSkill(entry.id.clone()))?;
+        Ok(if selected.rel_subpath == "." {
+            None
+        } else {
+            Some(selected.rel_subpath.clone())
+        })
     }
 
     /// Registers a preset (`[presets.<id>]`) in the target manifest without syncing.
@@ -2940,6 +2978,67 @@ mod tests {
         let parsed = Manifest::load(&ws.join("skm.toml")).unwrap();
         assert_eq!(parsed.skills["remote-one"].source.as_deref(), Some("github:org/repo"));
         assert_eq!(parsed.skills["remote-one"].subpath.as_deref(), Some("skills/remote-one"));
+    }
+
+    #[test]
+    fn engine_add_registry_skill_resolves_missing_subpath_from_source() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let work = tmp.path().join("registry-source");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        write_skill(&work.join("skills/caveman"), "caveman", "# Caveman");
+        write_skill(&work.join("skills/other"), "other", "# Other");
+        git(&["add", "."]);
+        git(&["commit", "-m", "skills"]);
+
+        let bare = tmp.path().join("caveman.git");
+        let work_arg = work.to_string_lossy().replace('\\', "/");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let out = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["clone", "--bare", &work_arg, &bare_arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let entry = RegistryEntry {
+            id: "caveman".into(),
+            name: "caveman".into(),
+            description: None,
+            tags: vec![],
+            source: bare_arg,
+            subpath: None,
+            default_ref: None,
+        };
+        engine
+            .add_registry_skill(LedgerScope::Project, Some(&ws), "community", &entry, false)
+            .unwrap();
+
+        let parsed = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            parsed.skills["caveman"].subpath.as_deref(),
+            Some("skills/caveman")
+        );
     }
 
     #[test]
