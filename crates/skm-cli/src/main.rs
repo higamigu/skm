@@ -482,6 +482,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 if let Some(mut resolved) = manager.resolve_source(&source).await? {
                     if let Some(requested) = skill.as_deref()
                         && requested != resolved.entry.id
+                        && Some(requested) != resolved.entry.id.rsplit('/').next()
                     {
                         return Err(SkmError::UnknownSkill(requested.to_string()));
                     }
