@@ -253,7 +253,7 @@ fn default_schema_version() -> u32 {
     1
 }
 
-/// Atomically writes bytes to `path` via a temp file in the same parent directory.
+/// Atomically writes bytes to `path` via a unique temp file in the same parent directory.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -265,39 +265,23 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("tmp");
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{file_name}.skm-tmp-{pid}-{nanos}"));
+    let prefix = format!(".{file_name}.skm-tmp-");
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)?;
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
     }
-    std::fs::rename(&tmp_path, path)?;
+    tmp.persist(path).map_err(|e| SkmError::Io(e.error))?;
     Ok(())
 }
 
 /// Expands `~`, `$VAR`, `${VAR}`, and `%VAR%` consistently across OSes.
 pub fn expand_path(raw: &str) -> PathBuf {
-    let mut s = raw.to_string();
-
-    // Expand %VAR% (Windows style)
-    while let Some(start) = s.find('%') {
-        let rest = &s[start + 1..];
-        if let Some(end_rel) = rest.find('%') {
-            let var_name = &rest[..end_rel];
-            if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && let Ok(val) = std::env::var(var_name) {
-                    s.replace_range(start..start + 1 + end_rel + 1, &val);
-                    continue;
-                }
-        }
-        break;
-    }
+    // Expand %VAR% (Windows style) with single-pass cursor scan
+    let mut s = expand_windows_env_vars(raw);
 
     // Expand ${VAR} and $VAR
     s = expand_unix_env_vars(&s);
@@ -314,6 +298,33 @@ pub fn expand_path(raw: &str) -> PathBuf {
         }
 
     PathBuf::from(s)
+}
+
+fn expand_windows_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(end_rel) = input[i + 1..].find('%')
+        {
+            let var_name = &input[i + 1..i + 1 + end_rel];
+            if !var_name.is_empty()
+                && var_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+                i += 1 + end_rel + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn expand_unix_env_vars(input: &str) -> String {
@@ -397,5 +408,18 @@ mod tests {
         let p = expand_path("~/skills/test");
         assert!(p.ends_with("skills/test"));
         assert!(!p.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn expand_windows_env_vars_handles_unmatched_percent_and_no_infinite_loop() {
+        // Unset or literal % should not prevent later %VAR% from expanding
+        let out = expand_windows_env_vars("100%/%SKM_DEFINITELY_UNSET_VAR%/tail");
+        assert_eq!(out, "100%/%SKM_DEFINITELY_UNSET_VAR%/tail");
+
+        // Expanding PATH (always set) after an unmatched % works in a single pass
+        let with_path = expand_windows_env_vars("prefix/%SKM_UNSET%/%PATH%/suffix");
+        assert!(with_path.starts_with("prefix/%SKM_UNSET%/"));
+        assert!(with_path.ends_with("/suffix"));
+        assert!(!with_path.contains("%PATH%"));
     }
 }

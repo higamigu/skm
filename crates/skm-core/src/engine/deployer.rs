@@ -3,6 +3,9 @@ use crate::error::{Result, SkmError};
 use crate::ledger::DeployedStrategy;
 use crate::store::copy_dir_recursive;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DEPLOY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Deploys a skill directory from `source_dir` (canonical blob or local direct path) to `target_path`.
 /// Follows the cross-OS fallback chain: Symlink -> Windows Junction -> Managed Copy.
@@ -179,7 +182,8 @@ fn replace_with_symlink(source_dir: &Path, target_path: &Path) -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_link = parent.join(format!(".skm-link-{pid}-{nanos}"));
+        let seq = DEPLOY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_link = parent.join(format!(".skm-link-{pid}-{nanos}-{seq}"));
         std::os::unix::fs::symlink(source_dir, &tmp_link)?;
         if let Err(e) = std::fs::rename(&tmp_link, target_path) {
             let _ = std::fs::remove_file(&tmp_link);
@@ -209,13 +213,11 @@ fn replace_with_copy(source_dir: &Path, target_path: &Path) -> Result<()> {
     })?;
     std::fs::create_dir_all(parent)?;
 
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let staging = parent.join(format!(".skm-copy-{pid}-{nanos}"));
-    copy_dir_recursive(source_dir, &staging)?;
+    let staging_dir = tempfile::Builder::new()
+        .prefix(".skm-copy-")
+        .tempdir_in(parent)?;
+    copy_dir_recursive(source_dir, staging_dir.path())?;
+    let staging = staging_dir.keep();
 
     remove_existing_path_safely(target_path)?;
     if let Err(e) = std::fs::rename(&staging, target_path) {
