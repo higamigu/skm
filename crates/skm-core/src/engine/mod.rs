@@ -6,7 +6,8 @@ use crate::agents::{probe_agents, ResolvedAgent};
 use crate::config::{AppPaths, GlobalConfig};
 use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md};
 use crate::engine::deployer::{
-    deploy_target, is_broken_link, remove_existing_path_safely, remove_managed_target,
+    deploy_target, is_broken_link, link_points_to, remove_existing_path_safely,
+    remove_managed_target,
 };
 use crate::engine::plan::{MaterializedSkill, PlanContext, SkillAdapter, SyncOp, SyncPlan};
 pub use crate::engine::plan::{ConflictReason, ConflictResolution};
@@ -35,6 +36,8 @@ pub struct SyncOptions {
     pub adopt: bool,
     pub force: bool,
     pub force_fetch: bool,
+    /// Optional skill or preset ID (with optional `preset:` prefix) to selectively force-fetch during `skm update <id>`.
+    pub update_filter: Option<String>,
     pub agent_filter: Option<Vec<String>>,
     pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
 }
@@ -195,6 +198,16 @@ impl Engine {
         workspace_root: Option<&Path>,
         force_fetch_presets: bool,
     ) -> Result<(ResolvedManifest, Lockfile, bool)> {
+        self.load_and_resolve_manifest_filtered(scope, workspace_root, force_fetch_presets, None)
+    }
+
+    pub(crate) fn load_and_resolve_manifest_filtered(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        force_fetch_presets: bool,
+        update_filter: Option<&str>,
+    ) -> Result<(ResolvedManifest, Lockfile, bool)> {
         let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
         let base = Manifest::load(&base_path)?;
         let local = if local_path.exists() {
@@ -208,19 +221,30 @@ impl Engine {
         let mut expanded_presets: BTreeMap<String, PresetManifest> = BTreeMap::new();
         let merged_presets = merged_preset_specs(&base, local.as_ref());
         for (preset_id, preset_spec) in &merged_presets {
-            let pinned_sha = if force_fetch_presets {
+            let force_this_preset = force_fetch_presets
+                && match update_filter {
+                    None => true,
+                    Some(filter) => {
+                        filter == preset_id || filter == format!("preset:{preset_id}")
+                    }
+                };
+            let canonical_source = GitClient::normalize_source_url(&preset_spec.source);
+            let matching_lock = if force_this_preset {
                 None
             } else {
-                lockfile
-                    .find_preset(preset_id)
-                    .map(|p| p.resolved_commit.clone())
+                lockfile.find_preset(preset_id).filter(|locked| {
+                    locked.source == canonical_source
+                        && locked.path == preset_spec.path
+                        && (locked.ref_name.is_none() || locked.ref_name == preset_spec.ref_name)
+                })
             };
+            let pinned_sha = matching_lock.map(|p| p.resolved_commit.clone());
 
             let checkout = self.git.ensure_commit(
                 &preset_spec.source,
                 preset_spec.ref_name.as_deref(),
                 pinned_sha.as_deref(),
-                force_fetch_presets,
+                force_this_preset,
             )?;
 
             let raw_preset = self.git.show_file(
@@ -230,15 +254,15 @@ impl Engine {
             )?;
             let actual_hash = format!("blake3:{}", blake3::hash(raw_preset.as_bytes()).to_hex());
 
-            if !force_fetch_presets
-                && let Some(locked) = lockfile.find_preset(preset_id)
-                    && locked.content_hash != actual_hash {
-                        return Err(SkmError::IntegrityMismatch {
-                            skill_id: format!("preset:{preset_id}"),
-                            expected: locked.content_hash.clone(),
-                            actual: actual_hash,
-                        });
-                    }
+            if let Some(locked) = matching_lock
+                && locked.content_hash != actual_hash
+            {
+                return Err(SkmError::IntegrityMismatch {
+                    skill_id: format!("preset:{preset_id}"),
+                    expected: locked.content_hash.clone(),
+                    actual: actual_hash,
+                });
+            }
 
             let parsed: PresetManifest = toml::from_str(&raw_preset).map_err(|e| {
                 SkmError::Manifest {
@@ -251,6 +275,7 @@ impl Engine {
                 id: preset_id.clone(),
                 source: checkout.canonical_url,
                 path: preset_spec.path.clone(),
+                ref_name: preset_spec.ref_name.clone(),
                 resolved_commit: checkout.resolved_commit,
                 content_hash: actual_hash,
             };
@@ -281,6 +306,28 @@ impl Engine {
         resolved: &ResolvedManifest,
         lockfile: &mut Lockfile,
         force_fetch: bool,
+    ) -> Result<(HashMap<String, MaterializedSkill>, bool)> {
+        self.materialize_skills_with_options(
+            scope,
+            workspace_root,
+            resolved,
+            lockfile,
+            force_fetch,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn materialize_skills_with_options(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        resolved: &ResolvedManifest,
+        lockfile: &mut Lockfile,
+        force_fetch: bool,
+        update_filter: Option<&str>,
+        dry_run: bool,
     ) -> Result<(HashMap<String, MaterializedSkill>, bool)> {
         let mut materialized = HashMap::new();
         let mut lock_dirty = false;
@@ -327,15 +374,23 @@ impl Engine {
                         );
                     }
                     LocalLinkMode::Snapshot => {
-                        let blob = self.store.ingest_directory(&resolved_path)?;
+                        let (content_hash, blob_path) = if dry_run {
+                            let hash = hash_directory(&resolved_path)?;
+                            let bp = self.store.blob_path_for_hash(&hash);
+                            (hash, bp)
+                        } else {
+                            let blob = self.store.ingest_directory(&resolved_path)?;
+                            (blob.content_hash, blob.blob_path)
+                        };
                         if !entry.is_local_override {
                             let new_locked = LockedSkill {
                                 id: skill_id.clone(),
                                 source_kind: LockedSourceKind::LocalSnapshot,
                                 source: local_raw.clone(),
                                 subpath: None,
+                                ref_name: None,
                                 resolved_commit: None,
-                                content_hash: blob.content_hash.clone(),
+                                content_hash: content_hash.clone(),
                                 skill_name: parsed.frontmatter.name.clone(),
                                 from_preset: entry.from_preset.clone(),
                             };
@@ -349,9 +404,9 @@ impl Engine {
                             MaterializedSkill {
                                 id: skill_id.clone(),
                                 skill_name: parsed.frontmatter.name,
-                                source_dir: blob.blob_path.clone(),
-                                store_blob_path: Some(blob.blob_path),
-                                content_hash: blob.content_hash,
+                                source_dir: blob_path.clone(),
+                                store_blob_path: Some(blob_path),
+                                content_hash,
                                 is_local_direct: false,
                             },
                         );
@@ -366,13 +421,32 @@ impl Engine {
                 ))
             })?;
 
-            let existing_lock = if force_fetch {
+            let force_this_skill = force_fetch
+                && match update_filter {
+                    None => true,
+                    Some(filter) => {
+                        let preset_filter = filter.strip_prefix("preset:").unwrap_or(filter);
+                        skill_id == filter
+                            || entry.from_preset.as_deref() == Some(preset_filter)
+                    }
+                };
+
+            let canonical_source = GitClient::normalize_source_url(source);
+            let existing_lock = if force_this_skill {
                 None
             } else {
-                lockfile.find_skill(skill_id).cloned()
+                lockfile
+                    .find_skill(skill_id)
+                    .filter(|locked| {
+                        locked.source_kind == LockedSourceKind::Git
+                            && locked.source == canonical_source
+                            && locked.subpath == entry.spec.subpath
+                            && (locked.ref_name.is_none() || locked.ref_name == entry.spec.ref_name)
+                    })
+                    .cloned()
             };
 
-            // Fast offline path: if locked and blob already exists with matching hash, skip git!
+            // Fast offline path: if locked (with matching source/subpath/ref) and blob already exists with matching hash, skip git!
             if let Some(locked) = &existing_lock {
                 let candidate_blob = self.store.blob_path_for_hash(&locked.content_hash);
                 if self.store.verify_blob(&candidate_blob, &locked.content_hash)? {
@@ -395,7 +469,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|l| l.resolved_commit.as_deref());
             let cache_key = (
-                GitClient::normalize_source_url(source),
+                canonical_source,
                 entry.spec.ref_name.clone(),
                 pinned_commit.map(str::to_string),
             );
@@ -406,7 +480,7 @@ impl Engine {
                     source,
                     entry.spec.ref_name.as_deref(),
                     pinned_commit,
-                    force_fetch,
+                    force_this_skill,
                 )?;
                 checkout_cache.insert(cache_key, fetched.clone());
                 fetched
@@ -422,17 +496,26 @@ impl Engine {
 
             let skill_md_path = tmp_export.path().join("SKILL.md");
             let parsed = parse_skill_md(&skill_md_path)?;
-            let blob = self.store.ingest_directory(tmp_export.path())?;
+            let (content_hash, blob_path) = if dry_run {
+                validate_leaf_tree_no_escape(tmp_export.path())?;
+                let hash = hash_directory(tmp_export.path())?;
+                let bp = self.store.blob_path_for_hash(&hash);
+                (hash, bp)
+            } else {
+                let blob = self.store.ingest_directory(tmp_export.path())?;
+                (blob.content_hash, blob.blob_path)
+            };
 
             // Verify integrity against lockfile when pinned
             if let Some(locked) = &existing_lock
-                && locked.content_hash != blob.content_hash {
-                    return Err(SkmError::IntegrityMismatch {
-                        skill_id: skill_id.clone(),
-                        expected: locked.content_hash.clone(),
-                        actual: blob.content_hash,
-                    });
-                }
+                && locked.content_hash != content_hash
+            {
+                return Err(SkmError::IntegrityMismatch {
+                    skill_id: skill_id.clone(),
+                    expected: locked.content_hash.clone(),
+                    actual: content_hash,
+                });
+            }
 
             if !entry.is_local_override {
                 let new_locked = LockedSkill {
@@ -440,8 +523,9 @@ impl Engine {
                     source_kind: LockedSourceKind::Git,
                     source: checkout.canonical_url,
                     subpath: entry.spec.subpath.clone(),
+                    ref_name: entry.spec.ref_name.clone(),
                     resolved_commit: Some(checkout.resolved_commit),
-                    content_hash: blob.content_hash.clone(),
+                    content_hash: content_hash.clone(),
                     skill_name: parsed.frontmatter.name.clone(),
                     from_preset: entry.from_preset.clone(),
                 };
@@ -456,9 +540,9 @@ impl Engine {
                 MaterializedSkill {
                     id: skill_id.clone(),
                     skill_name: parsed.frontmatter.name,
-                    source_dir: blob.blob_path.clone(),
-                    store_blob_path: Some(blob.blob_path),
-                    content_hash: blob.content_hash,
+                    source_dir: blob_path.clone(),
+                    store_blob_path: Some(blob_path),
+                    content_hash,
                     is_local_direct: false,
                 },
             );
@@ -492,14 +576,29 @@ impl Engine {
             }
         }
 
-        let (resolved, mut lockfile, preset_lock_dirty) =
-            self.load_and_resolve_manifest(scope, workspace_root, opts.force_fetch)?;
-        let (materialized, skill_lock_dirty) = self.materialize_skills(
+        let (resolved, mut lockfile, preset_lock_dirty) = self
+            .load_and_resolve_manifest_filtered(
+                scope,
+                workspace_root,
+                opts.force_fetch,
+                opts.update_filter.as_deref(),
+            )?;
+        if let Some(target_id) = opts.update_filter.as_deref() {
+            let preset_id = target_id.strip_prefix("preset:").unwrap_or(target_id);
+            let known_skill = resolved.skills.contains_key(target_id);
+            let known_preset = resolved.presets.contains_key(preset_id);
+            if !known_skill && !known_preset {
+                return Err(SkmError::UnknownSkill(target_id.to_string()));
+            }
+        }
+        let (materialized, skill_lock_dirty) = self.materialize_skills_with_options(
             scope,
             workspace_root,
             &resolved,
             &mut lockfile,
             opts.force_fetch,
+            opts.update_filter.as_deref(),
+            opts.dry_run,
         )?;
         let lock_dirty = preset_lock_dirty || skill_lock_dirty;
 
@@ -710,22 +809,40 @@ impl Engine {
             .filter(|a| a.state.visible_in_matrix())
             .collect();
 
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
         let mut rows = Vec::new();
         let mut conflicts = 0usize;
         let mut pending_ops = 0usize;
+        let mut desired_targets: HashSet<PathBuf> = HashSet::new();
 
         for (skill_id, entry) in &resolved.skills {
-            let locked_commit = lockfile
-                .find_skill(skill_id)
-                .and_then(|l| l.resolved_commit.clone());
+            let locked = lockfile.find_skill(skill_id);
+            let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
 
-            // Check if skill is materialized in shared `.agents/skills/<skill_id>` in Project scope
-            let shared_materialized = if scope == LedgerScope::Project {
-                workspace_root
-                    .map(|ws| ws.join(".agents/skills").join(skill_id).exists())
-                    .unwrap_or(false)
+            let expected_source_dir: Option<PathBuf> = if let Some(local_raw) = &entry.spec.path {
+                let resolved_local = resolve_local_path(&base_dir, local_raw);
+                match entry.spec.link_mode.unwrap_or(LocalLinkMode::Direct) {
+                    LocalLinkMode::Direct => Some(resolved_local),
+                    LocalLinkMode::Snapshot => locked
+                        .map(|l| self.store.blob_path_for_hash(&l.content_hash))
+                        .filter(|p| p.is_dir()),
+                }
             } else {
-                false
+                locked
+                    .map(|l| self.store.blob_path_for_hash(&l.content_hash))
+                    .filter(|p| p.is_dir())
+            };
+            let expected_hash: Option<String> = if let Some(local_raw) = &entry.spec.path {
+                let resolved_local = resolve_local_path(&base_dir, local_raw);
+                hash_directory(&resolved_local).ok()
+            } else {
+                locked.map(|l| l.content_hash.clone())
             };
 
             let mut cells = BTreeMap::new();
@@ -735,6 +852,11 @@ impl Engine {
                 let target = agent
                     .target_skills_dir(scope, workspace_root, link_mode)
                     .map(|d| d.join(skill_id));
+                if desired_for_agent
+                    && let Some(t) = &target
+                {
+                    desired_targets.insert(t.clone());
+                }
 
                 let cell = match target {
                     Some(t) => {
@@ -752,11 +874,28 @@ impl Engine {
                                     if drifted {
                                         conflicts += 1;
                                         CellStatus::Conflict
+                                    } else if expected_hash
+                                        .as_deref()
+                                        .is_some_and(|eh| eh != l.content_hash)
+                                    {
+                                        pending_ops += 1;
+                                        CellStatus::Missing
                                     } else {
                                         CellStatus::Copied
                                     }
                                 } else {
-                                    CellStatus::Linked
+                                    let stale_hash = expected_hash
+                                        .as_deref()
+                                        .is_some_and(|eh| eh != l.content_hash);
+                                    let wrong_link = expected_source_dir
+                                        .as_deref()
+                                        .is_some_and(|sd| !link_points_to(&t, sd));
+                                    if stale_hash || wrong_link {
+                                        pending_ops += 1;
+                                        CellStatus::Missing
+                                    } else {
+                                        CellStatus::Linked
+                                    }
                                 }
                             }
                             (true, None, true) => {
@@ -768,10 +907,19 @@ impl Engine {
                                 CellStatus::Missing
                             }
                             (false, _, _) => {
-                                // Show shared-root inheritance glyph if agent scans `.agents/skills`
-                                if shared_materialized
-                                    && agent.descriptor.skills.shared_project_dir.is_some()
-                                {
+                                // Show shared-root inheritance glyph if agent's configured shared_project_dir has this skill
+                                let shared_materialized = scope == LedgerScope::Project
+                                    && workspace_root.is_some_and(|ws| {
+                                        agent
+                                            .descriptor
+                                            .skills
+                                            .shared_project_dir
+                                            .as_deref()
+                                            .is_some_and(|shared| {
+                                                ws.join(shared).join(skill_id).exists()
+                                            })
+                                    });
+                                if shared_materialized {
                                     CellStatus::InheritedShared
                                 } else {
                                     CellStatus::Off
@@ -791,6 +939,13 @@ impl Engine {
                 locked_commit,
                 cells,
             });
+        }
+
+        // Count pending removals for managed targets in this scope no longer desired
+        for entry in ledger.entries_for_scope(scope, workspace_root, ArtifactKind::Skill) {
+            if !desired_targets.contains(&entry.target_path) {
+                pending_ops += 1;
+            }
         }
 
         Ok(StatusReport {
@@ -1004,44 +1159,44 @@ impl Engine {
             }
         }
 
-        // 3. Duplicate shared-root collisions in project workspace (`.agents/skills/<id>` + private dir)
+        // 3. Duplicate shared-root collisions in project workspace (shared_project_dir + private dir)
         if let Some(ws) = workspace_root {
-            let shared_root = ws.join(".agents/skills");
-            if shared_root.is_dir() {
-                let mut shared_ids = HashSet::new();
-                if let Ok(rd) = std::fs::read_dir(&shared_root) {
-                    for e in rd.flatten() {
-                        if let Some(name) = e.file_name().to_str() {
-                            shared_ids.insert(name.to_string());
-                        }
-                    }
+            let agents = probe_agents(&self.paths, &self.config, Some(ws))?;
+            for agent in &agents {
+                if agent.descriptor.skills.shared_root_only {
+                    continue;
                 }
-                let agents = probe_agents(&self.paths, &self.config, Some(ws))?;
-                for agent in &agents {
-                    if agent.descriptor.skills.shared_root_only
-                        || agent.descriptor.skills.shared_project_dir.is_none()
-                    {
+                let Some(shared_rel) = agent.descriptor.skills.shared_project_dir.as_deref() else {
+                    continue;
+                };
+                let shared_root = ws.join(shared_rel);
+                if !shared_root.is_dir() {
+                    continue;
+                }
+                let priv_dir = ws.join(&agent.descriptor.skills.project_dir);
+                if !priv_dir.is_dir() || priv_dir == shared_root {
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(&shared_root) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let Some(sid) = e.file_name().to_str().map(str::to_string) else {
                         continue;
-                    }
-                    let priv_dir = ws.join(&agent.descriptor.skills.project_dir);
-                    if !priv_dir.is_dir() {
-                        continue;
-                    }
-                    for sid in &shared_ids {
-                        let dup = priv_dir.join(sid);
-                        if std::fs::symlink_metadata(&dup).is_ok() {
-                            diagnostics.push(Diagnostic {
-                                severity: DiagnosticSeverity::Warning,
-                                code: "duplicate_shared_root".into(),
-                                message: format!(
-                                    "skill '{sid}' exists in both .agents/skills and {} ({})",
-                                    agent.descriptor.skills.project_dir,
-                                    agent.id()
-                                ),
-                                path: Some(dup),
-                                fixed: false,
-                            });
-                        }
+                    };
+                    let dup = priv_dir.join(&sid);
+                    if std::fs::symlink_metadata(&dup).is_ok() {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "duplicate_shared_root".into(),
+                            message: format!(
+                                "skill '{sid}' exists in both {shared_rel} and {} ({})",
+                                agent.descriptor.skills.project_dir,
+                                agent.id()
+                            ),
+                            path: Some(dup),
+                            fixed: false,
+                        });
                     }
                 }
             }
@@ -1063,18 +1218,23 @@ impl Engine {
                 }
             }
 
-            // 5. Out-of-sync lockfile check
+            // 5. Out-of-sync lockfile check (exclude skm.local.toml-only skills and disabled skills)
             let local_m = if ws.join("skm.local.toml").is_file() {
                 Some(Manifest::load(&ws.join("skm.local.toml"))?)
             } else {
                 None
             };
             let lock = Lockfile::load(&ws.join("skm.lock"))?;
-            for (skill_id, spec) in proj_m
-                .skills
-                .iter()
-                .chain(local_m.iter().flat_map(|l| l.skills.iter()))
-            {
+            for (skill_id, spec) in &proj_m.skills {
+                let disabled_in_base = spec.enabled == Some(false);
+                let disabled_in_local = local_m
+                    .as_ref()
+                    .and_then(|l| l.skills.get(skill_id))
+                    .and_then(|s| s.enabled)
+                    == Some(false);
+                if disabled_in_base || disabled_in_local {
+                    continue;
+                }
                 if spec.source.is_some() && lock.find_skill(skill_id).is_none() {
                     diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
@@ -1486,15 +1646,31 @@ impl Engine {
         local_override_file: bool,
         purge_store: bool,
     ) -> Result<usize> {
+        self.remove_skill_with_force(
+            scope,
+            workspace_root,
+            skill_id,
+            local_override_file,
+            purge_store,
+            false,
+        )
+    }
+
+    pub fn remove_skill_with_force(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_id: &str,
+        local_override_file: bool,
+        purge_store: bool,
+        force: bool,
+    ) -> Result<usize> {
         let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
         let target_manifest = if local_override_file {
             &local_path
         } else {
             &base_path
         };
-
-        let removed_from_manifest =
-            crate::manifest::remove_skill_from_manifest(target_manifest, skill_id)?;
 
         let _lock = StateLock::acquire(&self.paths.ledger_lock_file())?;
         let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
@@ -1506,8 +1682,88 @@ impl Engine {
             .cloned()
             .collect();
 
-        if !removed_from_manifest && matching.is_empty() {
+        // Check whether removing from target_manifest leaves the skill active in the other manifest or a preset.
+        let base_m = Manifest::load(&base_path)?;
+        let local_m = if local_path.exists() {
+            Some(Manifest::load(&local_path)?)
+        } else {
+            None
+        };
+        let lockfile_before = Lockfile::load(&lock_path)?;
+        let mut expanded_presets = BTreeMap::new();
+        for (preset_id, preset_spec) in merged_preset_specs(&base_m, local_m.as_ref()) {
+            if let Some(locked) = lockfile_before.find_preset(&preset_id)
+                && let Ok(raw) = self.git.show_file(
+                    &locked.source,
+                    &locked.resolved_commit,
+                    &preset_spec.path,
+                )
+                && let Ok(parsed) = toml::from_str::<PresetManifest>(&raw)
+            {
+                expanded_presets.insert(preset_id, parsed);
+            }
+        }
+        let in_target_manifest = if local_override_file {
+            local_m
+                .as_ref()
+                .is_some_and(|l| l.skills.contains_key(skill_id))
+        } else {
+            base_m.skills.contains_key(skill_id)
+        };
+        let in_other_manifest = if local_override_file {
+            base_m
+                .skills
+                .get(skill_id)
+                .is_some_and(|s| s.enabled.unwrap_or(true))
+        } else {
+            local_m
+                .as_ref()
+                .and_then(|l| l.skills.get(skill_id))
+                .is_some_and(|s| {
+                    s.enabled.unwrap_or(true) && (s.source.is_some() || s.path.is_some())
+                })
+        };
+        let in_preset = expanded_presets
+            .values()
+            .any(|p| p.skills.contains_key(skill_id));
+
+        if !in_target_manifest && !in_preset && matching.is_empty() {
             return Err(SkmError::UnknownSkill(skill_id.to_string()));
+        }
+
+        // If removing only a local override while base/preset still owns the skill, keep targets & lockfile intact.
+        if local_override_file && in_target_manifest && (in_other_manifest || in_preset) {
+            crate::manifest::remove_skill_from_manifest(target_manifest, skill_id)?;
+            return Ok(0);
+        }
+
+        // Protect drifted managed copies unless `--force` is passed (before mutating manifest or disk).
+        if !force {
+            for entry in &matching {
+                if entry.strategy == DeployedStrategy::Copy
+                    && entry.target_path.exists()
+                    && hash_directory(&entry.target_path)
+                        .map(|actual| actual != entry.content_hash)
+                        .unwrap_or(false)
+                {
+                    return Err(SkmError::Other(anyhow::anyhow!(
+                        "managed copy for '{skill_id}' at {} has local modifications; pass --force to remove anyway",
+                        entry.target_path.display()
+                    )));
+                }
+            }
+        }
+
+        if in_preset {
+            // Preset-provided skills must be explicitly disabled so the next `skm sync` does not reinstall them.
+            crate::manifest::set_skill_enabled_in_manifest(target_manifest, skill_id, false)?;
+        } else if in_target_manifest {
+            crate::manifest::remove_skill_from_manifest(target_manifest, skill_id)?;
+        }
+
+        // If the other manifest file still provides a standalone definition, don't unlink/delock it.
+        if !in_preset && in_other_manifest {
+            return Ok(0);
         }
 
         let mut unlinked = 0usize;
@@ -1518,7 +1774,7 @@ impl Engine {
         }
         ledger.save_atomic(&self.paths.ledger_file())?;
 
-        if lock_path.exists() {
+        if !local_override_file && lock_path.exists() {
             let mut lockfile = Lockfile::load(&lock_path)?;
             lockfile.remove_skill(skill_id);
             lockfile.save_atomic(&lock_path)?;
@@ -1526,19 +1782,20 @@ impl Engine {
 
         // Refresh git exclude block if in project scope
         if scope == LedgerScope::Project
-            && let Some(ws) = workspace_root {
-                let manifest = Manifest::load(&base_path)?;
-                if let Some(exclude_file) =
-                    resolve_git_exclude_file(ws, manifest.project.git_mode)?
-                {
-                    let entries = compute_desired_exclude_entries(ws, &ledger, &[]);
-                    let _ = write_fenced_exclude_block(
-                        &exclude_file,
-                        &workspace_fence_key(ws),
-                        &entries,
-                    );
-                }
+            && let Some(ws) = workspace_root
+        {
+            let manifest = Manifest::load(&base_path)?;
+            if let Some(exclude_file) =
+                resolve_git_exclude_file(ws, manifest.project.git_mode)?
+            {
+                let entries = compute_desired_exclude_entries(ws, &ledger, &[]);
+                let _ = write_fenced_exclude_block(
+                    &exclude_file,
+                    &workspace_fence_key(ws),
+                    &entries,
+                );
             }
+        }
 
         if purge_store {
             let referenced = ledger.referenced_store_paths();
@@ -2014,5 +2271,195 @@ agents = ["claude"]
             second.plan.ops
         );
         assert!(second.plan.ops.is_empty(), "ops: {:?}", second.plan.ops);
+    }
+
+    #[test]
+    fn agent_filter_preserves_shared_root_ownership_and_strategy_switches_back_from_copy() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "shared-skill", "# Shared");
+
+        // Start in vendored (Copy) + shared_root mode
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+link_mode = "shared_root"
+[skills.shared-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = "all"
+"#,
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".agents/skills/shared-skill");
+        assert!(target.is_dir());
+        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+
+        // Filtered sync for codex must NOT drop agy from ledger ownership!
+        let filtered = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    agent_filter: Some(vec!["codex".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(filtered.plan.ops.is_empty(), "unexpected ops: {:?}", filtered.plan.ops);
+        let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        assert_eq!(ledger.find_by_target(&target).unwrap().agent_ids, vec!["agy", "codex"]);
+
+        // Switching git_mode from vendored back to local_exclude switches Copy -> Symlink/Junction
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "local_exclude"
+link_mode = "shared_root"
+[skills.shared-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = "all"
+"#,
+        )
+        .unwrap();
+        let switched = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(switched
+            .plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, SyncOp::Update { .. })));
+        let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        assert_ne!(
+            ledger.find_by_target(&target).unwrap().strategy,
+            DeployedStrategy::Copy
+        );
+    }
+
+    #[test]
+    fn dry_run_does_not_write_store_blobs_and_doctor_skips_local_and_disabled_skills() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "snap-skill", "# Snap");
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.snap-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+[skills.disabled-git]
+source = "github:org/repo"
+enabled = false
+"#,
+        )
+        .unwrap();
+        // dry_run on snapshot skill must NOT ingest into store/blobs
+        let dry = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!dry.plan.ops.is_empty());
+        assert!(!paths.store_blobs_dir().exists());
+
+        // Add skm.local.toml git skill and verify doctor ignores personal-git & disabled-git for unlocked_skill
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n[skills.personal-git]\nsource = \"github:org/personal\"\n",
+        )
+        .unwrap();
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        assert!(
+            !doc.diagnostics.iter().any(|d| d.code == "unlocked_skill"),
+            "unexpected unlocked_skill diagnostics: {:?}",
+            doc.diagnostics
+        );
+    }
+
+    #[test]
+    fn remove_skill_protects_drifted_copy_and_preserves_base_on_local_remove() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "demo", "# Demo");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n[skills.demo]\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/skills/demo");
+        assert!(target.join("SKILL.md").is_file());
+
+        // Removing --local override must keep base skill target intact
+        let unlinked = engine
+            .remove_skill_with_force(LedgerScope::Project, Some(&ws), "demo", true, false, false)
+            .unwrap();
+        assert_eq!(unlinked, 0);
+        assert!(target.join("SKILL.md").is_file());
+
+        // Local edits on managed copy block removal unless force = true
+        std::fs::write(target.join("SKILL.md"), "---\nname: demo\n---\nedited\n").unwrap();
+        assert!(engine
+            .remove_skill_with_force(LedgerScope::Project, Some(&ws), "demo", false, false, false)
+            .is_err());
+        assert!(target.join("SKILL.md").is_file());
+
+        let unlinked = engine
+            .remove_skill_with_force(LedgerScope::Project, Some(&ws), "demo", false, false, true)
+            .unwrap();
+        assert_eq!(unlinked, 1);
+        assert!(!target.exists());
     }
 }

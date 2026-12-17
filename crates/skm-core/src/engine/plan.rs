@@ -149,14 +149,11 @@ impl ArtifactAdapter for SkillAdapter {
         let force_copy =
             ctx.scope == LedgerScope::Project && ctx.git_mode == GitMode::Vendored;
 
-        // Filter to active/pinned agents (optionally narrowed by `--agent`)
-        let active_agents: Vec<&ResolvedAgent> = agents
+        // Compute desired targets across ALL active/pinned agents first so shared-root
+        // ownership (e.g. `.agents/skills/<id>`) is never truncated by `--agent` filters.
+        let all_sync_agents: Vec<&ResolvedAgent> = agents
             .iter()
             .filter(|a| a.state.included_in_sync())
-            .filter(|a| match &ctx.agent_filter {
-                Some(filter) => filter.iter().any(|id| id == a.id()),
-                None => true,
-            })
             .collect();
 
         // Group desired (skill, agent) deployments by canonical target_path so
@@ -168,7 +165,7 @@ impl ArtifactAdapter for SkillAdapter {
             if !ctx.materialized.contains_key(skill_id) {
                 continue;
             }
-            for agent in &active_agents {
+            for agent in &all_sync_agents {
                 if !entry.agents.matches(agent.id()) {
                     continue;
                 }
@@ -201,8 +198,22 @@ impl ArtifactAdapter for SkillAdapter {
         // 1. Plan installs / updates / adoptions / conflicts for all desired targets
         for (target_path, bucket) in desired_buckets.iter_mut() {
             bucket.agent_ids.sort();
-            let mat = &ctx.materialized[&bucket.artifact_id];
             let ledger_entry = ledger.find_by_target(target_path);
+            if let Some(filter) = &ctx.agent_filter {
+                let touches_desired = bucket
+                    .agent_ids
+                    .iter()
+                    .any(|id| filter.iter().any(|f| f == id));
+                let touches_existing = ledger_entry.is_some_and(|e| {
+                    e.agent_ids
+                        .iter()
+                        .any(|id| filter.iter().any(|f| f == id))
+                });
+                if !touches_desired && !touches_existing {
+                    continue;
+                }
+            }
+            let mat = &ctx.materialized[&bucket.artifact_id];
             let exists_on_disk = std::fs::symlink_metadata(target_path).is_ok();
             let resolution = ctx.conflict_resolutions.get(target_path).copied();
             let resolution_forces = matches!(
@@ -304,11 +315,30 @@ impl ArtifactAdapter for SkillAdapter {
                     }
 
                     // Check whether strategy, hash, destination, or owning agents changed
-                    let needs_strategy_switch = force_copy
-                        && existing.strategy != DeployedStrategy::Copy
-                        || (!force_copy
-                            && ctx.deploy_strategy == DeployStrategy::Copy
-                            && existing.strategy != DeployedStrategy::Copy);
+                    let effective_wants_copy = force_copy
+                        || !bucket.supports_symlinks
+                        || ctx.deploy_strategy == DeployStrategy::Copy;
+                    let needs_strategy_switch = if effective_wants_copy {
+                        existing.strategy != DeployedStrategy::Copy
+                    } else {
+                        match ctx.deploy_strategy {
+                            DeployStrategy::Symlink => {
+                                existing.strategy != DeployedStrategy::Symlink
+                            }
+                            DeployStrategy::Junction => {
+                                #[cfg(windows)]
+                                {
+                                    existing.strategy != DeployedStrategy::Junction
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    existing.strategy != DeployedStrategy::Symlink
+                                }
+                            }
+                            DeployStrategy::Auto => existing.strategy == DeployedStrategy::Copy,
+                            DeployStrategy::Copy => existing.strategy != DeployedStrategy::Copy,
+                        }
+                    };
                     let link_mismatch = matches!(
                         existing.strategy,
                         DeployedStrategy::Symlink | DeployedStrategy::Junction
