@@ -83,6 +83,7 @@ pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd
 /// Walks `root` looking for leaf directories containing valid `SKILL.md` files.
 pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
     let mut found = Vec::new();
+    let mut first_parse_error: Option<SkmError> = None;
     let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
         if e.depth() > 0 && e.file_type().is_dir() {
             let name = e.file_name().to_string_lossy();
@@ -107,7 +108,15 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
             .unwrap_or(root)
             .to_path_buf();
 
-        let parsed = parse_skill_md(skill_md_path)?;
+        let parsed = match parse_skill_md(skill_md_path) {
+            Ok(p) => p,
+            Err(e) => {
+                if first_parse_error.is_none() {
+                    first_parse_error = Some(e);
+                }
+                continue;
+            }
+        };
         let rel = leaf_dir
             .strip_prefix(root)
             .unwrap_or(Path::new(""))
@@ -133,6 +142,11 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
         });
     }
 
+    if found.is_empty()
+        && let Some(err) = first_parse_error
+    {
+        return Err(err);
+    }
     Ok(finalize_discovered(found))
 }
 
@@ -143,6 +157,7 @@ pub fn discover_skills_git(
     canonical_url: &str,
     commit: &str,
 ) -> Result<Vec<DiscoveredSkill>> {
+    crate::git::validate_git_ref(commit)?;
     let bare_dir = git.cache_repo_path(canonical_url);
     let bare_str = bare_dir.to_string_lossy().into_owned();
     let raw_tree = crate::git::run_git(
@@ -206,12 +221,21 @@ pub fn discover_skills_git(
 
     let contents = git.read_files_at_commit(canonical_url, commit, &skill_paths)?;
     let mut found = Vec::with_capacity(contents.len());
+    let mut first_parse_error: Option<SkmError> = None;
     for ((path, rel_dir), raw) in skill_paths
         .iter()
         .zip(rel_dirs.iter())
         .zip(contents)
     {
-        let parsed = parse_skill_md_str(&raw, Path::new(path))?;
+        let parsed = match parse_skill_md_str(&raw, Path::new(path)) {
+            Ok(p) => p,
+            Err(e) => {
+                if first_parse_error.is_none() {
+                    first_parse_error = Some(e);
+                }
+                continue;
+            }
+        };
         let rel_subpath = if rel_dir.is_empty() {
             ".".to_string()
         } else {
@@ -229,6 +253,11 @@ pub fn discover_skills_git(
             rel_subpath,
             body: parsed.body,
         });
+    }
+    if found.is_empty()
+        && let Some(err) = first_parse_error
+    {
+        return Err(err);
     }
     Ok(finalize_discovered(found))
 }
@@ -328,5 +357,25 @@ mod tests {
         assert_eq!(discovered[0].rel_subpath, "skills/alpha");
         assert_eq!(discovered[1].name, "beta-skill");
         assert_eq!(discovered[1].rel_subpath, "skills/beta");
+    }
+
+    #[test]
+    fn discovery_skips_stray_malformed_skill_md_when_valid_skills_exist() {
+        let tmp = TempDir::new().unwrap();
+        let good = tmp.path().join("skills/good");
+        let bad = tmp.path().join("templates/broken");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(good.join("SKILL.md"), "---\nname: good-skill\n---\n# Good\n").unwrap();
+        std::fs::write(bad.join("SKILL.md"), "# No frontmatter template\n").unwrap();
+
+        let discovered = discover_skills(tmp.path()).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "good-skill");
+
+        // When ONLY malformed SKILL.md exists, return the parse error
+        let only_bad = TempDir::new().unwrap();
+        std::fs::write(only_bad.path().join("SKILL.md"), "# Missing frontmatter\n").unwrap();
+        assert!(discover_skills(only_bad.path()).is_err());
     }
 }

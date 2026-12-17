@@ -3,6 +3,7 @@ use crate::error::{Result, SkmError};
 use crate::git::GitClient;
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -242,11 +243,66 @@ impl RegistryProvider for StaticCatalogProvider {
     }
 }
 
+fn strip_file_url_prefix(raw: &str) -> &str {
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return raw;
+    };
+    #[cfg(windows)]
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return &rest[1..];
+        }
+    }
+    rest
+}
+
+fn is_git_catalog_source(source: &RegistrySourceConfig, raw_url: &str) -> bool {
+    let provider = source.provider.to_ascii_lowercase();
+    if provider == "git" || provider == "git_catalog" {
+        return true;
+    }
+    let lower = raw_url.to_ascii_lowercase();
+    lower.ends_with(".git")
+}
+
+fn validate_catalog_text(raw: &str, ext: &str, url: &str) -> Result<()> {
+    let parsed: StaticCatalogFile = if ext.eq_ignore_ascii_case("toml") {
+        toml::from_str(raw).map_err(|e| {
+            SkmError::Registry(format!("invalid TOML catalog from {url}: {e}"))
+        })?
+    } else {
+        serde_json::from_str(raw).map_err(|e| {
+            SkmError::Registry(format!("invalid JSON catalog from {url}: {e}"))
+        })?
+    };
+    if parsed.schema_version != 1 {
+        return Err(SkmError::Registry(format!(
+            "unsupported catalog schema_version {} from {url}",
+            parsed.schema_version
+        )));
+    }
+    Ok(())
+}
+
 /// Materializes a configured static catalog from a local file/dir, HTTPS URL, or Git repo
 /// and caches remote snapshots under `<cache>/registries/<provider-id>.{json,toml}`.
 pub async fn materialize_static_catalog(
     paths: &AppPaths,
     source: &RegistrySourceConfig,
+) -> Result<StaticCatalogProvider> {
+    let client = build_http_client(10)?;
+    materialize_static_catalog_with_client(paths, source, &client).await
+}
+
+async fn materialize_static_catalog_with_client(
+    paths: &AppPaths,
+    source: &RegistrySourceConfig,
+    client: &reqwest::Client,
 ) -> Result<StaticCatalogProvider> {
     let raw_url = source.url.trim();
     if raw_url.is_empty() {
@@ -256,7 +312,7 @@ pub async fn materialize_static_catalog(
         )));
     }
 
-    let local_raw = raw_url.strip_prefix("file://").unwrap_or(raw_url);
+    let local_raw = strip_file_url_prefix(raw_url);
     let local = expand_path(local_raw);
     if local.exists() {
         if local.is_dir() {
@@ -286,7 +342,9 @@ pub async fn materialize_static_catalog(
         }
     }
 
-    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+    if (raw_url.starts_with("http://") || raw_url.starts_with("https://"))
+        && !is_git_catalog_source(source, raw_url)
+    {
         let ext = if raw_url.to_ascii_lowercase().ends_with(".toml") {
             "toml"
         } else {
@@ -295,9 +353,21 @@ pub async fn materialize_static_catalog(
         let cache_path = paths
             .registry_cache_dir()
             .join(format!("{}.{ext}", safe_cache_name(&source.id)));
-        match fetch_http_text(raw_url).await {
+        match fetch_http_text(client, raw_url).await {
             Ok(body) => {
-                atomic_write(&cache_path, body.as_bytes())?;
+                if let Err(parse_err) = validate_catalog_text(&body, ext, raw_url) {
+                    if cache_path.is_file() {
+                        return Ok(StaticCatalogProvider {
+                            provider_id: source.id.clone(),
+                            catalog_path: cache_path,
+                        });
+                    }
+                    return Err(parse_err);
+                }
+                let write_path = cache_path.clone();
+                tokio::task::spawn_blocking(move || atomic_write(&write_path, body.as_bytes()))
+                    .await
+                    .map_err(|e| SkmError::Registry(format!("catalog cache write failed: {e}")))??;
                 return Ok(StaticCatalogProvider {
                     provider_id: source.id.clone(),
                     catalog_path: cache_path,
@@ -345,12 +415,15 @@ pub async fn materialize_static_catalog(
     }
 }
 
-async fn fetch_http_text(url: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .user_agent(format!("skm/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .map_err(|e| SkmError::Registry(format!("failed to create HTTP client: {e}")))?;
+        .map_err(|e| SkmError::Registry(format!("failed to create HTTP client: {e}")))
+}
+
+async fn fetch_http_text(client: &reqwest::Client, url: &str) -> Result<String> {
     let resp = client
         .get(url)
         .send()
@@ -404,6 +477,8 @@ pub struct CommunityIndexProvider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedQuery {
     fetched_at: i64,
+    #[serde(default)]
+    requested_limit: usize,
     entries: Vec<RegistryEntry>,
 }
 
@@ -415,19 +490,24 @@ struct CommunityCacheFile {
 
 impl CommunityIndexProvider {
     pub fn new(provider_id: String, base_url: String, enabled: bool) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("skm/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|e| SkmError::Other(e.into()))?;
-        Ok(Self {
+        let client = build_http_client(8)?;
+        Ok(Self::with_client(provider_id, base_url, enabled, client))
+    }
+
+    pub fn with_client(
+        provider_id: String,
+        base_url: String,
+        enabled: bool,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
             provider_id,
             base_url: base_url.trim_end_matches('/').to_string(),
             enabled,
             cache_path: None,
             cache_ttl_secs: DEFAULT_COMMUNITY_CACHE_TTL_SECS,
             client,
-        })
+        }
     }
 
     pub fn with_cache(mut self, cache_path: PathBuf, ttl_secs: i64) -> Self {
@@ -440,40 +520,47 @@ impl CommunityIndexProvider {
         query.trim().to_ascii_lowercase()
     }
 
-    fn read_cache(&self) -> CommunityCacheFile {
-        let Some(path) = &self.cache_path else {
-            return CommunityCacheFile::default();
-        };
+    fn read_cache_file(path: &PathBuf) -> CommunityCacheFile {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default()
     }
 
-    fn cached_search(&self, query: &str, limit: usize) -> Option<Vec<RegistryEntry>> {
-        let path = self.cache_path.as_ref()?;
-        let raw = std::fs::read_to_string(path).ok()?;
-        let cache: CommunityCacheFile = serde_json::from_str(&raw).ok()?;
-        let entry = cache.queries.get(&Self::cache_key(query))?;
-        if self.cache_ttl_secs <= 0 {
+    fn cached_search_sync(
+        path: &PathBuf,
+        ttl_secs: i64,
+        query: &str,
+        limit: usize,
+    ) -> Option<Vec<RegistryEntry>> {
+        if ttl_secs <= 0 {
             return None;
         }
+        let cache = Self::read_cache_file(path);
+        let entry = cache.queries.get(&Self::cache_key(query))?;
         let age = Utc::now().timestamp().saturating_sub(entry.fetched_at);
-        if age > self.cache_ttl_secs {
+        if age > ttl_secs {
+            return None;
+        }
+        // Satisfy cache hit only if we have enough results or the original fetch requested >= limit
+        if entry.entries.len() < limit && entry.requested_limit < limit {
             return None;
         }
         Some(entry.entries.iter().take(limit).cloned().collect())
     }
 
-    fn store_cache(&self, query: &str, entries: &[RegistryEntry]) {
-        let Some(path) = &self.cache_path else {
-            return;
-        };
-        let mut cache = self.read_cache();
+    fn store_cache_sync(
+        path: &PathBuf,
+        query: &str,
+        requested_limit: usize,
+        entries: &[RegistryEntry],
+    ) {
+        let mut cache = Self::read_cache_file(path);
         cache.queries.insert(
             Self::cache_key(query),
             CachedQuery {
                 fetched_at: Utc::now().timestamp(),
+                requested_limit,
                 entries: entries.to_vec(),
             },
         );
@@ -502,8 +589,15 @@ impl RegistryProvider for CommunityIndexProvider {
         if !self.enabled {
             return Ok(Vec::new());
         }
-        if let Some(cached) = self.cached_search(query, limit) {
-            return Ok(cached);
+        if let Some(path) = self.cache_path.clone() {
+            let ttl = self.cache_ttl_secs;
+            let q = query.to_string();
+            if let Ok(Some(cached)) =
+                tokio::task::spawn_blocking(move || Self::cached_search_sync(&path, ttl, &q, limit))
+                    .await
+            {
+                return Ok(cached);
+            }
         }
         let url = format!("{}/api/search", self.base_url);
         let request_limit = limit.max(20);
@@ -525,7 +619,14 @@ impl RegistryProvider for CommunityIndexProvider {
             .json()
             .await
             .map_err(|e| SkmError::Registry(format!("registry '{}' returned invalid JSON: {e}", self.provider_id)))?;
-        self.store_cache(query, &entries);
+        if let Some(path) = self.cache_path.clone() {
+            let q = query.to_string();
+            let to_store = entries.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                Self::store_cache_sync(&path, &q, request_limit, &to_store);
+            })
+            .await;
+        }
         Ok(entries.into_iter().take(limit).collect())
     }
 
@@ -548,13 +649,16 @@ impl RegistryProvider for CommunityIndexProvider {
 pub struct RegistryManager {
     pub paths: AppPaths,
     pub registries: RegistriesConfig,
+    client: reqwest::Client,
 }
 
 impl RegistryManager {
     pub fn new(paths: AppPaths, config: &GlobalConfig) -> Self {
+        let client = build_http_client(10).unwrap_or_else(|_| reqwest::Client::new());
         Self {
             paths,
             registries: config.registries.clone(),
+            client,
         }
     }
 
@@ -568,17 +672,18 @@ impl RegistryManager {
         }
     }
 
-    fn community_provider(&self, source: &RegistrySourceConfig) -> Result<CommunityIndexProvider> {
-        let provider = CommunityIndexProvider::new(
+    fn community_provider(&self, source: &RegistrySourceConfig) -> CommunityIndexProvider {
+        let provider = CommunityIndexProvider::with_client(
             source.id.clone(),
             source.url.clone(),
             self.source_enabled(source),
-        )?;
+            self.client.clone(),
+        );
         let cache_path = self
             .paths
             .registry_cache_dir()
             .join(format!("{}.json", safe_cache_name(&source.id)));
-        Ok(provider.with_cache(cache_path, DEFAULT_COMMUNITY_CACHE_TTL_SECS))
+        provider.with_cache(cache_path, DEFAULT_COMMUNITY_CACHE_TTL_SECS)
     }
 
     async fn search_source(
@@ -589,10 +694,10 @@ impl RegistryManager {
     ) -> Result<Vec<RegistryEntry>> {
         match classify_provider_kind(source) {
             RegistryProviderKind::Community => {
-                self.community_provider(source)?.search(query, limit).await
+                self.community_provider(source).search(query, limit).await
             }
             RegistryProviderKind::Static => {
-                materialize_static_catalog(&self.paths, source)
+                materialize_static_catalog_with_client(&self.paths, source, &self.client)
                     .await?
                     .search(query, limit)
                     .await
@@ -607,13 +712,15 @@ impl RegistryManager {
     ) -> Result<Option<RegistryEntry>> {
         match classify_provider_kind(source) {
             RegistryProviderKind::Community => {
-                let entries = self.community_provider(source)?.search(skill_id, 20).await?;
+                let entries = self.community_provider(source).search(skill_id, 20).await?;
                 Ok(entries
                     .into_iter()
                     .find(|e| e.id == skill_id || e.name.eq_ignore_ascii_case(skill_id)))
             }
             RegistryProviderKind::Static => {
-                let provider = materialize_static_catalog(&self.paths, source).await?;
+                let provider =
+                    materialize_static_catalog_with_client(&self.paths, source, &self.client)
+                        .await?;
                 match provider.find_entry(skill_id) {
                     Ok(entry) => Ok(Some(entry)),
                     Err(SkmError::UnknownSkill(_)) => Ok(None),
@@ -623,27 +730,37 @@ impl RegistryManager {
         }
     }
 
-    /// Searches all enabled registries in configured priority order.
+    /// Searches all enabled registries concurrently, returning hits in configured priority order.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistrySearchHit>> {
+        let enabled_sources: Vec<&RegistrySourceConfig> = self
+            .registries
+            .sources
+            .iter()
+            .filter(|s| self.source_enabled(s))
+            .collect();
+        let results = join_all(
+            enabled_sources
+                .iter()
+                .map(|source| async move { (source.id.as_str(), self.search_source(source, query, limit).await) }),
+        )
+        .await;
+
         let mut hits = Vec::new();
         let mut errors = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
-        for source in &self.registries.sources {
-            if !self.source_enabled(source) {
-                continue;
-            }
-            match self.search_source(source, query, limit).await {
+        for (source_id, res) in results {
+            match res {
                 Ok(entries) => {
                     for entry in entries {
-                        if seen.insert((source.id.clone(), entry.id.clone())) {
+                        if seen.insert((source_id.to_string(), entry.id.clone())) {
                             hits.push(RegistrySearchHit {
-                                provider_id: source.id.clone(),
+                                provider_id: source_id.to_string(),
                                 entry,
                             });
                         }
                     }
                 }
-                Err(e) => errors.push(format!("{}: {e}", source.id)),
+                Err(e) => errors.push(format!("{source_id}: {e}")),
             }
         }
         if hits.is_empty() && !errors.is_empty() {
