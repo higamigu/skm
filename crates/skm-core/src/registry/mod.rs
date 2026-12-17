@@ -474,6 +474,89 @@ pub struct CommunityIndexProvider {
     client: reqwest::Client,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+struct SkillsShSearchSkill {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default, rename = "skillId")]
+    skill_id: String,
+    #[serde(default)]
+    name: String,
+}
+
+impl SkillsShSearchSkill {
+    fn into_registry_entry(self) -> Option<RegistryEntry> {
+        let id = if self.skill_id.trim().is_empty() {
+            self.id
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            self.skill_id.trim().to_string()
+        };
+        let source = self.source.trim();
+        if id.is_empty() || source.is_empty() {
+            return None;
+        }
+        let name = if self.name.trim().is_empty() {
+            id.clone()
+        } else {
+            self.name.trim().to_string()
+        };
+        let source = if source.starts_with("github:")
+            || source.starts_with("gitlab:")
+            || source.starts_with("git@")
+            || source.contains("://")
+        {
+            source.to_string()
+        } else {
+            format!("github:{source}")
+        };
+        Some(RegistryEntry {
+            id,
+            name,
+            description: None,
+            tags: Vec::new(),
+            source,
+            subpath: None,
+            default_ref: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SkillsShSearchResponse {
+    #[serde(default)]
+    skills: Vec<SkillsShSearchSkill>,
+}
+
+fn parse_community_search_response(body: &str, provider_id: &str) -> Result<Vec<RegistryEntry>> {
+    let invalid = |e: serde_json::Error| {
+        SkmError::Registry(format!(
+            "registry '{provider_id}' returned invalid JSON: {e}"
+        ))
+    };
+    let value: serde_json::Value = serde_json::from_str(body).map_err(invalid)?;
+    match value {
+        serde_json::Value::Array(_) => serde_json::from_value(value).map_err(invalid),
+        serde_json::Value::Object(ref obj) if obj.contains_key("skills") => {
+            let parsed: SkillsShSearchResponse = serde_json::from_value(value).map_err(invalid)?;
+            Ok(parsed
+                .skills
+                .into_iter()
+                .filter_map(SkillsShSearchSkill::into_registry_entry)
+                .collect())
+        }
+        _ => Err(SkmError::Registry(format!(
+            "registry '{provider_id}' returned invalid JSON: expected a JSON array or an object with a 'skills' array"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedQuery {
     fetched_at: i64,
@@ -615,10 +698,11 @@ impl RegistryProvider for CommunityIndexProvider {
                 resp.status()
             )));
         }
-        let entries: Vec<RegistryEntry> = resp
-            .json()
+        let body = resp
+            .text()
             .await
-            .map_err(|e| SkmError::Registry(format!("registry '{}' returned invalid JSON: {e}", self.provider_id)))?;
+            .map_err(|e| SkmError::Registry(format!("registry '{}' could not read response body: {e}", self.provider_id)))?;
+        let entries = parse_community_search_response(&body, &self.provider_id)?;
         if let Some(path) = self.cache_path.clone() {
             let q = query.to_string();
             let to_store = entries.clone();
@@ -1245,6 +1329,66 @@ default_ref = "main"
         )
         .unwrap();
         assert!(disabled.search("deploy", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn community_provider_parses_skills_sh_search_response() {
+        let body = serde_json::json!({
+            "query": "caveman",
+            "searchType": "fuzzy",
+            "searchVersion": "algolia",
+            "skills": [
+                {
+                    "id": "juliusbrussee/caveman/caveman",
+                    "source": "juliusbrussee/caveman",
+                    "skillId": "caveman",
+                    "name": "caveman",
+                    "installs": 683572
+                },
+                {
+                    "id": "mattpocock/skills/caveman",
+                    "source": "mattpocock/skills",
+                    "skillId": "caveman",
+                    "name": "caveman",
+                    "installs": 214575
+                }
+            ],
+            "count": 2,
+            "duration_ms": 217,
+            "timings_ms": {
+                "rate_limit": 13.1,
+                "retrieval": 205.3,
+                "total": 230.6
+            },
+            "provider_duration_ms": 205.3
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let provider =
+            CommunityIndexProvider::new("community".into(), format!("http://{addr}"), true)
+                .unwrap();
+        let entries = provider.search("caveman", 10).await.unwrap();
+        server.join().unwrap();
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "caveman");
+        assert_eq!(entries[0].name, "caveman");
+        assert_eq!(entries[0].source, "github:juliusbrussee/caveman");
+        assert_eq!(entries[1].id, "caveman");
+        assert_eq!(entries[1].source, "github:mattpocock/skills");
     }
 
     #[tokio::test]
