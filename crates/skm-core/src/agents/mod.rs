@@ -205,6 +205,7 @@ pub fn load_descriptors(paths: &AppPaths) -> Result<Vec<(AgentDescriptor, bool)>
                 path: path.clone(),
                 message: e.to_string(),
             })?;
+            crate::store::validate_skill_id(&desc.id)?;
             map.insert(desc.id.clone(), (desc, true));
         }
     }

@@ -57,13 +57,11 @@ impl ContentStore {
         }
 
         std::fs::create_dir_all(&self.blobs_dir)?;
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let staging = self.blobs_dir.join(format!(".ingest-{pid}-{nanos}"));
-        copy_dir_recursive(src_dir, &staging)?;
+        let staging_dir = tempfile::Builder::new()
+            .prefix(".ingest-")
+            .tempdir_in(&self.blobs_dir)?;
+        copy_dir_recursive(src_dir, staging_dir.path())?;
+        let staging = staging_dir.keep();
 
         if let Err(e) = std::fs::rename(&staging, &dest) {
             // Concurrent process may have populated the same content-addressed blob
@@ -143,6 +141,15 @@ pub fn validate_skill_id(id: &str) -> Result<()> {
             reason: "skill id must be a single path segment".into(),
         });
     }
+    if id
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(SkmError::UnsafePath {
+            value: id.to_string(),
+            reason: "skill id contains invalid filename characters".into(),
+        });
+    }
     let upper = id.to_ascii_uppercase();
     let stem = upper.split('.').next().unwrap_or(&upper);
     if WINDOWS_RESERVED_NAMES.contains(&stem) {
@@ -179,7 +186,7 @@ pub fn validate_subpath(subpath: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// Ensures no symlink inside `root` resolves outside `root`.
+/// Ensures no symlink inside `root` resolves outside `root` or forms a directory cycle.
 pub fn validate_leaf_tree_no_escape(root: &Path) -> Result<()> {
     let canonical_root = root.canonicalize()?;
     for entry in WalkDir::new(root).follow_links(false) {
@@ -195,6 +202,83 @@ pub fn validate_leaf_tree_no_escape(root: &Path) -> Result<()> {
                     reason: "symlink escapes skill directory boundary".into(),
                 });
             }
+            if resolved.is_dir() {
+                let parent_canon = entry
+                    .path()
+                    .parent()
+                    .unwrap_or(root)
+                    .canonicalize()
+                    .unwrap_or_else(|_| canonical_root.clone());
+                if parent_canon.starts_with(&resolved) {
+                    return Err(SkmError::UnsafePath {
+                        value: entry.path().display().to_string(),
+                        reason: "cyclic directory symlink inside skill directory".into(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_tree_entries(
+    dir: &Path,
+    rel_prefix: &str,
+    canonical_root: &Path,
+    ancestors: &mut Vec<PathBuf>,
+    files: &mut Vec<(String, PathBuf)>,
+    dirs: &mut Vec<String>,
+) -> Result<()> {
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if IGNORED_OS_JUNK.contains(&name_str.as_ref()) {
+            continue;
+        }
+        let path = entry.path();
+        let rel = if rel_prefix.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            let canon = path.canonicalize()?;
+            dirs.push(rel.clone());
+            ancestors.push(canon);
+            collect_tree_entries(&path, &rel, canonical_root, ancestors, files, dirs)?;
+            ancestors.pop();
+        } else if ft.is_file() {
+            files.push((rel, path));
+        } else if ft.is_symlink() {
+            let resolved = path.canonicalize().map_err(|_| SkmError::UnsafePath {
+                value: path.display().to_string(),
+                reason: "dangling symlink inside skill directory".into(),
+            })?;
+            if !resolved.starts_with(canonical_root) {
+                return Err(SkmError::UnsafePath {
+                    value: path.display().to_string(),
+                    reason: "symlink escapes skill directory boundary".into(),
+                });
+            }
+            if resolved.is_file() {
+                files.push((rel, resolved));
+            } else if resolved.is_dir() {
+                if ancestors.iter().any(|a| a == &resolved) {
+                    return Err(SkmError::UnsafePath {
+                        value: path.display().to_string(),
+                        reason: "cyclic directory symlink inside skill directory".into(),
+                    });
+                }
+                dirs.push(rel.clone());
+                ancestors.push(resolved.clone());
+                collect_tree_entries(&resolved, &rel, canonical_root, ancestors, files, dirs)?;
+                ancestors.pop();
+            }
         }
     }
     Ok(())
@@ -203,33 +287,11 @@ pub fn validate_leaf_tree_no_escape(root: &Path) -> Result<()> {
 /// Deterministic cross-OS `blake3` digest over a skill directory.
 /// Sorts relative paths lexicographically using `/` separators and ignores OS junk files.
 pub fn hash_directory(root: &Path) -> Result<String> {
+    let canonical_root = root.canonicalize()?;
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
-        let path = entry.path();
-        if path == root {
-            continue;
-        }
-        let file_name = entry.file_name().to_string_lossy();
-        if IGNORED_OS_JUNK.contains(&file_name.as_ref()) {
-            continue;
-        }
-        if entry.file_type().is_dir() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|e| SkmError::Other(e.into()))?;
-        let norm = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-        files.push((norm, path.to_path_buf()));
-    }
+    let mut dirs: Vec<String> = Vec::new();
+    let mut ancestors = vec![canonical_root.clone()];
+    collect_tree_entries(root, "", &canonical_root, &mut ancestors, &mut files, &mut dirs)?;
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -248,34 +310,28 @@ pub fn hash_directory(root: &Path) -> Result<String> {
 
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
-    for entry in WalkDir::new(src).follow_links(false) {
-        let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
-        let path = entry.path();
-        let file_name = entry.file_name().to_string_lossy();
-        if path != src && IGNORED_OS_JUNK.contains(&file_name.as_ref()) {
-            continue;
+    let canonical_root = src.canonicalize()?;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut ancestors = vec![canonical_root.clone()];
+    collect_tree_entries(src, "", &canonical_root, &mut ancestors, &mut files, &mut dirs)?;
+
+    for rel_dir in dirs {
+        let mut target = dst.to_path_buf();
+        for seg in rel_dir.split('/') {
+            target.push(seg);
         }
-        let rel = path
-            .strip_prefix(src)
-            .map_err(|e| SkmError::Other(e.into()))?;
-        let target = dst.join(rel);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-        } else if entry.file_type().is_file() {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(path, &target)?;
-        } else if entry.path_is_symlink() {
-            // Preserve safe internal symlinks as copies to stay cross-OS portable
-            let resolved = path.canonicalize()?;
-            if resolved.is_file() {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(&resolved, &target)?;
-            }
+        std::fs::create_dir_all(&target)?;
+    }
+    for (rel_file, src_path) in files {
+        let mut target = dst.to_path_buf();
+        for seg in rel_file.split('/') {
+            target.push(seg);
         }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&src_path, &target)?;
     }
     Ok(())
 }
@@ -293,6 +349,10 @@ mod tests {
         assert!(validate_skill_id(".hidden").is_err());
         assert!(validate_skill_id("CON").is_err());
         assert!(validate_skill_id("nul.txt").is_err());
+        assert!(validate_skill_id("bad:name").is_err());
+        assert!(validate_skill_id("bad?name").is_err());
+        assert!(validate_skill_id("bad*name").is_err());
+        assert!(validate_skill_id("bad\nname").is_err());
     }
 
     #[test]
@@ -336,5 +396,26 @@ mod tests {
         let removed = store.garbage_collect(&HashSet::new(), false).unwrap();
         assert_eq!(removed.len(), 1);
         assert!(!blob1.blob_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_dir_symlink_hashes_and_ingests_consistently_and_rejects_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let store = ContentStore::new(tmp.path().join("blobs"));
+        let skill_src = tmp.path().join("src_skill");
+        std::fs::create_dir_all(skill_src.join("real_docs")).unwrap();
+        std::fs::write(skill_src.join("SKILL.md"), "---\nname: demo\n---\nhello").unwrap();
+        std::fs::write(skill_src.join("real_docs/guide.md"), "# Guide").unwrap();
+        std::os::unix::fs::symlink(skill_src.join("real_docs"), skill_src.join("docs_link"))
+            .unwrap();
+
+        let blob = store.ingest_directory(&skill_src).unwrap();
+        assert!(store.verify_blob(&blob.blob_path, &blob.content_hash).unwrap());
+        assert!(blob.blob_path.join("docs_link/guide.md").is_file());
+
+        // Cyclic directory symlink pointing to skill root must be rejected
+        std::os::unix::fs::symlink(&skill_src, skill_src.join("loop")).unwrap();
+        assert!(store.ingest_directory(&skill_src).is_err());
     }
 }

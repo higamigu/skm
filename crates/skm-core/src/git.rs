@@ -4,6 +4,62 @@ use crate::manifest::GitMode;
 use crate::store::validate_subpath;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validates a Git remote URL/path against option injection and dangerous remote helpers.
+pub fn validate_git_source(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(SkmError::InvalidArgument(
+            "git source URL cannot be empty".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(SkmError::UnsafePath {
+            value: url.to_string(),
+            reason: "git source URL cannot start with '-'".into(),
+        });
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(SkmError::UnsafePath {
+            value: url.to_string(),
+            reason: "git source URL contains invalid control characters".into(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") {
+        return Err(SkmError::UnsafePath {
+            value: url.to_string(),
+            reason: "unsafe git remote helper scheme is not allowed".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a Git ref / revision spec against option injection.
+pub fn validate_git_ref(ref_spec: &str) -> Result<()> {
+    let trimmed = ref_spec.trim();
+    if trimmed.is_empty() {
+        return Err(SkmError::InvalidArgument(
+            "git ref cannot be empty".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(SkmError::UnsafePath {
+            value: ref_spec.to_string(),
+            reason: "git ref cannot start with '-'".into(),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(SkmError::UnsafePath {
+            value: ref_spec.to_string(),
+            reason: "git ref contains whitespace or control characters".into(),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct GitCheckoutResult {
@@ -49,6 +105,13 @@ impl GitClient {
         force_fetch: bool,
     ) -> Result<GitCheckoutResult> {
         let canonical_url = Self::normalize_source_url(raw_source);
+        validate_git_source(&canonical_url)?;
+        if let Some(r) = ref_name {
+            validate_git_ref(r)?;
+        }
+        if let Some(sha) = pinned_commit {
+            validate_git_ref(sha)?;
+        }
         let bare_dir = self.cache_repo_path(&canonical_url);
 
         if !bare_dir.exists() {
@@ -58,6 +121,7 @@ impl GitClient {
                     "init",
                     "--bare",
                     "--quiet",
+                    "--",
                     bare_dir.to_string_lossy().as_ref(),
                 ],
                 None,
@@ -69,6 +133,7 @@ impl GitClient {
                     bare_dir.to_string_lossy().as_ref(),
                     "remote",
                     "add",
+                    "--",
                     "origin",
                     &canonical_url,
                 ],
@@ -137,6 +202,7 @@ impl GitClient {
         subpath: Option<&str>,
         dest_dir: &Path,
     ) -> Result<()> {
+        validate_git_ref(commit)?;
         let bare_dir = self.cache_repo_path(canonical_url);
         if !bare_dir.exists() {
             return Err(SkmError::Git(format!(
@@ -171,7 +237,8 @@ impl GitClient {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_index = bare_dir.join(format!("skm-index-{pid}-{nanos}"));
+        let seq = TMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_index = bare_dir.join(format!("skm-index-{pid}-{nanos}-{seq}"));
         let idx_str = tmp_index.to_string_lossy().into_owned();
         let envs = [("GIT_INDEX_FILE", idx_str.as_str())];
 
@@ -208,10 +275,13 @@ impl GitClient {
         res
     }
 
-    /// Fetches specific object IDs (e.g. SKILL.md blobs) into the shared cache in one request.
+    /// Fetches specific object IDs (e.g. SKILL.md blobs) into the shared cache in bounded batches.
     pub fn fetch_object_ids(&self, canonical_url: &str, oids: &[String]) -> Result<()> {
         if oids.is_empty() {
             return Ok(());
+        }
+        for oid in oids {
+            validate_git_ref(oid)?;
         }
         let bare_dir = self.cache_repo_path(canonical_url);
         if !bare_dir.exists() {
@@ -220,21 +290,24 @@ impl GitClient {
             )));
         }
         let bare_str = bare_dir.to_string_lossy().into_owned();
-        let mut args: Vec<&str> = vec![
-            "--git-dir",
-            bare_str.as_str(),
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--depth",
-            "1",
-            "--no-write-fetch-head",
-            "origin",
-        ];
-        for oid in oids {
-            args.push(oid.as_str());
+        for chunk in oids.chunks(200) {
+            let mut args: Vec<&str> = vec![
+                "--git-dir",
+                bare_str.as_str(),
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth",
+                "1",
+                "--no-write-fetch-head",
+                "--",
+                "origin",
+            ];
+            for oid in chunk {
+                args.push(oid.as_str());
+            }
+            run_git(&args, None, &[])?;
         }
-        run_git(&args, None, &[])?;
         Ok(())
     }
 
@@ -253,6 +326,15 @@ impl GitClient {
         }
         if paths.is_empty() {
             return Ok(Vec::new());
+        }
+        validate_git_ref(commit)?;
+        for p in paths {
+            if p.contains('\n') || p.contains('\r') || p.contains('\0') {
+                return Err(SkmError::UnsafePath {
+                    value: p.clone(),
+                    reason: "git file path contains control characters".into(),
+                });
+            }
         }
 
         use std::io::Write;
@@ -303,9 +385,13 @@ impl GitClient {
             };
             let header = String::from_utf8_lossy(&buf[..nl]).into_owned();
             buf = &buf[nl + 1..];
-            if header.is_empty() || header.ends_with(" missing") {
+            if header.is_empty()
+                || header.ends_with(" missing")
+                || header.ends_with(" ambiguous")
+                || header.ends_with(" excluded")
+            {
                 return Err(SkmError::Git(format!(
-                    "git object missing for {commit}:{path}"
+                    "git object unavailable for {commit}:{path}: {header}"
                 )));
             }
             let size: usize = header
@@ -329,6 +415,7 @@ impl GitClient {
 
     /// Reads a single file (e.g. `preset.toml`) at `commit:file_path` from the shared bare cache.
     pub fn show_file(&self, canonical_url: &str, commit: &str, file_path: &str) -> Result<String> {
+        validate_git_ref(commit)?;
         let bare_dir = self.cache_repo_path(canonical_url);
         let clean = validate_subpath(file_path)?;
         let rel_slash = clean
@@ -365,6 +452,7 @@ fn commit_exists(bare_dir: &Path, sha: &str) -> bool {
 }
 
 fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
+    validate_git_ref(ref_spec)?;
     // Try treeless shallow fetch first; fall back to standard shallow fetch if remote doesn't support partial clone
     let bare_str = bare_dir.to_string_lossy();
     let fast = run_git(
@@ -378,6 +466,7 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
             "--depth",
             "1",
             "--filter=blob:none",
+            "--",
             "origin",
             ref_spec,
         ],
@@ -397,6 +486,7 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
             "--quiet",
             "--depth",
             "1",
+            "--",
             "origin",
             ref_spec,
         ],
@@ -407,6 +497,7 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
 }
 
 fn fetch_full_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
+    validate_git_ref(ref_spec)?;
     let bare_str = bare_dir.to_string_lossy();
     run_git(
         &[
@@ -416,6 +507,7 @@ fn fetch_full_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
             bare_str.as_ref(),
             "fetch",
             "--quiet",
+            "--",
             "origin",
             ref_spec,
         ],
@@ -678,5 +770,18 @@ mod tests {
         write_fenced_exclude_block(&exclude, &workspace_fence_key(&wt), &[".claude/skills/a".into()])
             .unwrap();
         assert!(exclude.is_file());
+    }
+
+    #[test]
+    fn git_source_and_ref_validation_blocks_option_injection() {
+        assert!(validate_git_source("https://github.com/org/repo.git").is_ok());
+        assert!(validate_git_source("--upload-pack=id").is_err());
+        assert!(validate_git_source("ext::sh -c id").is_err());
+        assert!(validate_git_source("FD::1").is_err());
+        assert!(validate_git_ref("main").is_ok());
+        assert!(validate_git_ref("v1.2.3").is_ok());
+        assert!(validate_git_ref("--upload-pack=id").is_err());
+        assert!(validate_git_ref("-u").is_err());
+        assert!(validate_git_ref("main --evil").is_err());
     }
 }
