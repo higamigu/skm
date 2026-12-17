@@ -35,6 +35,8 @@ pub struct PlanContext {
     pub adopt: bool,
     pub force: bool,
     pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
+    /// Allow running inline recipe commands defined in the committed project `skm.toml`.
+    pub trust_recipes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,9 @@ pub enum ConflictReason {
     /// The MCP server spec failed validation (missing fields, raw secret literal, or a value
     /// the target agent's config format cannot express). Only this server is skipped.
     InvalidMcpServer { message: String },
+    /// A recipe hook runs commands defined in a manifest skm does not trust by default
+    /// (a team preset, or a committed project `skm.toml`).
+    UntrustedRecipeCommand { source: String, hint: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,7 +9,9 @@ use crate::engine::plan::{
 };
 use crate::error::{Result, SkmError};
 use crate::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
-use crate::manifest::{HookEvent, HookKind, HookSpec, ResolvedManifest};
+use crate::manifest::{
+    HookEvent, HookKind, HookSpec, ManifestLayer, ResolvedHookEntry, ResolvedManifest,
+};
 use crate::recipes::{compare_semver, probe_binary_version, RecipeDescriptor};
 use crate::store::validate_skill_id;
 use serde::{Deserialize, Serialize};
@@ -120,6 +122,37 @@ pub fn resolve_recipe_for_hook(
     Ok((desc, binary_path))
 }
 
+/// Returns `(source, hint)` when a recipe hook carries inline command fields (`binary`,
+/// `install_cmd`, `uninstall_cmd`, `status_cmd`) from a manifest skm does not trust:
+///
+/// - a team preset: never trusted; presets may only reference built-in or user recipe IDs;
+/// - the committed project `skm.toml`: trusted only with `trust_recipes` (`--trust-recipes`).
+///
+/// `skm.local.toml` and the global manifest are written by the user and always trusted.
+pub fn untrusted_recipe_source(
+    entry: &ResolvedHookEntry,
+    scope: LedgerScope,
+    trust_recipes: bool,
+) -> Option<(String, String)> {
+    let layers: Vec<ManifestLayer> = entry.command_origins.layers().collect();
+    if layers.contains(&ManifestLayer::Preset) {
+        let preset = entry.from_preset.clone().unwrap_or_else(|| "?".into());
+        return Some((
+            format!("preset:{preset}"),
+            "team presets may only reference built-in or user recipes by ID; copy the hook into skm.local.toml to run custom commands".into(),
+        ));
+    }
+    if scope == LedgerScope::Project
+        && layers.contains(&ManifestLayer::Base)
+        && !trust_recipes
+    {
+        return Some((
+            "skm.toml".into(),
+            "review the hook's commands, then run `skm sync --trust-recipes` to allow them".into(),
+        ));
+    }
+    None
+}
 
 /// Hash identifying what a recipe install would run; a change triggers a re-install.
 pub fn recipe_content_hash(desc: &RecipeDescriptor, scope: LedgerScope) -> String {
@@ -282,10 +315,23 @@ impl ArtifactAdapter for HookAdapter {
                         }
                     }
 
-                    let (desc, binary_path) =
-                        resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
                     let target =
                         recipe_target_path(ctx.scope, ctx.workspace_root.as_deref(), hook_id);
+                    if let Some((source, hint)) = untrusted_recipe_source(entry, ctx.scope, ctx.trust_recipes) {
+                        // Do not resolve or probe anything: even `binary --version` would run
+                        // an executable chosen by an untrusted manifest. The hook stays in
+                        // `desired_recipes`, so an earlier install is kept, not uninstalled.
+                        ops.push(SyncOp::SkipConflict {
+                            artifact_id: hook_id.clone(),
+                            agent_ids: matched_agents,
+                            target,
+                            reason: ConflictReason::UntrustedRecipeCommand { source, hint },
+                        });
+                        continue;
+                    }
+
+                    let (desc, binary_path) =
+                        resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
                     let mkey = recipe_managed_key(hook_id);
 
                     if binary_path.is_none() {
@@ -867,5 +913,65 @@ impl ArtifactAdapter for HookAdapter {
         }
 
         Ok(ops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{AgentSelection, HookCommandOrigins};
+
+    fn recipe_entry(origins: HookCommandOrigins, from_preset: Option<&str>) -> ResolvedHookEntry {
+        ResolvedHookEntry {
+            id: "x".into(),
+            spec: HookSpec {
+                kind: Some(HookKind::Recipe),
+                binary: Some("sh".into()),
+                install_cmd: Some(vec!["sh".into(), "-c".into(), "true".into()]),
+                ..Default::default()
+            },
+            agents: AgentSelection::All,
+            from_preset: from_preset.map(str::to_string),
+            is_local_override: false,
+            command_origins: origins,
+        }
+    }
+
+    #[test]
+    fn recipe_commands_from_presets_are_never_trusted() {
+        let origins = HookCommandOrigins {
+            binary: Some(ManifestLayer::Preset),
+            install_cmd: Some(ManifestLayer::Preset),
+            ..Default::default()
+        };
+        let entry = recipe_entry(origins, Some("team"));
+        for (scope, trust) in [
+            (LedgerScope::Project, false),
+            (LedgerScope::Project, true),
+            (LedgerScope::Global, true),
+        ] {
+            let (source, _) = untrusted_recipe_source(&entry, scope, trust).unwrap();
+            assert_eq!(source, "preset:team");
+        }
+    }
+
+    #[test]
+    fn recipe_commands_from_shared_project_manifest_need_trust_flag() {
+        let base = HookCommandOrigins {
+            install_cmd: Some(ManifestLayer::Base),
+            ..Default::default()
+        };
+        let entry = recipe_entry(base, None);
+        assert!(untrusted_recipe_source(&entry, LedgerScope::Project, false).is_some());
+        assert!(untrusted_recipe_source(&entry, LedgerScope::Project, true).is_none());
+        // The global manifest is the user's own
+        assert!(untrusted_recipe_source(&entry, LedgerScope::Global, false).is_none());
+
+        let local = HookCommandOrigins {
+            install_cmd: Some(ManifestLayer::Local),
+            ..Default::default()
+        };
+        let entry = recipe_entry(local, None);
+        assert!(untrusted_recipe_source(&entry, LedgerScope::Project, false).is_none());
     }
 }

@@ -3,7 +3,7 @@ pub mod plan;
 
 use crate::adapters::hooks::{
     recipe_content_hash, recipe_managed_key, recipe_target_path, render_native_hook,
-    resolve_recipe_for_hook, HookAdapter,
+    resolve_recipe_for_hook, untrusted_recipe_source, HookAdapter,
     StoredArrayHookMetadata,
 };
 use crate::adapters::mcp::{
@@ -58,6 +58,9 @@ pub struct SyncOptions {
     pub update_filter: Option<String>,
     pub agent_filter: Option<Vec<String>>,
     pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
+    /// Allow running inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`) that are
+    /// defined in the committed project `skm.toml`. Commands from team presets are never run.
+    pub trust_recipes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,6 +709,7 @@ impl Engine {
             adopt: opts.adopt,
             force: opts.force,
             conflict_resolutions: opts.conflict_resolutions.clone(),
+            trust_recipes: opts.trust_recipes,
         };
 
         let adapters: Vec<Box<dyn ArtifactAdapter>> = vec![
@@ -1260,7 +1264,9 @@ impl Engine {
                         }
                         _ => false,
                     };
-                    let recipe_conflict = !binary_found;
+                    let untrusted = !recipe_current
+                        && untrusted_recipe_source(entry, scope, false).is_some();
+                    let recipe_conflict = !binary_found || untrusted;
                     if recipe_conflict {
                         conflicts += 1;
                     } else if !recipe_current {
@@ -1806,6 +1812,27 @@ impl Engine {
                 }
                 match spec.resolved_kind() {
                     Some(HookKind::Recipe) => {
+                        // Health checks run `binary --version` and `status_cmd`. Never run
+                        // inline commands from the committed project skm.toml here; sync
+                        // only runs them with `--trust-recipes`.
+                        let is_shared_project_manifest = sc == LedgerScope::Project
+                            && mpath.file_name().is_some_and(|n| n == "skm.toml");
+                        let has_inline_commands = spec.binary.is_some()
+                            || spec.install_cmd.is_some()
+                            || spec.uninstall_cmd.is_some()
+                            || spec.status_cmd.is_some();
+                        if is_shared_project_manifest && has_inline_commands {
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Info,
+                                code: "recipe_inline_untrusted".into(),
+                                message: format!(
+                                    "hook recipe '{hook_id}' defines inline commands in the shared skm.toml; health check skipped (sync requires --trust-recipes)"
+                                ),
+                                path: Some(mpath.clone()),
+                                fixed: false,
+                            });
+                            continue;
+                        }
                         if let Ok((desc, bin_path)) =
                             resolve_recipe_for_hook(hook_id, spec, &recipes)
                         {
@@ -3803,6 +3830,55 @@ status_cmd = ["{tool_str}", "status"]
         .unwrap();
         std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         tool_path.to_string_lossy().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_recipe_in_shared_project_manifest_requires_trust() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "inline-tool", 0);
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+                 [hooks.inline]\nkind = \"recipe\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\n"
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+
+        let untrusted = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(untrusted.skipped_conflicts, 1);
+        assert!(untrusted.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict { reason: ConflictReason::UntrustedRecipeCommand { .. }, .. }
+        )));
+        assert!(!ws.join(".inline-tool-installed").exists());
+        let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        assert_eq!(status.conflicts, 1);
+
+        let trusted = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    trust_recipes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(trusted.skipped_conflicts, 0);
+        assert!(ws.join(".inline-tool-installed").is_file());
+
+        // Once installed and unchanged, a plain sync neither re-runs nor uninstalls it.
+        let plain = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(!plain.plan.ops.iter().any(|op| matches!(op, SyncOp::RunHookRecipe { .. })));
     }
 
     #[cfg(unix)]

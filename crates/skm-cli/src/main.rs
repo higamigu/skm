@@ -294,6 +294,10 @@ enum Commands {
         /// Overwrite drifted managed copies and unmanaged existing paths
         #[arg(long)]
         force: bool,
+        /// Run inline recipe hook commands (binary/install_cmd/uninstall_cmd) defined in the
+        /// committed project skm.toml. Review them first: they run under your account.
+        #[arg(long)]
+        trust_recipes: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -538,6 +542,7 @@ async fn run(cli: Cli) -> Result<i32> {
             all,
             adopt,
             force,
+            trust_recipes,
             json,
         }) => {
             let engine = Engine::open(paths)?;
@@ -555,6 +560,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     Some(agents)
                 },
                 conflict_resolutions: Default::default(),
+                trust_recipes,
             };
 
             let mut reports = Vec::new();

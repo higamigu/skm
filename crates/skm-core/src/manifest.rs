@@ -330,6 +330,59 @@ pub struct ResolvedHookEntry {
     pub agents: AgentSelection,
     pub from_preset: Option<String>,
     pub is_local_override: bool,
+    /// Which manifest layer last set each command-bearing recipe field. Used to refuse running
+    /// commands that come from manifests the user did not write themselves.
+    pub command_origins: HookCommandOrigins,
+}
+
+/// The manifest layer a resolved value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestLayer {
+    /// A remote team preset.
+    Preset,
+    /// The base `skm.toml` (committed and shared in project scope).
+    Base,
+    /// The personal `skm.local.toml` overlay.
+    Local,
+}
+
+/// Per-field provenance for the recipe fields that cause skm to execute something.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookCommandOrigins {
+    pub binary: Option<ManifestLayer>,
+    pub install_cmd: Option<ManifestLayer>,
+    pub uninstall_cmd: Option<ManifestLayer>,
+    pub status_cmd: Option<ManifestLayer>,
+}
+
+impl HookCommandOrigins {
+    fn from_spec(spec: &HookSpec, layer: ManifestLayer) -> Self {
+        let mut o = Self::default();
+        o.overlay(spec, layer);
+        o
+    }
+
+    fn overlay(&mut self, spec: &HookSpec, layer: ManifestLayer) {
+        if spec.binary.is_some() {
+            self.binary = Some(layer);
+        }
+        if spec.install_cmd.is_some() {
+            self.install_cmd = Some(layer);
+        }
+        if spec.uninstall_cmd.is_some() {
+            self.uninstall_cmd = Some(layer);
+        }
+        if spec.status_cmd.is_some() {
+            self.status_cmd = Some(layer);
+        }
+    }
+
+    /// All layers that contributed an inline command-bearing field.
+    pub fn layers(&self) -> impl Iterator<Item = ManifestLayer> {
+        [self.binary, self.install_cmd, self.uninstall_cmd, self.status_cmd]
+            .into_iter()
+            .flatten()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -442,6 +495,7 @@ pub fn resolve_manifest(
                     spec: spec.clone(),
                     from_preset: Some(preset_id.clone()),
                     is_local_override: false,
+                    command_origins: HookCommandOrigins::from_spec(spec, ManifestLayer::Preset),
                 },
             );
         }
@@ -607,6 +661,11 @@ fn apply_hook_overlay(
     overlay: &HookSpec,
     is_local: bool,
 ) {
+    let layer = if is_local {
+        ManifestLayer::Local
+    } else {
+        ManifestLayer::Base
+    };
     if let Some(existing) = merged.get_mut(hook_id) {
         if overlay.kind.is_some() {
             existing.spec.kind = overlay.kind;
@@ -651,6 +710,7 @@ fn apply_hook_overlay(
         if is_local {
             existing.is_local_override = true;
         }
+        existing.command_origins.overlay(overlay, layer);
     } else {
         merged.insert(
             hook_id.to_string(),
@@ -660,6 +720,7 @@ fn apply_hook_overlay(
                 spec: overlay.clone(),
                 from_preset: None,
                 is_local_override: is_local,
+                command_origins: HookCommandOrigins::from_spec(overlay, layer),
             },
         );
     }
