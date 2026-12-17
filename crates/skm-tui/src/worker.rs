@@ -1,3 +1,4 @@
+use skm_core::adapters::mcp::collect_mcp_env_refs;
 use skm_core::agents::{ensure_user_descriptor_file, probe_agents, ResolvedAgent};
 use skm_core::config::{expand_path, AppPaths, GlobalConfig};
 use skm_core::discovery::parse_skill_md_str;
@@ -7,7 +8,9 @@ use skm_core::engine::{
     SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
 use skm_core::ledger::LedgerScope;
-use skm_core::manifest::{AgentSelection, Lockfile, PresetSpec, derive_preset_id};
+use skm_core::manifest::{
+    derive_preset_id, AgentSelection, HookEvent, HookKind, Lockfile, McpTransport, PresetSpec,
+};
 use skm_core::registry::{RegistryEntry, RegistryManager};
 pub use skm_core::registry::RegistrySearchHit;
 use std::collections::BTreeMap;
@@ -34,6 +37,36 @@ pub struct SkillDetail {
 }
 
 #[derive(Debug, Clone)]
+pub struct McpDetail {
+    pub id: String,
+    pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub env_vars: Vec<String>,
+    pub agent_selection: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HookDetail {
+    pub id: String,
+    pub kind: HookKind,
+    pub recipe_id: Option<String>,
+    pub binary: Option<String>,
+    pub event: Option<HookEvent>,
+    pub matcher: Option<String>,
+    pub command: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub agent_selection: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct RefreshPayload {
     pub scope: LedgerScope,
     pub status: StatusReport,
@@ -41,6 +74,8 @@ pub struct RefreshPayload {
     pub plan: SyncPlan,
     pub plan_error: Option<String>,
     pub details: BTreeMap<String, SkillDetail>,
+    pub mcp_details: BTreeMap<String, McpDetail>,
+    pub hook_details: BTreeMap<String, HookDetail>,
     pub detail_error: Option<String>,
     pub doctor: Result<DoctorReport, String>,
 }
@@ -585,10 +620,50 @@ pub fn build_refresh(
         .map_err(|e| e.to_string());
 
     let mut details = BTreeMap::new();
+    let mut mcp_details = BTreeMap::new();
+    let mut hook_details = BTreeMap::new();
     let mut detail_error = None;
     match engine.load_and_resolve_manifest(scope, workspace_root.as_deref(), false) {
         Ok((resolved, _, _)) => {
             let base_dir = scope_base_dir(paths, scope, workspace_root.as_deref());
+            for (id, entry) in &resolved.mcp {
+                mcp_details.insert(
+                    id.clone(),
+                    McpDetail {
+                        id: id.clone(),
+                        transport: entry.spec.transport.unwrap_or(McpTransport::Stdio),
+                        command: entry.spec.command.clone(),
+                        args: entry.spec.args.clone().unwrap_or_default(),
+                        url: entry.spec.url.clone(),
+                        env: entry.spec.env.clone().unwrap_or_default(),
+                        headers: entry.spec.headers.clone().unwrap_or_default(),
+                        env_vars: collect_mcp_env_refs(&entry.spec),
+                        agent_selection: entry.agents.clone(),
+                        from_preset: entry.from_preset.clone(),
+                        is_local_override: entry.is_local_override,
+                    },
+                );
+            }
+            for (id, entry) in &resolved.hooks {
+                if let Some(kind) = entry.spec.resolved_kind() {
+                    hook_details.insert(
+                        id.clone(),
+                        HookDetail {
+                            id: id.clone(),
+                            kind,
+                            recipe_id: entry.spec.recipe.clone(),
+                            binary: entry.spec.binary.clone(),
+                            event: entry.spec.event,
+                            matcher: entry.spec.matcher.clone(),
+                            command: entry.spec.command.clone(),
+                            timeout_secs: entry.spec.timeout_secs,
+                            agent_selection: entry.agents.clone(),
+                            from_preset: entry.from_preset.clone(),
+                            is_local_override: entry.is_local_override,
+                        },
+                    );
+                }
+            }
             for (id, entry) in &resolved.skills {
                 let locked = lockfile.find_skill(id);
                 let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
@@ -677,6 +752,8 @@ pub fn build_refresh(
         plan,
         plan_error,
         details,
+        mcp_details,
+        hook_details,
         detail_error,
         doctor,
     })

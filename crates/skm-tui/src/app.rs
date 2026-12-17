@@ -1,15 +1,21 @@
 use crate::worker::{
-    ApplyOutcome, Command, DoctorFixOutcome, Event, OverrideAction, RefreshPayload, SkillDetail,
+    ApplyOutcome, Command, DoctorFixOutcome, Event, HookDetail, McpDetail, OverrideAction,
+    RefreshPayload, SkillDetail,
 };
 use skm_core::agents::{AgentState, ResolvedAgent};
 use skm_core::config::{atomic_write, AppPaths, GlobalConfig};
-use skm_core::engine::plan::{SyncOp, SyncPlan};
-use skm_core::engine::{CellStatus, ConflictResolution};
-use skm_core::ledger::LedgerScope;
-use skm_core::manifest::{
-    remove_skill_from_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
-    AgentSelection, Manifest,
+use skm_core::engine::plan::{RecipeAction, SyncOp, SyncPlan};
+use skm_core::engine::{
+    CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, McpCellStatus,
 };
+use skm_core::ledger::{ArtifactKind, LedgerScope};
+use skm_core::manifest::{
+    remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
+    set_hook_agents_in_manifest, set_hook_enabled_in_manifest, set_mcp_agents_in_manifest,
+    set_mcp_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
+    upsert_hook_in_manifest, AgentSelection, HookKind, HookSpec, Manifest, McpTransport,
+};
+use skm_core::recipes::ResolvedRecipe;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,10 +27,19 @@ pub enum Tab {
     Discover,
     Agents,
     Doctor,
+    Mcp,
+    Hooks,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Matrix, Tab::Discover, Tab::Agents, Tab::Doctor];
+    pub const ALL: [Tab; 6] = [
+        Tab::Matrix,
+        Tab::Discover,
+        Tab::Agents,
+        Tab::Doctor,
+        Tab::Mcp,
+        Tab::Hooks,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +161,86 @@ impl CellGlyph {
 }
 
 #[derive(Debug, Clone)]
+pub struct McpListRow {
+    pub mcp_id: String,
+    pub transport: McpTransport,
+    pub summary: String,
+    pub env_vars: Vec<String>,
+    pub cells: BTreeMap<String, McpCellStatus>,
+    pub is_removed: bool,
+    pub from_preset: Option<String>,
+    pub agent_selection: Option<AgentSelection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpCellGlyph {
+    Synced,
+    StagedAdd,
+    StagedRemove,
+    Conflict,
+    Unsupported,
+    Off,
+}
+
+impl McpCellGlyph {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            McpCellGlyph::Synced => "●",
+            McpCellGlyph::StagedAdd => "◇",
+            McpCellGlyph::StagedRemove => "×",
+            McpCellGlyph::Conflict => "⚠",
+            McpCellGlyph::Unsupported => "—",
+            McpCellGlyph::Off => "○",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum HookListItem {
+    Configured {
+        row: HookStatusRow,
+        is_removed: bool,
+        agent_selection: Option<AgentSelection>,
+    },
+    AvailableRecipe {
+        recipe: ResolvedRecipe,
+        staged_uninstall: bool,
+    },
+}
+
+impl HookListItem {
+    pub fn id(&self) -> &str {
+        match self {
+            HookListItem::Configured { row, .. } => &row.hook_id,
+            HookListItem::AvailableRecipe { recipe, .. } => &recipe.descriptor.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookCellGlyph {
+    Synced,
+    StagedAdd,
+    StagedRemove,
+    Conflict,
+    UnsupportedDriver,
+    Off,
+}
+
+impl HookCellGlyph {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            HookCellGlyph::Synced => "●",
+            HookCellGlyph::StagedAdd => "◇",
+            HookCellGlyph::StagedRemove => "×",
+            HookCellGlyph::Conflict => "⚠",
+            HookCellGlyph::UnsupportedDriver => "⊘",
+            HookCellGlyph::Off => "○",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
     pub is_error: bool,
@@ -169,6 +264,8 @@ pub struct App {
     pub plan: SyncPlan,
     pub plan_error: Option<String>,
     pub details: BTreeMap<String, SkillDetail>,
+    pub mcp_details: BTreeMap<String, McpDetail>,
+    pub hook_details: BTreeMap<String, HookDetail>,
     pub detail_error: Option<String>,
     pub doctor: Option<skm_core::engine::DoctorReport>,
     pub doctor_error: Option<String>,
@@ -184,6 +281,10 @@ pub struct App {
     pub filter_editing: bool,
     pub selected_skill: usize,
     pub selected_agent: usize,
+    pub selected_mcp: usize,
+    pub selected_mcp_agent: usize,
+    pub selected_hook: usize,
+    pub selected_hook_agent: usize,
     pub preview_visible: bool,
     pub undo_stack: Vec<UndoEntry>,
     pub update_available: HashSet<String>,
@@ -232,6 +333,8 @@ impl App {
             plan: SyncPlan::default(),
             plan_error: None,
             details: BTreeMap::new(),
+            mcp_details: BTreeMap::new(),
+            hook_details: BTreeMap::new(),
             detail_error: None,
             doctor: None,
             doctor_error: None,
@@ -247,6 +350,10 @@ impl App {
             filter_editing: false,
             selected_skill: 0,
             selected_agent: 0,
+            selected_mcp: 0,
+            selected_mcp_agent: 0,
+            selected_hook: 0,
+            selected_hook_agent: 0,
             preview_visible: config.tui.preview_pane,
             undo_stack: Vec::new(),
             update_available: HashSet::new(),
@@ -467,6 +574,8 @@ impl App {
     pub fn apply_refresh(&mut self, payload: RefreshPayload) {
         if self.scope != payload.scope {
             self.details.clear();
+            self.mcp_details.clear();
+            self.hook_details.clear();
         }
         self.scope = payload.scope;
         self.status = Some(payload.status);
@@ -474,6 +583,8 @@ impl App {
         self.plan = payload.plan;
         self.plan_error = payload.plan_error;
         self.detail_error = payload.detail_error;
+        self.mcp_details = payload.mcp_details;
+        self.hook_details = payload.hook_details;
 
         // Retain only active skills from the payload and ghost rows still staged for removal
         let ghost_ids: HashSet<&str> = self
@@ -913,7 +1024,10 @@ impl App {
                     agent_ids,
                     ..
                 } => (artifact_id, agent_ids, CellGlyph::Conflict),
-                SyncOp::UpdateGitExclude { .. } => continue,
+                SyncOp::UpdateGitExclude { .. }
+                | SyncOp::PatchConfig { .. }
+                | SyncOp::RunHookRecipe { .. }
+                | SyncOp::Notice { .. } => continue,
             };
             if id == skill_id && agent_ids.iter().any(|a| a == agent_id) {
                 let replace = match staged {
@@ -964,6 +1078,266 @@ impl App {
             .unwrap_or(ConflictResolution::Skip)
     }
 
+    pub fn mcp_rows(&self) -> Vec<McpListRow> {
+        let mut map: BTreeMap<String, McpListRow> = BTreeMap::new();
+        if let Some(status) = &self.status {
+            for row in &status.mcp_rows {
+                let detail = self.mcp_details.get(&row.mcp_id);
+                map.insert(
+                    row.mcp_id.clone(),
+                    McpListRow {
+                        mcp_id: row.mcp_id.clone(),
+                        transport: row.transport,
+                        summary: row.summary.clone(),
+                        env_vars: row.env_vars.clone(),
+                        cells: row.cells.clone(),
+                        is_removed: false,
+                        from_preset: row.from_preset.clone(),
+                        agent_selection: detail.map(|d| d.agent_selection.clone()),
+                    },
+                );
+            }
+        }
+        for op in &self.plan.ops {
+            if let SyncOp::PatchConfig {
+                artifact_kind: ArtifactKind::Mcp,
+                managed_entries,
+                ..
+            } = op
+            {
+                for rec in managed_entries {
+                    if rec.remove && !map.contains_key(&rec.artifact_id) {
+                        map.insert(
+                            rec.artifact_id.clone(),
+                            McpListRow {
+                                mcp_id: rec.artifact_id.clone(),
+                                transport: McpTransport::Stdio,
+                                summary: "(staged removal)".into(),
+                                env_vars: Vec::new(),
+                                cells: BTreeMap::new(),
+                                is_removed: true,
+                                from_preset: None,
+                                agent_selection: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        map.into_values().collect()
+    }
+
+    pub fn selected_mcp_row(&self) -> Option<McpListRow> {
+        self.mcp_rows().get(self.selected_mcp).cloned()
+    }
+
+    pub fn mcp_cell_glyph(
+        &self,
+        mcp_id: &str,
+        agent_id: &str,
+        base: McpCellStatus,
+    ) -> McpCellGlyph {
+        if base == McpCellStatus::Unsupported {
+            return McpCellGlyph::Unsupported;
+        }
+        let mut staged: Option<McpCellGlyph> = None;
+        for op in &self.plan.ops {
+            match op {
+                SyncOp::PatchConfig {
+                    artifact_kind: ArtifactKind::Mcp,
+                    managed_entries,
+                    ..
+                } => {
+                    for rec in managed_entries {
+                        if rec.artifact_id == mcp_id
+                            && rec.agent_ids.iter().any(|a| a == agent_id)
+                        {
+                            let g = if rec.remove {
+                                McpCellGlyph::StagedRemove
+                            } else {
+                                McpCellGlyph::StagedAdd
+                            };
+                            if staged != Some(McpCellGlyph::Conflict) {
+                                staged = Some(g);
+                            }
+                        }
+                    }
+                }
+                SyncOp::SkipConflict {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                } if artifact_id == mcp_id && agent_ids.iter().any(|a| a == agent_id) => {
+                    staged = Some(McpCellGlyph::Conflict);
+                }
+                _ => {}
+            }
+        }
+        if let Some(g) = staged {
+            return g;
+        }
+        match base {
+            McpCellStatus::Synced => McpCellGlyph::Synced,
+            McpCellStatus::Pending => McpCellGlyph::StagedAdd,
+            McpCellStatus::Conflict => McpCellGlyph::Conflict,
+            McpCellStatus::Unsupported => McpCellGlyph::Unsupported,
+            McpCellStatus::Off => McpCellGlyph::Off,
+        }
+    }
+
+    pub fn hook_items(&self) -> Vec<HookListItem> {
+        let mut items = Vec::new();
+        let mut configured_recipe_ids: HashSet<String> = HashSet::new();
+        let mut configured_ids: HashSet<String> = HashSet::new();
+
+        if let Some(status) = &self.status {
+            for row in &status.hook_rows {
+                configured_ids.insert(row.hook_id.clone());
+                if let Some(rid) = &row.recipe_id {
+                    configured_recipe_ids.insert(rid.clone());
+                }
+                let detail = self.hook_details.get(&row.hook_id);
+                items.push(HookListItem::Configured {
+                    row: row.clone(),
+                    is_removed: false,
+                    agent_selection: detail.map(|d| d.agent_selection.clone()),
+                });
+            }
+
+            // Ghost rows for configured native hooks staged for removal
+            let mut ghost_native: BTreeSet<String> = BTreeSet::new();
+            let mut uninstalling_recipes: HashSet<String> = HashSet::new();
+            for op in &self.plan.ops {
+                match op {
+                    SyncOp::PatchConfig {
+                        artifact_kind: ArtifactKind::Hook,
+                        managed_entries,
+                        ..
+                    } => {
+                        for rec in managed_entries {
+                            if rec.remove && !configured_ids.contains(&rec.artifact_id) {
+                                ghost_native.insert(rec.artifact_id.clone());
+                            }
+                        }
+                    }
+                    SyncOp::RunHookRecipe {
+                        recipe_id,
+                        action: RecipeAction::Uninstall,
+                        ..
+                    } => {
+                        uninstalling_recipes.insert(recipe_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for gid in ghost_native {
+                items.push(HookListItem::Configured {
+                    row: HookStatusRow {
+                        hook_id: gid,
+                        kind: HookKind::Command,
+                        recipe_id: None,
+                        binary: None,
+                        binary_found: false,
+                        recipe_installed: false,
+                        event: None,
+                        matcher: None,
+                        command: Some("(staged removal)".into()),
+                        from_preset: None,
+                        is_local_override: false,
+                        cells: BTreeMap::new(),
+                    },
+                    is_removed: true,
+                    agent_selection: None,
+                });
+            }
+
+            for recipe in &status.recipes {
+                if !configured_recipe_ids.contains(&recipe.descriptor.id)
+                    && !configured_ids.contains(&recipe.descriptor.id)
+                {
+                    let staged_uninstall = uninstalling_recipes.contains(&recipe.descriptor.id);
+                    items.push(HookListItem::AvailableRecipe {
+                        recipe: recipe.clone(),
+                        staged_uninstall,
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    pub fn selected_hook_item(&self) -> Option<HookListItem> {
+        self.hook_items().get(self.selected_hook).cloned()
+    }
+
+    pub fn hook_cell_glyph(
+        &self,
+        hook_id: &str,
+        agent_id: &str,
+        base: HookCellStatus,
+    ) -> HookCellGlyph {
+        if base == HookCellStatus::UnsupportedDriver {
+            return HookCellGlyph::UnsupportedDriver;
+        }
+        let mut staged: Option<HookCellGlyph> = None;
+        for op in &self.plan.ops {
+            match op {
+                SyncOp::PatchConfig {
+                    artifact_kind: ArtifactKind::Hook,
+                    managed_entries,
+                    ..
+                } => {
+                    for rec in managed_entries {
+                        if rec.artifact_id == hook_id
+                            && rec.agent_ids.iter().any(|a| a == agent_id)
+                        {
+                            let g = if rec.remove {
+                                HookCellGlyph::StagedRemove
+                            } else {
+                                HookCellGlyph::StagedAdd
+                            };
+                            if staged != Some(HookCellGlyph::Conflict) {
+                                staged = Some(g);
+                            }
+                        }
+                    }
+                }
+                SyncOp::RunHookRecipe {
+                    hook_id: hid,
+                    action,
+                    agent_ids,
+                    ..
+                } if hid == hook_id && agent_ids.iter().any(|a| a == agent_id) => {
+                    let g = match action {
+                        RecipeAction::Install => HookCellGlyph::StagedAdd,
+                        RecipeAction::Uninstall => HookCellGlyph::StagedRemove,
+                    };
+                    if staged != Some(HookCellGlyph::Conflict) {
+                        staged = Some(g);
+                    }
+                }
+                SyncOp::SkipConflict {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                } if artifact_id == hook_id && agent_ids.iter().any(|a| a == agent_id) => {
+                    staged = Some(HookCellGlyph::Conflict);
+                }
+                _ => {}
+            }
+        }
+        if let Some(g) = staged {
+            return g;
+        }
+        match base {
+            HookCellStatus::Synced => HookCellGlyph::Synced,
+            HookCellStatus::Pending => HookCellGlyph::StagedAdd,
+            HookCellStatus::Conflict => HookCellGlyph::Conflict,
+            HookCellStatus::UnsupportedDriver => HookCellGlyph::UnsupportedDriver,
+            HookCellStatus::Off => HookCellGlyph::Off,
+        }
+    }
+
     pub fn staged_counts(&self) -> (usize, usize, usize, usize) {
         let mut adds = 0;
         let mut updates = 0;
@@ -972,9 +1346,20 @@ impl App {
         for op in &self.plan.ops {
             match op {
                 SyncOp::Install { .. } | SyncOp::Adopt { .. } => adds += 1,
-                SyncOp::Update { .. } | SyncOp::UpdateGitExclude { .. } => updates += 1,
+                SyncOp::Update { .. }
+                | SyncOp::UpdateGitExclude { .. }
+                | SyncOp::PatchConfig { .. } => updates += 1,
                 SyncOp::Remove { .. } => removes += 1,
+                SyncOp::RunHookRecipe {
+                    action: RecipeAction::Install,
+                    ..
+                } => adds += 1,
+                SyncOp::RunHookRecipe {
+                    action: RecipeAction::Uninstall,
+                    ..
+                } => removes += 1,
                 SyncOp::SkipConflict { .. } => conflicts += 1,
+                SyncOp::Notice { .. } => {}
             }
         }
         (adds, updates, removes, conflicts)
@@ -1012,7 +1397,11 @@ impl App {
     }
 
     pub fn has_pending_changes(&self) -> bool {
-        !self.plan.ops.is_empty() || !self.undo_stack.is_empty()
+        self.plan
+            .ops
+            .iter()
+            .any(|op| !matches!(op, SyncOp::Notice { .. }))
+            || !self.undo_stack.is_empty()
     }
 
     fn clamp_selection(&mut self) {
@@ -1049,6 +1438,29 @@ impl App {
             self.discover.selected_result = 0;
         } else if self.discover.selected_result >= results_len {
             self.discover.selected_result = results_len - 1;
+        }
+        let mcp_len = self.mcp_rows().len();
+        if mcp_len == 0 {
+            self.selected_mcp = 0;
+        } else if self.selected_mcp >= mcp_len {
+            self.selected_mcp = mcp_len - 1;
+        }
+        if agent_len == 0 {
+            self.selected_mcp_agent = 0;
+            self.selected_hook_agent = 0;
+        } else {
+            if self.selected_mcp_agent >= agent_len {
+                self.selected_mcp_agent = agent_len - 1;
+            }
+            if self.selected_hook_agent >= agent_len {
+                self.selected_hook_agent = agent_len - 1;
+            }
+        }
+        let hook_len = self.hook_items().len();
+        if hook_len == 0 {
+            self.selected_hook = 0;
+        } else if self.selected_hook >= hook_len {
+            self.selected_hook = hook_len - 1;
         }
     }
 
@@ -1257,7 +1669,9 @@ impl App {
             Tab::Matrix => Tab::Discover,
             Tab::Discover => Tab::Agents,
             Tab::Agents => Tab::Doctor,
-            Tab::Doctor => Tab::Matrix,
+            Tab::Doctor => Tab::Mcp,
+            Tab::Mcp => Tab::Hooks,
+            Tab::Hooks => Tab::Matrix,
         };
         self.set_tab(next);
     }
@@ -1273,7 +1687,13 @@ impl App {
         };
         self.selected_skill = 0;
         self.selected_agent = 0;
+        self.selected_mcp = 0;
+        self.selected_mcp_agent = 0;
+        self.selected_hook = 0;
+        self.selected_hook_agent = 0;
         self.details.clear();
+        self.mcp_details.clear();
+        self.hook_details.clear();
         self.update_available.clear();
         self.updates_checked = false;
         self.diff_modal.resolutions.clear();
@@ -1362,6 +1782,14 @@ impl App {
                     self.set_tab(Tab::Doctor);
                     return;
                 }
+                '5' => {
+                    self.set_tab(Tab::Mcp);
+                    return;
+                }
+                '6' => {
+                    self.set_tab(Tab::Hooks);
+                    return;
+                }
                 '?' => {
                     self.modal = Some(ModalState::Help);
                     return;
@@ -1409,6 +1837,8 @@ impl App {
             Tab::Matrix => self.handle_matrix_key(key),
             Tab::Agents => self.handle_agents_key(key),
             Tab::Doctor => self.handle_doctor_key(key),
+            Tab::Mcp => self.handle_mcp_key(key),
+            Tab::Hooks => self.handle_hooks_key(key),
             Tab::Discover => {}
         }
     }
@@ -1720,6 +2150,343 @@ impl App {
         }
     }
 
+    fn handle_mcp_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('p') => {
+                self.preview_visible = !self.preview_visible;
+            }
+            KeyCode::Enter => {
+                self.preview_visible = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let len = self.mcp_rows().len();
+                if len > 0 {
+                    self.selected_mcp = (self.selected_mcp + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_mcp = self.selected_mcp.saturating_sub(1);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                let len = self.visible_agents().len();
+                if len > 0 {
+                    self.selected_mcp_agent = (self.selected_mcp_agent + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.selected_mcp_agent = self.selected_mcp_agent.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => self.toggle_focused_mcp_agent(),
+            KeyCode::Char('a') => self.toggle_all_mcp_agents(),
+            KeyCode::Char('d') => self.stage_remove_focused_mcp(),
+            _ => {}
+        }
+    }
+
+    fn toggle_focused_mcp_agent(&mut self) {
+        let Some(row) = self.selected_mcp_row() else {
+            return;
+        };
+        if row.is_removed {
+            self.toast_error("MCP server is staged for removal; press u to undo");
+            return;
+        }
+        let agents = self.visible_agents();
+        let Some(agent) = agents.get(self.selected_mcp_agent).copied() else {
+            self.toast_error("No visible agent selected");
+            return;
+        };
+        let agent_id = agent.id().to_string();
+        if !agent.supports_mcp() {
+            self.toast_error(format!("Agent '{agent_id}' does not support MCP configs"));
+            return;
+        }
+        if !agent.state.included_in_sync() {
+            self.toast_error(format!(
+                "Agent '{agent_id}' is passive in this scope; pin it in Agents (3) first"
+            ));
+            return;
+        }
+        let current = row.agent_selection.unwrap_or(AgentSelection::All);
+        let next = toggle_agent_in_selection(&current, &agent_id);
+        if next == current {
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        self.push_undo_snapshot(&path);
+        if let Err(e) = set_mcp_agents_in_manifest(&path, &row.mcp_id, &next) {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        if let Some(detail) = self.mcp_details.get_mut(&row.mcp_id) {
+            detail.agent_selection = next;
+        }
+        self.after_manifest_edit();
+    }
+
+    fn toggle_all_mcp_agents(&mut self) {
+        let Some(row) = self.selected_mcp_row() else {
+            return;
+        };
+        if row.is_removed {
+            self.toast_error("MCP server is staged for removal; press u to undo");
+            return;
+        }
+        let active_ids: Vec<String> = self
+            .visible_agents()
+            .into_iter()
+            .filter(|a| a.state.included_in_sync() && a.supports_mcp())
+            .map(|a| a.id().to_string())
+            .collect();
+        if active_ids.is_empty() {
+            self.toast_error("No active MCP-capable agents available");
+            return;
+        }
+        let current = row.agent_selection.unwrap_or(AgentSelection::All);
+        let next = toggle_all_agents_selection(&current, &active_ids);
+        if next == current {
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        self.push_undo_snapshot(&path);
+        if let Err(e) = set_mcp_agents_in_manifest(&path, &row.mcp_id, &next) {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        self.after_manifest_edit();
+    }
+
+    fn stage_remove_focused_mcp(&mut self) {
+        let Some(row) = self.selected_mcp_row() else {
+            return;
+        };
+        if row.is_removed {
+            self.toast_info("MCP server is already staged for removal");
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        let detail = self.mcp_details.get(&row.mcp_id).cloned();
+        let base_manifest = match Manifest::load(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.toast_error(format!("Failed to read manifest: {e}"));
+                return;
+            }
+        };
+        let in_base = base_manifest.mcp.contains_key(&row.mcp_id);
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_ref()).is_some();
+        let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
+        self.push_undo_snapshot(&path);
+        let result = if in_base && !from_preset && !local_override {
+            remove_mcp_from_manifest(&path, &row.mcp_id).map(|_| ())
+        } else {
+            set_mcp_enabled_in_manifest(&path, &row.mcp_id, false)
+        };
+        if let Err(e) = result {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        self.after_manifest_edit();
+    }
+
+    fn handle_hooks_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('p') => {
+                self.preview_visible = !self.preview_visible;
+            }
+            KeyCode::Enter => {
+                self.preview_visible = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let len = self.hook_items().len();
+                if len > 0 {
+                    self.selected_hook = (self.selected_hook + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_hook = self.selected_hook.saturating_sub(1);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                let len = self.visible_agents().len();
+                if len > 0 {
+                    self.selected_hook_agent = (self.selected_hook_agent + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.selected_hook_agent = self.selected_hook_agent.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => self.toggle_focused_hook(),
+            KeyCode::Char('a') => self.toggle_all_hook_agents(),
+            KeyCode::Char('d') => self.stage_remove_focused_hook(),
+            _ => {}
+        }
+    }
+
+    fn toggle_focused_hook(&mut self) {
+        let Some(item) = self.selected_hook_item() else {
+            return;
+        };
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        match item {
+            HookListItem::AvailableRecipe { recipe, .. } => {
+                let id = recipe.descriptor.id.clone();
+                self.push_undo_snapshot(&path);
+                let spec = HookSpec {
+                    kind: Some(HookKind::Recipe),
+                    recipe: Some(id.clone()),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                };
+                if let Err(e) = upsert_hook_in_manifest(&path, &id, &spec) {
+                    self.undo_stack.pop();
+                    self.toast_error(format!("Failed to enable recipe '{id}': {e}"));
+                    return;
+                }
+                self.toast_info(format!("Staged hook recipe '{id}' (press s to apply)"));
+                self.after_manifest_edit();
+            }
+            HookListItem::Configured {
+                row,
+                is_removed,
+                agent_selection,
+            } => {
+                if is_removed {
+                    self.toast_error("Hook is staged for removal; press u to undo");
+                    return;
+                }
+                if row.kind == HookKind::Recipe {
+                    // Toggle recipe off by removing/disabling from manifest
+                    self.stage_remove_focused_hook();
+                    return;
+                }
+                let agents = self.visible_agents();
+                let Some(agent) = agents.get(self.selected_hook_agent).copied() else {
+                    self.toast_error("No visible agent selected");
+                    return;
+                };
+                let agent_id = agent.id().to_string();
+                if !agent.supports_native_hooks() {
+                    self.toast_error(format!(
+                        "Agent '{agent_id}' uses plugin-only hook driver ({}); native command hooks are unsupported",
+                        agent.hooks_driver().unwrap_or("none")
+                    ));
+                    return;
+                }
+                if !agent.state.included_in_sync() {
+                    self.toast_error(format!(
+                        "Agent '{agent_id}' is passive in this scope; pin it in Agents (3) first"
+                    ));
+                    return;
+                }
+                let current = agent_selection.unwrap_or(AgentSelection::All);
+                let next = toggle_agent_in_selection(&current, &agent_id);
+                if next == current {
+                    return;
+                }
+                self.push_undo_snapshot(&path);
+                if let Err(e) = set_hook_agents_in_manifest(&path, &row.hook_id, &next) {
+                    self.undo_stack.pop();
+                    self.toast_error(format!("Failed to update skm.toml: {e}"));
+                    return;
+                }
+                self.after_manifest_edit();
+            }
+        }
+    }
+
+    fn toggle_all_hook_agents(&mut self) {
+        let Some(HookListItem::Configured {
+            row,
+            is_removed,
+            agent_selection,
+        }) = self.selected_hook_item()
+        else {
+            return;
+        };
+        if is_removed || row.kind != HookKind::Command {
+            return;
+        }
+        let active_ids: Vec<String> = self
+            .visible_agents()
+            .into_iter()
+            .filter(|a| a.state.included_in_sync() && a.supports_native_hooks())
+            .map(|a| a.id().to_string())
+            .collect();
+        if active_ids.is_empty() {
+            self.toast_error("No active agents with native hook driver support");
+            return;
+        }
+        let current = agent_selection.unwrap_or(AgentSelection::All);
+        let next = toggle_all_agents_selection(&current, &active_ids);
+        if next == current {
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        self.push_undo_snapshot(&path);
+        if let Err(e) = set_hook_agents_in_manifest(&path, &row.hook_id, &next) {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        self.after_manifest_edit();
+    }
+
+    fn stage_remove_focused_hook(&mut self) {
+        let Some(HookListItem::Configured { row, is_removed, .. }) = self.selected_hook_item()
+        else {
+            return;
+        };
+        if is_removed {
+            self.toast_info("Hook is already staged for removal");
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        let detail = self.hook_details.get(&row.hook_id).cloned();
+        let base_manifest = match Manifest::load(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.toast_error(format!("Failed to read manifest: {e}"));
+                return;
+            }
+        };
+        let in_base = base_manifest.hooks.contains_key(&row.hook_id);
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_ref()).is_some();
+        let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
+        self.push_undo_snapshot(&path);
+        let result = if in_base && !from_preset && !local_override {
+            remove_hook_from_manifest(&path, &row.hook_id).map(|_| ())
+        } else {
+            set_hook_enabled_in_manifest(&path, &row.hook_id, false)
+        };
+        if let Err(e) = result {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        self.after_manifest_edit();
+    }
+
     pub fn on_tick_at(&mut self, now: Instant) {
         self.tick = self.tick.wrapping_add(1);
         if self.tab == Tab::Discover
@@ -1798,7 +2565,10 @@ pub fn plan_groups(plan: &SyncPlan) -> Vec<(&'static str, Vec<usize>)> {
     let mut updates = Vec::new();
     let mut removals = Vec::new();
     let mut adoptions = Vec::new();
+    let mut config_patches = Vec::new();
+    let mut hook_recipes = Vec::new();
     let mut conflicts = Vec::new();
+    let mut notices = Vec::new();
     let mut excludes = Vec::new();
     for (idx, op) in plan.ops.iter().enumerate() {
         match op {
@@ -1806,7 +2576,10 @@ pub fn plan_groups(plan: &SyncPlan) -> Vec<(&'static str, Vec<usize>)> {
             SyncOp::Update { .. } => updates.push(idx),
             SyncOp::Remove { .. } => removals.push(idx),
             SyncOp::Adopt { .. } => adoptions.push(idx),
+            SyncOp::PatchConfig { .. } => config_patches.push(idx),
+            SyncOp::RunHookRecipe { .. } => hook_recipes.push(idx),
             SyncOp::SkipConflict { .. } => conflicts.push(idx),
+            SyncOp::Notice { .. } => notices.push(idx),
             SyncOp::UpdateGitExclude { .. } => excludes.push(idx),
         }
     }
@@ -1816,7 +2589,10 @@ pub fn plan_groups(plan: &SyncPlan) -> Vec<(&'static str, Vec<usize>)> {
         ("Updates", updates),
         ("Removals", removals),
         ("Adoptions", adoptions),
+        ("Config Patches", config_patches),
+        ("Hook Recipes", hook_recipes),
         ("Conflicts", conflicts),
+        ("Notices", notices),
         ("Git Exclude", excludes),
     ] {
         if !items.is_empty() {

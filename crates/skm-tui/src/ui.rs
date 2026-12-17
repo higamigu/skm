@@ -1,14 +1,18 @@
 use crate::app::{
-    plan_groups, App, CellGlyph, DiscoverFocus, ModalState, Tab,
+    plan_groups, App, CellGlyph, DiscoverFocus, HookCellGlyph, HookListItem, McpCellGlyph,
+    ModalState, Tab,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
-use skm_core::engine::plan::SyncOp;
-use skm_core::engine::{ConflictResolution, DiagnosticSeverity};
+use skm_core::engine::plan::{RecipeAction, SyncOp};
+use skm_core::engine::{
+    ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus,
+};
 use skm_core::ledger::LedgerScope;
+use skm_core::manifest::HookKind;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -39,6 +43,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         Tab::Discover => render_discover_tab(frame, app, chunks[2]),
         Tab::Agents => render_agents_tab(frame, app, chunks[2]),
         Tab::Doctor => render_doctor_tab(frame, app, chunks[2]),
+        Tab::Mcp => render_mcp_tab(frame, app, chunks[2]),
+        Tab::Hooks => render_hooks_tab(frame, app, chunks[2]),
     }
     render_footer(frame, app, chunks[3]);
 
@@ -148,6 +154,8 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
             Tab::Discover => ("2", "Discover"),
             Tab::Agents => ("3", "Agents"),
             Tab::Doctor => ("4", "Doctor"),
+            Tab::Mcp => ("5", "MCP"),
+            Tab::Hooks => ("6", "Hooks"),
         };
         let active = app.tab == *tab;
         let style = if active {
@@ -163,11 +171,6 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
         }
         spans.push(Span::styled(format!(" {num}: {label} "), style));
     }
-    spans.push(Span::raw("  "));
-    spans.push(Span::styled(
-        "5: MCP  6: Hooks",
-        Style::default().fg(Color::DarkGray),
-    ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -886,6 +889,35 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                         .unwrap_or_else(|| "—".to_string()),
                 ),
             ]),
+            Line::from(vec![
+                Span::styled("mcp config: ", Style::default().fg(Color::Gray)),
+                Span::raw(
+                    agent
+                        .target_mcp_file(app.scope, app.workspace_root.as_deref())
+                        .map(|p| {
+                            format!(
+                                "{} ({:?} / {})",
+                                p.display(),
+                                agent.mcp_format().unwrap_or(skm_core::adapters::patcher::ConfigFormat::Json),
+                                agent.mcp_adapter_name().unwrap_or("standard_mcp")
+                            )
+                        })
+                        .unwrap_or_else(|| "— (unsupported)".to_string()),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("hooks driver: ", Style::default().fg(Color::Gray)),
+                Span::raw(match agent.hooks_driver() {
+                    Some(driver) => {
+                        let file_part = agent
+                            .target_hooks_file(app.scope, app.workspace_root.as_deref())
+                            .map(|p| format!(" -> {}", p.display()))
+                            .unwrap_or_default();
+                        format!("{driver}{file_part}")
+                    }
+                    None => "—".to_string(),
+                }),
+            ]),
             Line::from(Span::styled(
                 format!(
                     "descriptor: {}",
@@ -997,6 +1029,641 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
+// MCP tab (5: MCP)
+// ---------------------------------------------------------------------------
+
+fn render_mcp_tab(frame: &mut Frame, app: &App, area: Rect) {
+    if app.preview_visible {
+        if area.width >= 110 {
+            let chunks = Layout::horizontal([
+                Constraint::Percentage(32),
+                Constraint::Percentage(44),
+                Constraint::Percentage(24),
+            ])
+            .split(area);
+            render_mcp_list(frame, app, chunks[0]);
+            render_mcp_grid(frame, app, chunks[1]);
+            render_mcp_preview(frame, app, chunks[2]);
+        } else {
+            let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
+                .split(area);
+            let top = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
+                .split(rows[0]);
+            render_mcp_list(frame, app, top[0]);
+            render_mcp_grid(frame, app, top[1]);
+            render_mcp_preview(frame, app, rows[1]);
+        }
+    } else {
+        let chunks = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .split(area);
+        render_mcp_list(frame, app, chunks[0]);
+        render_mcp_grid(frame, app, chunks[1]);
+    }
+}
+
+fn render_mcp_list(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = app.mcp_rows();
+    let block = Block::bordered().title(format!(" MCP Servers ({}) ", rows.len()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No MCP servers configured.\nAdd [mcp.<id>] in skm.toml or run `skm mcp add`.",
+            )
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| {
+            let mut spans = vec![
+                Span::raw(" "),
+                Span::styled(
+                    row.mcp_id.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("[{}]", row.transport.as_str()),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ];
+            if !row.env_vars.is_empty() {
+                spans.push(Span::styled(
+                    format!(" ${{{}}}", row.env_vars.len()),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+            if row.is_removed {
+                spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let selected = Some(app.selected_mcp.min(rows.len() - 1));
+    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
+fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered().title(" MCP × Agents ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let visible = app.visible_agents();
+    if visible.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No visible agents detected.")
+                .style(Style::default().fg(Color::DarkGray)),
+            chunks[0],
+        );
+        return;
+    }
+
+    let mut header_cells = vec![ratatui::widgets::Cell::from("Server")];
+    let mut label_widths: Vec<u16> = Vec::new();
+    for (col_idx, agent) in visible.iter().enumerate() {
+        let focus_mod = if col_idx == app.selected_mcp_agent {
+            Modifier::UNDERLINED
+        } else {
+            Modifier::empty()
+        };
+        let label = agent.id().to_string();
+        label_widths.push(label.chars().count() as u16);
+        let color = if agent.supports_mcp() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        header_cells.push(ratatui::widgets::Cell::from(Span::styled(
+            label,
+            Style::default()
+                .fg(color)
+                .add_modifier(Modifier::BOLD | focus_mod),
+        )));
+    }
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
+
+    let rows_data = app.mcp_rows();
+    let table_rows: Vec<Row> = rows_data
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
+                row.mcp_id.clone(),
+                Style::default().add_modifier(if row.is_removed {
+                    Modifier::CROSSED_OUT
+                } else {
+                    Modifier::empty()
+                }),
+            ))];
+            for (col_idx, agent) in visible.iter().enumerate() {
+                let base = row
+                    .cells
+                    .get(agent.id())
+                    .copied()
+                    .unwrap_or(McpCellStatus::Off);
+                let glyph = app.mcp_cell_glyph(&row.mcp_id, agent.id(), base);
+                let mut style = match glyph {
+                    McpCellGlyph::Synced => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    McpCellGlyph::StagedAdd => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    McpCellGlyph::StagedRemove => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    McpCellGlyph::Conflict => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    McpCellGlyph::Unsupported | McpCellGlyph::Off => Style::default().fg(Color::DarkGray),
+                };
+                if idx == app.selected_mcp && col_idx == app.selected_mcp_agent {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                cells.push(ratatui::widgets::Cell::from(
+                    Line::from(Span::styled(glyph.symbol().to_string(), style)).centered(),
+                ));
+            }
+            let mut r = Row::new(cells);
+            if idx == app.selected_mcp {
+                r = r.style(Style::default().bg(Color::DarkGray));
+            }
+            r
+        })
+        .collect();
+
+    let mut widths = vec![Constraint::Min(10)];
+    for w in label_widths {
+        widths.push(Constraint::Length(w.max(3)));
+    }
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .column_spacing(1);
+    frame.render_widget(table, chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "● synced  ◇ staged  × remove  ⚠ conflict  — n/a  ○ off",
+            Style::default().fg(Color::DarkGray),
+        ))),
+        chunks[1],
+    );
+}
+
+fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered().title(" MCP Details (p) ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(row) = app.selected_mcp_row() else {
+        frame.render_widget(
+            Paragraph::new("No MCP server selected.").style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(row.mcp_id.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled(
+                format!("[{}]", row.transport.as_str()),
+                Style::default().fg(Color::Cyan),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!("target: {}", row.summary),
+            Style::default().fg(Color::Gray),
+        )),
+    ];
+    if let Some(detail) = app.mcp_details.get(&row.mcp_id) {
+        if !detail.env.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "── Env ──",
+                Style::default().fg(Color::DarkGray),
+            )));
+            for (k, v) in &detail.env {
+                lines.push(Line::from(format!("{k} = {v}")));
+            }
+        }
+        if !detail.headers.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "── Headers ──",
+                Style::default().fg(Color::DarkGray),
+            )));
+            for (k, v) in &detail.headers {
+                lines.push(Line::from(format!("{k}: {v}")));
+            }
+        }
+        if !detail.env_vars.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "── Secret Indirection ──",
+                Style::default().fg(Color::DarkGray),
+            )));
+            for var in &detail.env_vars {
+                let is_set = std::env::var(var).is_ok();
+                let (tag, style) = if is_set {
+                    ("set", Style::default().fg(Color::Green))
+                } else {
+                    ("unset", Style::default().fg(Color::Yellow))
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(format!("${{{var}}} ")),
+                    Span::styled(format!("[{tag}]"), style),
+                ]));
+            }
+        }
+    }
+    if let Some(agent) = app.visible_agents().get(app.selected_mcp_agent) {
+        lines.push(Line::from(Span::styled(
+            format!("── Agent: {} ──", agent.id()),
+            Style::default().fg(Color::DarkGray),
+        )));
+        match agent.target_mcp_file(app.scope, app.workspace_root.as_deref()) {
+            Some(path) => lines.push(Line::from(format!("file: {}", path.display()))),
+            None => lines.push(Line::from(Span::styled(
+                "MCP not supported by this agent",
+                Style::default().fg(Color::DarkGray),
+            ))),
+        }
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Hooks tab (6: Hooks)
+// ---------------------------------------------------------------------------
+
+fn render_hooks_tab(frame: &mut Frame, app: &App, area: Rect) {
+    if app.preview_visible {
+        if area.width >= 110 {
+            let chunks = Layout::horizontal([
+                Constraint::Percentage(34),
+                Constraint::Percentage(42),
+                Constraint::Percentage(24),
+            ])
+            .split(area);
+            render_hooks_list(frame, app, chunks[0]);
+            render_hooks_grid(frame, app, chunks[1]);
+            render_hooks_preview(frame, app, chunks[2]);
+        } else {
+            let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
+                .split(area);
+            let top = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(rows[0]);
+            render_hooks_list(frame, app, top[0]);
+            render_hooks_grid(frame, app, top[1]);
+            render_hooks_preview(frame, app, rows[1]);
+        }
+    } else {
+        let chunks = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(area);
+        render_hooks_list(frame, app, chunks[0]);
+        render_hooks_grid(frame, app, chunks[1]);
+    }
+}
+
+fn render_hooks_list(frame: &mut Frame, app: &App, area: Rect) {
+    let items_data = app.hook_items();
+    let block = Block::bordered().title(format!(" Hooks & Recipes ({}) ", items_data.len()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if items_data.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No hooks or recipes available.")
+                .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = items_data
+        .iter()
+        .map(|item| match item {
+            HookListItem::Configured { row, is_removed, .. } => {
+                let mut spans = vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        row.hook_id.clone(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                ];
+                match row.kind {
+                    HookKind::Recipe => {
+                        spans.push(Span::styled("[recipe]", Style::default().fg(Color::Magenta)));
+                        if !row.binary_found {
+                            spans.push(Span::styled(" !bin", Style::default().fg(Color::Red)));
+                        } else if row.recipe_installed {
+                            spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
+                        } else {
+                            spans.push(Span::styled(" ◇", Style::default().fg(Color::Yellow)));
+                        }
+                    }
+                    HookKind::Command => {
+                        let ev = row.event.map(|e| e.as_str()).unwrap_or("cmd");
+                        spans.push(Span::styled(
+                            format!("[{ev}]"),
+                            Style::default().fg(Color::Cyan),
+                        ));
+                    }
+                }
+                if *is_removed {
+                    spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
+                }
+                ListItem::new(Line::from(spans))
+            }
+            HookListItem::AvailableRecipe {
+                recipe,
+                staged_uninstall,
+            } => {
+                let mut spans = vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        recipe.descriptor.id.clone(),
+                        Style::default().fg(Color::Gray),
+                    ),
+                    Span::raw(" "),
+                    Span::styled("[recipe]", Style::default().fg(Color::DarkGray)),
+                ];
+                if *staged_uninstall {
+                    spans.push(Span::styled(" × uninstall", Style::default().fg(Color::Red)));
+                } else if recipe.binary_path.is_some() {
+                    spans.push(Span::styled(" (available)", Style::default().fg(Color::Green)));
+                } else {
+                    spans.push(Span::styled(" (bin missing)", Style::default().fg(Color::DarkGray)));
+                }
+                ListItem::new(Line::from(spans))
+            }
+        })
+        .collect();
+    let selected = Some(app.selected_hook.min(items_data.len() - 1));
+    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
+fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered().title(" Hooks × Agents ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let visible = app.visible_agents();
+    if visible.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No visible agents detected.")
+                .style(Style::default().fg(Color::DarkGray)),
+            chunks[0],
+        );
+        return;
+    }
+
+    let mut header_cells = vec![ratatui::widgets::Cell::from("Hook")];
+    let mut label_widths: Vec<u16> = Vec::new();
+    for (col_idx, agent) in visible.iter().enumerate() {
+        let focus_mod = if col_idx == app.selected_hook_agent {
+            Modifier::UNDERLINED
+        } else {
+            Modifier::empty()
+        };
+        let label = agent.id().to_string();
+        label_widths.push(label.chars().count() as u16);
+        header_cells.push(ratatui::widgets::Cell::from(Span::styled(
+            label,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | focus_mod),
+        )));
+    }
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
+
+    let items_data = app.hook_items();
+    let table_rows: Vec<Row> = items_data
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| match item {
+            HookListItem::Configured { row, is_removed, .. } => {
+                let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
+                    row.hook_id.clone(),
+                    Style::default().add_modifier(if *is_removed {
+                        Modifier::CROSSED_OUT
+                    } else {
+                        Modifier::empty()
+                    }),
+                ))];
+                for (col_idx, agent) in visible.iter().enumerate() {
+                    let base = row
+                        .cells
+                        .get(agent.id())
+                        .copied()
+                        .unwrap_or(HookCellStatus::Off);
+                    let glyph = app.hook_cell_glyph(&row.hook_id, agent.id(), base);
+                    let mut style = match glyph {
+                        HookCellGlyph::Synced => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                        HookCellGlyph::StagedAdd => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                        HookCellGlyph::StagedRemove => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        HookCellGlyph::Conflict => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        HookCellGlyph::UnsupportedDriver => Style::default().fg(Color::Yellow),
+                        HookCellGlyph::Off => Style::default().fg(Color::DarkGray),
+                    };
+                    if idx == app.selected_hook && col_idx == app.selected_hook_agent {
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
+                    cells.push(ratatui::widgets::Cell::from(
+                        Line::from(Span::styled(glyph.symbol().to_string(), style)).centered(),
+                    ));
+                }
+                let mut r = Row::new(cells);
+                if idx == app.selected_hook {
+                    r = r.style(Style::default().bg(Color::DarkGray));
+                }
+                r
+            }
+            HookListItem::AvailableRecipe {
+                recipe,
+                staged_uninstall,
+            } => {
+                let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
+                    recipe.descriptor.id.clone(),
+                    Style::default().fg(Color::Gray),
+                ))];
+                for (col_idx, _) in visible.iter().enumerate() {
+                    let (sym, color) = if *staged_uninstall {
+                        ("×", Color::Red)
+                    } else {
+                        ("○", Color::DarkGray)
+                    };
+                    let mut style = Style::default().fg(color);
+                    if idx == app.selected_hook && col_idx == app.selected_hook_agent {
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
+                    cells.push(ratatui::widgets::Cell::from(
+                        Line::from(Span::styled(sym.to_string(), style)).centered(),
+                    ));
+                }
+                let mut r = Row::new(cells);
+                if idx == app.selected_hook {
+                    r = r.style(Style::default().bg(Color::DarkGray));
+                }
+                r
+            }
+        })
+        .collect();
+
+    let mut widths = vec![Constraint::Min(10)];
+    for w in label_widths {
+        widths.push(Constraint::Length(w.max(3)));
+    }
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .column_spacing(1);
+    frame.render_widget(table, chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "● synced  ◇ staged  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
+            Style::default().fg(Color::DarkGray),
+        ))),
+        chunks[1],
+    );
+}
+
+fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered().title(" Hook Details (p) ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(item) = app.selected_hook_item() else {
+        frame.render_widget(
+            Paragraph::new("No hook or recipe selected.").style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    };
+    let mut lines = Vec::new();
+    match item {
+        HookListItem::AvailableRecipe {
+            recipe,
+            staged_uninstall,
+        } => {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    recipe.descriptor.display_name().to_string(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled("[recipe]", Style::default().fg(Color::Magenta)),
+            ]));
+            if let Some(desc) = &recipe.descriptor.description {
+                lines.push(Line::from(desc.clone()));
+            }
+            let bin_line = match &recipe.binary_path {
+                Some(p) => format!("binary: {} (found: {})", recipe.descriptor.binary, p.display()),
+                None => format!("binary: {} (NOT FOUND on PATH)", recipe.descriptor.binary),
+            };
+            lines.push(Line::from(bin_line));
+            if let Some(mv) = &recipe.descriptor.min_version {
+                lines.push(Line::from(format!("min_version: {mv}")));
+            }
+            let install = recipe.descriptor.install_command_for(app.scope);
+            if !install.is_empty() {
+                lines.push(Line::from(format!("install: {}", install.join(" "))));
+            }
+            let uninstall = recipe.descriptor.uninstall_command_for(app.scope);
+            if !uninstall.is_empty() {
+                lines.push(Line::from(format!("uninstall: {}", uninstall.join(" "))));
+            }
+            if !recipe.descriptor.status_cmd.is_empty() {
+                lines.push(Line::from(format!(
+                    "status: {}",
+                    recipe.descriptor.status_cmd.join(" ")
+                )));
+            }
+            lines.push(Line::from(""));
+            if staged_uninstall {
+                lines.push(Line::from(Span::styled(
+                    "Staged for uninstall (press s to apply or u to undo)",
+                    Style::default().fg(Color::Red),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Press Space to enable this recipe in skm.toml",
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
+        HookListItem::Configured { row, .. } => {
+            lines.push(Line::from(vec![
+                Span::styled(row.hook_id.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(
+                    format!("[{}]", row.kind.as_str()),
+                    Style::default().fg(if row.kind == HookKind::Recipe {
+                        Color::Magenta
+                    } else {
+                        Color::Cyan
+                    }),
+                ),
+            ]));
+            match row.kind {
+                HookKind::Recipe => {
+                    if let Some(rid) = &row.recipe_id {
+                        lines.push(Line::from(format!("recipe: {rid}")));
+                    }
+                    if let Some(bin) = &row.binary {
+                        let st = if row.binary_found { "found" } else { "MISSING" };
+                        lines.push(Line::from(format!("binary: {bin} ({st})")));
+                    }
+                    if let Some(cmd) = &row.command {
+                        lines.push(Line::from(format!("install: {cmd}")));
+                    }
+                    lines.push(Line::from(format!(
+                        "state: {}",
+                        if row.recipe_installed { "installed" } else { "pending install" }
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "Space / d disables and stages uninstall",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                HookKind::Command => {
+                    if let Some(ev) = row.event {
+                        lines.push(Line::from(format!("event: {}", ev.as_str())));
+                    }
+                    if let Some(m) = &row.matcher {
+                        lines.push(Line::from(format!("matcher: {m}")));
+                    }
+                    if let Some(cmd) = &row.command {
+                        lines.push(Line::from(format!("command: {cmd}")));
+                    }
+                    if let Some(agent) = app.visible_agents().get(app.selected_hook_agent) {
+                        lines.push(Line::from(Span::styled(
+                            format!("── Agent: {} ──", agent.id()),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                        let drv = agent.hooks_driver().unwrap_or("none");
+                        if agent.supports_native_hooks() {
+                            lines.push(Line::from(format!("driver: {drv} (supported)")));
+                            if let Some(p) =
+                                agent.target_hooks_file(app.scope, app.workspace_root.as_deref())
+                            {
+                                lines.push(Line::from(format!("file: {}", p.display())));
+                            }
+                        } else {
+                            lines.push(Line::from(Span::styled(
+                                format!("driver: {drv} (plugin-only — UnsupportedDriver)"),
+                                Style::default().fg(Color::Yellow),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+}
+
+// ---------------------------------------------------------------------------
 // Footer + modals
 // ---------------------------------------------------------------------------
 
@@ -1033,6 +1700,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 "j/k select · p pin/unpin · i ignore · o open TOML · a toggle undetected · r refresh · q quit"
             }
             Tab::Doctor => "j/k select · f repair · r re-run · q quit",
+            Tab::Mcp => "j/k server · h/l agent · Space toggle · a all · d remove · s diff · u undo · q quit",
+            Tab::Hooks => "j/k hook/recipe · h/l agent · Space toggle/enable · a all · d remove · s diff · u undo · q quit",
         };
         Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
     };
@@ -1098,7 +1767,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from("p                    Toggle preview drawer"),
         Line::from("/ / Esc              Fuzzy filter active skill list / clear filter"),
         Line::from("g                    Toggle Global vs Project scope"),
-        Line::from("1-4 / Tab            Switch tabs: Matrix, Discover, Agents, Doctor"),
+        Line::from("1-6 / Tab            Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks"),
         Line::from("r                    Re-scan filesystem & recompute SyncPlan"),
         Line::from("?                    Toggle this help overlay"),
         Line::from("q                    Quit (prompts if unapplied staged changes exist)"),
@@ -1117,6 +1786,14 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         )),
         Line::from(Span::styled(
             "Doctor tab: f repair safe diagnostics · j/k move",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(Span::styled(
+            "MCP tab (5): h/j/k/l navigate · Space toggle agent · a all · d remove · s diff/apply",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(Span::styled(
+            "Hooks tab (6): Space enable recipe or toggle native hook agent · a all · d remove · s diff/apply",
             Style::default().fg(Color::Yellow),
         )),
         Line::from(""),
@@ -1280,6 +1957,69 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                         spans.push(Span::styled(
                             format!(" [{}]", entries.join(", ")),
                             Style::default().fg(Color::DarkGray),
+                        ));
+                        None
+                    }
+                    SyncOp::PatchConfig {
+                        artifact_kind,
+                        artifact_ids,
+                        agent_ids,
+                        target,
+                        format,
+                        diff,
+                        ..
+                    } => {
+                        let added_lines = diff
+                            .after
+                            .lines()
+                            .filter(|l| !diff.before.lines().any(|bl| bl == *l))
+                            .count();
+                        let removed_lines = diff
+                            .before
+                            .lines()
+                            .filter(|l| !diff.after.lines().any(|al| al == *l))
+                            .count();
+                        spans.push(Span::styled(
+                            format!(
+                                "  ~ patch    [{artifact_kind:?}] {} [{}] -> {} ({format:?}, +{added_lines}/-{removed_lines}L)",
+                                artifact_ids.join(","),
+                                agent_ids.join(","),
+                                target.display()
+                            ),
+                            Style::default().fg(Color::Cyan),
+                        ));
+                        None
+                    }
+                    SyncOp::RunHookRecipe {
+                        hook_id,
+                        recipe_id,
+                        action,
+                        command,
+                        ..
+                    } => {
+                        let (verb, color) = match action {
+                            RecipeAction::Install => ("install", Color::Green),
+                            RecipeAction::Uninstall => ("uninstall", Color::Red),
+                        };
+                        spans.push(Span::styled(
+                            format!(
+                                "  > recipe   {verb} {hook_id} ({recipe_id}): {}",
+                                command.join(" ")
+                            ),
+                            Style::default().fg(color),
+                        ));
+                        None
+                    }
+                    SyncOp::Notice {
+                        artifact_id,
+                        agent_id,
+                        code,
+                        message,
+                        ..
+                    } => {
+                        spans.push(Span::styled(
+                            format!("  i notice   {artifact_id} [{agent_id}] ({code}): {message}"),
+                            Style::default().fg(Color::Yellow),
                         ));
                         None
                     }

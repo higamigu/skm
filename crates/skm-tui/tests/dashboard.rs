@@ -1089,3 +1089,86 @@ enabled = true
     assert!(app.discover.results.is_empty());
     assert!(!env.ws.join(".claude/skills/remote-skill").exists());
 }
+
+#[tokio::test]
+async fn tui_mcp_and_hooks_tabs_render_toggle_diff_apply_and_undo() {
+    let env = TuiEnv::all_ignored_except(&["claude", "opencode"]);
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[mcp.postgres]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres"]
+env = { DATABASE_URL = "${TEAM_DB_URL}" }
+agents = []
+
+[hooks.lint-guard]
+kind = "command"
+event = "pre_tool_use"
+matcher = "Bash"
+command = "./scripts/lint.sh"
+agents = ["claude", "opencode"]
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Switch to Tab 5 (MCP)
+    press(&mut app, KeyCode::Char('5'));
+    assert_eq!(app.tab, Tab::Mcp);
+    let mcp_screen = render_text(&app, 140, 35);
+    assert!(mcp_screen.contains("5: MCP"), "screen: {mcp_screen}");
+    assert!(mcp_screen.contains("postgres"), "screen: {mcp_screen}");
+    assert!(mcp_screen.contains("TEAM_DB_URL"), "screen: {mcp_screen}");
+
+    // Space toggles focused agent (claude) for postgres MCP server
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    let raw = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(raw.contains("agents = [\"claude\"]"), "skm.toml: {raw}");
+
+    // Open Diff & Apply modal -> shows Config Patches and Notices (unsupported_driver for opencode)
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    let modal_screen = render_text(&app, 140, 35);
+    assert!(modal_screen.contains("Config Patches"), "modal: {modal_screen}");
+    assert!(modal_screen.contains("Notices"), "modal: {modal_screen}");
+
+    // Apply via Enter -> writes .mcp.json and .claude/settings.json
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".mcp.json").is_file());
+    assert!(env.ws.join(".claude/settings.json").is_file());
+
+    // Switch to Tab 6 (Hooks) -> shows configured lint-guard (with ⊘ for opencode) + available rtk recipe
+    press(&mut app, KeyCode::Char('6'));
+    assert_eq!(app.tab, Tab::Hooks);
+    let hooks_screen = render_text(&app, 140, 35);
+    assert!(hooks_screen.contains("6: Hooks"), "hooks: {hooks_screen}");
+    assert!(hooks_screen.contains("lint-guard"), "hooks: {hooks_screen}");
+    assert!(hooks_screen.contains("rtk"), "hooks: {hooks_screen}");
+    assert!(hooks_screen.contains('⊘'), "unsupported driver glyph missing: {hooks_screen}");
+
+    // Navigate down to available `rtk` recipe and press Space to stage enabling it, then undo with `u`
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[hooks.rtk]")
+    );
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[hooks.rtk]")
+    );
+}
