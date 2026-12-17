@@ -1,0 +1,813 @@
+use crate::adapters::mcp::hash_json_value;
+use crate::adapters::patcher::{
+    encode_key_path, patcher_for_format, read_config_key, ConfigFormat,
+};
+use crate::adapters::{ArtifactAdapter, PatchOp};
+use crate::agents::ResolvedAgent;
+use crate::engine::plan::{
+    ConflictReason, ConflictResolution, ManagedConfigRecord, PlanContext, RecipeAction, SyncOp,
+};
+use crate::error::{Result, SkmError};
+use crate::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
+use crate::manifest::{HookEvent, HookKind, HookSpec, ResolvedManifest};
+use crate::recipes::{compare_semver, probe_binary_version, RecipeDescriptor};
+use crate::store::validate_skill_id;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value as JsonValue};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Phase 2 `HookAdapter` supporting both:
+/// 1. External Tool Recipes (e.g., `rtk`)
+/// 2. Declarative Native Command Hooks across compatible agent drivers (`claude_settings`,
+///    `hooks_json`, `cursor_hooks`, `codex_hooks`) with explicit `UnsupportedDriver` notices
+///    for plugin-only runtimes (`opencode`, `pi`).
+pub struct HookAdapter;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredRecipeMetadata {
+    pub recipe_id: String,
+    pub binary: String,
+    pub uninstall_cmd: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredArrayHookMetadata {
+    pub array_key: String,
+    pub item_json: String,
+}
+
+pub fn recipe_target_path(scope: LedgerScope, workspace_root: Option<&Path>, hook_id: &str) -> PathBuf {
+    match scope {
+        LedgerScope::Project => workspace_root
+            .map(|ws| ws.join(format!(".skm-recipe/{hook_id}")))
+            .unwrap_or_else(|| PathBuf::from(format!("recipe:project:{hook_id}"))),
+        LedgerScope::Global => PathBuf::from(format!("recipe:global:{hook_id}")),
+    }
+}
+
+pub fn recipe_managed_key(hook_id: &str) -> String {
+    format!("recipe:{hook_id}")
+}
+
+/// Resolves a recipe descriptor from `ctx.recipes` merged with any inline fields in `HookSpec`.
+pub fn resolve_recipe_for_hook(
+    hook_id: &str,
+    spec: &HookSpec,
+    recipes: &[crate::recipes::ResolvedRecipe],
+) -> Result<(RecipeDescriptor, Option<PathBuf>)> {
+    let recipe_id = spec.recipe.as_deref().unwrap_or(hook_id);
+    if let Some(found) = recipes.iter().find(|r| r.descriptor.id == recipe_id) {
+        let mut desc = found.descriptor.clone();
+        if let Some(bin) = &spec.binary {
+            desc.binary = bin.clone();
+        }
+        if let Some(mv) = &spec.min_version {
+            desc.min_version = Some(mv.clone());
+        }
+        if let Some(cmd) = &spec.install_cmd {
+            desc.install_cmd = cmd.clone();
+            desc.global_install_cmd = None;
+            desc.project_install_cmd = None;
+        }
+        if let Some(cmd) = &spec.uninstall_cmd {
+            desc.uninstall_cmd = cmd.clone();
+            desc.global_uninstall_cmd = None;
+            desc.project_uninstall_cmd = None;
+        }
+        if let Some(cmd) = &spec.status_cmd {
+            desc.status_cmd = cmd.clone();
+        }
+        let binary_path = if spec.binary.is_some() {
+            which::which(&desc.binary).ok()
+        } else {
+            found.binary_path.clone()
+        };
+        return Ok((desc, binary_path));
+    }
+
+    // Inline custom recipe defined solely inside skm.toml
+    let Some(binary) = spec.binary.clone() else {
+        return Err(SkmError::InvalidArgument(format!(
+            "hook '{hook_id}' references unknown recipe '{recipe_id}' (no built-in or user recipe TOML found, and no inline 'binary' specified)"
+        )));
+    };
+    let install_cmd = spec.install_cmd.clone().unwrap_or_default();
+    if install_cmd.is_empty() {
+        return Err(SkmError::InvalidArgument(format!(
+            "inline recipe hook '{hook_id}' requires 'install_cmd'"
+        )));
+    }
+    let desc = RecipeDescriptor {
+        schema_version: 1,
+        id: recipe_id.to_string(),
+        name: Some(hook_id.to_string()),
+        description: None,
+        binary: binary.clone(),
+        min_version: spec.min_version.clone(),
+        version_args: vec!["--version".into()],
+        install_cmd,
+        global_install_cmd: None,
+        project_install_cmd: None,
+        uninstall_cmd: spec.uninstall_cmd.clone().unwrap_or_default(),
+        global_uninstall_cmd: None,
+        project_uninstall_cmd: None,
+        status_cmd: spec.status_cmd.clone().unwrap_or_default(),
+        supported_agents: Vec::new(),
+    };
+    let binary_path = which::which(&binary).ok();
+    Ok((desc, binary_path))
+}
+
+fn claude_event_name(event: HookEvent) -> &'static str {
+    match event {
+        HookEvent::PreToolUse => "PreToolUse",
+        HookEvent::PostToolUse => "PostToolUse",
+        HookEvent::UserPromptSubmit => "UserPromptSubmit",
+        HookEvent::Stop => "Stop",
+        HookEvent::SessionStart => "SessionStart",
+    }
+}
+
+fn cursor_event_name(event: HookEvent) -> &'static str {
+    match event {
+        HookEvent::PreToolUse => "preToolUse",
+        HookEvent::PostToolUse => "postToolUse",
+        HookEvent::UserPromptSubmit => "beforeSubmitPrompt",
+        HookEvent::Stop => "stop",
+        HookEvent::SessionStart => "sessionStart",
+    }
+}
+
+fn render_native_hook(
+    driver: &str,
+    hook_id: &str,
+    event: HookEvent,
+    spec: &HookSpec,
+) -> Result<(ConfigFormat, String, JsonValue, bool)> {
+    let command = spec
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SkmError::InvalidArgument(format!(
+                "native command hook '{hook_id}' requires a non-empty 'command'"
+            ))
+        })?;
+
+    match driver {
+        "claude_settings" | "hooks_json" => {
+            let mut inner = Map::new();
+            inner.insert("type".into(), JsonValue::String("command".into()));
+            inner.insert("command".into(), JsonValue::String(command.to_string()));
+            if let Some(t) = spec.timeout_secs {
+                inner.insert("timeout".into(), JsonValue::Number(t.into()));
+            }
+            let mut group = Map::new();
+            group.insert(
+                "matcher".into(),
+                JsonValue::String(spec.matcher.clone().unwrap_or_else(|| "*".into())),
+            );
+            group.insert("hooks".into(), JsonValue::Array(vec![JsonValue::Object(inner)]));
+            let array_key = encode_key_path(&["hooks", claude_event_name(event)]);
+            Ok((ConfigFormat::Json, array_key, JsonValue::Object(group), true))
+        }
+        "cursor_hooks" => {
+            let mut item = Map::new();
+            item.insert("command".into(), JsonValue::String(command.to_string()));
+            if let Some(m) = &spec.matcher {
+                item.insert("matcher".into(), JsonValue::String(m.clone()));
+            }
+            if let Some(t) = spec.timeout_secs {
+                item.insert("timeout".into(), JsonValue::Number(t.into()));
+            }
+            let array_key = encode_key_path(&["hooks", cursor_event_name(event)]);
+            Ok((ConfigFormat::Json, array_key, JsonValue::Object(item), true))
+        }
+        "codex_hooks" => {
+            let mut tbl = Map::new();
+            tbl.insert("event".into(), JsonValue::String(event.as_str().into()));
+            tbl.insert("command".into(), JsonValue::String(command.to_string()));
+            if let Some(m) = &spec.matcher {
+                tbl.insert("matcher".into(), JsonValue::String(m.clone()));
+            }
+            if let Some(t) = spec.timeout_secs {
+                tbl.insert("timeout_secs".into(), JsonValue::Number(t.into()));
+            }
+            let key = encode_key_path(&["hooks", hook_id]);
+            Ok((ConfigFormat::Toml, key, JsonValue::Object(tbl), false))
+        }
+        other => Err(SkmError::InvalidArgument(format!(
+            "unsupported native hook driver '{other}'"
+        ))),
+    }
+}
+
+struct FileHookPatchAcc {
+    format: ConfigFormat,
+    artifact_ids: BTreeSet<String>,
+    agent_ids: BTreeSet<String>,
+    patch_ops: Vec<PatchOp>,
+    managed_entries: Vec<ManagedConfigRecord>,
+}
+
+struct DesiredNativeHookBucket {
+    hook_id: String,
+    agent_ids: Vec<String>,
+    driver: String,
+    format: ConfigFormat,
+    key_or_array_key: String,
+    rendered: JsonValue,
+    content_hash: String,
+    is_array_item: bool,
+}
+
+impl ArtifactAdapter for HookAdapter {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::Hook
+    }
+
+    fn plan(
+        &self,
+        desired: &ResolvedManifest,
+        agents: &[ResolvedAgent],
+        ledger: &OwnershipLedger,
+        ctx: &PlanContext,
+    ) -> Result<Vec<SyncOp>> {
+        let all_sync_agents: Vec<&ResolvedAgent> = agents
+            .iter()
+            .filter(|a| a.state.included_in_sync())
+            .collect();
+
+        let mut ops = Vec::new();
+        let mut desired_recipes: BTreeSet<String> = BTreeSet::new();
+        let mut desired_native: BTreeMap<(PathBuf, String), DesiredNativeHookBucket> =
+            BTreeMap::new();
+
+        for (hook_id, entry) in &desired.hooks {
+            validate_skill_id(hook_id)?;
+            let kind = entry.spec.resolved_kind().ok_or_else(|| {
+                SkmError::InvalidArgument(format!(
+                    "hook '{hook_id}' must specify kind = \"recipe\" (with recipe/binary) or kind = \"command\" (with event + command)"
+                ))
+            })?;
+
+            match kind {
+                HookKind::Recipe => {
+                    desired_recipes.insert(hook_id.clone());
+                    let matched_agents: Vec<String> = all_sync_agents
+                        .iter()
+                        .filter(|a| entry.agents.matches(a.id()))
+                        .map(|a| a.id().to_string())
+                        .collect();
+                    if let Some(filter) = &ctx.agent_filter {
+                        let touches = matched_agents
+                            .iter()
+                            .any(|id| filter.iter().any(|f| f == id));
+                        if !touches && !matched_agents.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    let (desc, binary_path) =
+                        resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
+                    let target =
+                        recipe_target_path(ctx.scope, ctx.workspace_root.as_deref(), hook_id);
+                    let mkey = recipe_managed_key(hook_id);
+
+                    if binary_path.is_none() {
+                        ops.push(SyncOp::SkipConflict {
+                            artifact_id: hook_id.clone(),
+                            agent_ids: matched_agents,
+                            target,
+                            reason: ConflictReason::MissingRecipeBinary {
+                                binary: desc.binary.clone(),
+                            },
+                        });
+                        continue;
+                    }
+
+                    if let Some(min_ver) = &desc.min_version
+                        && let Some(found_ver) =
+                            probe_binary_version(&desc.binary, &desc.version_args)
+                        && compare_semver(&found_ver, min_ver) == Some(std::cmp::Ordering::Less)
+                    {
+                        ops.push(SyncOp::SkipConflict {
+                            artifact_id: hook_id.clone(),
+                            agent_ids: matched_agents,
+                            target,
+                            reason: ConflictReason::RecipeVersionTooLow {
+                                binary: desc.binary.clone(),
+                                found: found_ver,
+                                required: min_ver.clone(),
+                            },
+                        });
+                        continue;
+                    }
+
+                    let install_cmd = desc.install_command_for(ctx.scope);
+                    if install_cmd.is_empty() {
+                        return Err(SkmError::InvalidArgument(format!(
+                            "recipe '{}' defines no install command for scope {:?}",
+                            desc.id, ctx.scope
+                        )));
+                    }
+                    let uninstall_cmd = desc.uninstall_command_for(ctx.scope);
+                    let working_dir = if ctx.scope == LedgerScope::Project {
+                        ctx.workspace_root.clone()
+                    } else {
+                        None
+                    };
+                    let meta = StoredRecipeMetadata {
+                        recipe_id: desc.id.clone(),
+                        binary: desc.binary.clone(),
+                        uninstall_cmd,
+                        working_dir: working_dir.clone(),
+                    };
+                    let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                    let content_hash = hash_json_value(&json!({
+                        "recipe_id": desc.id,
+                        "binary": desc.binary,
+                        "install_cmd": install_cmd,
+                        "scope": ctx.scope,
+                    }));
+
+                    let existing = ledger.find_by_target_and_key(&target, &mkey);
+                    let needs_run = match existing {
+                        None => true,
+                        Some(e) => e.content_hash != content_hash,
+                    };
+                    if needs_run {
+                        ops.push(SyncOp::RunHookRecipe {
+                            hook_id: hook_id.clone(),
+                            recipe_id: desc.id,
+                            action: RecipeAction::Install,
+                            binary: desc.binary,
+                            command: install_cmd,
+                            working_dir,
+                            agent_ids: matched_agents,
+                            content_hash,
+                            uninstall_metadata_json: Some(meta_json),
+                        });
+                    }
+                }
+                HookKind::Command => {
+                    let event = entry.spec.event.ok_or_else(|| {
+                        SkmError::InvalidArgument(format!(
+                            "native command hook '{hook_id}' requires 'event' (pre_tool_use | post_tool_use | user_prompt_submit | stop | session_start)"
+                        ))
+                    })?;
+                    // Validate command early
+                    let _ = entry
+                        .spec
+                        .command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            SkmError::InvalidArgument(format!(
+                                "native command hook '{hook_id}' requires a non-empty 'command'"
+                            ))
+                        })?;
+
+                    for agent in &all_sync_agents {
+                        if !entry.agents.matches(agent.id()) {
+                            continue;
+                        }
+                        if let Some(filter) = &ctx.agent_filter
+                            && !filter.iter().any(|f| f == agent.id())
+                        {
+                            continue;
+                        }
+                        let driver = agent.hooks_driver().unwrap_or("none");
+                        if !agent.supports_native_hooks() {
+                            ops.push(SyncOp::Notice {
+                                artifact_kind: ArtifactKind::Hook,
+                                artifact_id: hook_id.clone(),
+                                agent_id: agent.id().to_string(),
+                                code: "unsupported_driver".into(),
+                                message: format!(
+                                    "agent '{}' uses hook driver '{}' (plugin-only) and does not support declarative native command hooks",
+                                    agent.id(),
+                                    driver
+                                ),
+                            });
+                            continue;
+                        }
+                        let Some(target_file) =
+                            agent.target_hooks_file(ctx.scope, ctx.workspace_root.as_deref())
+                        else {
+                            continue;
+                        };
+                        let (format, key_or_array_key, rendered, is_array_item) =
+                            render_native_hook(driver, hook_id, event, &entry.spec)?;
+                        let managed_key = if is_array_item {
+                            format!("hook:{hook_id}")
+                        } else {
+                            key_or_array_key.clone()
+                        };
+                        let content_hash = hash_json_value(&rendered);
+
+                        desired_native
+                            .entry((target_file, managed_key.clone()))
+                            .and_modify(|b| {
+                                if !b.agent_ids.iter().any(|id| id == agent.id()) {
+                                    b.agent_ids.push(agent.id().to_string());
+                                }
+                            })
+                            .or_insert_with(|| DesiredNativeHookBucket {
+                                hook_id: hook_id.clone(),
+                                agent_ids: vec![agent.id().to_string()],
+                                driver: driver.to_string(),
+                                format,
+                                key_or_array_key,
+                                rendered,
+                                content_hash,
+                                is_array_item,
+                            });
+                    }
+                }
+            }
+        }
+
+        // Plan native hook config patches
+        let mut file_patches: BTreeMap<PathBuf, FileHookPatchAcc> = BTreeMap::new();
+
+        for ((target_file, managed_key), bucket) in desired_native.iter_mut() {
+            bucket.agent_ids.sort();
+            let ledger_entry = ledger.find_by_target_and_key(target_file, managed_key);
+            let resolution = ctx.conflict_resolutions.get(target_file).copied();
+            let resolution_forces = matches!(
+                resolution,
+                Some(ConflictResolution::Adopt | ConflictResolution::Replace)
+            );
+
+            if bucket.is_array_item {
+                let item_json = serde_json::to_string(&bucket.rendered).unwrap_or_default();
+                let stored_meta = StoredArrayHookMetadata {
+                    array_key: bucket.key_or_array_key.clone(),
+                    item_json: item_json.clone(),
+                };
+                let stored_meta_json = serde_json::to_string(&stored_meta).unwrap_or_default();
+
+                let existing_array =
+                    read_config_key(target_file, bucket.format, &bucket.key_or_array_key)?
+                        .and_then(|v| v.as_array().cloned());
+                let already_present = existing_array
+                    .as_ref()
+                    .is_some_and(|arr| arr.iter().any(|it| it == &bucket.rendered));
+
+                let prev_meta: Option<StoredArrayHookMetadata> = ledger_entry
+                    .and_then(|e| e.managed_value_json.as_deref())
+                    .and_then(|raw| serde_json::from_str(raw).ok());
+
+                let needs_patch = match ledger_entry {
+                    None => !already_present || true,
+                    Some(existing) => {
+                        !already_present
+                            || existing.content_hash != bucket.content_hash
+                            || existing.agent_ids != bucket.agent_ids
+                            || prev_meta
+                                .as_ref()
+                                .is_some_and(|m| m.array_key != bucket.key_or_array_key)
+                    }
+                };
+
+                if needs_patch {
+                    let acc = file_patches
+                        .entry(target_file.clone())
+                        .or_insert_with(|| FileHookPatchAcc {
+                            format: bucket.format,
+                            artifact_ids: BTreeSet::new(),
+                            agent_ids: BTreeSet::new(),
+                            patch_ops: Vec::new(),
+                            managed_entries: Vec::new(),
+                        });
+                    acc.artifact_ids.insert(bucket.hook_id.clone());
+                    for a in &bucket.agent_ids {
+                        acc.agent_ids.insert(a.clone());
+                    }
+
+                    // Cursor hooks.json expects top-level `"version": 1` when creating new file
+                    if bucket.driver == "cursor_hooks"
+                        && !target_file.exists()
+                        && !acc
+                            .patch_ops
+                            .iter()
+                            .any(|op| matches!(op, PatchOp::SetKey { key, .. } if key == "version"))
+                    {
+                        acc.patch_ops.push(PatchOp::SetKey {
+                            key: "version".into(),
+                            value_json: "1".into(),
+                        });
+                    }
+
+                    // If event changed (array key moved), remove from previous array key first
+                    if let Some(pm) = &prev_meta
+                        && pm.array_key != bucket.key_or_array_key
+                    {
+                        acc.patch_ops.push(PatchOp::RemoveArrayItem {
+                            key: pm.array_key.clone(),
+                            match_json: pm.item_json.clone(),
+                        });
+                    }
+
+                    let match_json = prev_meta
+                        .as_ref()
+                        .filter(|pm| pm.array_key == bucket.key_or_array_key)
+                        .map(|pm| pm.item_json.clone());
+
+                    if !already_present {
+                        acc.patch_ops.push(PatchOp::UpsertArrayItem {
+                            key: bucket.key_or_array_key.clone(),
+                            match_json,
+                            value_json: item_json,
+                        });
+                    }
+                    acc.managed_entries.push(ManagedConfigRecord {
+                        artifact_id: bucket.hook_id.clone(),
+                        agent_ids: bucket.agent_ids.clone(),
+                        managed_key: managed_key.clone(),
+                        content_hash: bucket.content_hash.clone(),
+                        managed_value_json: Some(stored_meta_json),
+                        remove: false,
+                    });
+                }
+            } else {
+                // Object/table keyed hook (e.g. Codex `hooks.<id>` in config.toml)
+                let on_disk_val =
+                    read_config_key(target_file, bucket.format, &bucket.key_or_array_key)?;
+                let rendered_str = serde_json::to_string(&bucket.rendered).unwrap_or_default();
+                match ledger_entry {
+                    None => {
+                        if let Some(disk_val) = on_disk_val {
+                            if resolution == Some(ConflictResolution::Skip)
+                                || !(ctx.adopt || ctx.force || resolution_forces)
+                            {
+                                ops.push(SyncOp::SkipConflict {
+                                    artifact_id: bucket.hook_id.clone(),
+                                    agent_ids: bucket.agent_ids.clone(),
+                                    target: target_file.clone(),
+                                    reason: ConflictReason::UnmanagedConfigKey {
+                                        key: managed_key.clone(),
+                                    },
+                                });
+                                continue;
+                            }
+                            let acc = file_patches
+                                .entry(target_file.clone())
+                                .or_insert_with(|| FileHookPatchAcc {
+                                    format: bucket.format,
+                                    artifact_ids: BTreeSet::new(),
+                                    agent_ids: BTreeSet::new(),
+                                    patch_ops: Vec::new(),
+                                    managed_entries: Vec::new(),
+                                });
+                            acc.artifact_ids.insert(bucket.hook_id.clone());
+                            for a in &bucket.agent_ids {
+                                acc.agent_ids.insert(a.clone());
+                            }
+                            if disk_val != bucket.rendered {
+                                acc.patch_ops.push(PatchOp::SetKey {
+                                    key: bucket.key_or_array_key.clone(),
+                                    value_json: rendered_str.clone(),
+                                });
+                            }
+                            acc.managed_entries.push(ManagedConfigRecord {
+                                artifact_id: bucket.hook_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                managed_key: managed_key.clone(),
+                                content_hash: bucket.content_hash.clone(),
+                                managed_value_json: Some(rendered_str),
+                                remove: false,
+                            });
+                        } else {
+                            let acc = file_patches
+                                .entry(target_file.clone())
+                                .or_insert_with(|| FileHookPatchAcc {
+                                    format: bucket.format,
+                                    artifact_ids: BTreeSet::new(),
+                                    agent_ids: BTreeSet::new(),
+                                    patch_ops: Vec::new(),
+                                    managed_entries: Vec::new(),
+                                });
+                            acc.artifact_ids.insert(bucket.hook_id.clone());
+                            for a in &bucket.agent_ids {
+                                acc.agent_ids.insert(a.clone());
+                            }
+                            acc.patch_ops.push(PatchOp::SetKey {
+                                key: bucket.key_or_array_key.clone(),
+                                value_json: rendered_str.clone(),
+                            });
+                            acc.managed_entries.push(ManagedConfigRecord {
+                                artifact_id: bucket.hook_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                managed_key: managed_key.clone(),
+                                content_hash: bucket.content_hash.clone(),
+                                managed_value_json: Some(rendered_str),
+                                remove: false,
+                            });
+                        }
+                    }
+                    Some(existing) => {
+                        let needs_patch = match on_disk_val {
+                            None => true,
+                            Some(disk_val) => {
+                                let disk_hash = hash_json_value(&disk_val);
+                                if disk_hash != existing.content_hash {
+                                    let force_this = resolution != Some(ConflictResolution::Skip)
+                                        && (ctx.force || resolution_forces);
+                                    if !force_this {
+                                        ops.push(SyncOp::SkipConflict {
+                                            artifact_id: bucket.hook_id.clone(),
+                                            agent_ids: bucket.agent_ids.clone(),
+                                            target: target_file.clone(),
+                                            reason: ConflictReason::ConfigKeyDrift {
+                                                key: managed_key.clone(),
+                                            },
+                                        });
+                                        continue;
+                                    }
+                                    true
+                                } else {
+                                    existing.content_hash != bucket.content_hash
+                                        || existing.agent_ids != bucket.agent_ids
+                                }
+                            }
+                        };
+                        if needs_patch {
+                            let acc = file_patches
+                                .entry(target_file.clone())
+                                .or_insert_with(|| FileHookPatchAcc {
+                                    format: bucket.format,
+                                    artifact_ids: BTreeSet::new(),
+                                    agent_ids: BTreeSet::new(),
+                                    patch_ops: Vec::new(),
+                                    managed_entries: Vec::new(),
+                                });
+                            acc.artifact_ids.insert(bucket.hook_id.clone());
+                            for a in &bucket.agent_ids {
+                                acc.agent_ids.insert(a.clone());
+                            }
+                            acc.patch_ops.push(PatchOp::SetKey {
+                                key: bucket.key_or_array_key.clone(),
+                                value_json: rendered_str.clone(),
+                            });
+                            acc.managed_entries.push(ManagedConfigRecord {
+                                artifact_id: bucket.hook_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                managed_key: managed_key.clone(),
+                                content_hash: bucket.content_hash.clone(),
+                                managed_value_json: Some(rendered_str),
+                                remove: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Plan removals for managed hooks (both recipes and native hooks) no longer desired
+        for entry in ledger.entries_for_scope(
+            ctx.scope,
+            ctx.workspace_root.as_deref(),
+            ArtifactKind::Hook,
+        ) {
+            let Some(managed_key) = entry.managed_key.as_ref() else {
+                continue;
+            };
+            match entry.strategy {
+                DeployedStrategy::Recipe => {
+                    if desired_recipes.contains(&entry.artifact_id) {
+                        continue;
+                    }
+                    let meta: Option<StoredRecipeMetadata> = entry
+                        .managed_value_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok());
+                    let recipe_id = meta
+                        .as_ref()
+                        .map(|m| m.recipe_id.clone())
+                        .unwrap_or_else(|| entry.artifact_id.clone());
+                    let binary = meta
+                        .as_ref()
+                        .map(|m| m.binary.clone())
+                        .or_else(|| {
+                            ctx.recipes
+                                .iter()
+                                .find(|r| r.descriptor.id == recipe_id)
+                                .map(|r| r.descriptor.binary.clone())
+                        })
+                        .unwrap_or_else(|| recipe_id.clone());
+                    let uninstall_cmd = meta
+                        .as_ref()
+                        .map(|m| m.uninstall_cmd.clone())
+                        .filter(|c| !c.is_empty())
+                        .or_else(|| {
+                            ctx.recipes
+                                .iter()
+                                .find(|r| r.descriptor.id == recipe_id)
+                                .map(|r| r.descriptor.uninstall_command_for(ctx.scope))
+                        })
+                        .unwrap_or_default();
+                    let working_dir = meta
+                        .and_then(|m| m.working_dir)
+                        .or_else(|| {
+                            if ctx.scope == LedgerScope::Project {
+                                ctx.workspace_root.clone()
+                            } else {
+                                None
+                            }
+                        });
+                    ops.push(SyncOp::RunHookRecipe {
+                        hook_id: entry.artifact_id.clone(),
+                        recipe_id,
+                        action: RecipeAction::Uninstall,
+                        binary,
+                        command: uninstall_cmd,
+                        working_dir,
+                        agent_ids: entry.agent_ids.clone(),
+                        content_hash: entry.content_hash.clone(),
+                        uninstall_metadata_json: None,
+                    });
+                }
+                DeployedStrategy::ConfigPatch => {
+                    if let Some(filter) = &ctx.agent_filter {
+                        let all_in_filter = entry
+                            .agent_ids
+                            .iter()
+                            .all(|id| filter.iter().any(|f| f == id));
+                        if !all_in_filter {
+                            continue;
+                        }
+                    }
+                    if desired_native.contains_key(&(entry.target_path.clone(), managed_key.clone()))
+                    {
+                        continue;
+                    }
+                    let format = match entry.target_path.extension().and_then(|e| e.to_str()) {
+                        Some("toml") => ConfigFormat::Toml,
+                        Some("jsonc") => ConfigFormat::Jsonc,
+                        _ => ConfigFormat::Json,
+                    };
+                    let acc = file_patches
+                        .entry(entry.target_path.clone())
+                        .or_insert_with(|| FileHookPatchAcc {
+                            format,
+                            artifact_ids: BTreeSet::new(),
+                            agent_ids: BTreeSet::new(),
+                            patch_ops: Vec::new(),
+                            managed_entries: Vec::new(),
+                        });
+                    acc.artifact_ids.insert(entry.artifact_id.clone());
+                    for a in &entry.agent_ids {
+                        acc.agent_ids.insert(a.clone());
+                    }
+                    if let Some(meta) = entry
+                        .managed_value_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<StoredArrayHookMetadata>(raw).ok())
+                    {
+                        acc.patch_ops.push(PatchOp::RemoveArrayItem {
+                            key: meta.array_key,
+                            match_json: meta.item_json,
+                        });
+                    } else {
+                        acc.patch_ops.push(PatchOp::RemoveKey {
+                            key: managed_key.clone(),
+                        });
+                    }
+                    acc.managed_entries.push(ManagedConfigRecord {
+                        artifact_id: entry.artifact_id.clone(),
+                        agent_ids: entry.agent_ids.clone(),
+                        managed_key: managed_key.clone(),
+                        content_hash: entry.content_hash.clone(),
+                        managed_value_json: entry.managed_value_json.clone(),
+                        remove: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Compute lossless diffs for native hook config files
+        for (target_file, acc) in file_patches {
+            let patcher = patcher_for_format(acc.format);
+            let diff = patcher.plan_patch(&target_file, &acc.patch_ops)?;
+            ops.push(SyncOp::PatchConfig {
+                artifact_kind: ArtifactKind::Hook,
+                artifact_ids: acc.artifact_ids.into_iter().collect(),
+                agent_ids: acc.agent_ids.into_iter().collect(),
+                target: target_file,
+                format: acc.format,
+                patch_ops: acc.patch_ops,
+                diff,
+                managed_entries: acc.managed_entries,
+            });
+        }
+
+        Ok(ops)
+    }
+}

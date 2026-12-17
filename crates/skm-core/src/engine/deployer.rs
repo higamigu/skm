@@ -96,6 +96,7 @@ pub fn remove_managed_target(target_path: &Path, strategy: DeployedStrategy) -> 
                 Ok(())
             }
         }
+        DeployedStrategy::ConfigPatch | DeployedStrategy::Recipe => Ok(()),
     }
 }
 

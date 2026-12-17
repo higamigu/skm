@@ -1,0 +1,875 @@
+use crate::adapters::patcher::{
+    encode_key_path, patcher_for_format, read_config_key, ConfigFormat,
+};
+use crate::adapters::{ArtifactAdapter, PatchOp};
+use crate::agents::ResolvedAgent;
+use crate::engine::plan::{
+    ConflictReason, ConflictResolution, ManagedConfigRecord, PlanContext, SyncOp,
+};
+use crate::error::{Result, SkmError};
+use crate::ledger::{ArtifactKind, OwnershipLedger};
+use crate::manifest::{AgentSelection, McpServerSpec, McpTransport, ResolvedManifest};
+use crate::store::validate_skill_id;
+use serde_json::{Map, Value as JsonValue};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+/// Phase 1.5 `McpAdapter` implementing secret hygiene validation, per-agent schema projection,
+/// and lossless config patching across JSON, JSONC, and TOML agent files.
+pub struct McpAdapter;
+
+/// Extracts all `${ENV_VAR}` references from a string value.
+pub fn extract_env_var_refs(input: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'{'
+            && let Some(end_rel) = input[i + 2..].find('}')
+        {
+            let name = &input[i + 2..i + 2 + end_rel];
+            if is_valid_env_var_name(name) && !vars.iter().any(|v| v == name) {
+                vars.push(name.to_string());
+            }
+            i = i + 2 + end_rel + 1;
+            continue;
+        }
+        i += 1;
+    }
+    vars
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Converts `${ENV_VAR}` syntax to each agent adapter's env indirection convention
+/// without ever writing resolved plaintext secrets into config files.
+pub fn format_env_refs_for_adapter(input: &str, adapter: &str) -> String {
+    if adapter != "opencode_mcp" {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 2 < bytes.len()
+            && bytes[i] == b'$'
+            && bytes[i + 1] == b'{'
+            && let Some(end_rel) = input[i + 2..].find('}')
+        {
+            let name = &input[i + 2..i + 2 + end_rel];
+            if is_valid_env_var_name(name) {
+                out.push_str("{env:");
+                out.push_str(name);
+                out.push('}');
+                i = i + 2 + end_rel + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Validates that an MCP server specification contains no raw plaintext secret/token literals
+/// where `${ENV_VAR}` indirection is expected.
+pub fn validate_mcp_secrets(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
+    if let Some(url) = &spec.url
+        && let Some(reason) = detect_url_embedded_secret(url)
+    {
+        return Err(SkmError::SecretLiteral {
+            artifact_id: mcp_id.to_string(),
+            field: "url".into(),
+            reason,
+        });
+    }
+    if let Some(env) = &spec.env {
+        for (k, v) in env {
+            if let Some(reason) = detect_secret_literal(k, v) {
+                return Err(SkmError::SecretLiteral {
+                    artifact_id: mcp_id.to_string(),
+                    field: format!("env.{k}"),
+                    reason,
+                });
+            }
+        }
+    }
+    if let Some(headers) = &spec.headers {
+        for (k, v) in headers {
+            if let Some(reason) = detect_secret_literal(k, v) {
+                return Err(SkmError::SecretLiteral {
+                    artifact_id: mcp_id.to_string(),
+                    field: format!("headers.{k}"),
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates required fields for an MCP server specification.
+pub fn validate_mcp_spec(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
+    validate_skill_id(mcp_id)?;
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    match transport {
+        McpTransport::Stdio => {
+            if spec
+                .command
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return Err(SkmError::InvalidArgument(format!(
+                    "MCP server '{mcp_id}' with transport 'stdio' requires a non-empty 'command'"
+                )));
+            }
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            if spec.url.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                return Err(SkmError::InvalidArgument(format!(
+                    "MCP server '{mcp_id}' with transport '{}' requires a non-empty 'url'",
+                    transport.as_str()
+                )));
+            }
+        }
+    }
+    validate_mcp_secrets(mcp_id, spec)?;
+    Ok(())
+}
+
+fn detect_url_embedded_secret(url: &str) -> Option<String> {
+    let (_, after_scheme) = url.split_once("://")?;
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let (userinfo, _) = authority.split_once('@')?;
+    let (_, pass) = userinfo.split_once(':')?;
+    if !pass.is_empty() && extract_env_var_refs(pass).is_empty() {
+        return Some("URL contains a hardcoded password in userinfo".into());
+    }
+    None
+}
+
+fn detect_secret_literal(key: &str, value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Check embedded credentials in connection URLs
+    if let Some(reason) = detect_url_embedded_secret(trimmed) {
+        return Some(reason);
+    }
+
+    // 2. Check Authorization Bearer / Basic literal without env indirection
+    let lower_val = trimmed.to_ascii_lowercase();
+    if (lower_val.starts_with("bearer ") || lower_val.starts_with("basic "))
+        && extract_env_var_refs(trimmed).is_empty()
+    {
+        return Some("authorization header contains a raw credential literal".into());
+    }
+
+    // 3. Check known high-confidence token prefixes
+    let secret_prefixes = [
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "glpat-",
+        "npm_",
+        "pypi-",
+    ];
+    for prefix in secret_prefixes {
+        if trimmed.contains(prefix) && extract_env_var_refs(trimmed).is_empty() {
+            return Some(format!("value appears to contain a raw secret token ('{prefix}...')"));
+        }
+    }
+    // JWT literal (`eyJ... . eyJ... . ...`)
+    if trimmed.starts_with("eyJ")
+        && trimmed.split('.').count() == 3
+        && extract_env_var_refs(trimmed).is_empty()
+    {
+        return Some("value appears to contain a raw JWT token".into());
+    }
+
+    // 4. Sensitive key name must use `${ENV_VAR}` indirection
+    let upper_key = key.to_ascii_uppercase();
+    let sensitive_markers = [
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTH",
+        "DATABASE_URL",
+        "DB_URL",
+        "CONNECTION_STRING",
+        "DSN",
+        "COOKIE",
+    ];
+    if sensitive_markers.iter().any(|m| upper_key.contains(m))
+        && extract_env_var_refs(trimmed).is_empty()
+    {
+        return Some(format!(
+            "sensitive field '{key}' must reference an environment variable (e.g. \"${{{upper_key}}}\")"
+        ));
+    }
+
+    None
+}
+
+/// Lists all `${ENV_VAR}` references declared across an MCP server spec.
+pub fn collect_mcp_env_refs(spec: &McpServerSpec) -> Vec<String> {
+    let mut vars = BTreeSet::new();
+    if let Some(url) = &spec.url {
+        for v in extract_env_var_refs(url) {
+            vars.insert(v);
+        }
+    }
+    if let Some(env) = &spec.env {
+        for val in env.values() {
+            for v in extract_env_var_refs(val) {
+                vars.insert(v);
+            }
+        }
+    }
+    if let Some(headers) = &spec.headers {
+        for val in headers.values() {
+            for v in extract_env_var_refs(val) {
+                vars.insert(v);
+            }
+        }
+    }
+    vars.into_iter().collect()
+}
+
+/// Projects a unified `McpServerSpec` into the JSON payload expected by the given agent adapter.
+pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue> {
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    let mut obj = Map::new();
+
+    match adapter {
+        "opencode_mcp" => match transport {
+            McpTransport::Stdio => {
+                obj.insert("type".into(), JsonValue::String("local".into()));
+                let mut cmd_vec = Vec::new();
+                if let Some(cmd) = &spec.command {
+                    cmd_vec.push(JsonValue::String(cmd.clone()));
+                }
+                if let Some(args) = &spec.args {
+                    for a in args {
+                        cmd_vec.push(JsonValue::String(a.clone()));
+                    }
+                }
+                obj.insert("command".into(), JsonValue::Array(cmd_vec));
+                if let Some(env) = &spec.env
+                    && !env.is_empty()
+                {
+                    let mut env_map = Map::new();
+                    for (k, v) in env {
+                        env_map.insert(
+                            k.clone(),
+                            JsonValue::String(format_env_refs_for_adapter(v, adapter)),
+                        );
+                    }
+                    obj.insert("environment".into(), JsonValue::Object(env_map));
+                }
+                obj.insert("enabled".into(), JsonValue::Bool(true));
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                obj.insert("type".into(), JsonValue::String("remote".into()));
+                if let Some(url) = &spec.url {
+                    obj.insert(
+                        "url".into(),
+                        JsonValue::String(format_env_refs_for_adapter(url, adapter)),
+                    );
+                }
+                if let Some(headers) = &spec.headers
+                    && !headers.is_empty()
+                {
+                    let mut hmap = Map::new();
+                    for (k, v) in headers {
+                        hmap.insert(
+                            k.clone(),
+                            JsonValue::String(format_env_refs_for_adapter(v, adapter)),
+                        );
+                    }
+                    obj.insert("headers".into(), JsonValue::Object(hmap));
+                }
+                obj.insert("enabled".into(), JsonValue::Bool(true));
+            }
+        },
+        "codex_toml_mcp" => match transport {
+            McpTransport::Stdio => {
+                if let Some(cmd) = &spec.command {
+                    obj.insert("command".into(), JsonValue::String(cmd.clone()));
+                }
+                if let Some(args) = &spec.args
+                    && !args.is_empty()
+                {
+                    obj.insert(
+                        "args".into(),
+                        JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+                if let Some(env) = &spec.env
+                    && !env.is_empty()
+                {
+                    let mut env_map = Map::new();
+                    for (k, v) in env {
+                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
+                    }
+                    obj.insert("env".into(), JsonValue::Object(env_map));
+                }
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                if let Some(url) = &spec.url {
+                    obj.insert("url".into(), JsonValue::String(url.clone()));
+                }
+                if let Some(headers) = &spec.headers
+                    && !headers.is_empty()
+                {
+                    let mut hmap = Map::new();
+                    for (k, v) in headers {
+                        hmap.insert(k.clone(), JsonValue::String(v.clone()));
+                    }
+                    obj.insert("http_headers".into(), JsonValue::Object(hmap));
+                }
+            }
+        },
+        // Default: `standard_mcp` (Claude, Cursor, Antigravity, custom JSON agents)
+        _ => match transport {
+            McpTransport::Stdio => {
+                if let Some(cmd) = &spec.command {
+                    obj.insert("command".into(), JsonValue::String(cmd.clone()));
+                }
+                if let Some(args) = &spec.args
+                    && !args.is_empty()
+                {
+                    obj.insert(
+                        "args".into(),
+                        JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+                if let Some(env) = &spec.env
+                    && !env.is_empty()
+                {
+                    let mut env_map = Map::new();
+                    for (k, v) in env {
+                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
+                    }
+                    obj.insert("env".into(), JsonValue::Object(env_map));
+                }
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                obj.insert(
+                    "type".into(),
+                    JsonValue::String(transport.as_str().to_string()),
+                );
+                if let Some(url) = &spec.url {
+                    obj.insert("url".into(), JsonValue::String(url.clone()));
+                }
+                if let Some(headers) = &spec.headers
+                    && !headers.is_empty()
+                {
+                    let mut hmap = Map::new();
+                    for (k, v) in headers {
+                        hmap.insert(k.clone(), JsonValue::String(v.clone()));
+                    }
+                    obj.insert("headers".into(), JsonValue::Object(hmap));
+                }
+                if let Some(env) = &spec.env
+                    && !env.is_empty()
+                {
+                    let mut env_map = Map::new();
+                    for (k, v) in env {
+                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
+                    }
+                    obj.insert("env".into(), JsonValue::Object(env_map));
+                }
+            }
+        },
+    }
+
+    Ok(JsonValue::Object(obj))
+}
+
+pub fn hash_json_value(val: &JsonValue) -> String {
+    let canonical = serde_json::to_string(val).unwrap_or_default();
+    format!("blake3:{}", blake3::hash(canonical.as_bytes()).to_hex())
+}
+
+struct DesiredMcpBucket {
+    artifact_id: String,
+    agent_ids: Vec<String>,
+    format: ConfigFormat,
+    rendered: JsonValue,
+    content_hash: String,
+}
+
+struct FilePatchAccumulator {
+    format: ConfigFormat,
+    artifact_ids: BTreeSet<String>,
+    agent_ids: BTreeSet<String>,
+    patch_ops: Vec<PatchOp>,
+    managed_entries: Vec<ManagedConfigRecord>,
+}
+
+impl ArtifactAdapter for McpAdapter {
+    fn kind(&self) -> ArtifactKind {
+        ArtifactKind::Mcp
+    }
+
+    fn plan(
+        &self,
+        desired: &ResolvedManifest,
+        agents: &[ResolvedAgent],
+        ledger: &OwnershipLedger,
+        ctx: &PlanContext,
+    ) -> Result<Vec<SyncOp>> {
+        let all_sync_agents: Vec<&ResolvedAgent> = agents
+            .iter()
+            .filter(|a| a.state.included_in_sync())
+            .collect();
+
+        let mut ops = Vec::new();
+        let mut desired_buckets: BTreeMap<(PathBuf, String), DesiredMcpBucket> = BTreeMap::new();
+
+        for (mcp_id, entry) in &desired.mcp {
+            validate_mcp_spec(mcp_id, &entry.spec)?;
+
+            for agent in &all_sync_agents {
+                if !entry.agents.matches(agent.id()) {
+                    continue;
+                }
+                let Some(target_file) =
+                    agent.target_mcp_file(ctx.scope, ctx.workspace_root.as_deref())
+                else {
+                    if matches!(&entry.agents, AgentSelection::Only(_)) {
+                        ops.push(SyncOp::Notice {
+                            artifact_kind: ArtifactKind::Mcp,
+                            artifact_id: mcp_id.clone(),
+                            agent_id: agent.id().to_string(),
+                            code: "unsupported_mcp".into(),
+                            message: format!(
+                                "agent '{}' does not declare MCP config support in its descriptor",
+                                agent.id()
+                            ),
+                        });
+                    }
+                    continue;
+                };
+                let format = agent.mcp_format().unwrap_or(ConfigFormat::Json);
+                let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
+                let adapter_name = agent.mcp_adapter_name().unwrap_or("standard_mcp");
+                let managed_key = encode_key_path(&[root_key, mcp_id]);
+                let rendered = render_mcp_entry(&entry.spec, adapter_name)?;
+                let content_hash = hash_json_value(&rendered);
+
+                desired_buckets
+                    .entry((target_file, managed_key.clone()))
+                    .and_modify(|b| {
+                        if !b.agent_ids.iter().any(|id| id == agent.id()) {
+                            b.agent_ids.push(agent.id().to_string());
+                        }
+                    })
+                    .or_insert_with(|| DesiredMcpBucket {
+                        artifact_id: mcp_id.clone(),
+                        agent_ids: vec![agent.id().to_string()],
+                        format,
+                        rendered,
+                        content_hash,
+                    });
+            }
+        }
+
+        let mut file_patches: BTreeMap<PathBuf, FilePatchAccumulator> = BTreeMap::new();
+
+        // 1. Plan inserts / updates / adoptions / conflicts for desired MCP entries
+        for ((target_file, managed_key), bucket) in desired_buckets.iter_mut() {
+            bucket.agent_ids.sort();
+            let ledger_entry = ledger.find_by_target_and_key(target_file, managed_key);
+            if let Some(filter) = &ctx.agent_filter {
+                let touches_desired = bucket
+                    .agent_ids
+                    .iter()
+                    .any(|id| filter.iter().any(|f| f == id));
+                let touches_existing = ledger_entry.is_some_and(|e| {
+                    e.agent_ids
+                        .iter()
+                        .any(|id| filter.iter().any(|f| f == id))
+                });
+                if !touches_desired && !touches_existing {
+                    continue;
+                }
+            }
+
+            let on_disk_val = read_config_key(target_file, bucket.format, managed_key)?;
+            let resolution = ctx.conflict_resolutions.get(target_file).copied();
+            let resolution_forces = matches!(
+                resolution,
+                Some(ConflictResolution::Adopt | ConflictResolution::Replace)
+            );
+
+            let rendered_str = serde_json::to_string(&bucket.rendered).unwrap_or_default();
+
+            match ledger_entry {
+                None => {
+                    if let Some(disk_val) = on_disk_val {
+                        let disk_matches = disk_val == bucket.rendered;
+                        if resolution == Some(ConflictResolution::Skip) {
+                            ops.push(SyncOp::SkipConflict {
+                                artifact_id: bucket.artifact_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                target: target_file.clone(),
+                                reason: ConflictReason::UnmanagedConfigKey {
+                                    key: managed_key.clone(),
+                                },
+                            });
+                            continue;
+                        }
+                        if !(ctx.adopt || ctx.force || resolution_forces) {
+                            ops.push(SyncOp::SkipConflict {
+                                artifact_id: bucket.artifact_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                target: target_file.clone(),
+                                reason: ConflictReason::UnmanagedConfigKey {
+                                    key: managed_key.clone(),
+                                },
+                            });
+                            continue;
+                        }
+                        let acc = file_patches
+                            .entry(target_file.clone())
+                            .or_insert_with(|| FilePatchAccumulator {
+                                format: bucket.format,
+                                artifact_ids: BTreeSet::new(),
+                                agent_ids: BTreeSet::new(),
+                                patch_ops: Vec::new(),
+                                managed_entries: Vec::new(),
+                            });
+                        acc.artifact_ids.insert(bucket.artifact_id.clone());
+                        for a in &bucket.agent_ids {
+                            acc.agent_ids.insert(a.clone());
+                        }
+                        if !disk_matches {
+                            acc.patch_ops.push(PatchOp::SetKey {
+                                key: managed_key.clone(),
+                                value_json: rendered_str.clone(),
+                            });
+                        }
+                        acc.managed_entries.push(ManagedConfigRecord {
+                            artifact_id: bucket.artifact_id.clone(),
+                            agent_ids: bucket.agent_ids.clone(),
+                            managed_key: managed_key.clone(),
+                            content_hash: bucket.content_hash.clone(),
+                            managed_value_json: Some(rendered_str),
+                            remove: false,
+                        });
+                    } else {
+                        let acc = file_patches
+                            .entry(target_file.clone())
+                            .or_insert_with(|| FilePatchAccumulator {
+                                format: bucket.format,
+                                artifact_ids: BTreeSet::new(),
+                                agent_ids: BTreeSet::new(),
+                                patch_ops: Vec::new(),
+                                managed_entries: Vec::new(),
+                            });
+                        acc.artifact_ids.insert(bucket.artifact_id.clone());
+                        for a in &bucket.agent_ids {
+                            acc.agent_ids.insert(a.clone());
+                        }
+                        acc.patch_ops.push(PatchOp::SetKey {
+                            key: managed_key.clone(),
+                            value_json: rendered_str.clone(),
+                        });
+                        acc.managed_entries.push(ManagedConfigRecord {
+                            artifact_id: bucket.artifact_id.clone(),
+                            agent_ids: bucket.agent_ids.clone(),
+                            managed_key: managed_key.clone(),
+                            content_hash: bucket.content_hash.clone(),
+                            managed_value_json: Some(rendered_str),
+                            remove: false,
+                        });
+                    }
+                }
+                Some(existing) => {
+                    let needs_patch = match on_disk_val {
+                        None => true,
+                        Some(disk_val) => {
+                            let disk_hash = hash_json_value(&disk_val);
+                            if disk_hash != existing.content_hash {
+                                let force_this = resolution != Some(ConflictResolution::Skip)
+                                    && (ctx.force || resolution_forces);
+                                if !force_this {
+                                    ops.push(SyncOp::SkipConflict {
+                                        artifact_id: bucket.artifact_id.clone(),
+                                        agent_ids: bucket.agent_ids.clone(),
+                                        target: target_file.clone(),
+                                        reason: ConflictReason::ConfigKeyDrift {
+                                            key: managed_key.clone(),
+                                        },
+                                    });
+                                    continue;
+                                }
+                                true
+                            } else {
+                                existing.content_hash != bucket.content_hash
+                                    || existing.agent_ids != bucket.agent_ids
+                            }
+                        }
+                    };
+
+                    if needs_patch {
+                        let acc = file_patches
+                            .entry(target_file.clone())
+                            .or_insert_with(|| FilePatchAccumulator {
+                                format: bucket.format,
+                                artifact_ids: BTreeSet::new(),
+                                agent_ids: BTreeSet::new(),
+                                patch_ops: Vec::new(),
+                                managed_entries: Vec::new(),
+                            });
+                        acc.artifact_ids.insert(bucket.artifact_id.clone());
+                        for a in &bucket.agent_ids {
+                            acc.agent_ids.insert(a.clone());
+                        }
+                        acc.patch_ops.push(PatchOp::SetKey {
+                            key: managed_key.clone(),
+                            value_json: rendered_str.clone(),
+                        });
+                        acc.managed_entries.push(ManagedConfigRecord {
+                            artifact_id: bucket.artifact_id.clone(),
+                            agent_ids: bucket.agent_ids.clone(),
+                            managed_key: managed_key.clone(),
+                            content_hash: bucket.content_hash.clone(),
+                            managed_value_json: Some(rendered_str),
+                            remove: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Plan key-level removals for previously managed MCP entries no longer desired
+        for entry in ledger.entries_for_scope(
+            ctx.scope,
+            ctx.workspace_root.as_deref(),
+            ArtifactKind::Mcp,
+        ) {
+            let Some(managed_key) = entry.managed_key.as_ref() else {
+                continue;
+            };
+            if let Some(filter) = &ctx.agent_filter {
+                let all_in_filter = entry
+                    .agent_ids
+                    .iter()
+                    .all(|id| filter.iter().any(|f| f == id));
+                if !all_in_filter {
+                    continue;
+                }
+            }
+            let key_pair = (entry.target_path.clone(), managed_key.clone());
+            if desired_buckets.contains_key(&key_pair) {
+                continue;
+            }
+
+            let format = infer_format_for_entry(entry, agents);
+            let resolution = ctx.conflict_resolutions.get(&entry.target_path).copied();
+            let resolution_forces = matches!(
+                resolution,
+                Some(ConflictResolution::Adopt | ConflictResolution::Replace)
+            );
+            let drifted = read_config_key(&entry.target_path, format, managed_key)
+                .ok()
+                .flatten()
+                .is_some_and(|v| hash_json_value(&v) != entry.content_hash);
+            if drifted
+                && (resolution == Some(ConflictResolution::Skip)
+                    || !(ctx.force || resolution_forces))
+            {
+                ops.push(SyncOp::SkipConflict {
+                    artifact_id: entry.artifact_id.clone(),
+                    agent_ids: entry.agent_ids.clone(),
+                    target: entry.target_path.clone(),
+                    reason: ConflictReason::ConfigKeyDrift {
+                        key: managed_key.clone(),
+                    },
+                });
+                continue;
+            }
+
+            let acc = file_patches
+                .entry(entry.target_path.clone())
+                .or_insert_with(|| FilePatchAccumulator {
+                    format,
+                    artifact_ids: BTreeSet::new(),
+                    agent_ids: BTreeSet::new(),
+                    patch_ops: Vec::new(),
+                    managed_entries: Vec::new(),
+                });
+            acc.artifact_ids.insert(entry.artifact_id.clone());
+            for a in &entry.agent_ids {
+                acc.agent_ids.insert(a.clone());
+            }
+            acc.patch_ops.push(PatchOp::RemoveKey {
+                key: managed_key.clone(),
+            });
+            acc.managed_entries.push(ManagedConfigRecord {
+                artifact_id: entry.artifact_id.clone(),
+                agent_ids: entry.agent_ids.clone(),
+                managed_key: managed_key.clone(),
+                content_hash: entry.content_hash.clone(),
+                managed_value_json: entry.managed_value_json.clone(),
+                remove: true,
+            });
+        }
+
+        // 3. Compute lossless FileDiff for each target config file
+        for (target_file, acc) in file_patches {
+            let patcher = patcher_for_format(acc.format);
+            let diff = patcher.plan_patch(&target_file, &acc.patch_ops)?;
+            ops.push(SyncOp::PatchConfig {
+                artifact_kind: ArtifactKind::Mcp,
+                artifact_ids: acc.artifact_ids.into_iter().collect(),
+                agent_ids: acc.agent_ids.into_iter().collect(),
+                target: target_file,
+                format: acc.format,
+                patch_ops: acc.patch_ops,
+                diff,
+                managed_entries: acc.managed_entries,
+            });
+        }
+
+        Ok(ops)
+    }
+}
+
+fn infer_format_for_entry(entry: &crate::ledger::LedgerEntry, agents: &[ResolvedAgent]) -> ConfigFormat {
+    for aid in &entry.agent_ids {
+        if let Some(agent) = agents.iter().find(|a| a.id() == aid)
+            && let Some(fmt) = agent.mcp_format()
+        {
+            return fmt;
+        }
+    }
+    match entry.target_path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => ConfigFormat::Toml,
+        Some("jsonc") => ConfigFormat::Jsonc,
+        _ => ConfigFormat::Json,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_hygiene_allows_env_indirection_and_blocks_raw_secrets() {
+        let mut ok_env = BTreeMap::new();
+        ok_env.insert("DATABASE_URL".into(), "${TEAM_DB_URL}".into());
+        ok_env.insert("NODE_ENV".into(), "production".into());
+        let ok_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            args: Some(vec!["-y".into(), "@modelcontextprotocol/server-postgres".into()]),
+            env: Some(ok_env),
+            ..Default::default()
+        };
+        assert!(validate_mcp_spec("postgres", &ok_spec).is_ok());
+
+        // Raw DATABASE_URL literal must fail
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert(
+            "DATABASE_URL".into(),
+            "postgres://admin:supersecret@db.internal:5432/app".into(),
+        );
+        let bad_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            env: Some(bad_env),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("postgres", &bad_spec),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+
+        // Raw GitHub token under innocuous key name must fail
+        let mut bad_token = BTreeMap::new();
+        bad_token.insert("MY_VAR".into(), "ghp_1234567890abcdef".into());
+        let bad_tok_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            env: Some(bad_token),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("github", &bad_tok_spec),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+
+        // Bearer header with ${ENV_VAR} is allowed; raw Bearer token is blocked
+        let mut ok_hdr = BTreeMap::new();
+        ok_hdr.insert("Authorization".into(), "Bearer ${API_TOKEN}".into());
+        let ok_http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://mcp.example.com".into()),
+            headers: Some(ok_hdr),
+            ..Default::default()
+        };
+        assert!(validate_mcp_spec("remote", &ok_http).is_ok());
+
+        let mut bad_hdr = BTreeMap::new();
+        bad_hdr.insert("Authorization".into(), "Bearer sk-live-secret123".into());
+        let bad_http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://mcp.example.com".into()),
+            headers: Some(bad_hdr),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("remote", &bad_http),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+    }
+
+    #[test]
+    fn opencode_mcp_translates_env_var_syntax() {
+        let mut env = BTreeMap::new();
+        env.insert("DATABASE_URL".into(), "${TEAM_DB_URL}".into());
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            args: Some(vec!["-y".into(), "server".into()]),
+            env: Some(env),
+            ..Default::default()
+        };
+        let rendered = render_mcp_entry(&spec, "opencode_mcp").unwrap();
+        assert_eq!(rendered["type"], "local");
+        assert_eq!(rendered["command"][0], "npx");
+        assert_eq!(rendered["command"][1], "-y");
+        assert_eq!(rendered["environment"]["DATABASE_URL"], "{env:TEAM_DB_URL}");
+    }
+}

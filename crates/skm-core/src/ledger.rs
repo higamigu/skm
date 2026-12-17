@@ -27,6 +27,8 @@ pub enum DeployedStrategy {
     Symlink,
     Junction,
     Copy,
+    ConfigPatch,
+    Recipe,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +40,10 @@ pub struct LedgerEntry {
     pub artifact_id: String,
     pub agent_ids: Vec<String>,
     pub target_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_value_json: Option<String>,
     #[serde(default)]
     pub store_path: Option<PathBuf>,
     pub strategy: DeployedStrategy,
@@ -100,15 +106,26 @@ impl OwnershipLedger {
     }
 
     pub fn save_atomic(&mut self, path: &Path) -> Result<()> {
-        self.entries
-            .sort_by(|a, b| a.target_path.cmp(&b.target_path));
+        self.entries.sort_by(|a, b| {
+            a.target_path
+                .cmp(&b.target_path)
+                .then_with(|| a.managed_key.cmp(&b.managed_key))
+        });
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to serialize state.json: {e}")))?;
         atomic_write(path, json.as_bytes())
     }
 
     pub fn find_by_target(&self, target: &Path) -> Option<&LedgerEntry> {
-        self.entries.iter().find(|e| e.target_path == target)
+        self.entries
+            .iter()
+            .find(|e| e.target_path == target && e.managed_key.is_none())
+    }
+
+    pub fn find_by_target_and_key(&self, target: &Path, managed_key: &str) -> Option<&LedgerEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.target_path == target && e.managed_key.as_deref() == Some(managed_key))
     }
 
     pub fn entries_for_scope(
@@ -137,7 +154,7 @@ impl OwnershipLedger {
         if let Some(slot) = self
             .entries
             .iter_mut()
-            .find(|e| e.target_path == entry.target_path)
+            .find(|e| e.target_path == entry.target_path && e.managed_key == entry.managed_key)
         {
             *slot = entry;
         } else {
@@ -146,7 +163,27 @@ impl OwnershipLedger {
     }
 
     pub fn remove_by_target(&mut self, target: &Path) -> Option<LedgerEntry> {
-        if let Some(pos) = self.entries.iter().position(|e| e.target_path == target) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.target_path == target && e.managed_key.is_none())
+        {
+            Some(self.entries.remove(pos))
+        } else {
+            None
+        }
+    }
+
+    pub fn remove_by_target_and_key(
+        &mut self,
+        target: &Path,
+        managed_key: &str,
+    ) -> Option<LedgerEntry> {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.target_path == target && e.managed_key.as_deref() == Some(managed_key))
+        {
             Some(self.entries.remove(pos))
         } else {
             None
@@ -200,6 +237,8 @@ mod tests {
             artifact_id: "s1".into(),
             agent_ids: vec!["codex".into(), "agy".into()],
             target_path: existing_ws.join(".agents/skills/s1"),
+            managed_key: None,
+            managed_value_json: None,
             store_path: Some(tmp.path().join("store/blobs/abc")),
             strategy: DeployedStrategy::Symlink,
             content_hash: "blake3:abc".into(),
@@ -212,6 +251,8 @@ mod tests {
             artifact_id: "s2".into(),
             agent_ids: vec!["claude".into()],
             target_path: dead_ws.join(".claude/skills/s2"),
+            managed_key: None,
+            managed_value_json: None,
             store_path: Some(tmp.path().join("store/blobs/def")),
             strategy: DeployedStrategy::Symlink,
             content_hash: "blake3:def".into(),
