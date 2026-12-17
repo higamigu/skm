@@ -254,23 +254,59 @@ fn toml_set_path(doc: &mut DocumentMut, segs: &[String], item: TomlItem, file: &
         return Ok(());
     };
     let mut table = doc.as_table_mut();
-    for seg in parents {
+    for (idx, seg) in parents.iter().enumerate() {
         let entry = table.entry(seg).or_insert_with(|| {
             let mut t = TomlTable::new();
             t.set_implicit(true);
             TomlItem::Table(t)
         });
-        if !entry.is_table() {
+        if entry.is_none() {
             let mut t = TomlTable::new();
             t.set_implicit(true);
             *entry = TomlItem::Table(t);
         }
+        // The user wrote this parent as an inline table (`mcp_servers = { github = {...} }`):
+        // descend into it, keeping its existing entries and inline style.
+        if let Some(inline) = entry.as_inline_table_mut() {
+            return toml_inline_set_path(inline, &segs[idx + 1..], item, file);
+        }
         table = entry.as_table_mut().ok_or_else(|| SkmError::Manifest {
             path: file.to_path_buf(),
-            message: format!("expected TOML table at '{seg}'"),
+            message: format!(
+                "expected TOML table at '{seg}' but found a non-table value; refusing to overwrite it"
+            ),
         })?;
     }
     table.insert(last, item);
+    Ok(())
+}
+
+fn toml_inline_set_path(
+    inline: &mut toml_edit::InlineTable,
+    segs: &[String],
+    item: TomlItem,
+    file: &Path,
+) -> Result<()> {
+    let Some((last, parents)) = segs.split_last() else {
+        return Ok(());
+    };
+    let mut cur = inline;
+    for seg in parents {
+        let val = cur
+            .entry(seg)
+            .or_insert_with(|| TomlValue::InlineTable(toml_edit::InlineTable::new()));
+        cur = val.as_inline_table_mut().ok_or_else(|| SkmError::Manifest {
+            path: file.to_path_buf(),
+            message: format!(
+                "expected TOML table at '{seg}' but found a non-table value; refusing to overwrite it"
+            ),
+        })?;
+    }
+    let value = item.into_value().map_err(|_| SkmError::Manifest {
+        path: file.to_path_buf(),
+        message: format!("cannot store '{last}' inside an inline TOML table"),
+    })?;
+    cur.insert(last, value);
     Ok(())
 }
 
@@ -278,9 +314,9 @@ fn toml_remove_path(doc: &mut DocumentMut, segs: &[String]) {
     let Some((last, parents)) = segs.split_last() else {
         return;
     };
-    let mut table = doc.as_table_mut();
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in parents {
-        let Some(next) = table.get_mut(seg).and_then(TomlItem::as_table_mut) else {
+        let Some(next) = table.get_mut(seg).and_then(TomlItem::as_table_like_mut) else {
             return;
         };
         table = next;
@@ -747,29 +783,60 @@ fn insert_object_entry(
     }
 
     // Multiline object: insert comma at `last.value.span().end` if needed, then new entry on next line
-    let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
-    let value_end = last.value.span().end;
-    let after_line = next_line_start(src, last.trailing_comma.unwrap_or(value_end));
-    let had_trailing_comma = last.trailing_comma.is_some();
+    let entry = format!("{entry_indent}{encoded_key}: {formatted_val}");
+    insert_after_last_multiline(
+        src,
+        last.value.span().end,
+        last.trailing_comma,
+        obj.close_brace,
+        &entry,
+        &closing_indent,
+        newline,
+    )
+}
+
+/// Inserts `entry` as a new line after the last item of a multiline object/array.
+///
+/// When the closing delimiter shares a line with the last item (e.g. `"a": {...}}`), the
+/// entry is inserted before the delimiter, which moves onto its own line, so the new entry
+/// always lands inside the container.
+fn insert_after_last_multiline(
+    src: &str,
+    value_end: usize,
+    trailing_comma: Option<usize>,
+    close: usize,
+    entry: &str,
+    closing_indent: &str,
+    newline: &str,
+) -> String {
+    let after_line = next_line_start(src, trailing_comma.unwrap_or(value_end));
+    let close_on_same_line = close < after_line;
+    let split = if close_on_same_line { close } else { after_line };
+    let had_trailing_comma = trailing_comma.is_some();
     let suffix_comma = if had_trailing_comma { "," } else { "" };
 
+    let mut out = String::with_capacity(src.len() + entry.len() + 32);
     if had_trailing_comma {
-        out.push_str(&src[..after_line]);
+        out.push_str(&src[..split]);
     } else {
         out.push_str(&src[..value_end]);
         out.push(',');
-        out.push_str(&src[value_end..after_line]);
+        out.push_str(&src[value_end..split]);
+    }
+    if close_on_same_line {
+        let trimmed_len = out.trim_end_matches([' ', '\t']).len();
+        out.truncate(trimmed_len);
     }
     if !out.ends_with('\n') {
         out.push_str(newline);
     }
-    out.push_str(&entry_indent);
-    out.push_str(&encoded_key);
-    out.push_str(": ");
-    out.push_str(&formatted_val);
+    out.push_str(entry);
     out.push_str(suffix_comma);
     out.push_str(newline);
-    out.push_str(&src[after_line..]);
+    if close_on_same_line {
+        out.push_str(closing_indent);
+    }
+    out.push_str(&src[split..]);
     out
 }
 
@@ -822,28 +889,16 @@ fn insert_array_item(
         return out;
     }
 
-    let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
-    let value_end = last.value.span().end;
-    let after_line = next_line_start(src, last.trailing_comma.unwrap_or(value_end));
-    let had_trailing_comma = last.trailing_comma.is_some();
-    let suffix_comma = if had_trailing_comma { "," } else { "" };
-
-    if had_trailing_comma {
-        out.push_str(&src[..after_line]);
-    } else {
-        out.push_str(&src[..value_end]);
-        out.push(',');
-        out.push_str(&src[value_end..after_line]);
-    }
-    if !out.ends_with('\n') {
-        out.push_str(newline);
-    }
-    out.push_str(&item_indent);
-    out.push_str(&formatted_val);
-    out.push_str(suffix_comma);
-    out.push_str(newline);
-    out.push_str(&src[after_line..]);
-    out
+    let entry = format!("{item_indent}{formatted_val}");
+    insert_after_last_multiline(
+        src,
+        last.value.span().end,
+        last.trailing_comma,
+        arr.close_bracket,
+        &entry,
+        &closing_indent,
+        newline,
+    )
 }
 
 fn jsonc_remove_in_object(src: &str, obj: &JsoncObject, segs: &[String]) -> String {
@@ -1667,6 +1722,93 @@ args = ["srv.py"]
         assert!(rm.after.contains("# Codex user configuration"));
         assert!(rm.after.contains("[mcp_servers.manual]"));
         assert!(!rm.after.contains("[mcp_servers.postgres]"));
+    }
+
+    #[test]
+    fn toml_patcher_descends_into_inline_table_parent_without_dropping_entries() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "model = \"o3\"\nmcp_servers = { github = { command = \"gh-mcp\" } }\n",
+        )
+        .unwrap();
+        let patcher = TomlConfigPatcher;
+        let diff = patcher
+            .plan_patch(
+                &path,
+                &[PatchOp::SetKey {
+                    key: "mcp_servers.postgres".into(),
+                    value_json: json!({ "command": "npx" }).to_string(),
+                }],
+            )
+            .unwrap();
+        let parsed: toml::Value = toml::from_str(&diff.after).unwrap();
+        assert_eq!(parsed["mcp_servers"]["github"]["command"].as_str(), Some("gh-mcp"));
+        assert_eq!(parsed["mcp_servers"]["postgres"]["command"].as_str(), Some("npx"));
+        patcher.apply_patch(&path, &diff).unwrap();
+
+        let rm = patcher
+            .plan_patch(
+                &path,
+                &[PatchOp::RemoveKey {
+                    key: "mcp_servers.postgres".into(),
+                }],
+            )
+            .unwrap();
+        let parsed: toml::Value = toml::from_str(&rm.after).unwrap();
+        assert_eq!(parsed["mcp_servers"]["github"]["command"].as_str(), Some("gh-mcp"));
+        assert!(parsed["mcp_servers"].get("postgres").is_none());
+    }
+
+    #[test]
+    fn toml_patcher_refuses_to_overwrite_scalar_parent() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "mcp_servers = \"oops\"\n").unwrap();
+        let result = TomlConfigPatcher.plan_patch(
+            &path,
+            &[PatchOp::SetKey {
+                key: "mcp_servers.postgres".into(),
+                value_json: json!({ "command": "npx" }).to_string(),
+            }],
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn json_patcher_inserts_inside_object_when_closing_brace_shares_last_line() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".mcp.json");
+        std::fs::write(&path, "{\n  \"mcpServers\": {\n    \"a\": {\"command\": \"x\"}}\n}\n").unwrap();
+        let patcher = JsoncConfigPatcher::json();
+        let diff = patcher
+            .plan_patch(
+                &path,
+                &[PatchOp::SetKey {
+                    key: "mcpServers.b".into(),
+                    value_json: json!({ "command": "y" }).to_string(),
+                }],
+            )
+            .unwrap();
+        let parsed: JsonValue = serde_json::from_str(&diff.after).unwrap();
+        assert_eq!(parsed["mcpServers"]["a"]["command"], "x");
+        assert_eq!(parsed["mcpServers"]["b"]["command"], "y");
+
+        // Same for arrays: `[ {..}]` with the bracket on the last item's line
+        std::fs::write(&path, "{\n  \"hooks\": [\n    {\"command\": \"x\"}]\n}\n").unwrap();
+        let diff = patcher
+            .plan_patch(
+                &path,
+                &[PatchOp::UpsertArrayItem {
+                    key: "hooks".into(),
+                    match_json: None,
+                    value_json: json!({ "command": "y" }).to_string(),
+                }],
+            )
+            .unwrap();
+        let parsed: JsonValue = serde_json::from_str(&diff.after).unwrap();
+        assert_eq!(parsed["hooks"].as_array().unwrap().len(), 2);
     }
 
     #[test]
