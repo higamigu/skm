@@ -50,10 +50,16 @@ fn is_valid_env_var_name(name: &str) -> bool {
 
 /// Converts `${ENV_VAR}` syntax to each agent adapter's env indirection convention
 /// without ever writing resolved plaintext secrets into config files.
+///
+/// - `standard_mcp` (Claude Code, Antigravity): `${VAR}` is expanded natively, left unchanged.
+/// - `cursor_mcp`: Cursor interpolates `${env:VAR}`.
+/// - `opencode_mcp`: OpenCode interpolates `{env:VAR}`.
 pub fn format_env_refs_for_adapter(input: &str, adapter: &str) -> String {
-    if adapter != "opencode_mcp" {
-        return input.to_string();
-    }
+    let (open, close) = match adapter {
+        "opencode_mcp" => ("{env:", "}"),
+        "cursor_mcp" => ("${env:", "}"),
+        _ => return input.to_string(),
+    };
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -65,9 +71,9 @@ pub fn format_env_refs_for_adapter(input: &str, adapter: &str) -> String {
         {
             let name = &input[i + 2..i + 2 + end_rel];
             if is_valid_env_var_name(name) {
-                out.push_str("{env:");
+                out.push_str(open);
                 out.push_str(name);
-                out.push('}');
+                out.push_str(close);
                 i = i + 2 + end_rel + 1;
                 continue;
             }
@@ -387,99 +393,172 @@ pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue
                 obj.insert("enabled".into(), JsonValue::Bool(true));
             }
         },
-        "codex_toml_mcp" => match transport {
-            McpTransport::Stdio => {
-                if let Some(cmd) = &spec.command {
-                    obj.insert("command".into(), JsonValue::String(cmd.clone()));
+        "codex_toml_mcp" => render_codex_entry(spec, transport, &mut obj)?,
+        // Default: `standard_mcp` (Claude Code, Antigravity, custom JSON agents) and
+        // `cursor_mcp` (same schema; env references rewritten to `${env:VAR}`).
+        _ => {
+            let fmt = |v: &str| JsonValue::String(format_env_refs_for_adapter(v, adapter));
+            let fmt_map = |m: &BTreeMap<String, String>| {
+                JsonValue::Object(m.iter().map(|(k, v)| (k.clone(), fmt(v))).collect())
+            };
+            match transport {
+                McpTransport::Stdio => {
+                    if let Some(cmd) = &spec.command {
+                        obj.insert("command".into(), fmt(cmd));
+                    }
+                    if let Some(args) = &spec.args
+                        && !args.is_empty()
+                    {
+                        obj.insert(
+                            "args".into(),
+                            JsonValue::Array(args.iter().map(|a| fmt(a)).collect()),
+                        );
+                    }
+                    if let Some(env) = &spec.env
+                        && !env.is_empty()
+                    {
+                        obj.insert("env".into(), fmt_map(env));
+                    }
                 }
-                if let Some(args) = &spec.args
-                    && !args.is_empty()
-                {
+                McpTransport::Http | McpTransport::Sse => {
                     obj.insert(
-                        "args".into(),
-                        JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
+                        "type".into(),
+                        JsonValue::String(transport.as_str().to_string()),
                     );
-                }
-                if let Some(env) = &spec.env
-                    && !env.is_empty()
-                {
-                    let mut env_map = Map::new();
-                    for (k, v) in env {
-                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
+                    if let Some(url) = &spec.url {
+                        obj.insert("url".into(), fmt(url));
                     }
-                    obj.insert("env".into(), JsonValue::Object(env_map));
+                    if let Some(headers) = &spec.headers
+                        && !headers.is_empty()
+                    {
+                        obj.insert("headers".into(), fmt_map(headers));
+                    }
+                    if let Some(env) = &spec.env
+                        && !env.is_empty()
+                    {
+                        obj.insert("env".into(), fmt_map(env));
+                    }
                 }
             }
-            McpTransport::Http | McpTransport::Sse => {
-                if let Some(url) = &spec.url {
-                    obj.insert("url".into(), JsonValue::String(url.clone()));
-                }
-                if let Some(headers) = &spec.headers
-                    && !headers.is_empty()
-                {
-                    let mut hmap = Map::new();
-                    for (k, v) in headers {
-                        hmap.insert(k.clone(), JsonValue::String(v.clone()));
-                    }
-                    obj.insert("http_headers".into(), JsonValue::Object(hmap));
-                }
-            }
-        },
-        // Default: `standard_mcp` (Claude, Cursor, Antigravity, custom JSON agents)
-        _ => match transport {
-            McpTransport::Stdio => {
-                if let Some(cmd) = &spec.command {
-                    obj.insert("command".into(), JsonValue::String(cmd.clone()));
-                }
-                if let Some(args) = &spec.args
-                    && !args.is_empty()
-                {
-                    obj.insert(
-                        "args".into(),
-                        JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
-                    );
-                }
-                if let Some(env) = &spec.env
-                    && !env.is_empty()
-                {
-                    let mut env_map = Map::new();
-                    for (k, v) in env {
-                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
-                    }
-                    obj.insert("env".into(), JsonValue::Object(env_map));
-                }
-            }
-            McpTransport::Http | McpTransport::Sse => {
-                obj.insert(
-                    "type".into(),
-                    JsonValue::String(transport.as_str().to_string()),
-                );
-                if let Some(url) = &spec.url {
-                    obj.insert("url".into(), JsonValue::String(url.clone()));
-                }
-                if let Some(headers) = &spec.headers
-                    && !headers.is_empty()
-                {
-                    let mut hmap = Map::new();
-                    for (k, v) in headers {
-                        hmap.insert(k.clone(), JsonValue::String(v.clone()));
-                    }
-                    obj.insert("headers".into(), JsonValue::Object(hmap));
-                }
-                if let Some(env) = &spec.env
-                    && !env.is_empty()
-                {
-                    let mut env_map = Map::new();
-                    for (k, v) in env {
-                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
-                    }
-                    obj.insert("env".into(), JsonValue::Object(env_map));
-                }
-            }
-        },
+        }
     }
 
     Ok(JsonValue::Object(obj))
+}
+
+/// Returns `Some(NAME)` when `value` is exactly one `${NAME}` reference.
+fn whole_env_ref(value: &str) -> Option<String> {
+    let inner = value.trim().strip_prefix("${")?.strip_suffix('}')?;
+    is_valid_env_var_name(inner).then(|| inner.to_string())
+}
+
+/// Codex `config.toml` does not interpolate `${VAR}` inside values. Env indirection is
+/// expressed with dedicated keys instead:
+/// - stdio: `env_vars = ["NAME"]` forwards `NAME` from Codex's environment unchanged;
+/// - http: `env_http_headers = { Header = "NAME" }` and `bearer_token_env_var = "NAME"`.
+///
+/// Values that cannot be expressed that way are rejected rather than written as literal
+/// `${VAR}` text that the server would receive verbatim.
+fn render_codex_entry(
+    spec: &McpServerSpec,
+    transport: McpTransport,
+    obj: &mut Map<String, JsonValue>,
+) -> Result<()> {
+    let unsupported = |field: &str, hint: &str| {
+        SkmError::InvalidArgument(format!(
+            "Codex does not expand ${{VAR}} references in '{field}'; {hint}"
+        ))
+    };
+    match transport {
+        McpTransport::Stdio => {
+            if let Some(cmd) = &spec.command {
+                if !extract_env_var_refs(cmd).is_empty() {
+                    return Err(unsupported("command", "use a literal command"));
+                }
+                obj.insert("command".into(), JsonValue::String(cmd.clone()));
+            }
+            if let Some(args) = &spec.args
+                && !args.is_empty()
+            {
+                if args.iter().any(|a| !extract_env_var_refs(a).is_empty()) {
+                    return Err(unsupported(
+                        "args",
+                        "pass the value through 'env' instead and let the server read it",
+                    ));
+                }
+                obj.insert(
+                    "args".into(),
+                    JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
+                );
+            }
+            if let Some(env) = &spec.env
+                && !env.is_empty()
+            {
+                let mut env_map = Map::new();
+                let mut forwarded = Vec::new();
+                for (k, v) in env {
+                    if extract_env_var_refs(v).is_empty() {
+                        env_map.insert(k.clone(), JsonValue::String(v.clone()));
+                    } else if whole_env_ref(v).as_deref() == Some(k.as_str()) {
+                        forwarded.push(JsonValue::String(k.clone()));
+                    } else {
+                        return Err(unsupported(
+                            &format!("env.{k}"),
+                            &format!(
+                                "Codex can only forward a variable under its own name, e.g. {k} = '${{{k}}}'"
+                            ),
+                        ));
+                    }
+                }
+                if !env_map.is_empty() {
+                    obj.insert("env".into(), JsonValue::Object(env_map));
+                }
+                if !forwarded.is_empty() {
+                    obj.insert("env_vars".into(), JsonValue::Array(forwarded));
+                }
+            }
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            if let Some(url) = &spec.url {
+                if !extract_env_var_refs(url).is_empty() {
+                    return Err(unsupported("url", "use a literal URL and move secrets to headers"));
+                }
+                obj.insert("url".into(), JsonValue::String(url.clone()));
+            }
+            if let Some(headers) = &spec.headers
+                && !headers.is_empty()
+            {
+                let mut literal = Map::new();
+                let mut from_env = Map::new();
+                for (k, v) in headers {
+                    if extract_env_var_refs(v).is_empty() {
+                        literal.insert(k.clone(), JsonValue::String(v.clone()));
+                    } else if let Some(name) = whole_env_ref(v) {
+                        from_env.insert(k.clone(), JsonValue::String(name));
+                    } else if let Some(name) = k
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim())
+                        .and_then(|t| t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")))
+                        .and_then(whole_env_ref)
+                    {
+                        obj.insert("bearer_token_env_var".into(), JsonValue::String(name));
+                    } else {
+                        return Err(unsupported(
+                            &format!("headers.{k}"),
+                            "use either a whole \"${VAR}\" value or \"Bearer ${VAR}\" for Authorization",
+                        ));
+                    }
+                }
+                if !literal.is_empty() {
+                    obj.insert("http_headers".into(), JsonValue::Object(literal));
+                }
+                if !from_env.is_empty() {
+                    obj.insert("env_http_headers".into(), JsonValue::Object(from_env));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn hash_json_value(val: &JsonValue) -> String {
@@ -1028,5 +1107,42 @@ mod tests {
                 "{k}={v} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn cursor_mcp_uses_env_prefixed_interpolation() {
+        let spec = stdio_with_env(&[("DATABASE_URL", "${TEAM_DB_URL}")]);
+        let rendered = render_mcp_entry(&spec, "cursor_mcp").unwrap();
+        assert_eq!(rendered["env"]["DATABASE_URL"], "${env:TEAM_DB_URL}");
+        // Claude Code / Antigravity expand `${VAR}` natively
+        let rendered = render_mcp_entry(&spec, "standard_mcp").unwrap();
+        assert_eq!(rendered["env"]["DATABASE_URL"], "${TEAM_DB_URL}");
+    }
+
+    #[test]
+    fn codex_mcp_forwards_env_by_name_and_rejects_inexpressible_refs() {
+        let spec = stdio_with_env(&[("DATABASE_URL", "${DATABASE_URL}"), ("MODE", "ro")]);
+        let rendered = render_mcp_entry(&spec, "codex_toml_mcp").unwrap();
+        assert_eq!(rendered["env_vars"][0], "DATABASE_URL");
+        assert_eq!(rendered["env"]["MODE"], "ro");
+        assert!(rendered["env"].get("DATABASE_URL").is_none());
+
+        let renamed = stdio_with_env(&[("DATABASE_URL", "${TEAM_DB_URL}")]);
+        assert!(render_mcp_entry(&renamed, "codex_toml_mcp").is_err());
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer ${API_TOKEN}".to_string());
+        headers.insert("X-Team".to_string(), "${TEAM_ID}".to_string());
+        headers.insert("X-Static".to_string(), "v1".to_string());
+        let http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://mcp.example.com".into()),
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let rendered = render_mcp_entry(&http, "codex_toml_mcp").unwrap();
+        assert_eq!(rendered["bearer_token_env_var"], "API_TOKEN");
+        assert_eq!(rendered["env_http_headers"]["X-Team"], "TEAM_ID");
+        assert_eq!(rendered["http_headers"]["X-Static"], "v1");
     }
 }

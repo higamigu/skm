@@ -880,16 +880,20 @@ ignored = ["agy", "cursor", "pi"]
             "--arg",
             "@modelcontextprotocol/server-postgres",
             "--env",
-            "DATABASE_URL=${TEAM_DB_URL}",
+            "DATABASE_URL=${DATABASE_URL}",
         ],
     );
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
 
     let opencode_raw = std::fs::read_to_string(ws.path().join("opencode.json")).unwrap();
     assert!(opencode_raw.contains("// Keep my comment"));
-    assert!(opencode_raw.contains("{env:TEAM_DB_URL}"));
-    assert!(ws.path().join(".mcp.json").is_file());
-    assert!(ws.path().join(".codex/config.toml").is_file());
+    assert!(opencode_raw.contains("{env:DATABASE_URL}"));
+    let claude_raw = std::fs::read_to_string(ws.path().join(".mcp.json")).unwrap();
+    assert!(claude_raw.contains("${DATABASE_URL}"));
+    // Codex does not interpolate `${VAR}`: the variable is forwarded via `env_vars`.
+    let codex_raw = std::fs::read_to_string(ws.path().join(".codex/config.toml")).unwrap();
+    assert!(codex_raw.contains("env_vars"), "{codex_raw}");
+    assert!(!codex_raw.contains("${DATABASE_URL}"), "{codex_raw}");
 
     // 3. `skm mcp list --json` reports synced across claude/codex/opencode
     let list = env.skm(ws.path(), &["mcp", "list", "--json"]);
