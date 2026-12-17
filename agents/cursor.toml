@@ -23,7 +23,7 @@ global_file = "~/.cursor/mcp.json"
 project_file = ".cursor/mcp.json"
 format = "json"
 root_key = "mcpServers"
-adapter = "standard_mcp"
+adapter = "cursor_mcp"
 
 [hooks]
 driver = "cursor_hooks"

@@ -3363,7 +3363,7 @@ git_mode = "vendored"
 transport = "stdio"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-postgres"]
-env = { DATABASE_URL = "${TEAM_DB_URL}" }
+env = { DATABASE_URL = "${DATABASE_URL}" }
 agents = ["claude", "codex", "opencode", "agy", "pi"]
 "#,
         )
@@ -3390,18 +3390,21 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
         assert_eq!(claude_json["mcpServers"]["postgres"]["command"], "npx");
         assert_eq!(
             claude_json["mcpServers"]["postgres"]["env"]["DATABASE_URL"],
-            "${TEAM_DB_URL}"
+            "${DATABASE_URL}"
         );
 
         let codex_raw = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
         assert!(codex_raw.contains("# Codex user comment"));
         assert!(codex_raw.contains("[mcp_servers.manual]"));
         assert!(codex_raw.contains("[mcp_servers.postgres]"));
+        // Codex forwards the variable by name instead of a literal `${VAR}` string
+        assert!(codex_raw.contains("env_vars = [\"DATABASE_URL\"]"), "{codex_raw}");
+        assert!(!codex_raw.contains("${DATABASE_URL}"), "{codex_raw}");
 
         let opencode_raw = std::fs::read_to_string(ws.join("opencode.json")).unwrap();
         assert!(opencode_raw.contains("// User OpenCode comment"));
         assert!(opencode_raw.contains("\"manual\""));
-        assert!(opencode_raw.contains("{env:TEAM_DB_URL}"));
+        assert!(opencode_raw.contains("{env:DATABASE_URL}"));
 
         assert!(ws.join(".agents/mcp_config.json").is_file());
 
