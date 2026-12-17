@@ -75,16 +75,7 @@ pub fn remove_managed_target(target_path: &Path, strategy: DeployedStrategy) -> 
             #[cfg(windows)]
             {
                 // Always use junction::delete / remove_dir — NEVER remove_dir_all
-                if junction::exists(target_path).unwrap_or(false) {
-                    junction::delete(target_path).map_err(SkmError::Io)?;
-                    return Ok(());
-                }
-                if meta.is_dir() || meta.file_type().is_symlink() {
-                    std::fs::remove_dir(target_path)?;
-                    return Ok(());
-                }
-                std::fs::remove_file(target_path)?;
-                Ok(())
+                remove_windows_link(target_path, &meta)
             }
             #[cfg(not(windows))]
             {
@@ -144,17 +135,26 @@ fn remove_link_entry(target_path: &Path, meta: &std::fs::Metadata) -> Result<()>
     }
     #[cfg(windows)]
     {
-        if junction::exists(target_path).unwrap_or(false) {
-            junction::delete(target_path).map_err(SkmError::Io)?;
-            return Ok(());
-        }
-        if meta.is_dir() {
-            std::fs::remove_dir(target_path)?;
-        } else {
-            std::fs::remove_file(target_path)?;
-        }
-        Ok(())
+        remove_windows_link(target_path, meta)
     }
+}
+
+#[cfg(windows)]
+fn remove_windows_link(target_path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    if junction::exists(target_path).unwrap_or(false) {
+        junction::delete(target_path).map_err(SkmError::Io)?;
+        return Ok(());
+    }
+    // Directory symlinks/junctions report FILE_ATTRIBUTE_DIRECTORY; remove_dir deletes the
+    // reparse point itself without traversing into the store.
+    if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        std::fs::remove_dir(target_path)?;
+    } else {
+        std::fs::remove_file(target_path)?;
+    }
+    Ok(())
 }
 
 fn replace_with_symlink(source_dir: &Path, target_path: &Path) -> Result<()> {
