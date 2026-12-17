@@ -1,0 +1,888 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use skm_core::config::AppPaths;
+use skm_core::engine::CellStatus;
+use skm_core::ledger::LedgerScope;
+use skm_tui::app::{App, CellGlyph, ModalState, Tab};
+use skm_tui::ui;
+use skm_tui::worker::{Command, Worker};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::TempDir;
+
+struct TuiEnv {
+    _root: TempDir,
+    paths: AppPaths,
+    ws: PathBuf,
+}
+
+impl TuiEnv {
+    fn new(pinned: &[&str], ignored: &[&str]) -> Self {
+        let root = TempDir::new().unwrap();
+        let config_dir = root.path().join("config");
+        let data_dir = root.path().join("data");
+        let cache_dir = root.path().join("cache");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let paths = AppPaths {
+            config_dir,
+            data_dir,
+            cache_dir,
+        };
+        let pinned_str = pinned
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ignored_str = ignored
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            paths.config_file(),
+            format!(
+                "schema_version = 1\n[agents.overrides]\npinned = [{pinned_str}]\nignored = [{ignored_str}]\n"
+            ),
+        )
+        .unwrap();
+        let ws = root.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        Self {
+            _root: root,
+            paths,
+            ws,
+        }
+    }
+
+    fn all_ignored_except(pinned: &[&str]) -> Self {
+        let all = ["agy", "claude", "codex", "cursor", "opencode", "pi"];
+        let ignored: Vec<&str> = all
+            .iter()
+            .filter(|id| !pinned.contains(id))
+            .copied()
+            .collect();
+        Self::new(pinned, &ignored)
+    }
+
+    fn write_skill(&self, rel: &str, name: &str, description: &str, body: &str) -> PathBuf {
+        let dir = self.ws.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn write_manifest(&self, toml: &str) {
+        std::fs::write(self.ws.join("skm.toml"), toml).unwrap();
+    }
+
+    fn new_app(&self) -> App {
+        App::new(
+            self.paths.clone(),
+            Some(self.ws.clone()),
+            Some(LedgerScope::Project),
+        )
+    }
+}
+
+async fn pump(app: &mut App, worker: &mut Worker) {
+    let mut pending = app.take_commands();
+    let mut expected = pending.len();
+    for cmd in pending.drain(..) {
+        worker.send(cmd).await;
+    }
+    while expected > 0 {
+        let evt = tokio::time::timeout(Duration::from_secs(15), worker.recv())
+            .await
+            .expect("timed out waiting for worker event")
+            .expect("worker closed");
+        expected -= 1;
+        app.handle_event(evt);
+        let cmds = app.take_commands();
+        expected += cmds.len();
+        for cmd in cmds {
+            worker.send(cmd).await;
+        }
+    }
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn ctrl(app: &mut App, ch: char) {
+    app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+}
+
+fn render_text(app: &App, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| ui::render(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            out.push_str(buffer[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn demo_manifest(agents: &str, git_mode: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+[project]
+git_mode = "{git_mode}"
+[skills.demo-skill]
+path = "./demo-skill"
+link_mode = "snapshot"
+agents = {agents}
+"#
+    )
+}
+
+#[tokio::test]
+async fn dashboard_flow_refresh_stage_toggle_undo_and_apply() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill(
+        "demo-skill",
+        "demo-skill",
+        "Demo test skill",
+        "# Demo Body\nHello preview world",
+    );
+    env.write_manifest(&demo_manifest("[]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    assert!(app.status.is_some());
+    assert!(app.plan.ops.is_empty(), "expected clean initial plan");
+    let rows = app.matrix_skill_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].cells.get("claude"),
+        Some(&CellStatus::Off),
+        "claude should be off before toggling"
+    );
+    assert!(
+        app.details["demo-skill"].body.as_deref().unwrap().contains("Hello preview world")
+    );
+
+    // Preview drawer renders SKILL.md content and the matrix tab chrome
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("1: Matrix"));
+    assert!(screen.contains("Project: workspace"));
+    assert!(screen.contains("demo-skill"));
+    assert!(screen.contains("Hello preview world"));
+    assert!(screen.contains("Synced"));
+
+    // Space stages adding claude for the focused skill
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    let raw = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(raw.contains("agents = [\"claude\"]"), "manifest was: {raw}");
+    assert!(
+        app.plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, skm_core::engine::plan::SyncOp::Install { .. }))
+    );
+    let glyph = app.display_cell("demo-skill", "claude");
+    assert_eq!(glyph, CellGlyph::StagedAdd);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains('◇'), "staged add glyph missing: {screen}");
+    assert!(screen.contains("+1"), "staged badge missing: {screen}");
+
+    // Undo restores the previous manifest and clears the staged plan
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
+        .unwrap()
+        .contains("agents = [\"claude\"]"));
+    assert!(app.plan.ops.is_empty());
+
+    // Stage again, open Diff & Apply modal, and apply
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    let modal_screen = render_text(&app, 140, 35);
+    assert!(modal_screen.contains("Diff & Apply"));
+    assert!(modal_screen.contains("install"));
+
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
+    assert!(app.plan.ops.is_empty());
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains('●') || screen.contains('◐'));
+    assert!(screen.contains("Synced"));
+}
+
+#[tokio::test]
+async fn conflict_modal_adopts_unmanaged_target_per_conflict() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Canonical Body");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let unmanaged = env.ws.join(".claude/skills/demo-skill");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    std::fs::write(unmanaged.join("CUSTOM.txt"), "do not lose silently").unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    assert!(app.plan.ops.iter().any(|op| matches!(
+        op,
+        skm_core::engine::plan::SyncOp::SkipConflict { .. }
+    )));
+    assert_eq!(app.display_cell("demo-skill", "claude"), CellGlyph::Conflict);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains('⚠'));
+
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    let modal_screen = render_text(&app, 140, 35);
+    assert!(modal_screen.contains("Adopt"));
+    assert!(modal_screen.contains("Replace"));
+    assert!(modal_screen.contains("Skip"));
+
+    // Select conflict and mark it Adopt
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.diff_modal.resolutions.values().any(|r| *r == skm_core::engine::ConflictResolution::Adopt));
+
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    assert!(unmanaged.join("SKILL.md").is_file());
+    assert!(!unmanaged.join("CUSTOM.txt").exists());
+    assert!(!app.plan.ops.iter().any(|op| matches!(
+        op,
+        skm_core::engine::plan::SyncOp::SkipConflict { .. }
+    )));
+}
+
+#[tokio::test]
+async fn discover_tab_picker_adds_selected_local_skills() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    std::fs::create_dir_all(env.ws.join("skills-pack/one")).unwrap();
+    std::fs::write(
+        env.ws.join("skills-pack/one/SKILL.md"),
+        "---\nname: one-skill\ndescription: One\n---\n# One\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(env.ws.join("skills-pack/two")).unwrap();
+    std::fs::write(
+        env.ws.join("skills-pack/two/SKILL.md"),
+        "---\nname: two-skill\ndescription: Two\n---\n# Two\n",
+    )
+    .unwrap();
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.tab, Tab::Discover);
+    ctrl(&mut app, 'u');
+    type_text(&mut app, "./skills-pack");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::SourcePicker));
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("one-skill"));
+    assert!(screen.contains("two-skill"));
+
+    // Default selection is all candidates; deselect the first, keep the second.
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    assert!(!env.ws.join(".claude/skills/one-skill").exists());
+    assert!(env.ws.join(".claude/skills/two-skill/SKILL.md").is_file());
+    assert!(app
+        .matrix_skill_rows()
+        .iter()
+        .any(|r| r.skill_id == "two-skill"));
+}
+
+#[tokio::test]
+async fn shared_root_inherited_glyph_and_doctor_tab_fix() {
+    let env = TuiEnv::all_ignored_except(&["agy", "codex"]);
+    env.write_skill("demo-skill", "demo-skill", "Shared demo", "# Shared Body");
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo-skill]
+path = "./demo-skill"
+link_mode = "snapshot"
+agents = ["agy"]
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    // Apply install so `.agents/skills/demo-skill` exists
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    assert!(env.ws.join(".agents/skills/demo-skill/SKILL.md").is_file());
+    assert_eq!(
+        app.display_cell("demo-skill", "codex"),
+        CellGlyph::InheritedShared,
+        "codex should inherit via shared .agents/skills"
+    );
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains('⫘'), "shared-root glyph missing: {screen}");
+
+    // Introduce copy drift on the managed copy and confirm doctor reports it
+    let deployed = env.ws.join(".claude/skills/demo-skill");
+    // The skill was only selected for agy; create a managed claude deployment by toggling all agents
+    // instead we simulate drift on agy's managed copy only if it is a copy. With vendored mode it is.
+    let agy_target = env.ws.join(".agents/skills/demo-skill");
+    assert!(agy_target.join("SKILL.md").is_file());
+    std::fs::write(
+        agy_target.join("SKILL.md"),
+        "---\nname: demo-skill\n---\nlocal drift\n",
+    )
+    .unwrap();
+    let _ = &deployed;
+
+    press(&mut app, KeyCode::Char('r'));
+    pump(&mut app, &mut worker).await;
+    let doctor = app.doctor.as_ref().expect("doctor report loaded");
+    assert!(
+        doctor.diagnostics.iter().any(|d| d.code == "copy_drift"),
+        "diagnostics: {:?}",
+        doctor.diagnostics
+    );
+
+    press(&mut app, KeyCode::Char('4'));
+    assert_eq!(app.tab, Tab::Doctor);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Doctor"));
+    assert!(screen.contains("copy_drift"));
+
+    press(&mut app, KeyCode::Char('f'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        std::fs::read_to_string(agy_target.join("SKILL.md"))
+            .unwrap()
+            .contains("Canonical")
+            || std::fs::read_to_string(agy_target.join("SKILL.md"))
+                .unwrap()
+                .contains("Shared Body"),
+        "doctor fix should redeploy canonical content"
+    );
+    let doctor = app.doctor.as_ref().unwrap();
+    assert!(!doctor.diagnostics.iter().any(|d| d.code == "copy_drift"));
+}
+
+#[tokio::test]
+async fn agents_tab_renders_catalog_and_worker_updates_overrides() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.tab, Tab::Agents);
+    let screen = render_text(&app, 150, 40);
+    assert!(screen.contains("Agents"));
+    assert!(screen.contains("claude"));
+    assert!(screen.contains("Claude Code"));
+    assert!(screen.contains("Pinned"));
+    assert!(screen.contains("global skills:"));
+
+    // Worker-level override mutation: ignore claude then pin it again
+    worker
+        .send(Command::SetAgentOverride {
+            request_id: 9_001,
+            agent_id: "claude".into(),
+            action: skm_tui::worker::OverrideAction::Ignore,
+        })
+        .await;
+    let evt = tokio::time::timeout(Duration::from_secs(10), worker.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_event(evt);
+    let config = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    assert!(
+        config.agents.overrides.ignored.contains(&"claude".to_string()),
+        "config: {:?}",
+        config.agents.overrides
+    );
+    assert!(!config.agents.overrides.pinned.contains(&"claude".to_string()));
+
+    // refresh triggered by app after override event
+    pump(&mut app, &mut worker).await;
+    let screen = render_text(&app, 150, 40);
+    assert!(screen.contains("Ignored"));
+}
+
+fn git_success(cwd: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()
+        .expect("git failed to start");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn create_bare_skill_repo(parent: &Path, skill_name: &str) -> (PathBuf, PathBuf) {
+    let work = parent.join("upstream-work");
+    let bare = parent.join("upstream.git");
+    std::fs::create_dir_all(&work).unwrap();
+    git_success(&work, &["init", "-b", "main"]);
+    git_success(&work, &["config", "user.email", "test@example.com"]);
+    git_success(&work, &["config", "user.name", "Test"]);
+    let skill_dir = work.join("skills").join(skill_name);
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: {skill_name}\ndescription: Remote test skill\n---\n# Remote v1\n"),
+    )
+    .unwrap();
+    git_success(&work, &["add", "."]);
+    git_success(&work, &["commit", "-m", "v1"]);
+    git_success(
+        parent,
+        &[
+            "clone",
+            "--bare",
+            work.to_string_lossy().as_ref(),
+            bare.to_string_lossy().as_ref(),
+        ],
+    );
+    (bare, work)
+}
+
+#[tokio::test]
+async fn matrix_filter_preview_toggle_help_and_quit_prompt() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo skill", "# Demo");
+    env.write_skill("other-skill", "other-skill", "Other skill", "# Other");
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo-skill]
+path = "./demo-skill"
+link_mode = "snapshot"
+agents = []
+[skills.other-skill]
+path = "./other-skill"
+link_mode = "snapshot"
+agents = []
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.matrix_skill_rows().len(), 2);
+
+    // Filter with `/`, then clear via Esc
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "oth");
+    assert_eq!(app.filtered_skill_indices().len(), 1);
+    assert_eq!(app.selected_skill_row().unwrap().skill_id, "other-skill");
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Filter: oth"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.filter.is_empty());
+    assert_eq!(app.filtered_skill_indices().len(), 2);
+
+    // Preview drawer toggles with p
+    assert!(app.preview_visible);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Preview (p)"));
+    press(&mut app, KeyCode::Char('p'));
+    assert!(!app.preview_visible);
+    let screen = render_text(&app, 140, 35);
+    assert!(!screen.contains("Preview (p)"));
+    press(&mut app, KeyCode::Char('p'));
+    assert!(app.preview_visible);
+
+    // Help overlay
+    press(&mut app, KeyCode::Char('?'));
+    assert_eq!(app.modal, Some(ModalState::Help));
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Help — keybindings"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.modal, None);
+
+    // Clean quit exits immediately
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.should_quit);
+    app.should_quit = false;
+
+    // Stage a change, then q prompts; Esc/n cancels and y confirms
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert!(app.has_pending_changes());
+    press(&mut app, KeyCode::Char('q'));
+    assert_eq!(app.modal, Some(ModalState::QuitConfirm));
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Unsaved staged changes"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.modal, None);
+    assert!(!app.should_quit);
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.should_quit);
+}
+
+#[tokio::test]
+async fn instant_apply_toggle_deploys_immediately() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    std::fs::write(
+        env.paths.config_file(),
+        "schema_version = 1\n[tui]\ninstant_apply = true\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"codex\", \"cursor\", \"opencode\", \"pi\"]\n",
+    )
+    .unwrap();
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Instant");
+    env.write_manifest(&demo_manifest("[]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
+    assert!(std::fs::read_to_string(env.ws.join("skm.toml"))
+        .unwrap()
+        .contains("agents = [\"claude\"]"));
+    assert!(app.plan.ops.is_empty());
+    assert!(app.undo_stack.is_empty());
+    assert_eq!(app.modal, None);
+}
+
+#[tokio::test]
+async fn stage_removal_ghost_row_and_undo() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Remove me");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
+
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
+        .unwrap()
+        .contains("[skills.demo-skill]"));
+    assert!(app.plan.ops.iter().any(|op| matches!(
+        op,
+        skm_core::engine::plan::SyncOp::Remove { .. }
+    )));
+    let rows = app.matrix_skill_rows();
+    assert!(rows.iter().any(|r| r.skill_id == "demo-skill" && r.is_removed));
+    assert_eq!(app.display_cell("demo-skill", "claude"), CellGlyph::StagedRemove);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains('×'));
+    assert!(screen.contains("staged") && screen.contains("removal"));
+
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(std::fs::read_to_string(env.ws.join("skm.toml"))
+        .unwrap()
+        .contains("[skills.demo-skill]"));
+    assert!(!app.matrix_skill_rows().iter().any(|r| r.is_removed));
+    assert!(app.plan.ops.is_empty());
+}
+
+#[tokio::test]
+async fn discover_git_source_updates_and_update_indicator() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "remote-skill");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, bare.to_string_lossy().as_ref());
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(
+        env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file(),
+        "single Git skill should auto-add + sync"
+    );
+    assert!(app.matrix_skill_rows().iter().any(|r| r.skill_id == "remote-skill"));
+
+    // Upstream v2
+    std::fs::write(
+        work.join("skills/remote-skill/SKILL.md"),
+        "---\nname: remote-skill\ndescription: Remote v2\n---\n# Remote v2\n",
+    )
+    .unwrap();
+    git_success(&work, &["add", "."]);
+    git_success(&work, &["commit", "-m", "v2"]);
+    git_success(
+        &work,
+        &["push", bare.to_string_lossy().as_ref(), "main"],
+    );
+
+    app.set_tab(Tab::Matrix);
+    press(&mut app, KeyCode::Char('U'));
+    pump(&mut app, &mut worker).await;
+    assert!(app.update_available.contains("remote-skill"));
+    assert!(app.updates_checked);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains('↑'), "update indicator missing: {screen}");
+    assert!(screen.contains("upstream updates"));
+}
+
+#[tokio::test]
+async fn registry_live_search_and_add_marks_registry_badge() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, _work) = create_bare_skill_repo(&root, "remote-skill");
+    let catalog = root.join("catalog.json");
+    let catalog_json = serde_json::json!({
+        "schema_version": 1,
+        "name": "Test Catalog",
+        "skills": [{
+            "id": "remote-skill",
+            "name": "Remote Skill",
+            "description": "From static catalog",
+            "tags": ["test"],
+            "source": bare.to_string_lossy(),
+            "subpath": "skills/remote-skill",
+            "default_ref": "main"
+        }]
+    });
+    std::fs::write(&catalog, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+
+[registries]
+enable_public = false
+
+[[registries.sources]]
+id = "testcat"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+            catalog.display()
+        ),
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "remote");
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.discover.results.len(), 1);
+    assert_eq!(app.discover.results[0].entry.id, "remote-skill");
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("testcat"));
+    assert!(screen.contains("remote-skill"));
+
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file());
+    assert_eq!(app.details["remote-skill"].source_badge, "reg");
+    app.set_tab(Tab::Matrix);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("[reg]"));
+}
+
+#[tokio::test]
+async fn agents_tab_key_actions_pin_ignore_and_open_toml() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.tab, Tab::Agents);
+    let claude_idx = app
+        .agent_rows()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .unwrap();
+    app.agents_selected = claude_idx;
+
+    // Pinned -> Unpin via p
+    press(&mut app, KeyCode::Char('p'));
+    pump(&mut app, &mut worker).await;
+    let cfg = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    assert!(!cfg.agents.overrides.pinned.contains(&"claude".to_string()));
+
+    // Ignore via i
+    let claude_idx = app
+        .agent_rows()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .unwrap_or(0);
+    app.agents_selected = claude_idx;
+    press(&mut app, KeyCode::Char('i'));
+    pump(&mut app, &mut worker).await;
+    let cfg = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    assert!(cfg.agents.overrides.ignored.contains(&"claude".to_string()));
+    let screen = render_text(&app, 150, 40);
+    assert!(screen.contains("Ignored"));
+
+    // Toggle undetected visibility with a
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.agent_rows().iter().all(|a| a.state.included_in_sync()));
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.agent_rows().len() >= 6);
+
+    // Open TOML queues command without launching worker
+    let claude_idx = app
+        .agent_rows()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .unwrap();
+    app.agents_selected = claude_idx;
+    press(&mut app, KeyCode::Char('o'));
+    let cmds = app.take_commands();
+    assert!(cmds.iter().any(|cmd| matches!(
+        cmd,
+        Command::OpenAgentToml { agent_id, .. } if agent_id == "claude"
+    )));
+}
+
+#[tokio::test]
+async fn scope_toggle_g_switches_global_and_project() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Scope");
+    env.write_manifest(&demo_manifest("[]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Project);
+    assert!(render_text(&app, 140, 35).contains("[P] Project: workspace"));
+
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Global);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("[G] Global"), "screen: {screen}");
+
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Project);
+    assert!(render_text(&app, 140, 35).contains("[P] Project: workspace"));
+}
+
+#[tokio::test]
+async fn project_visible_agent_column_renders_repo_badge() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    std::fs::create_dir_all(env.paths.user_agents_dir()).unwrap();
+    let global_dir = env
+        .paths
+        .config_dir
+        .parent()
+        .unwrap()
+        .join("dummy-global");
+    std::fs::write(
+        env.paths.user_agents_dir().join("dummy.toml"),
+        format!(
+            r#"
+schema_version = 1
+id = "dummy"
+name = "Dummy Agent"
+
+[detect]
+binaries = ["definitely-not-installed-skm-test-bin"]
+config_dirs = []
+[detect.app_paths]
+macos = []
+windows = []
+linux = []
+
+[skills]
+global_dir = "{}"
+project_dir = ".dummy/skills"
+layout = "flat"
+supports_symlinks = true
+"#,
+            global_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(env.ws.join(".dummy/skills")).unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    let dummy = app
+        .all_agents
+        .iter()
+        .find(|a| a.id() == "dummy")
+        .expect("custom descriptor loaded");
+    assert_eq!(dummy.state, skm_core::agents::AgentState::ProjectVisible);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("[repo]"), "screen: {screen}");
+    assert!(screen.contains("dummy"));
+}
+
+#[test]
+fn key_helpers_compile() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let app = env.new_app();
+    assert_eq!(app.scope, LedgerScope::Project);
+    let _ = render_text(&app, 80, 20);
+    let _ = Path::new(".");
+}
