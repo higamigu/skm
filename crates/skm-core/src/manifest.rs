@@ -364,6 +364,8 @@ pub struct LockedPreset {
     pub id: String,
     pub source: String,
     pub path: String,
+    #[serde(rename = "ref", default)]
+    pub ref_name: Option<String>,
     pub resolved_commit: String,
     pub content_hash: String,
 }
@@ -375,6 +377,8 @@ pub struct LockedSkill {
     pub source: String,
     #[serde(default)]
     pub subpath: Option<String>,
+    #[serde(rename = "ref", default)]
+    pub ref_name: Option<String>,
     #[serde(default)]
     pub resolved_commit: Option<String>,
     pub content_hash: String,
@@ -511,31 +515,73 @@ pub fn upsert_skill_in_manifest(path: &Path, id: &str, spec: &SkillSpec) -> Resu
 
     if let Some(src) = &spec.source {
         entry_table["source"] = toml_edit::value(src.as_str());
-    }
-    if let Some(sub) = &spec.subpath {
-        entry_table["subpath"] = toml_edit::value(sub.as_str());
-    }
-    if let Some(r) = &spec.ref_name {
-        entry_table["ref"] = toml_edit::value(r.as_str());
-    }
-    if let Some(p) = &spec.path {
+        entry_table.remove("path");
+        entry_table.remove("link_mode");
+        match &spec.subpath {
+            Some(sub) => {
+                entry_table["subpath"] = toml_edit::value(sub.as_str());
+            }
+            None => {
+                entry_table.remove("subpath");
+            }
+        }
+        match &spec.ref_name {
+            Some(r) => {
+                entry_table["ref"] = toml_edit::value(r.as_str());
+            }
+            None => {
+                entry_table.remove("ref");
+            }
+        }
+        match &spec.registry {
+            Some(registry) => {
+                entry_table["registry"] = toml_edit::value(registry.as_str());
+            }
+            None => {
+                entry_table.remove("registry");
+            }
+        }
+    } else if let Some(p) = &spec.path {
         entry_table["path"] = toml_edit::value(p.as_str());
-    }
-    if let Some(lm) = spec.link_mode {
-        let s = match lm {
-            LocalLinkMode::Direct => "direct",
-            LocalLinkMode::Snapshot => "snapshot",
-        };
-        entry_table["link_mode"] = toml_edit::value(s);
+        entry_table.remove("source");
+        entry_table.remove("subpath");
+        entry_table.remove("ref");
+        entry_table.remove("registry");
+        match spec.link_mode {
+            Some(lm) => {
+                let s = match lm {
+                    LocalLinkMode::Direct => "direct",
+                    LocalLinkMode::Snapshot => "snapshot",
+                };
+                entry_table["link_mode"] = toml_edit::value(s);
+            }
+            None => {
+                entry_table.remove("link_mode");
+            }
+        }
+    } else {
+        if let Some(sub) = &spec.subpath {
+            entry_table["subpath"] = toml_edit::value(sub.as_str());
+        }
+        if let Some(r) = &spec.ref_name {
+            entry_table["ref"] = toml_edit::value(r.as_str());
+        }
+        if let Some(lm) = spec.link_mode {
+            let s = match lm {
+                LocalLinkMode::Direct => "direct",
+                LocalLinkMode::Snapshot => "snapshot",
+            };
+            entry_table["link_mode"] = toml_edit::value(s);
+        }
+        if let Some(registry) = &spec.registry {
+            entry_table["registry"] = toml_edit::value(registry.as_str());
+        }
     }
     if let Some(agents) = &spec.agents {
         entry_table["agents"] = agent_selection_to_item(agents);
     }
     if let Some(enabled) = spec.enabled {
         entry_table["enabled"] = toml_edit::value(enabled);
-    }
-    if let Some(registry) = &spec.registry {
-        entry_table["registry"] = toml_edit::value(registry.as_str());
     }
 
     atomic_write(path, doc.to_string().as_bytes())
@@ -565,8 +611,13 @@ pub fn upsert_preset_in_manifest(path: &Path, id: &str, spec: &PresetSpec) -> Re
         })?;
 
     entry_table["source"] = toml_edit::value(spec.source.as_str());
-    if let Some(r) = &spec.ref_name {
-        entry_table["ref"] = toml_edit::value(r.as_str());
+    match &spec.ref_name {
+        Some(r) => {
+            entry_table["ref"] = toml_edit::value(r.as_str());
+        }
+        None => {
+            entry_table.remove("ref");
+        }
     }
     entry_table["path"] = toml_edit::value(spec.path.as_str());
 
@@ -822,6 +873,56 @@ agents = "all"
             parsed.skills["remote-skill"].registry.as_deref(),
             Some("community")
         );
+    }
+
+    #[test]
+    fn upsert_skill_clears_stale_fields_when_switching_source_kind() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        upsert_skill_in_manifest(
+            &path,
+            "my-skill",
+            &SkillSpec {
+                path: Some("./local-skill".into()),
+                link_mode: Some(LocalLinkMode::Direct),
+                agents: Some(AgentSelection::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Overwrite with Git source -> old `path` and `link_mode` must be removed
+        upsert_skill_in_manifest(
+            &path,
+            "my-skill",
+            &SkillSpec {
+                source: Some("github:org/repo".into()),
+                subpath: Some("skills/my-skill".into()),
+                ref_name: Some("main".into()),
+                agents: Some(AgentSelection::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parsed = Manifest::load(&path).unwrap();
+        assert!(parsed.skills["my-skill"].path.is_none());
+        assert!(parsed.skills["my-skill"].link_mode.is_none());
+        assert_eq!(parsed.skills["my-skill"].source.as_deref(), Some("github:org/repo"));
+
+        // Overwrite again without subpath/ref -> old subpath/ref must be cleared
+        upsert_skill_in_manifest(
+            &path,
+            "my-skill",
+            &SkillSpec {
+                source: Some("github:org/other".into()),
+                agents: Some(AgentSelection::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parsed = Manifest::load(&path).unwrap();
+        assert!(parsed.skills["my-skill"].subpath.is_none());
+        assert!(parsed.skills["my-skill"].ref_name.is_none());
     }
 
     #[test]

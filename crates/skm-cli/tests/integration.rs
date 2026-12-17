@@ -751,3 +751,74 @@ fn completions_generate_for_supported_shells() {
         );
     }
 }
+
+#[test]
+fn targeted_update_updates_only_requested_skill_and_rejects_unknown_id() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+
+    let repos_dir = TempDir::new().unwrap();
+    let (bare, work) = create_multi_skill_bare_repo(repos_dir.path());
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    let bare_arg = toml_path(&bare);
+    let out = env.skm(ws.path(), &["add", &bare_arg, "--all", "--ref", "main"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Push updates to BOTH alpha-skill and beta-skill
+    std::fs::write(
+        work.join("skills/alpha-skill/SKILL.md"),
+        "---\nname: alpha-skill\n---\n# Alpha v2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("skills/beta-skill/SKILL.md"),
+        "---\nname: beta-skill\n---\n# Beta v2\n",
+    )
+    .unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "v2 both"]);
+    git(&work, &["push", &bare_arg, "main"]);
+
+    // Unknown skill ID exits with code 3 without modifying anything
+    let out = env.skm(ws.path(), &["update", "does-not-exist"]);
+    assert_eq!(out.status.code(), Some(3));
+
+    // `skm update alpha-skill --json` updates ONLY alpha-skill and emits a single JSON object
+    let out = env.skm(ws.path(), &["update", "alpha-skill", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(parsed.is_object(), "single-scope update --json should be object: {parsed}");
+
+    let alpha = std::fs::read_to_string(ws.path().join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
+    let beta = std::fs::read_to_string(ws.path().join(".claude/skills/beta-skill/SKILL.md")).unwrap();
+    assert!(alpha.contains("# Alpha v2"), "alpha was: {alpha}");
+    assert!(beta.contains("# Beta v1"), "beta should stay pinned at v1, was: {beta}");
+
+    // Manifest edit changing subpath invalidates stale lockfile fast-path
+    let manifest_path = ws.path().join("skm.toml");
+    let manifest_raw = std::fs::read_to_string(&manifest_path).unwrap();
+    let edited = manifest_raw.replace("subpath = \"skills/beta-skill\"", "subpath = \"skills/alpha-skill\"");
+    std::fs::write(&manifest_path, edited).unwrap();
+    let out = env.skm(ws.path(), &["sync"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let beta_now = std::fs::read_to_string(ws.path().join(".claude/skills/beta-skill/SKILL.md")).unwrap();
+    assert!(beta_now.contains("# Alpha v2"), "manifest subpath edit should re-materialize: {beta_now}");
+}
+
+#[test]
+fn agents_cli_rejects_conflicting_override_flags() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let out = env.skm(ws.path(), &["agents", "--pin", "claude", "--ignore", "claude"]);
+    assert_eq!(out.status.code(), Some(3));
+}

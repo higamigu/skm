@@ -100,6 +100,9 @@ enum Commands {
         /// Garbage-collect unreferenced store blobs after removal
         #[arg(long)]
         purge_store: bool,
+        /// Force removal even if managed copies have local edits
+        #[arg(long)]
+        force: bool,
     },
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
@@ -165,13 +168,13 @@ enum Commands {
         #[arg(long)]
         all: bool,
         /// Pin an agent ID so it is always active in sync & matrix
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["ignore", "reset"])]
         pin: Option<String>,
         /// Ignore an agent ID even if detected
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["pin", "reset"])]
         ignore: Option<String>,
         /// Remove an agent ID from pinned/ignored overrides
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["pin", "ignore"])]
         reset: Option<String>,
         /// Output structured JSON
         #[arg(long)]
@@ -338,10 +341,12 @@ async fn run(cli: Cli) -> Result<i32> {
             global,
             local,
             purge_store,
+            force,
         }) => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
-            let unlinked = engine.remove_skill(scope, ws, &id, local, purge_store)?;
+            let unlinked =
+                engine.remove_skill_with_force(scope, ws, &id, local, purge_store, force)?;
             println!("Removed skill '{id}' ({unlinked} target(s) unlinked)");
             Ok(0)
         }
@@ -362,6 +367,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 adopt,
                 force,
                 force_fetch: false,
+                update_filter: None,
                 agent_filter: if agents.is_empty() {
                     None
                 } else {
@@ -419,14 +425,27 @@ async fn run(cli: Cli) -> Result<i32> {
 
             if check {
                 let mut all_items = Vec::new();
+                let mut matched_any = false;
+                let multi_scope = scopes.len() > 1;
                 for sc in scopes {
                     let ws = if sc == LedgerScope::Project {
                         workspace_root.as_deref()
                     } else {
                         None
                     };
-                    let mut items = engine.check_updates(sc, ws, id.as_deref())?;
-                    all_items.append(&mut items);
+                    match engine.check_updates(sc, ws, id.as_deref()) {
+                        Ok(mut items) => {
+                            matched_any = true;
+                            all_items.append(&mut items);
+                        }
+                        Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !matched_any
+                    && let Some(target_id) = id
+                {
+                    return Err(SkmError::UnknownSkill(target_id));
                 }
                 let has_updates = all_items.iter().any(|i| i.has_update);
                 if json {
@@ -455,28 +474,48 @@ async fn run(cli: Cli) -> Result<i32> {
             let opts = SyncOptions {
                 dry_run,
                 force_fetch: true,
+                update_filter: id.clone(),
                 ..Default::default()
             };
             let mut reports = Vec::new();
             let mut has_conflicts = false;
+            let multi_scope = scopes.len() > 1;
             for sc in scopes {
                 let ws = if sc == LedgerScope::Project {
                     workspace_root.as_deref()
                 } else {
                     None
                 };
-                let r = engine.sync(sc, ws, &opts)?;
-                if r.skipped_conflicts > 0 {
-                    has_conflicts = true;
+                match engine.sync(sc, ws, &opts) {
+                    Ok(r) => {
+                        if r.skipped_conflicts > 0 {
+                            has_conflicts = true;
+                        }
+                        reports.push(r);
+                    }
+                    Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
+                    Err(e) => return Err(e),
                 }
-                reports.push(r);
+            }
+            if reports.is_empty()
+                && let Some(target_id) = id
+            {
+                return Err(SkmError::UnknownSkill(target_id));
             }
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&reports)
-                        .map_err(|e| SkmError::Other(e.into()))?
-                );
+                if reports.len() == 1 {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&reports[0])
+                            .map_err(|e| SkmError::Other(e.into()))?
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&reports)
+                            .map_err(|e| SkmError::Other(e.into()))?
+                    );
+                }
             } else {
                 for r in &reports {
                     print_sync_human(r);
