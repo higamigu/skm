@@ -760,159 +760,166 @@ impl Engine {
         }
 
         let mut applied_ops = 0usize;
-        for op in &ops {
-            match op {
-                SyncOp::Install {
-                    artifact_id,
-                    agent_ids,
-                    target,
-                    source_dir,
-                    store_path,
-                    content_hash,
-                    strategy,
-                    supports_symlinks,
-                    force_copy,
-                }
-                | SyncOp::Update {
-                    artifact_id,
-                    agent_ids,
-                    target,
-                    source_dir,
-                    store_path,
-                    new_hash: content_hash,
-                    strategy,
-                    supports_symlinks,
-                    force_copy,
-                    ..
-                }
-                | SyncOp::Adopt {
-                    artifact_id,
-                    agent_ids,
-                    target,
-                    source_dir,
-                    store_path,
-                    content_hash,
-                    strategy,
-                    supports_symlinks,
-                    force_copy,
-                } => {
-                    let deployed = deploy_target(
-                        source_dir,
+        // Apply ops inside a closure so that, if any op fails midway (e.g. a recipe command
+        // exits non-zero), the ledger entries for ops that already succeeded are still saved.
+        // Otherwise their written config keys would show up as unmanaged on the next sync.
+        let apply_result: Result<()> = (|| {
+            for op in &ops {
+                match op {
+                    SyncOp::Install {
+                        artifact_id,
+                        agent_ids,
                         target,
-                        *strategy,
-                        *supports_symlinks,
-                        *force_copy,
-                    )?;
-                    ledger.upsert(LedgerEntry {
-                        scope,
-                        workspace_root: workspace_root.map(Path::to_path_buf),
-                        artifact_kind: ArtifactKind::Skill,
-                        artifact_id: artifact_id.clone(),
-                        agent_ids: agent_ids.clone(),
-                        target_path: target.clone(),
-                        managed_key: None,
-                        managed_value_json: None,
-                        store_path: store_path.clone(),
-                        strategy: deployed,
-                        content_hash: content_hash.clone(),
-                        updated_at: Utc::now(),
-                    });
-                    applied_ops += 1;
-                }
-                SyncOp::Remove {
-                    target,
-                    previous_strategy,
-                    ..
-                } => {
-                    remove_managed_target(target, *previous_strategy)?;
-                    ledger.remove_by_target(target);
-                    applied_ops += 1;
-                }
-                SyncOp::UpdateGitExclude {
-                    exclude_file,
-                    workspace_key,
-                    entries,
-                } => {
-                    if write_fenced_exclude_block(exclude_file, workspace_key, entries)? {
+                        source_dir,
+                        store_path,
+                        content_hash,
+                        strategy,
+                        supports_symlinks,
+                        force_copy,
+                    }
+                    | SyncOp::Update {
+                        artifact_id,
+                        agent_ids,
+                        target,
+                        source_dir,
+                        store_path,
+                        new_hash: content_hash,
+                        strategy,
+                        supports_symlinks,
+                        force_copy,
+                        ..
+                    }
+                    | SyncOp::Adopt {
+                        artifact_id,
+                        agent_ids,
+                        target,
+                        source_dir,
+                        store_path,
+                        content_hash,
+                        strategy,
+                        supports_symlinks,
+                        force_copy,
+                    } => {
+                        let deployed = deploy_target(
+                            source_dir,
+                            target,
+                            *strategy,
+                            *supports_symlinks,
+                            *force_copy,
+                        )?;
+                        ledger.upsert(LedgerEntry {
+                            scope,
+                            workspace_root: workspace_root.map(Path::to_path_buf),
+                            artifact_kind: ArtifactKind::Skill,
+                            artifact_id: artifact_id.clone(),
+                            agent_ids: agent_ids.clone(),
+                            target_path: target.clone(),
+                            managed_key: None,
+                            managed_value_json: None,
+                            store_path: store_path.clone(),
+                            strategy: deployed,
+                            content_hash: content_hash.clone(),
+                            updated_at: Utc::now(),
+                        });
                         applied_ops += 1;
                     }
-                }
-                SyncOp::PatchConfig {
-                    artifact_kind,
-                    target,
-                    format,
-                    patch_ops,
-                    managed_entries,
-                    ..
-                } => {
-                    let patcher = patcher_for_format(*format);
-                    let live_diff = patcher.plan_patch(target, patch_ops)?;
-                    patcher.apply_patch(target, &live_diff)?;
-                    for rec in managed_entries {
-                        if rec.remove {
-                            ledger.remove_by_target_and_key(target, &rec.managed_key);
-                        } else {
-                            ledger.upsert(LedgerEntry {
-                                scope,
-                                workspace_root: workspace_root.map(Path::to_path_buf),
-                                artifact_kind: *artifact_kind,
-                                artifact_id: rec.artifact_id.clone(),
-                                agent_ids: rec.agent_ids.clone(),
-                                target_path: target.clone(),
-                                managed_key: Some(rec.managed_key.clone()),
-                                managed_value_json: rec.managed_value_json.clone(),
-                                store_path: None,
-                                strategy: DeployedStrategy::ConfigPatch,
-                                content_hash: rec.content_hash.clone(),
-                                updated_at: Utc::now(),
-                            });
+                    SyncOp::Remove {
+                        target,
+                        previous_strategy,
+                        ..
+                    } => {
+                        remove_managed_target(target, *previous_strategy)?;
+                        ledger.remove_by_target(target);
+                        applied_ops += 1;
+                    }
+                    SyncOp::UpdateGitExclude {
+                        exclude_file,
+                        workspace_key,
+                        entries,
+                    } => {
+                        if write_fenced_exclude_block(exclude_file, workspace_key, entries)? {
+                            applied_ops += 1;
                         }
                     }
-                    applied_ops += 1;
-                }
-                SyncOp::RunHookRecipe {
-                    hook_id,
-                    action,
-                    command,
-                    working_dir,
-                    agent_ids,
-                    content_hash,
-                    uninstall_metadata_json,
-                    ..
-                } => {
-                    if !command.is_empty() {
-                        run_recipe_command(command, working_dir.as_deref())?;
-                    }
-                    let target = recipe_target_path(scope, workspace_root, hook_id);
-                    let mkey = recipe_managed_key(hook_id);
-                    match action {
-                        RecipeAction::Install => {
-                            ledger.upsert(LedgerEntry {
-                                scope,
-                                workspace_root: workspace_root.map(Path::to_path_buf),
-                                artifact_kind: ArtifactKind::Hook,
-                                artifact_id: hook_id.clone(),
-                                agent_ids: agent_ids.clone(),
-                                target_path: target,
-                                managed_key: Some(mkey),
-                                managed_value_json: uninstall_metadata_json.clone(),
-                                store_path: None,
-                                strategy: DeployedStrategy::Recipe,
-                                content_hash: content_hash.clone(),
-                                updated_at: Utc::now(),
-                            });
+                    SyncOp::PatchConfig {
+                        artifact_kind,
+                        target,
+                        format,
+                        patch_ops,
+                        managed_entries,
+                        ..
+                    } => {
+                        let patcher = patcher_for_format(*format);
+                        let live_diff = patcher.plan_patch(target, patch_ops)?;
+                        patcher.apply_patch(target, &live_diff)?;
+                        for rec in managed_entries {
+                            if rec.remove {
+                                ledger.remove_by_target_and_key(target, &rec.managed_key);
+                            } else {
+                                ledger.upsert(LedgerEntry {
+                                    scope,
+                                    workspace_root: workspace_root.map(Path::to_path_buf),
+                                    artifact_kind: *artifact_kind,
+                                    artifact_id: rec.artifact_id.clone(),
+                                    agent_ids: rec.agent_ids.clone(),
+                                    target_path: target.clone(),
+                                    managed_key: Some(rec.managed_key.clone()),
+                                    managed_value_json: rec.managed_value_json.clone(),
+                                    store_path: None,
+                                    strategy: DeployedStrategy::ConfigPatch,
+                                    content_hash: rec.content_hash.clone(),
+                                    updated_at: Utc::now(),
+                                });
+                            }
                         }
-                        RecipeAction::Uninstall => {
-                            ledger.remove_by_target_and_key(&target, &mkey);
-                        }
+                        applied_ops += 1;
                     }
-                    applied_ops += 1;
+                    SyncOp::RunHookRecipe {
+                        hook_id,
+                        action,
+                        command,
+                        working_dir,
+                        agent_ids,
+                        content_hash,
+                        uninstall_metadata_json,
+                        ..
+                    } => {
+                        if !command.is_empty() {
+                            run_recipe_command(command, working_dir.as_deref())?;
+                        }
+                        let target = recipe_target_path(scope, workspace_root, hook_id);
+                        let mkey = recipe_managed_key(hook_id);
+                        match action {
+                            RecipeAction::Install => {
+                                ledger.upsert(LedgerEntry {
+                                    scope,
+                                    workspace_root: workspace_root.map(Path::to_path_buf),
+                                    artifact_kind: ArtifactKind::Hook,
+                                    artifact_id: hook_id.clone(),
+                                    agent_ids: agent_ids.clone(),
+                                    target_path: target,
+                                    managed_key: Some(mkey),
+                                    managed_value_json: uninstall_metadata_json.clone(),
+                                    store_path: None,
+                                    strategy: DeployedStrategy::Recipe,
+                                    content_hash: content_hash.clone(),
+                                    updated_at: Utc::now(),
+                                });
+                            }
+                            RecipeAction::Uninstall => {
+                                ledger.remove_by_target_and_key(&target, &mkey);
+                            }
+                        }
+                        applied_ops += 1;
+                    }
+                    SyncOp::SkipConflict { .. } | SyncOp::Notice { .. } => {}
                 }
-                SyncOp::SkipConflict { .. } | SyncOp::Notice { .. } => {}
             }
-        }
+            Ok(())
+        })();
 
         ledger.save_atomic(&self.paths.ledger_file())?;
+        apply_result?;
 
         let (_, _, lock_path) = self.manifest_paths(scope, workspace_root)?;
         if lock_dirty || (!lock_path.exists() && !lockfile.skills.is_empty()) {
@@ -3713,5 +3720,65 @@ status_cmd = ["{tool_str}", "status"]
             .unwrap();
         assert_eq!(uninstalled.applied_ops, 1);
         assert!(!ws.join(".fake-hook-installed").exists());
+    }
+
+    #[cfg(unix)]
+    fn write_fake_tool(dir: &Path, name: &str, install_exit: i32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let tool_path = dir.join(name);
+        std::fs::write(
+            &tool_path,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"{name} 1.0.0\" ;;\n  install) touch \"$PWD/.{name}-installed\"; exit {install_exit} ;;\n  uninstall) rm -f \"$PWD/.{name}-installed\" ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tool_path.to_string_lossy().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_recipe_still_saves_ledger_for_already_applied_config_patches() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "failing-tool", 1);
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        std::fs::write(
+            paths.user_recipes_dir().join("failing-tool.toml"),
+            format!(
+                "schema_version = 1\nid = \"failing-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+             [mcp.postgres]\ncommand = \"npx\"\nagents = [\"claude\"]\n\
+             [hooks.failing-tool]\nkind = \"recipe\"\nrecipe = \"failing-tool\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        assert!(engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .is_err());
+
+        let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        assert!(ledger
+            .find_by_target_and_key(&ws.join(".mcp.json"), "mcpServers.postgres")
+            .is_some());
+        // Next sync does not report the key it wrote as unmanaged
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+             [mcp.postgres]\ncommand = \"npx\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let next = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(next.skipped_conflicts, 0);
     }
 }
