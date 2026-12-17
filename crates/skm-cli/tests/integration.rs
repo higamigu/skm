@@ -822,3 +822,126 @@ fn agents_cli_rejects_conflicting_override_flags() {
     let out = env.skm(ws.path(), &["agents", "--pin", "claude", "--ignore", "claude"]);
     assert_eq!(out.status.code(), Some(3));
 }
+
+#[test]
+fn mcp_and_hooks_cli_end_to_end_with_secret_hygiene_and_lossless_patching() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex", "opencode"]
+ignored = ["agy", "cursor", "pi"]
+"#,
+    );
+
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    // Pre-existing JSONC comment in opencode.json
+    std::fs::write(
+        ws.path().join("opencode.json"),
+        "{\n  // Keep my comment\n  \"theme\": \"dark\"\n}\n",
+    )
+    .unwrap();
+
+    // 1. Raw secret literal is rejected with exit code 1
+    let bad = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "postgres",
+            "--command",
+            "npx",
+            "--arg",
+            "-y",
+            "--arg",
+            "@modelcontextprotocol/server-postgres",
+            "--env",
+            "DATABASE_URL=postgres://user:plaintextpass@localhost/db",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("secret literal"));
+
+    // 2. Adding with ${ENV_VAR} indirection succeeds and patches all 3 agents
+    let ok = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "postgres",
+            "--command",
+            "npx",
+            "--arg",
+            "-y",
+            "--arg",
+            "@modelcontextprotocol/server-postgres",
+            "--env",
+            "DATABASE_URL=${TEAM_DB_URL}",
+        ],
+    );
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+
+    let opencode_raw = std::fs::read_to_string(ws.path().join("opencode.json")).unwrap();
+    assert!(opencode_raw.contains("// Keep my comment"));
+    assert!(opencode_raw.contains("{env:TEAM_DB_URL}"));
+    assert!(ws.path().join(".mcp.json").is_file());
+    assert!(ws.path().join(".codex/config.toml").is_file());
+
+    // 3. `skm mcp list --json` reports synced across claude/codex/opencode
+    let list = env.skm(ws.path(), &["mcp", "list", "--json"]);
+    assert!(list.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows[0]["mcp_id"], "postgres");
+    assert_eq!(rows[0]["cells"]["claude"], "synced");
+    assert_eq!(rows[0]["cells"]["codex"], "synced");
+    assert_eq!(rows[0]["cells"]["opencode"], "synced");
+
+    // 4. Add a native command hook -> patches claude + codex, emits unsupported_driver notice for opencode
+    let hook_ok = env.skm(
+        ws.path(),
+        &[
+            "hooks",
+            "add",
+            "lint-guard",
+            "--event",
+            "pre-tool-use",
+            "--matcher",
+            "Bash",
+            "--command",
+            "./scripts/lint.sh",
+        ],
+    );
+    assert!(
+        hook_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&hook_ok.stdout).contains("unsupported_driver"));
+    assert!(ws.path().join(".claude/settings.json").is_file());
+    assert!(
+        std::fs::read_to_string(ws.path().join(".codex/config.toml"))
+            .unwrap()
+            .contains("[hooks.lint-guard]")
+    );
+
+    // 5. `skm hooks recipes --json` includes built-in rtk recipe
+    let rec = env.skm(ws.path(), &["hooks", "recipes", "--json"]);
+    assert!(rec.status.success());
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec.stdout).unwrap();
+    assert!(rec_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["recipe_id"] == "rtk"));
+
+    // 6. Removing MCP and Hook cleans up managed entries while preserving comments
+    assert!(env.skm(ws.path(), &["mcp", "remove", "postgres"]).status.success());
+    assert!(env.skm(ws.path(), &["hooks", "remove", "lint-guard"]).status.success());
+    let opencode_after = std::fs::read_to_string(ws.path().join("opencode.json")).unwrap();
+    assert!(opencode_after.contains("// Keep my comment"));
+    assert!(!opencode_after.contains("\"postgres\""));
+}
