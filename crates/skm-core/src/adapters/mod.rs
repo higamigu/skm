@@ -1,3 +1,5 @@
+pub mod hooks;
+pub mod mcp;
 pub mod patcher;
 
 use crate::agents::ResolvedAgent;

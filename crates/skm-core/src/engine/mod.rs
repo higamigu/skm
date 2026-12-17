@@ -1,6 +1,18 @@
 pub mod deployer;
 pub mod plan;
 
+use crate::adapters::hooks::{
+    recipe_managed_key, recipe_target_path, resolve_recipe_for_hook, HookAdapter,
+    StoredArrayHookMetadata,
+};
+use crate::adapters::mcp::{
+    collect_mcp_env_refs, hash_json_value, render_mcp_entry, validate_mcp_secrets,
+    validate_mcp_spec, McpAdapter,
+};
+use crate::adapters::patcher::{
+    encode_key_path, patcher_for_format, read_config_key, ConfigFormat, JsoncConfigPatcher,
+    TomlConfigPatcher,
+};
 use crate::adapters::ArtifactAdapter;
 use crate::agents::{probe_agents, ResolvedAgent};
 use crate::config::{AppPaths, GlobalConfig};
@@ -9,7 +21,9 @@ use crate::engine::deployer::{
     deploy_target, is_broken_link, link_points_to, remove_existing_path_safely,
     remove_managed_target,
 };
-use crate::engine::plan::{MaterializedSkill, PlanContext, SkillAdapter, SyncOp, SyncPlan};
+use crate::engine::plan::{
+    MaterializedSkill, PlanContext, RecipeAction, SkillAdapter, SyncOp, SyncPlan,
+};
 pub use crate::engine::plan::{ConflictReason, ConflictResolution};
 use crate::error::{Result, SkmError};
 use crate::git::{
@@ -20,10 +34,13 @@ use crate::ledger::{
     ArtifactKind, DeployedStrategy, LedgerEntry, LedgerScope, OwnershipLedger, StateLock,
 };
 use crate::manifest::{
-    init_manifest_file, merged_preset_specs, resolve_manifest, upsert_skill_in_manifest,
-    AgentSelection, GitMode, LocalLinkMode, LockedPreset, LockedSkill, LockedSourceKind, Lockfile,
-    Manifest, PresetManifest, PresetSpec, ResolvedManifest, SkillSpec,
+    init_manifest_file, merged_preset_specs, remove_hook_from_manifest, remove_mcp_from_manifest,
+    resolve_manifest, upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_skill_in_manifest,
+    AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, LockedPreset,
+    LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
+    PresetSpec, ResolvedManifest, SkillSpec,
 };
+use crate::recipes::{check_recipe_health, probe_recipes, run_recipe_command, ResolvedRecipe};
 use crate::store::{hash_directory, validate_leaf_tree_no_escape, validate_skill_id, ContentStore};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -73,12 +90,72 @@ pub struct SkillStatusRow {
     pub cells: BTreeMap<String, CellStatus>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCellStatus {
+    Synced,
+    Pending,
+    Conflict,
+    Unsupported,
+    Off,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpStatusRow {
+    pub mcp_id: String,
+    pub transport: McpTransport,
+    pub summary: String,
+    pub env_vars: Vec<String>,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+    pub cells: BTreeMap<String, McpCellStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookCellStatus {
+    Synced,
+    Pending,
+    Conflict,
+    UnsupportedDriver,
+    Off,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookStatusRow {
+    pub hook_id: String,
+    pub kind: HookKind,
+    #[serde(default)]
+    pub recipe_id: Option<String>,
+    #[serde(default)]
+    pub binary: Option<String>,
+    #[serde(default)]
+    pub binary_found: bool,
+    #[serde(default)]
+    pub recipe_installed: bool,
+    #[serde(default)]
+    pub event: Option<HookEvent>,
+    #[serde(default)]
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+    pub cells: BTreeMap<String, HookCellStatus>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub scope: LedgerScope,
     pub workspace_root: Option<PathBuf>,
     pub agents: Vec<ResolvedAgent>,
     pub rows: Vec<SkillStatusRow>,
+    #[serde(default)]
+    pub mcp_rows: Vec<McpStatusRow>,
+    #[serde(default)]
+    pub hook_rows: Vec<HookStatusRow>,
+    #[serde(default)]
+    pub recipes: Vec<ResolvedRecipe>,
     pub pending_ops: usize,
     pub conflicts: usize,
 }
@@ -615,6 +692,7 @@ impl Engine {
         };
         let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
 
+        let recipes = probe_recipes(&self.paths)?;
         let ctx = PlanContext {
             scope,
             workspace_root: workspace_root.map(Path::to_path_buf),
@@ -622,14 +700,25 @@ impl Engine {
             deploy_strategy: self.config.deploy.default_strategy,
             git_mode,
             materialized,
+            recipes,
             agent_filter: opts.agent_filter.clone(),
             adopt: opts.adopt,
             force: opts.force,
             conflict_resolutions: opts.conflict_resolutions.clone(),
         };
 
-        let adapter = SkillAdapter;
-        let mut ops = adapter.plan(&resolved, &agents, &ledger, &ctx)?;
+        let adapters: Vec<Box<dyn ArtifactAdapter>> = vec![
+            Box::new(SkillAdapter),
+            Box::new(McpAdapter),
+            Box::new(HookAdapter),
+        ];
+        let mut ops = Vec::new();
+        for adapter in &adapters {
+            let mut adapter_ops = adapter.plan(&resolved, &agents, &ledger, &ctx)?;
+            ops.append(&mut adapter_ops);
+        }
+        // Chain cumulative FileDiffs when multiple adapters patch the same file (e.g. Codex config.toml)
+        chain_overlapping_patch_diffs(&mut ops)?;
 
         // Compute project Git exclude op only when the fenced block would actually change
         if scope == LedgerScope::Project
@@ -721,6 +810,8 @@ impl Engine {
                         artifact_id: artifact_id.clone(),
                         agent_ids: agent_ids.clone(),
                         target_path: target.clone(),
+                        managed_key: None,
+                        managed_value_json: None,
                         store_path: store_path.clone(),
                         strategy: deployed,
                         content_hash: content_hash.clone(),
@@ -746,7 +837,78 @@ impl Engine {
                         applied_ops += 1;
                     }
                 }
-                SyncOp::SkipConflict { .. } => {}
+                SyncOp::PatchConfig {
+                    artifact_kind,
+                    target,
+                    format,
+                    patch_ops,
+                    managed_entries,
+                    ..
+                } => {
+                    let patcher = patcher_for_format(*format);
+                    let live_diff = patcher.plan_patch(target, patch_ops)?;
+                    patcher.apply_patch(target, &live_diff)?;
+                    for rec in managed_entries {
+                        if rec.remove {
+                            ledger.remove_by_target_and_key(target, &rec.managed_key);
+                        } else {
+                            ledger.upsert(LedgerEntry {
+                                scope,
+                                workspace_root: workspace_root.map(Path::to_path_buf),
+                                artifact_kind: *artifact_kind,
+                                artifact_id: rec.artifact_id.clone(),
+                                agent_ids: rec.agent_ids.clone(),
+                                target_path: target.clone(),
+                                managed_key: Some(rec.managed_key.clone()),
+                                managed_value_json: rec.managed_value_json.clone(),
+                                store_path: None,
+                                strategy: DeployedStrategy::ConfigPatch,
+                                content_hash: rec.content_hash.clone(),
+                                updated_at: Utc::now(),
+                            });
+                        }
+                    }
+                    applied_ops += 1;
+                }
+                SyncOp::RunHookRecipe {
+                    hook_id,
+                    action,
+                    command,
+                    working_dir,
+                    agent_ids,
+                    content_hash,
+                    uninstall_metadata_json,
+                    ..
+                } => {
+                    if !command.is_empty() {
+                        run_recipe_command(command, working_dir.as_deref())?;
+                    }
+                    let target = recipe_target_path(scope, workspace_root, hook_id);
+                    let mkey = recipe_managed_key(hook_id);
+                    match action {
+                        RecipeAction::Install => {
+                            ledger.upsert(LedgerEntry {
+                                scope,
+                                workspace_root: workspace_root.map(Path::to_path_buf),
+                                artifact_kind: ArtifactKind::Hook,
+                                artifact_id: hook_id.clone(),
+                                agent_ids: agent_ids.clone(),
+                                target_path: target,
+                                managed_key: Some(mkey),
+                                managed_value_json: uninstall_metadata_json.clone(),
+                                store_path: None,
+                                strategy: DeployedStrategy::Recipe,
+                                content_hash: content_hash.clone(),
+                                updated_at: Utc::now(),
+                            });
+                        }
+                        RecipeAction::Uninstall => {
+                            ledger.remove_by_target_and_key(&target, &mkey);
+                        }
+                    }
+                    applied_ops += 1;
+                }
+                SyncOp::SkipConflict { .. } | SyncOp::Notice { .. } => {}
             }
         }
 
@@ -948,11 +1110,284 @@ impl Engine {
             }
         }
 
+        // Compute MCP status rows
+        let mut mcp_rows = Vec::new();
+        let mut desired_mcp_keys: HashSet<(PathBuf, String)> = HashSet::new();
+        for (mcp_id, entry) in &resolved.mcp {
+            let transport = entry.spec.transport.unwrap_or(McpTransport::Stdio);
+            let summary = match transport {
+                McpTransport::Stdio => {
+                    let cmd = entry.spec.command.as_deref().unwrap_or("-");
+                    let args = entry
+                        .spec
+                        .args
+                        .as_ref()
+                        .map(|a| a.join(" "))
+                        .unwrap_or_default();
+                    if args.is_empty() {
+                        cmd.to_string()
+                    } else {
+                        format!("{cmd} {args}")
+                    }
+                }
+                McpTransport::Http | McpTransport::Sse => {
+                    entry.spec.url.clone().unwrap_or_else(|| "-".into())
+                }
+            };
+            let env_vars = collect_mcp_env_refs(&entry.spec);
+            let mut cells = BTreeMap::new();
+            for agent in &visible_agents {
+                if !agent.supports_mcp() {
+                    cells.insert(agent.id().to_string(), McpCellStatus::Unsupported);
+                    continue;
+                }
+                let desired_for_agent =
+                    agent.state.included_in_sync() && entry.agents.matches(agent.id());
+                let Some(target_file) = agent.target_mcp_file(scope, workspace_root) else {
+                    cells.insert(agent.id().to_string(), McpCellStatus::Unsupported);
+                    continue;
+                };
+                let format = agent.mcp_format().unwrap_or(ConfigFormat::Json);
+                let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
+                let adapter_name = agent.mcp_adapter_name().unwrap_or("standard_mcp");
+                let managed_key = encode_key_path(&[root_key, mcp_id]);
+
+                if !desired_for_agent {
+                    cells.insert(agent.id().to_string(), McpCellStatus::Off);
+                    continue;
+                }
+                desired_mcp_keys.insert((target_file.clone(), managed_key.clone()));
+
+                let desired_val = render_mcp_entry(&entry.spec, adapter_name).ok();
+                let desired_hash = desired_val.as_ref().map(hash_json_value);
+                let disk_val = read_config_key(&target_file, format, &managed_key)
+                    .ok()
+                    .flatten();
+                let led = ledger.find_by_target_and_key(&target_file, &managed_key);
+
+                let status = match (led, disk_val) {
+                    (Some(l), Some(dv)) => {
+                        let disk_hash = hash_json_value(&dv);
+                        if disk_hash != l.content_hash {
+                            conflicts += 1;
+                            McpCellStatus::Conflict
+                        } else if desired_hash.as_deref() != Some(l.content_hash.as_str()) {
+                            pending_ops += 1;
+                            McpCellStatus::Pending
+                        } else {
+                            McpCellStatus::Synced
+                        }
+                    }
+                    (None, Some(_)) => {
+                        conflicts += 1;
+                        McpCellStatus::Conflict
+                    }
+                    (_, None) => {
+                        pending_ops += 1;
+                        McpCellStatus::Pending
+                    }
+                };
+                cells.insert(agent.id().to_string(), status);
+            }
+            mcp_rows.push(McpStatusRow {
+                mcp_id: mcp_id.clone(),
+                transport,
+                summary,
+                env_vars,
+                from_preset: entry.from_preset.clone(),
+                is_local_override: entry.is_local_override,
+                cells,
+            });
+        }
+        for entry in ledger.entries_for_scope(scope, workspace_root, ArtifactKind::Mcp) {
+            if let Some(mkey) = &entry.managed_key
+                && !desired_mcp_keys.contains(&(entry.target_path.clone(), mkey.clone()))
+            {
+                pending_ops += 1;
+            }
+        }
+
+        // Compute Hook status rows + available recipes
+        let recipes = probe_recipes(&self.paths)?;
+        let mut hook_rows = Vec::new();
+        let mut desired_hook_keys: HashSet<(PathBuf, String)> = HashSet::new();
+        for (hook_id, entry) in &resolved.hooks {
+            let Some(kind) = entry.spec.resolved_kind() else {
+                continue;
+            };
+            let mut cells = BTreeMap::new();
+            match kind {
+                HookKind::Recipe => {
+                    let target = recipe_target_path(scope, workspace_root, hook_id);
+                    let mkey = recipe_managed_key(hook_id);
+                    desired_hook_keys.insert((target.clone(), mkey.clone()));
+                    let resolved_recipe = resolve_recipe_for_hook(hook_id, &entry.spec, &recipes).ok();
+                    let recipe_id = resolved_recipe
+                        .as_ref()
+                        .map(|(d, _)| d.id.clone())
+                        .or_else(|| entry.spec.recipe.clone())
+                        .unwrap_or_else(|| hook_id.clone());
+                    let binary = resolved_recipe
+                        .as_ref()
+                        .map(|(d, _)| d.binary.clone())
+                        .or_else(|| entry.spec.binary.clone());
+                    let binary_found = resolved_recipe
+                        .as_ref()
+                        .is_some_and(|(_, bp)| bp.is_some());
+                    let led = ledger.find_by_target_and_key(&target, &mkey);
+                    let recipe_installed = led.is_some();
+                    if !binary_found {
+                        conflicts += 1;
+                    } else if !recipe_installed {
+                        pending_ops += 1;
+                    }
+                    for agent in &visible_agents {
+                        let st = if !entry.agents.matches(agent.id())
+                            || !agent.state.included_in_sync()
+                        {
+                            HookCellStatus::Off
+                        } else if !binary_found {
+                            HookCellStatus::Conflict
+                        } else if recipe_installed {
+                            HookCellStatus::Synced
+                        } else {
+                            HookCellStatus::Pending
+                        };
+                        cells.insert(agent.id().to_string(), st);
+                    }
+                    hook_rows.push(HookStatusRow {
+                        hook_id: hook_id.clone(),
+                        kind,
+                        recipe_id: Some(recipe_id),
+                        binary,
+                        binary_found,
+                        recipe_installed,
+                        event: None,
+                        matcher: None,
+                        command: resolved_recipe
+                            .as_ref()
+                            .map(|(d, _)| d.install_command_for(scope).join(" ")),
+                        from_preset: entry.from_preset.clone(),
+                        is_local_override: entry.is_local_override,
+                        cells,
+                    });
+                }
+                HookKind::Command => {
+                    for agent in &visible_agents {
+                        let desired_for_agent =
+                            agent.state.included_in_sync() && entry.agents.matches(agent.id());
+                        if !desired_for_agent {
+                            cells.insert(agent.id().to_string(), HookCellStatus::Off);
+                            continue;
+                        }
+                        if !agent.supports_native_hooks() {
+                            cells.insert(agent.id().to_string(), HookCellStatus::UnsupportedDriver);
+                            continue;
+                        }
+                        let Some(target_file) = agent.target_hooks_file(scope, workspace_root)
+                        else {
+                            cells.insert(agent.id().to_string(), HookCellStatus::UnsupportedDriver);
+                            continue;
+                        };
+                        let driver = agent.hooks_driver().unwrap_or("");
+                        let is_toml = driver == "codex_hooks";
+                        let mkey = if is_toml {
+                            encode_key_path(&["hooks", hook_id])
+                        } else {
+                            format!("hook:{hook_id}")
+                        };
+                        desired_hook_keys.insert((target_file.clone(), mkey.clone()));
+                        let led = ledger.find_by_target_and_key(&target_file, &mkey);
+                        let st = match led {
+                            Some(l) => {
+                                if is_toml {
+                                    let disk = read_config_key(&target_file, ConfigFormat::Toml, &mkey)
+                                        .ok()
+                                        .flatten();
+                                    match disk {
+                                        Some(dv) if hash_json_value(&dv) == l.content_hash => {
+                                            HookCellStatus::Synced
+                                        }
+                                        Some(_) => {
+                                            conflicts += 1;
+                                            HookCellStatus::Conflict
+                                        }
+                                        None => {
+                                            pending_ops += 1;
+                                            HookCellStatus::Pending
+                                        }
+                                    }
+                                } else {
+                                    let present = l
+                                        .managed_value_json
+                                        .as_deref()
+                                        .and_then(|raw| {
+                                            serde_json::from_str::<StoredArrayHookMetadata>(raw).ok()
+                                        })
+                                        .is_some_and(|meta| {
+                                            let target_item: Option<serde_json::Value> =
+                                                serde_json::from_str(&meta.item_json).ok();
+                                            let arr = read_config_key(
+                                                &target_file,
+                                                ConfigFormat::Json,
+                                                &meta.array_key,
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|v| v.as_array().cloned());
+                                            match (target_item, arr) {
+                                                (Some(ti), Some(a)) => a.iter().any(|x| x == &ti),
+                                                _ => false,
+                                            }
+                                        });
+                                    if present {
+                                        HookCellStatus::Synced
+                                    } else {
+                                        pending_ops += 1;
+                                        HookCellStatus::Pending
+                                    }
+                                }
+                            }
+                            None => {
+                                pending_ops += 1;
+                                HookCellStatus::Pending
+                            }
+                        };
+                        cells.insert(agent.id().to_string(), st);
+                    }
+                    hook_rows.push(HookStatusRow {
+                        hook_id: hook_id.clone(),
+                        kind,
+                        recipe_id: None,
+                        binary: None,
+                        binary_found: false,
+                        recipe_installed: false,
+                        event: entry.spec.event,
+                        matcher: entry.spec.matcher.clone(),
+                        command: entry.spec.command.clone(),
+                        from_preset: entry.from_preset.clone(),
+                        is_local_override: entry.is_local_override,
+                        cells,
+                    });
+                }
+            }
+        }
+        for entry in ledger.entries_for_scope(scope, workspace_root, ArtifactKind::Hook) {
+            if let Some(mkey) = &entry.managed_key
+                && !desired_hook_keys.contains(&(entry.target_path.clone(), mkey.clone()))
+            {
+                pending_ops += 1;
+            }
+        }
+
         Ok(StatusReport {
             scope,
             workspace_root: workspace_root.map(Path::to_path_buf),
             agents,
             rows,
+            mcp_rows,
+            hook_rows,
+            recipes,
             pending_ops,
             conflicts,
         })
@@ -1068,8 +1503,12 @@ impl Engine {
             }
         }
 
-        // 2. Broken links, drifted managed copies, invalid SKILL.md, name mismatch
-        for entry in &ledger.entries {
+        // 2. Broken links, drifted managed copies, invalid SKILL.md, name mismatch (Skills only)
+        for entry in ledger
+            .entries
+            .iter()
+            .filter(|e| e.artifact_kind == ArtifactKind::Skill)
+        {
             let meta = std::fs::symlink_metadata(&entry.target_path);
             let missing_or_broken = meta.is_err() || is_broken_link(&entry.target_path);
             if missing_or_broken {
@@ -1083,6 +1522,9 @@ impl Engine {
                                     crate::config::DeployStrategy::Junction
                                 }
                                 DeployedStrategy::Copy => crate::config::DeployStrategy::Copy,
+                                DeployedStrategy::ConfigPatch | DeployedStrategy::Recipe => {
+                                    crate::config::DeployStrategy::Auto
+                                }
                             };
                             if deploy_target(blob, &entry.target_path, strat, true, false).is_ok() {
                                 fixed = true;
@@ -1258,6 +1700,255 @@ impl Engine {
                         path: Some(ws.join("skm.lock")),
                         fixed: false,
                     });
+                }
+            }
+        }
+
+        // 6. MCP & Hook diagnostics (secret hygiene, missing env vars, config drift, recipe health)
+        let all_agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+        let recipes = probe_recipes(&self.paths)?;
+
+        // Check global and (if present) project manifests for MCP secret literals, missing env vars,
+        // recipe health, and unsupported native hook drivers.
+        let mut manifests_to_check: Vec<(LedgerScope, Option<&Path>, PathBuf)> =
+            vec![(LedgerScope::Global, None, self.paths.global_manifest_file())];
+        if self.paths.global_local_manifest_file().is_file() {
+            manifests_to_check.push((
+                LedgerScope::Global,
+                None,
+                self.paths.global_local_manifest_file(),
+            ));
+        }
+        if let Some(ws) = workspace_root {
+            manifests_to_check.push((LedgerScope::Project, Some(ws), ws.join("skm.toml")));
+            if ws.join("skm.local.toml").is_file() {
+                manifests_to_check.push((
+                    LedgerScope::Project,
+                    Some(ws),
+                    ws.join("skm.local.toml"),
+                ));
+            }
+        }
+
+        for (sc, ws_opt, mpath) in manifests_to_check {
+            if !mpath.is_file() {
+                continue;
+            }
+            let Ok(m) = Manifest::load(&mpath) else {
+                continue;
+            };
+            for (mcp_id, spec) in &m.mcp {
+                if spec.enabled == Some(false) {
+                    continue;
+                }
+                if let Err(err) = validate_mcp_secrets(mcp_id, spec) {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "mcp_secret_literal".into(),
+                        message: err.to_string(),
+                        path: Some(mpath.clone()),
+                        fixed: false,
+                    });
+                }
+                for var in collect_mcp_env_refs(spec) {
+                    if std::env::var(&var).is_err() {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "mcp_missing_env".into(),
+                            message: format!(
+                                "MCP server '{mcp_id}' references unset environment variable ${{{var}}}"
+                            ),
+                            path: Some(mpath.clone()),
+                            fixed: false,
+                        });
+                    }
+                }
+            }
+            for (hook_id, spec) in &m.hooks {
+                if spec.enabled == Some(false) {
+                    continue;
+                }
+                match spec.resolved_kind() {
+                    Some(HookKind::Recipe) => {
+                        if let Ok((desc, bin_path)) =
+                            resolve_recipe_for_hook(hook_id, spec, &recipes)
+                        {
+                            let resolved_rec = ResolvedRecipe {
+                                descriptor: desc.clone(),
+                                binary_path: bin_path,
+                                is_custom: false,
+                            };
+                            let wd = if sc == LedgerScope::Project {
+                                ws_opt
+                            } else {
+                                None
+                            };
+                            let health = check_recipe_health(&resolved_rec, wd);
+                            if !health.binary_found {
+                                diagnostics.push(Diagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: "recipe_binary_missing".into(),
+                                    message: format!(
+                                        "hook recipe '{hook_id}' requires binary '{}' which was not found on PATH",
+                                        desc.binary
+                                    ),
+                                    path: Some(mpath.clone()),
+                                    fixed: false,
+                                });
+                            } else if !health.version_ok {
+                                diagnostics.push(Diagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    code: "recipe_version_too_low".into(),
+                                    message: format!(
+                                        "hook recipe '{hook_id}' binary '{}' version {} is below required {}",
+                                        desc.binary,
+                                        health.detected_version.as_deref().unwrap_or("unknown"),
+                                        desc.min_version.as_deref().unwrap_or("?")
+                                    ),
+                                    path: health.binary_path,
+                                    fixed: false,
+                                });
+                            } else if health.status_ok == Some(false) {
+                                diagnostics.push(Diagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    code: "recipe_status_failed".into(),
+                                    message: format!(
+                                        "hook recipe '{hook_id}' health check failed: {}",
+                                        health.status_output.as_deref().unwrap_or("non-zero exit")
+                                    ),
+                                    path: health.binary_path,
+                                    fixed: false,
+                                });
+                            }
+                        }
+                    }
+                    Some(HookKind::Command) => {
+                        let sel = spec.agents.clone().unwrap_or(AgentSelection::All);
+                        for agent in all_agents.iter().filter(|a| a.state.included_in_sync()) {
+                            if sel.matches(agent.id()) && !agent.supports_native_hooks() {
+                                diagnostics.push(Diagnostic {
+                                    severity: DiagnosticSeverity::Info,
+                                    code: "unsupported_driver".into(),
+                                    message: format!(
+                                        "native hook '{hook_id}' skipped for '{}' (driver '{}' is plugin-only)",
+                                        agent.id(),
+                                        agent.hooks_driver().unwrap_or("none")
+                                    ),
+                                    path: Some(mpath.clone()),
+                                    fixed: false,
+                                });
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // Check managed MCP & native hook ledger entries for config drift / missing keys
+        for entry in ledger
+            .entries
+            .iter()
+            .filter(|e| e.strategy == DeployedStrategy::ConfigPatch)
+        {
+            let Some(mkey) = &entry.managed_key else {
+                continue;
+            };
+            let format = match entry.target_path.extension().and_then(|e| e.to_str()) {
+                Some("toml") => ConfigFormat::Toml,
+                Some("jsonc") => ConfigFormat::Jsonc,
+                _ => {
+                    if entry
+                        .agent_ids
+                        .iter()
+                        .any(|id| id == "opencode")
+                    {
+                        ConfigFormat::Jsonc
+                    } else {
+                        ConfigFormat::Json
+                    }
+                }
+            };
+            if entry.artifact_kind == ArtifactKind::Mcp {
+                match read_config_key(&entry.target_path, format, mkey) {
+                    Ok(None) => diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "mcp_missing_key".into(),
+                        message: format!(
+                            "managed MCP entry '{}' (key '{}') is missing from config file",
+                            entry.artifact_id, mkey
+                        ),
+                        path: Some(entry.target_path.clone()),
+                        fixed: false,
+                    }),
+                    Ok(Some(val)) if hash_json_value(&val) != entry.content_hash => {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "mcp_config_drift".into(),
+                            message: format!(
+                                "managed MCP entry '{}' (key '{}') was modified outside skm",
+                                entry.artifact_id, mkey
+                            ),
+                            path: Some(entry.target_path.clone()),
+                            fixed: false,
+                        });
+                    }
+                    _ => {}
+                }
+            } else if entry.artifact_kind == ArtifactKind::Hook {
+                if let Some(meta) = entry
+                    .managed_value_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<StoredArrayHookMetadata>(raw).ok())
+                {
+                    let target_item: Option<serde_json::Value> =
+                        serde_json::from_str(&meta.item_json).ok();
+                    let arr = read_config_key(&entry.target_path, format, &meta.array_key)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.as_array().cloned());
+                    let present = match (target_item, arr) {
+                        (Some(ti), Some(a)) => a.iter().any(|x| x == &ti),
+                        _ => false,
+                    };
+                    if !present {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "hook_config_drift".into(),
+                            message: format!(
+                                "managed native hook '{}' is missing or modified in config file",
+                                entry.artifact_id
+                            ),
+                            path: Some(entry.target_path.clone()),
+                            fixed: false,
+                        });
+                    }
+                } else {
+                    match read_config_key(&entry.target_path, format, mkey) {
+                        Ok(None) => diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "hook_config_drift".into(),
+                            message: format!(
+                                "managed native hook '{}' (key '{}') is missing from config file",
+                                entry.artifact_id, mkey
+                            ),
+                            path: Some(entry.target_path.clone()),
+                            fixed: false,
+                        }),
+                        Ok(Some(val)) if hash_json_value(&val) != entry.content_hash => {
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: "hook_config_drift".into(),
+                                message: format!(
+                                    "managed native hook '{}' (key '{}') was modified outside skm",
+                                    entry.artifact_id, mkey
+                                ),
+                                path: Some(entry.target_path.clone()),
+                                fixed: false,
+                            });
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1804,6 +2495,147 @@ impl Engine {
 
         Ok(unlinked)
     }
+
+    /// Validates and writes `[mcp.<id>]` into the target manifest.
+    pub fn add_mcp(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        mcp_id: &str,
+        spec: &McpServerSpec,
+        local_override_file: bool,
+    ) -> Result<()> {
+        validate_mcp_spec(mcp_id, spec)?;
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        upsert_mcp_in_manifest(&target_manifest, mcp_id, spec)
+    }
+
+    /// Removes `[mcp.<id>]` from the target manifest (returning error if unknown).
+    pub fn remove_mcp(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        mcp_id: &str,
+        local_override_file: bool,
+    ) -> Result<bool> {
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        let removed = remove_mcp_from_manifest(&target_manifest, mcp_id)?;
+        if !removed {
+            return Err(SkmError::UnknownMcp(mcp_id.to_string()));
+        }
+        Ok(true)
+    }
+
+    /// Validates and writes `[hooks.<id>]` into the target manifest.
+    pub fn add_hook(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        hook_id: &str,
+        spec: &HookSpec,
+        local_override_file: bool,
+    ) -> Result<()> {
+        validate_skill_id(hook_id)?;
+        match spec.resolved_kind() {
+            Some(HookKind::Recipe) => {
+                let recipes = probe_recipes(&self.paths)?;
+                let _ = resolve_recipe_for_hook(hook_id, spec, &recipes)?;
+            }
+            Some(HookKind::Command) => {
+                if spec.event.is_none() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "native command hook '{hook_id}' requires 'event'"
+                    )));
+                }
+                if spec
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "native command hook '{hook_id}' requires a non-empty 'command'"
+                    )));
+                }
+            }
+            None => {
+                return Err(SkmError::InvalidArgument(format!(
+                    "hook '{hook_id}' must specify recipe or command fields"
+                )));
+            }
+        }
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        upsert_hook_in_manifest(&target_manifest, hook_id, spec)
+    }
+
+    /// Removes `[hooks.<id>]` from the target manifest (returning error if unknown).
+    pub fn remove_hook(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        hook_id: &str,
+        local_override_file: bool,
+    ) -> Result<bool> {
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        let removed = remove_hook_from_manifest(&target_manifest, hook_id)?;
+        if !removed {
+            return Err(SkmError::UnknownHook(hook_id.to_string()));
+        }
+        Ok(true)
+    }
+}
+
+/// Chains cumulative `FileDiff`s when multiple adapters patch the same config file in one plan
+/// (for example `McpAdapter` and `HookAdapter` both patching `.codex/config.toml`).
+fn chain_overlapping_patch_diffs(ops: &mut [SyncOp]) -> Result<()> {
+    let mut virtual_contents: HashMap<PathBuf, String> = HashMap::new();
+    for op in ops.iter_mut() {
+        if let SyncOp::PatchConfig {
+            target,
+            format,
+            patch_ops,
+            diff,
+            ..
+        } = op
+        {
+            if let Some(prev_after) = virtual_contents.get(target) {
+                let chained = match format {
+                    ConfigFormat::Toml => {
+                        TomlConfigPatcher.plan_patch_str(target, prev_after, patch_ops)?
+                    }
+                    ConfigFormat::Json => {
+                        JsoncConfigPatcher::json().plan_patch_str(target, prev_after, patch_ops)?
+                    }
+                    ConfigFormat::Jsonc => {
+                        JsoncConfigPatcher::jsonc().plan_patch_str(target, prev_after, patch_ops)?
+                    }
+                };
+                *diff = chained;
+            }
+            virtual_contents.insert(target.clone(), diff.after.clone());
+        }
+    }
+    Ok(())
 }
 
 fn select_discovered<'a>(
@@ -2461,5 +3293,425 @@ agents = ["claude"]
             .unwrap();
         assert_eq!(unlinked, 1);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn mcp_sync_patches_json_jsonc_toml_losslessly_and_guards_drift() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex", "opencode", "agy", "pi"]
+ignored = ["cursor"]
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".codex")).unwrap();
+
+        // Pre-seed manual configs with comments and sibling servers
+        std::fs::write(
+            ws.join(".mcp.json"),
+            "{\n  \"mcpServers\": {\n    \"manual\": { \"command\": \"echo\", \"args\": [\"keep\"] }\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".codex/config.toml"),
+            "# Codex user comment\nmodel = \"o3\"\n\n[mcp_servers.manual]\ncommand = \"python3\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("opencode.json"),
+            "{\n  // User OpenCode comment\n  \"mcp\": {\n    \"manual\": { \"type\": \"local\", \"command\": [\"echo\"] }\n  }\n}\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[mcp.postgres]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres"]
+env = { DATABASE_URL = "${TEAM_DB_URL}" }
+agents = ["claude", "codex", "opencode", "agy", "pi"]
+"#,
+        )
+        .unwrap();
+
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 0);
+        // Pi explicitly targeted emits unsupported_mcp notice
+        assert!(report.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Notice {
+                agent_id,
+                code,
+                ..
+            } if agent_id == "pi" && code == "unsupported_mcp"
+        )));
+
+        // Verify JSON, JSONC (comments + {env:...} translation), TOML (comments), and Agy
+        let claude_raw = std::fs::read_to_string(ws.join(".mcp.json")).unwrap();
+        let claude_json: serde_json::Value = serde_json::from_str(&claude_raw).unwrap();
+        assert_eq!(claude_json["mcpServers"]["manual"]["command"], "echo");
+        assert_eq!(claude_json["mcpServers"]["postgres"]["command"], "npx");
+        assert_eq!(
+            claude_json["mcpServers"]["postgres"]["env"]["DATABASE_URL"],
+            "${TEAM_DB_URL}"
+        );
+
+        let codex_raw = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
+        assert!(codex_raw.contains("# Codex user comment"));
+        assert!(codex_raw.contains("[mcp_servers.manual]"));
+        assert!(codex_raw.contains("[mcp_servers.postgres]"));
+
+        let opencode_raw = std::fs::read_to_string(ws.join("opencode.json")).unwrap();
+        assert!(opencode_raw.contains("// User OpenCode comment"));
+        assert!(opencode_raw.contains("\"manual\""));
+        assert!(opencode_raw.contains("{env:TEAM_DB_URL}"));
+
+        assert!(ws.join(".agents/mcp_config.json").is_file());
+
+        // Second sync is a clean no-op (only the informational notice for pi remains)
+        let second = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!second
+            .plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, SyncOp::PatchConfig { .. })));
+
+        // Manually edit managed key in .mcp.json -> drift conflict + doctor diagnostic
+        let edited = claude_raw.replace("\"npx\"", "\"uvx\"");
+        std::fs::write(ws.join(".mcp.json"), edited).unwrap();
+        let drift_plan = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(drift_plan.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict {
+                reason: ConflictReason::ConfigKeyDrift { key },
+                ..
+            } if key == "mcpServers.postgres"
+        )));
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        assert!(doc.diagnostics.iter().any(|d| d.code == "mcp_config_drift"));
+
+        // Force sync restores canonical value; then removing removes ONLY postgres
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine
+            .remove_mcp(LedgerScope::Project, Some(&ws), "postgres", false)
+            .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        let claude_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ws.join(".mcp.json")).unwrap()).unwrap();
+        assert!(claude_after["mcpServers"].get("manual").is_some());
+        assert!(claude_after["mcpServers"].get("postgres").is_none());
+        let codex_after = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
+        assert!(codex_after.contains("# Codex user comment"));
+        assert!(codex_after.contains("[mcp_servers.manual]"));
+        assert!(!codex_after.contains("[mcp_servers.postgres]"));
+        let oc_after = std::fs::read_to_string(ws.join("opencode.json")).unwrap();
+        assert!(oc_after.contains("// User OpenCode comment"));
+        assert!(oc_after.contains("\"manual\""));
+        assert!(!oc_after.contains("\"postgres\""));
+    }
+
+    #[test]
+    fn hooks_native_and_codex_mcp_coexist_and_emit_unsupported_driver_notices() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex", "cursor", "agy", "opencode", "pi"]
+ignored = []
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(
+            ws.join(".claude/settings.json"),
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write",
+        "hooks": [{ "type": "command", "command": "./manual-hook.sh" }]
+      }
+    ]
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[mcp.docs]
+transport = "stdio"
+command = "npx"
+args = ["-y", "docs-mcp"]
+agents = ["codex"]
+
+[hooks.lint-guard]
+kind = "command"
+event = "pre_tool_use"
+matcher = "Bash"
+command = "./scripts/lint-guard.sh"
+timeout_secs = 15
+agents = "all"
+"#,
+        )
+        .unwrap();
+
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 0);
+
+        // Plugin-only runtimes emit UnsupportedDriver notices
+        let notice_agents: Vec<&str> = report
+            .plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                SyncOp::Notice { agent_id, code, .. } if code == "unsupported_driver" => {
+                    Some(agent_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(notice_agents.contains(&"opencode"));
+        assert!(notice_agents.contains(&"pi"));
+
+        // Claude settings.json preserved manual hook and added skm hook
+        let claude_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_json["hooks"]["PreToolUse"].as_array().unwrap().len(),
+            2
+        );
+
+        // Codex config.toml received BOTH [mcp_servers.docs] AND [hooks.lint-guard] without clobbering
+        let codex_raw = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
+        assert!(codex_raw.contains("[mcp_servers.docs]"), "codex: {codex_raw}");
+        assert!(codex_raw.contains("[hooks.lint-guard]"), "codex: {codex_raw}");
+
+        // Cursor hooks.json has version = 1 and preToolUse entry
+        let cursor_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws.join(".cursor/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cursor_json["version"], 1);
+        assert_eq!(
+            cursor_json["hooks"]["preToolUse"][0]["command"],
+            "./scripts/lint-guard.sh"
+        );
+
+        // Removing native hook removes ONLY skm's entry from .claude/settings.json
+        engine
+            .remove_hook(LedgerScope::Project, Some(&ws), "lint-guard", false)
+            .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let claude_after: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        let pre = claude_after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["hooks"][0]["command"], "./manual-hook.sh");
+        let codex_after = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
+        assert!(codex_after.contains("[mcp_servers.docs]"));
+        assert!(!codex_after.contains("[hooks.lint-guard]"));
+    }
+
+    #[test]
+    fn hook_recipe_missing_binary_reports_conflict_and_doctor_error() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        std::fs::write(
+            paths.user_recipes_dir().join("ghost-tool.toml"),
+            r#"
+schema_version = 1
+id = "ghost-tool"
+name = "Ghost Tool"
+binary = "skm_definitely_missing_binary_xyz"
+install_cmd = ["skm_definitely_missing_binary_xyz", "init"]
+uninstall_cmd = ["skm_definitely_missing_binary_xyz", "uninstall"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[hooks.ghost-tool]\nkind = \"recipe\"\nrecipe = \"ghost-tool\"\n",
+        )
+        .unwrap();
+
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 1);
+        assert!(report.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict {
+                reason: ConflictReason::MissingRecipeBinary { binary },
+                ..
+            } if binary == "skm_definitely_missing_binary_xyz"
+        )));
+
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        assert!(doc
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "recipe_binary_missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_recipe_install_and_uninstall_lifecycle_via_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Create a real executable fake tool script
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let tool_path = bin_dir.join("fake-hook-tool");
+        std::fs::write(
+            &tool_path,
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo "fake-hook-tool 1.2.0" ;;
+  install) touch "$PWD/.fake-hook-installed" ;;
+  uninstall) rm -f "$PWD/.fake-hook-installed" ;;
+  status) test -f "$PWD/.fake-hook-installed" ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tool_str = tool_path.to_string_lossy().to_string();
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        std::fs::write(
+            paths.user_recipes_dir().join("fake-tool.toml"),
+            format!(
+                r#"
+schema_version = 1
+id = "fake-tool"
+name = "Fake Tool"
+binary = "{tool_str}"
+min_version = "1.0.0"
+install_cmd = ["{tool_str}", "install"]
+uninstall_cmd = ["{tool_str}", "uninstall"]
+status_cmd = ["{tool_str}", "status"]
+"#
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.fake-tool]\nkind = \"recipe\"\nrecipe = \"fake-tool\"\n",
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+        let installed = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(installed.skipped_conflicts, 0);
+        assert_eq!(installed.applied_ops, 1);
+        assert!(ws.join(".fake-hook-installed").is_file());
+
+        // Second sync is a no-op
+        let noop = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(noop.plan.ops.is_empty());
+
+        // Doctor health check passes
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        assert!(!doc.has_issues(), "unexpected diagnostics: {:?}", doc.diagnostics);
+
+        // Removing hook runs uninstall_cmd
+        engine
+            .remove_hook(LedgerScope::Project, Some(&ws), "fake-tool", false)
+            .unwrap();
+        let uninstalled = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(uninstalled.applied_ops, 1);
+        assert!(!ws.join(".fake-hook-installed").exists());
     }
 }

@@ -1,10 +1,12 @@
-use crate::adapters::ArtifactAdapter;
+use crate::adapters::patcher::ConfigFormat;
+use crate::adapters::{ArtifactAdapter, FileDiff, PatchOp};
 use crate::agents::ResolvedAgent;
 use crate::config::{DeployStrategy, LinkMode};
 use crate::engine::deployer::{is_broken_link, link_points_to};
 use crate::error::Result;
 use crate::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
 use crate::manifest::{GitMode, ResolvedManifest};
+use crate::recipes::ResolvedRecipe;
 use crate::store::{hash_directory, validate_skill_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +30,7 @@ pub struct PlanContext {
     pub deploy_strategy: DeployStrategy,
     pub git_mode: GitMode,
     pub materialized: HashMap<String, MaterializedSkill>,
+    pub recipes: Vec<ResolvedRecipe>,
     pub agent_filter: Option<Vec<String>>,
     pub adopt: bool,
     pub force: bool,
@@ -48,6 +51,32 @@ pub enum ConflictReason {
     UnmanagedExisting,
     LocalEditsDetected,
     BrokenLink,
+    UnmanagedConfigKey { key: String },
+    ConfigKeyDrift { key: String },
+    MissingRecipeBinary { binary: String },
+    RecipeVersionTooLow {
+        binary: String,
+        found: String,
+        required: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeAction {
+    Install,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedConfigRecord {
+    pub artifact_id: String,
+    pub agent_ids: Vec<String>,
+    pub managed_key: String,
+    pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_value_json: Option<String>,
+    pub remove: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +132,35 @@ pub enum SyncOp {
         exclude_file: PathBuf,
         workspace_key: String,
         entries: Vec<String>,
+    },
+    PatchConfig {
+        artifact_kind: ArtifactKind,
+        artifact_ids: Vec<String>,
+        agent_ids: Vec<String>,
+        target: PathBuf,
+        format: ConfigFormat,
+        patch_ops: Vec<PatchOp>,
+        diff: FileDiff,
+        managed_entries: Vec<ManagedConfigRecord>,
+    },
+    RunHookRecipe {
+        hook_id: String,
+        recipe_id: String,
+        action: RecipeAction,
+        binary: String,
+        command: Vec<String>,
+        working_dir: Option<PathBuf>,
+        agent_ids: Vec<String>,
+        content_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uninstall_metadata_json: Option<String>,
+    },
+    Notice {
+        artifact_kind: ArtifactKind,
+        artifact_id: String,
+        agent_id: String,
+        code: String,
+        message: String,
     },
 }
 
