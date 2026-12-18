@@ -16,9 +16,54 @@ use skm_core::manifest::{
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::RegistryManager;
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+
+struct Ansi(bool);
+
+impl Ansi {
+    fn stdout() -> Self {
+        Self(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.0 {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, s: &str) -> String {
+        self.paint("1", s)
+    }
+    fn dim(&self, s: &str) -> String {
+        self.paint("2", s)
+    }
+    fn green(&self, s: &str) -> String {
+        self.paint("32", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.paint("33", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.paint("31", s)
+    }
+    fn cyan(&self, s: &str) -> String {
+        self.paint("36", s)
+    }
+}
+
+fn scope_desc(scope: LedgerScope, ws: Option<&Path>) -> String {
+    match scope {
+        LedgerScope::Global => "global scope".to_string(),
+        LedgerScope::Project => match ws.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+            Some(name) => format!("project '{name}'"),
+            None => "project scope".to_string(),
+        },
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ScopeArg {
@@ -85,20 +130,24 @@ impl From<HookEventArg> for HookEvent {
 #[derive(Subcommand, Debug)]
 enum McpCommands {
     /// List configured MCP servers and their per-agent status
+    #[command(visible_alias = "ls")]
     List {
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
-    /// Add or update an MCP server definition in the manifest
+    /// Add or update an MCP server (supports `-- <cmd> [args...]` or a remote URL)
     Add {
         /// MCP server ID (e.g. postgres)
         id: String,
-        /// Transport kind
-        #[arg(long, value_enum, default_value = "stdio")]
-        transport: McpTransportArg,
+        /// Transport kind (auto-inferred as http when a URL is given, otherwise stdio)
+        #[arg(long, value_enum)]
+        transport: Option<McpTransportArg>,
         /// Command executable for stdio transport
         #[arg(long)]
         command: Option<String>,
@@ -109,31 +158,35 @@ enum McpCommands {
         #[arg(long)]
         url: Option<String>,
         /// Environment variable mapping KEY=VALUE (use ${ENV_VAR} for secrets)
-        #[arg(long = "env")]
+        #[arg(long = "env", short = 'e')]
         env: Vec<String>,
         /// HTTP header mapping KEY=VALUE (use ${ENV_VAR} for secrets)
-        #[arg(long = "header")]
+        #[arg(long = "header", short = 'H')]
         headers: Vec<String>,
         /// Target specific agent ID(s) (defaults to all)
         #[arg(long = "agent")]
         agents: Vec<String>,
         /// Write to global skm.toml
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
         /// Write to gitignored skm.local.toml
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
+        /// Shorthand: URL (https://...) or stdio command + args (e.g. `-- npx -y @pkg/server`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        target: Vec<String>,
     },
     /// Remove an MCP server definition from the manifest and agent configs
+    #[command(visible_alias = "rm")]
     Remove {
         /// MCP server ID to remove
         id: String,
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         #[arg(long)]
         no_sync: bool,
@@ -143,9 +196,13 @@ enum McpCommands {
 #[derive(Subcommand, Debug)]
 enum HookCommands {
     /// List configured hooks (recipes and native command hooks)
+    #[command(visible_alias = "ls")]
     List {
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
         #[arg(long)]
         json: bool,
     },
@@ -155,15 +212,16 @@ enum HookCommands {
         json: bool,
     },
     /// Enable an external tool hook recipe (e.g. rtk)
+    #[command(visible_alias = "enable")]
     AddRecipe {
         /// Recipe ID (e.g. rtk)
         recipe: String,
         /// Optional custom hook ID in manifest (defaults to recipe ID)
         #[arg(long)]
         id: Option<String>,
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         #[arg(long)]
         no_sync: bool,
@@ -173,13 +231,13 @@ enum HookCommands {
         /// Hook ID
         id: String,
         /// Lifecycle event
-        #[arg(long, value_enum)]
+        #[arg(long, short = 'e', value_enum)]
         event: HookEventArg,
-        /// Shell command to execute
-        #[arg(long)]
-        command: String,
+        /// Shell command to execute (or pass after `--`)
+        #[arg(long, short = 'c')]
+        command: Option<String>,
         /// Optional tool matcher (e.g. Bash, Edit|Write)
-        #[arg(long)]
+        #[arg(long, short = 'm')]
         matcher: Option<String>,
         /// Optional timeout in seconds
         #[arg(long)]
@@ -187,20 +245,24 @@ enum HookCommands {
         /// Target specific agent ID(s) (defaults to all)
         #[arg(long = "agent")]
         agents: Vec<String>,
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         #[arg(long)]
         no_sync: bool,
+        /// Shorthand command after `--` (e.g. `-- ./scripts/lint.sh`)
+        #[arg(last = true)]
+        exec: Vec<String>,
     },
     /// Remove a hook from the manifest and agent configs
+    #[command(visible_aliases = ["rm", "disable"])]
     Remove {
         /// Hook ID to remove
         id: String,
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         #[arg(long)]
         no_sync: bool,
@@ -220,24 +282,31 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Scaffold a project-local skm.toml
+    /// Initialize a project skm.toml (auto-adopts existing agent skills unless --empty)
     Init {
         /// Adopt or import existing agent skills (modes: adopt | import)
         #[arg(long, num_args = 0..=1, default_missing_value = "adopt")]
         from_existing: Option<String>,
+        /// Create an empty skm.toml without scanning for existing project skills
+        #[arg(long, conflicts_with = "from_existing")]
+        empty: bool,
         /// Project Git integration mode
         #[arg(long, value_enum, default_value = "local-exclude")]
         git_mode: GitModeArg,
+        /// Skip syncing adopted skills after initialization
+        #[arg(long)]
+        no_sync: bool,
     },
-    /// Add a skill, multi-skill pack, or preset from Git or a local path
+    /// Add skill(s) or a preset from owner/repo, GitHub URL, Git URL, local path, or registry
+    #[command(visible_aliases = ["install", "i"])]
     Add {
-        /// Git URL, shorthand (github:owner/repo), or local directory path
+        /// Source: owner/repo[@ref], GitHub/Git URL, local directory, or registry skill ID
         source: String,
-        /// Select a single skill from a multi-skill repository
-        #[arg(long)]
-        skill: Option<String>,
+        /// Select specific skill(s) from a multi-skill source (repeatable)
+        #[arg(short = 's', long = "skill")]
+        skills: Vec<String>,
         /// Add all discovered skills from a multi-skill repository
-        #[arg(long)]
+        #[arg(short, long)]
         all: bool,
         /// Git branch, tag, or commit ref
         #[arg(long = "ref")]
@@ -249,50 +318,54 @@ enum Commands {
         #[arg(long, default_value = "preset.toml")]
         preset_path: String,
         /// Add to global skm.toml instead of project skm.toml
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
         /// Write to gitignored skm.local.toml instead of skm.toml
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
     },
     /// Remove a skill from the manifest and unlink managed targets
+    #[command(visible_alias = "rm")]
     Remove {
         /// Skill ID to remove
         id: String,
         /// Remove from global skm.toml
-        #[arg(long)]
+        #[arg(short, long)]
         global: bool,
         /// Remove from skm.local.toml
-        #[arg(long)]
+        #[arg(short, long)]
         local: bool,
         /// Garbage-collect unreferenced store blobs after removal
         #[arg(long)]
         purge_store: bool,
         /// Force removal even if managed copies have local edits
-        #[arg(long)]
+        #[arg(short, long)]
         force: bool,
     },
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with_all = ["scope", "all"])]
+        global: bool,
         /// Compute and preview SyncPlan without modifying disk
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
         /// Limit sync to specific agent ID(s)
         #[arg(long = "agent")]
         agents: Vec<String>,
         /// Sync all scopes (alias for --scope all)
-        #[arg(long)]
+        #[arg(short, long)]
         all: bool,
         /// Adopt unmanaged existing paths instead of skipping as conflicts
         #[arg(long)]
         adopt: bool,
         /// Overwrite drifted managed copies and unmanaged existing paths
-        #[arg(long)]
+        #[arg(short, long)]
         force: bool,
         /// Run inline recipe hook commands (binary/install_cmd/uninstall_cmd) defined in the
         /// committed project skm.toml. Review them first: they run under your account.
@@ -303,30 +376,39 @@ enum Commands {
         json: bool,
     },
     /// Fetch upstream changes, update skm.lock, and re-sync
+    #[command(visible_alias = "up")]
     Update {
         /// Optional specific skill ID to update
         id: Option<String>,
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
         /// Check for upstream updates without modifying lockfile or disk
         #[arg(long)]
         check: bool,
         /// Preview update plan without applying
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
     /// Show desired vs. actual Skills x Agents matrix and drift summary
+    #[command(visible_aliases = ["ls", "list"])]
     Status {
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
     /// Search enabled skill registries
+    #[command(visible_alias = "find")]
     Search {
         /// Search query (skill id, name, description, or tag)
         query: String,
@@ -437,19 +519,51 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Some(Commands::Init {
             from_existing,
+            empty,
             git_mode,
+            no_sync,
         }) => {
             let engine = Engine::open(paths)?;
-            let added = engine.init_project(&cwd, git_mode.into(), from_existing.as_deref())?;
-            println!("Initialized {}", cwd.join("skm.toml").display());
+            let effective_existing = if empty {
+                None
+            } else {
+                Some(from_existing.as_deref().unwrap_or("adopt"))
+            };
+            let added = engine.init_project(&cwd, git_mode.into(), effective_existing)?;
+            let ansi = Ansi::stdout();
+            println!(
+                "{} {}",
+                ansi.green("Initialized"),
+                cwd.join("skm.toml").display()
+            );
             if !added.is_empty() {
-                println!("Registered {} existing skill(s): {}", added.len(), added.join(", "));
+                println!(
+                    "Adopted {} existing skill(s): {}",
+                    added.len(),
+                    added.join(", ")
+                );
+                if !no_sync {
+                    let report = engine.sync(
+                        LedgerScope::Project,
+                        Some(&cwd),
+                        &SyncOptions {
+                            adopt: true,
+                            ..Default::default()
+                        },
+                    )?;
+                    print_sync_human(&report);
+                }
+            } else {
+                println!(
+                    "{}",
+                    ansi.dim("Next: run `skm add <owner/repo>` or `skm` to open the dashboard.")
+                );
             }
             Ok(0)
         }
         Some(Commands::Add {
             source,
-            skill,
+            skills,
             all,
             ref_name,
             preset,
@@ -460,27 +574,41 @@ async fn run(cli: Cli) -> Result<i32> {
         }) => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let scope_label = scope_desc(scope, ws);
+            let ansi = Ansi::stdout();
 
             if preset {
+                let parsed = skm_core::git::parse_source_shorthand(&source);
+                let effective_source = parsed.source;
+                let effective_ref = ref_name.or(parsed.ref_name);
                 let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
                 let target_manifest = if local { local_path } else { base_path };
-                let preset_id = skill.clone().unwrap_or_else(|| derive_preset_id(&source));
+                let preset_id = skills
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| derive_preset_id(&effective_source));
                 engine.add_preset(
                     scope,
                     ws,
                     &preset_id,
                     &PresetSpec {
-                        source: source.clone(),
-                        ref_name: ref_name.clone(),
+                        source: effective_source,
+                        ref_name: effective_ref,
                         path: preset_path,
                     },
                     local,
                 )?;
-                println!("Added preset '{preset_id}' to {}", target_manifest.display());
+                println!(
+                    "{} preset '{}' to {} ({})",
+                    ansi.green("Added"),
+                    preset_id,
+                    scope_label,
+                    target_manifest.display()
+                );
             } else {
                 let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
                 if let Some(mut resolved) = manager.resolve_source(&source).await? {
-                    if let Some(requested) = skill.as_deref()
+                    if let Some(requested) = skills.first().map(String::as_str)
                         && !requested.eq_ignore_ascii_case(&resolved.entry.id)
                         && !resolved
                             .entry
@@ -501,21 +629,72 @@ async fn run(cli: Cli) -> Result<i32> {
                         &resolved.entry,
                         local,
                     )?;
-                    println!("Added 1 skill(s): {added}");
+                    println!(
+                        "{} 1 skill to {scope_label}: {added}",
+                        ansi.green("Added")
+                    );
+                } else if skills.is_empty()
+                    && !all
+                    && std::io::stdin().is_terminal()
+                    && std::io::stderr().is_terminal()
+                {
+                    let base_dir = match scope {
+                        LedgerScope::Project => {
+                            ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
+                        }
+                        LedgerScope::Global => engine.paths.config_dir.clone(),
+                    };
+                    let candidates =
+                        engine.discover_source(&base_dir, &source, ref_name.as_deref())?;
+                    if candidates.is_empty() {
+                        return Err(SkmError::InvalidArgument(format!(
+                            "no SKILL.md found in {source}"
+                        )));
+                    }
+                    let chosen = if candidates.len() == 1 {
+                        candidates
+                    } else {
+                        match prompt_select_skills(&source, &candidates)? {
+                            Some(sel) => sel,
+                            None => {
+                                println!("Cancelled.");
+                                return Ok(0);
+                            }
+                        }
+                    };
+                    let added = engine.add_source_candidates(
+                        scope,
+                        ws,
+                        &source,
+                        ref_name.as_deref(),
+                        &chosen,
+                        local,
+                    )?;
+                    println!(
+                        "{} {} skill(s) to {scope_label}: {}",
+                        ansi.green("Added"),
+                        added.len(),
+                        added.join(", ")
+                    );
                 } else {
                     let added = engine.add_source(
                         scope,
                         ws,
                         &AddSourceOptions {
                             source: &source,
-                            skill_filter: skill.as_deref(),
-                            skill_filters: &[],
+                            skill_filter: None,
+                            skill_filters: &skills,
                             all_skills: all,
                             ref_name: ref_name.as_deref(),
                             local_override_file: local,
                         },
                     )?;
-                    println!("Added {} skill(s): {}", added.len(), added.join(", "));
+                    println!(
+                        "{} {} skill(s) to {scope_label}: {}",
+                        ansi.green("Added"),
+                        added.len(),
+                        added.join(", ")
+                    );
                 }
             }
 
@@ -537,13 +716,15 @@ async fn run(cli: Cli) -> Result<i32> {
         }) => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let scope_label = scope_desc(scope, ws);
             let unlinked =
                 engine.remove_skill_with_force(scope, ws, &id, local, purge_store, force)?;
-            println!("Removed skill '{id}' ({unlinked} target(s) unlinked)");
+            println!("Removed skill '{id}' from {scope_label} ({unlinked} target(s) unlinked)");
             Ok(0)
         }
         Some(Commands::Sync {
             scope,
+            global,
             dry_run,
             agents,
             all,
@@ -553,7 +734,13 @@ async fn run(cli: Cli) -> Result<i32> {
             json,
         }) => {
             let engine = Engine::open(paths)?;
-            let effective_scope = if all { Some(ScopeArg::All) } else { scope };
+            let effective_scope = if all {
+                Some(ScopeArg::All)
+            } else if global {
+                Some(ScopeArg::Global)
+            } else {
+                scope
+            };
             let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
             let opts = SyncOptions {
                 dry_run,
@@ -610,12 +797,14 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::Update {
             id,
             scope,
+            global,
             check,
             dry_run,
             json,
         }) => {
             let engine = Engine::open(paths)?;
-            let scopes = resolve_target_scopes(scope, workspace_root.as_deref())?;
+            let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+            let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
 
             if check {
                 let mut all_items = Vec::new();
@@ -651,6 +840,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 } else if all_items.is_empty() {
                     println!("No Git-sourced skills to check.");
                 } else {
+                    let ansi = Ansi::stdout();
                     for item in &all_items {
                         let cur = item
                             .current_commit
@@ -658,8 +848,15 @@ async fn run(cli: Cli) -> Result<i32> {
                             .map(|s| &s[..s.len().min(7)])
                             .unwrap_or("unlocked");
                         let latest = &item.latest_commit[..item.latest_commit.len().min(7)];
-                        let marker = if item.has_update { "↑ update" } else { "up-to-date" };
+                        let marker = if item.has_update {
+                            ansi.yellow("↑ update")
+                        } else {
+                            ansi.green("up-to-date")
+                        };
                         println!("{:<28} {} -> {} [{}]", item.skill_id, cur, latest, marker);
+                    }
+                    if has_updates {
+                        println!("{}", ansi.dim("Tip: run `skm update` to apply updates."));
                     }
                 }
                 return Ok(if has_updates { 2 } else { 0 });
@@ -717,9 +914,14 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(if has_conflicts { 2 } else { 0 })
         }
-        Some(Commands::Status { scope, json }) => {
+        Some(Commands::Status {
+            scope,
+            global,
+            json,
+        }) => {
             let engine = Engine::open(paths)?;
-            cmd_status(&engine, scope, workspace_root.as_deref(), json)
+            let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+            cmd_status(&engine, effective_scope, workspace_root.as_deref(), json)
         }
         Some(Commands::Search { query, limit, json }) => {
             let engine = Engine::open(paths)?;
@@ -838,19 +1040,30 @@ async fn run(cli: Cli) -> Result<i32> {
             } else if report.diagnostics.is_empty() {
                 println!("Doctor: no issues found.");
             } else {
+                let ansi = Ansi::stdout();
                 for d in &report.diagnostics {
                     let sev = match d.severity {
-                        DiagnosticSeverity::Error => "ERROR",
-                        DiagnosticSeverity::Warning => "WARN ",
-                        DiagnosticSeverity::Info => "INFO ",
+                        DiagnosticSeverity::Error => ansi.red("ERROR"),
+                        DiagnosticSeverity::Warning => ansi.yellow("WARN "),
+                        DiagnosticSeverity::Info => ansi.cyan("INFO "),
                     };
-                    let tag = if d.fixed { " [FIXED]" } else { "" };
+                    let tag = if d.fixed {
+                        format!(" {}", ansi.green("[FIXED]"))
+                    } else {
+                        String::new()
+                    };
                     let loc = d
                         .path
                         .as_ref()
                         .map(|p| format!(" ({})", p.display()))
                         .unwrap_or_default();
                     println!("[{sev}] {}{tag}: {}{loc}", d.code, d.message);
+                }
+                if !fix && report.has_issues() {
+                    println!(
+                        "{}",
+                        ansi.dim("Tip: run `skm doctor --fix` to repair safe issues automatically.")
+                    );
                 }
             }
             Ok(if report.has_issues() { 2 } else { 0 })
@@ -876,8 +1089,13 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::Mcp { action }) => {
             let engine = Engine::open(paths)?;
             match action {
-                McpCommands::List { scope, json } => {
-                    let scopes = resolve_target_scopes(scope, workspace_root.as_deref())?;
+                McpCommands::List {
+                    scope,
+                    global,
+                    json,
+                } => {
+                    let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+                    let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
                     let mut reports = Vec::new();
                     for sc in scopes {
                         let ws = if sc == LedgerScope::Project {
@@ -904,26 +1122,50 @@ async fn run(cli: Cli) -> Result<i32> {
                 McpCommands::Add {
                     id,
                     transport,
-                    command,
-                    args,
-                    url,
+                    mut command,
+                    mut args,
+                    mut url,
                     env,
                     headers,
                     agents,
                     global,
                     local,
                     no_sync,
+                    target,
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
                     let env_map = parse_kv_pairs(&env, "--env")?;
                     let header_map = parse_kv_pairs(&headers, "--header")?;
+
+                    if !target.is_empty() {
+                        if target.len() == 1
+                            && url.is_none()
+                            && command.is_none()
+                            && (target[0].starts_with("http://")
+                                || target[0].starts_with("https://"))
+                        {
+                            url = Some(target[0].clone());
+                        } else if command.is_none() {
+                            command = Some(target[0].clone());
+                            args.extend(target.into_iter().skip(1));
+                        } else {
+                            args.extend(target);
+                        }
+                    }
+
+                    let resolved_transport = match transport {
+                        Some(t) => t.into(),
+                        None if url.is_some() => McpTransport::Http,
+                        None => McpTransport::Stdio,
+                    };
+
                     let selection = if agents.is_empty() {
                         AgentSelection::All
                     } else {
                         AgentSelection::Only(agents)
                     };
                     let spec = McpServerSpec {
-                        transport: Some(transport.into()),
+                        transport: Some(resolved_transport),
                         command,
                         args: if args.is_empty() { None } else { Some(args) },
                         url,
@@ -941,7 +1183,10 @@ async fn run(cli: Cli) -> Result<i32> {
                         enabled: None,
                     };
                     engine.add_mcp(scope, ws, &id, &spec, local)?;
-                    println!("Added MCP server '{id}'");
+                    println!(
+                        "Added MCP server '{id}' to {}",
+                        scope_desc(scope, ws)
+                    );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -959,7 +1204,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
                     engine.remove_mcp(scope, ws, &id, local)?;
-                    println!("Removed MCP server '{id}'");
+                    println!(
+                        "Removed MCP server '{id}' from {}",
+                        scope_desc(scope, ws)
+                    );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -974,8 +1222,13 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::Hooks { action }) => {
             let engine = Engine::open(paths)?;
             match action {
-                HookCommands::List { scope, json } => {
-                    let scopes = resolve_target_scopes(scope, workspace_root.as_deref())?;
+                HookCommands::List {
+                    scope,
+                    global,
+                    json,
+                } => {
+                    let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+                    let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
                     let mut reports = Vec::new();
                     for sc in scopes {
                         let ws = if sc == LedgerScope::Project {
@@ -1057,7 +1310,10 @@ async fn run(cli: Cli) -> Result<i32> {
                         ..Default::default()
                     };
                     engine.add_hook(scope, ws, &hook_id, &spec, local)?;
-                    println!("Added hook recipe '{hook_id}'");
+                    println!(
+                        "Enabled hook recipe '{hook_id}' in {}",
+                        scope_desc(scope, ws)
+                    );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -1077,7 +1333,18 @@ async fn run(cli: Cli) -> Result<i32> {
                     global,
                     local,
                     no_sync,
+                    exec,
                 } => {
+                    let resolved_command = match (command, exec.is_empty()) {
+                        (Some(cmd), _) => cmd,
+                        (None, false) => exec.join(" "),
+                        (None, true) => {
+                            return Err(SkmError::InvalidArgument(
+                                "missing hook command: pass `--command <cmd>` or `-- <cmd...>`"
+                                    .into(),
+                            ));
+                        }
+                    };
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
                     let selection = if agents.is_empty() {
                         AgentSelection::All
@@ -1088,13 +1355,16 @@ async fn run(cli: Cli) -> Result<i32> {
                         kind: Some(HookKind::Command),
                         event: Some(event.into()),
                         matcher,
-                        command: Some(command),
+                        command: Some(resolved_command),
                         timeout_secs,
                         agents: Some(selection),
                         ..Default::default()
                     };
                     engine.add_hook(scope, ws, &id, &spec, local)?;
-                    println!("Added native hook '{id}'");
+                    println!(
+                        "Added native hook '{id}' to {}",
+                        scope_desc(scope, ws)
+                    );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -1112,7 +1382,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
                     engine.remove_hook(scope, ws, &id, local)?;
-                    println!("Removed hook '{id}'");
+                    println!("Removed hook '{id}' from {}", scope_desc(scope, ws));
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -1159,6 +1429,7 @@ fn cmd_status(
         return Ok(0);
     }
 
+    let ansi = Ansi::stdout();
     for report in &reports {
         let scope_label = match report.scope {
             LedgerScope::Global => "Global".to_string(),
@@ -1171,7 +1442,7 @@ fn cmd_status(
                     .display()
             ),
         };
-        println!("== Scope: {scope_label} ==");
+        println!("{}", ansi.bold(&format!("== Scope: {scope_label} ==")));
         let visible_agents: Vec<_> = report
             .agents
             .iter()
@@ -1180,6 +1451,10 @@ fn cmd_status(
 
         if report.rows.is_empty() && report.mcp_rows.is_empty() && report.hook_rows.is_empty() {
             println!("  (no skills, MCP servers, or hooks configured)");
+            println!(
+                "  {}\n",
+                ansi.dim("Tip: run `skm add <owner/repo>` or `skm` to open the dashboard.")
+            );
             continue;
         }
 
@@ -1193,15 +1468,16 @@ fn cmd_status(
             for row in &report.rows {
                 print!("{:<28}", row.skill_id);
                 for a in &visible_agents {
-                    let glyph = match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
-                        CellStatus::Linked => "● linked",
-                        CellStatus::Copied => "◐ copy",
-                        CellStatus::InheritedShared => "⫘ shared",
-                        CellStatus::Conflict => "⚠ conflict",
-                        CellStatus::Missing => "◇ pending",
-                        CellStatus::Off => "○ off",
+                    let (raw, painted) = match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
+                        CellStatus::Linked => ("● linked", ansi.green("● linked")),
+                        CellStatus::Copied => ("◐ copy", ansi.cyan("◐ copy")),
+                        CellStatus::InheritedShared => ("⫘ shared", ansi.yellow("⫘ shared")),
+                        CellStatus::Conflict => ("⚠ conflict", ansi.red("⚠ conflict")),
+                        CellStatus::Missing => ("◇ pending", ansi.yellow("◇ pending")),
+                        CellStatus::Off => ("○ off", ansi.dim("○ off")),
                     };
-                    print!(" {:<10}", glyph);
+                    let pad = 10usize.saturating_sub(raw.chars().count());
+                    print!(" {painted}{}", " ".repeat(pad));
                 }
                 println!();
             }
@@ -1213,9 +1489,18 @@ fn cmd_status(
             print_hooks_section(report);
         }
         println!(
-            "Summary: {} pending, {} conflict(s)\n",
+            "Summary: {} pending, {} conflict(s)",
             report.pending_ops, report.conflicts
         );
+        if report.conflicts > 0 {
+            println!(
+                "{}",
+                ansi.dim("Tip: run `skm sync --adopt`, `skm sync --force`, or `skm` to resolve conflicts.")
+            );
+        } else if report.pending_ops > 0 {
+            println!("{}", ansi.dim("Tip: run `skm sync` to apply pending changes."));
+        }
+        println!();
     }
     Ok(0)
 }
@@ -1310,10 +1595,11 @@ fn parse_kv_pairs(raw: &[String], flag: &str) -> Result<BTreeMap<String, String>
 }
 
 fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
+    let ansi = Ansi::stdout();
     let tag = if report.dry_run { " [dry-run]" } else { "" };
-    println!("Sync ({:?}){tag}:", report.scope);
+    println!("{}", ansi.bold(&format!("Sync ({:?}){tag}:", report.scope)));
     if report.plan.ops.is_empty() {
-        println!("  Already in sync.");
+        println!("  {}", ansi.green("Already in sync."));
         return;
     }
     for op in &report.plan.ops {
@@ -1324,7 +1610,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 target,
                 ..
             } => println!(
-                "  + install  {artifact_id} [{}] -> {}",
+                "  {} {artifact_id} [{}] -> {}",
+                ansi.green("+ install "),
                 agent_ids.join(","),
                 target.display()
             ),
@@ -1334,7 +1621,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 target,
                 ..
             } => println!(
-                "  ~ update   {artifact_id} [{}] -> {}",
+                "  {} {artifact_id} [{}] -> {}",
+                ansi.yellow("~ update  "),
                 agent_ids.join(","),
                 target.display()
             ),
@@ -1344,7 +1632,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 target,
                 ..
             } => println!(
-                "  * adopt    {artifact_id} [{}] -> {}",
+                "  {} {artifact_id} [{}] -> {}",
+                ansi.cyan("* adopt   "),
                 agent_ids.join(","),
                 target.display()
             ),
@@ -1352,14 +1641,19 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 artifact_id,
                 target,
                 ..
-            } => println!("  - remove   {artifact_id} -> {}", target.display()),
+            } => println!(
+                "  {} {artifact_id} -> {}",
+                ansi.red("- remove  "),
+                target.display()
+            ),
             SyncOp::SkipConflict {
                 artifact_id,
                 target,
                 reason,
                 ..
             } => println!(
-                "  ! conflict {artifact_id} ({reason:?}) -> {}",
+                "  {} {artifact_id} ({reason:?}) -> {}",
+                ansi.red("! conflict"),
                 target.display()
             ),
             SyncOp::UpdateGitExclude {
@@ -1367,7 +1661,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 entries,
                 ..
             } => println!(
-                "  # exclude  {} ({} entry(s))",
+                "  {} {} ({} entry(s))",
+                ansi.dim("# exclude "),
                 exclude_file.display(),
                 entries.len()
             ),
@@ -1379,7 +1674,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 format,
                 ..
             } => println!(
-                "  ~ patch    [{artifact_kind:?}] {} [{}] -> {} ({format:?})",
+                "  {} [{artifact_kind:?}] {} [{}] -> {} ({format:?})",
+                ansi.yellow("~ patch   "),
                 artifact_ids.join(","),
                 agent_ids.join(","),
                 target.display()
@@ -1396,7 +1692,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                     RecipeAction::Uninstall => "uninstall",
                 };
                 println!(
-                    "  > recipe   {verb} {hook_id} ({recipe_id}): {}",
+                    "  {} {verb} {hook_id} ({recipe_id}): {}",
+                    ansi.cyan("> recipe  "),
                     command.join(" ")
                 );
             }
@@ -1406,8 +1703,85 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 code,
                 message,
                 ..
-            } => println!("  i notice   {artifact_id} [{agent_id}] ({code}): {message}"),
+            } => println!(
+                "  {} {artifact_id} [{agent_id}] ({code}): {message}",
+                ansi.dim("i notice  ")
+            ),
         }
+    }
+    if report.skipped_conflicts > 0 {
+        println!(
+            "  {}",
+            ansi.dim(
+                "Tip: run `skm sync --adopt` to keep existing files, `skm sync --force` to overwrite, or `skm` to resolve interactively."
+            )
+        );
+    }
+}
+
+fn prompt_select_skills(
+    source: &str,
+    candidates: &[skm_core::engine::SourceSkillCandidate],
+) -> Result<Option<Vec<skm_core::engine::SourceSkillCandidate>>> {
+    let mut err = std::io::stderr();
+    writeln!(err, "Found {} skills in {source}:", candidates.len())?;
+    for (idx, c) in candidates.iter().enumerate() {
+        let desc = c
+            .description
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        writeln!(err, "  {:>2}. {}{}", idx + 1, c.name, desc)?;
+    }
+    write!(
+        err,
+        "Select skills (numbers/names separated by commas, Enter for all, q to cancel): "
+    )?;
+    err.flush()?;
+
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("q")
+        || trimmed.eq_ignore_ascii_case("quit")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
+    }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+        return Ok(Some(candidates.to_vec()));
+    }
+
+    let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for token in trimmed.split([',', ' ']).filter(|s| !s.is_empty()) {
+        if let Ok(num) = token.parse::<usize>() {
+            if num == 0 || num > candidates.len() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "selection '{token}' out of range (1..={})",
+                    candidates.len()
+                )));
+            }
+            if seen.insert(num - 1) {
+                selected.push(candidates[num - 1].clone());
+            }
+        } else if let Some((idx, c)) = candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name.eq_ignore_ascii_case(token) || c.rel_subpath == token)
+        {
+            if seen.insert(idx) {
+                selected.push(c.clone());
+            }
+        } else {
+            return Err(SkmError::UnknownSkill(token.to_string()));
+        }
+    }
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
     }
 }
 
