@@ -15,7 +15,7 @@ use crate::adapters::patcher::{
     TomlConfigPatcher,
 };
 use crate::adapters::ArtifactAdapter;
-use crate::agents::{load_descriptors, probe_agents, ResolvedAgent};
+use crate::agents::{load_descriptors, probe_agents, AgentState, ResolvedAgent};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig};
 use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md};
 use crate::engine::deployer::{
@@ -101,6 +101,12 @@ pub struct SyncExecutionReport {
     pub available_agents: Vec<String>,
     #[serde(default)]
     pub configured_artifacts: usize,
+    /// Agents included in sync (installed or pinned), ignoring any `--agent` filter.
+    #[serde(default)]
+    pub detected_agents: Vec<String>,
+    /// Agents seen only through project folders (not installed or pinned), so not synced.
+    #[serde(default)]
+    pub project_visible_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -933,6 +939,16 @@ impl Engine {
             .map(|a| format!("{} ({})", a.descriptor.name, a.id()))
             .collect();
         let configured_artifacts = resolved.skills.len() + resolved.mcp.len() + resolved.hooks.len();
+        let detected_agents: Vec<String> = agents
+            .iter()
+            .filter(|a| a.state.included_in_sync())
+            .map(|a| a.id().to_string())
+            .collect();
+        let project_visible_agents: Vec<String> = agents
+            .iter()
+            .filter(|a| a.state == AgentState::ProjectVisible)
+            .map(|a| a.id().to_string())
+            .collect();
 
         if opts.dry_run {
             return Ok(SyncExecutionReport {
@@ -946,6 +962,8 @@ impl Engine {
                 active_agents,
                 available_agents,
                 configured_artifacts,
+                detected_agents,
+                project_visible_agents,
             });
         }
 
@@ -1137,6 +1155,8 @@ impl Engine {
             active_agents,
             available_agents,
             configured_artifacts,
+            detected_agents,
+            project_visible_agents,
         })
     }
 
@@ -3327,6 +3347,26 @@ fn with_did_you_mean(input: &str, candidates: &[&str]) -> String {
     }
 }
 
+/// Formats a command that targets `id` in the scope opposite `current_scope`.
+/// `--local` is added only for `remove` commands, the only ones that read a single manifest file.
+pub fn cross_scope_command_text(
+    cmd: &str,
+    id: &str,
+    current_scope: LedgerScope,
+    location: ManifestFile,
+) -> String {
+    let scope_flag = match current_scope {
+        LedgerScope::Project => " -g",
+        LedgerScope::Global => "",
+    };
+    let local_flag = if location == ManifestFile::Local && cmd.ends_with(" remove") {
+        " --local"
+    } else {
+        ""
+    };
+    format!("{cmd}{scope_flag} {id}{local_flag}")
+}
+
 fn looks_like_local_path(source: &str) -> bool {
     let s = source.trim();
     if s == "." || s == ".." {
@@ -3540,31 +3580,30 @@ fn validate_scope_agent_selections(
     validate_resolved_agents(resolved, base_path, known_agents)
 }
 
+/// Which manifest file of a scope holds an artifact ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestFile {
+    /// The committed `skm.toml` (or the global base manifest).
+    Base,
+    /// The gitignored `skm.local.toml` override (or the global local manifest).
+    Local,
+}
+
 impl Engine {
-    /// Checks whether a skill, MCP server, or hook ID exists in the *other* scope
-    /// (Global when `current_scope == Project`, or Project when `current_scope == Global`
-    /// and a `workspace_root` is available).
-    pub fn other_scope_contains(
+    /// Returns which manifest file of `scope` declares a skill (or preset), MCP server, or hook ID.
+    /// Prefers the base manifest when the ID is declared in both files.
+    pub fn scope_manifest_location(
         &self,
         kind: ArtifactKind,
         id: &str,
-        current_scope: LedgerScope,
+        scope: LedgerScope,
         workspace_root: Option<&Path>,
-    ) -> bool {
-        let other_scope = match current_scope {
-            LedgerScope::Project => LedgerScope::Global,
-            LedgerScope::Global => {
-                if workspace_root.is_none() {
-                    return false;
-                }
-                LedgerScope::Project
-            }
-        };
-        let Ok((base_path, local_path, _)) = self.manifest_paths(other_scope, workspace_root) else {
-            return false;
+    ) -> Option<ManifestFile> {
+        let Ok((base_path, local_path, _)) = self.manifest_paths(scope, workspace_root) else {
+            return None;
         };
         let preset_id = id.strip_prefix("preset:").unwrap_or(id);
-        for path in [base_path, local_path] {
+        for (path, file) in [(base_path, ManifestFile::Base), (local_path, ManifestFile::Local)] {
             if !path.is_file() {
                 continue;
             }
@@ -3579,10 +3618,55 @@ impl Engine {
                 ArtifactKind::Hook => m.hooks.contains_key(id),
             };
             if found {
-                return true;
+                return Some(file);
             }
         }
-        false
+        None
+    }
+
+    /// Returns which manifest file of the *other* scope (Global when `current_scope == Project`,
+    /// or Project when `current_scope == Global` and a `workspace_root` is available) declares the ID.
+    pub fn other_scope_location(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        current_scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Option<ManifestFile> {
+        let other_scope = match current_scope {
+            LedgerScope::Project => LedgerScope::Global,
+            LedgerScope::Global => {
+                workspace_root?;
+                LedgerScope::Project
+            }
+        };
+        self.scope_manifest_location(kind, id, other_scope, workspace_root)
+    }
+
+    /// Checks whether a skill, MCP server, or hook ID exists in the *other* scope.
+    pub fn other_scope_contains(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        current_scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> bool {
+        self.other_scope_location(kind, id, current_scope, workspace_root)
+            .is_some()
+    }
+
+    /// Builds the command that targets `id` in the other scope, e.g. `skm mcp remove -g gmcp --local`.
+    /// Returns `None` when the ID is not declared in the other scope.
+    pub fn cross_scope_command(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        current_scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        cmd: &str,
+    ) -> Option<String> {
+        let location = self.other_scope_location(kind, id, current_scope, workspace_root)?;
+        Some(cross_scope_command_text(cmd, id, current_scope, location))
     }
 
     fn unknown_artifact_error(
@@ -3594,17 +3678,16 @@ impl Engine {
         cmd: &str,
         current_candidates: &[&str],
     ) -> SkmError {
-        let detail = if self.other_scope_contains(kind, id, scope, workspace_root) {
-            match scope {
+        let detail = match self.cross_scope_command(kind, id, scope, workspace_root, cmd) {
+            Some(hint) => match scope {
                 LedgerScope::Project => {
-                    format!("'{id}' (not in this project, but found in Global scope — run: {cmd} -g {id})")
+                    format!("'{id}' (not in this project, but found in Global scope — run: {hint})")
                 }
                 LedgerScope::Global => {
-                    format!("'{id}' (not in Global scope, but found in this project — run: {cmd} {id})")
+                    format!("'{id}' (not in Global scope, but found in this project — run: {hint})")
                 }
-            }
-        } else {
-            with_did_you_mean(id, current_candidates)
+            },
+            None => with_did_you_mean(id, current_candidates),
         };
         match kind {
             ArtifactKind::Skill => SkmError::UnknownSkill(detail),
