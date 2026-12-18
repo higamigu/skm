@@ -911,6 +911,9 @@ pub fn sanitize_git_text(input: &str) -> String {
     out
 }
 
+/// Recognizes authentication/authorization failures in git stderr. Only phrases
+/// git and common hosts actually emit are matched; bare status codes like `403`
+/// would also hit commit SHAs, object ids, and paths.
 fn is_git_auth_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     [
@@ -922,10 +925,9 @@ fn is_git_auth_error(stderr: &str) -> bool {
         "http basic: access denied",
         "invalid username or token",
         "invalid username or password",
-        "repository not found",
-        "access denied",
-        "403",
-        "401",
+        "remote: repository not found",
+        "requested url returned error: 401",
+        "requested url returned error: 403",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -933,7 +935,8 @@ fn is_git_auth_error(stderr: &str) -> bool {
 
 fn format_git_failure(args: &[&str], status: std::process::ExitStatus, stderr: &str) -> String {
     let sanitized_stderr = sanitize_git_text(stderr.trim());
-    if is_git_auth_error(&sanitized_stderr) {
+    // Credential guidance only makes sense for commands that talk to a remote.
+    if is_network_git_op(args) && is_git_auth_error(&sanitized_stderr) {
         let detail_line = sanitized_stderr
             .lines()
             .map(str::trim)
@@ -981,6 +984,100 @@ fn verbose_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
+/// Maps an error from spawning git. `NotFound` is also returned when the
+/// working directory is missing, so only report "Git is not installed" when
+/// git really cannot be found on PATH.
+fn map_git_spawn_error(e: std::io::Error, cwd: Option<&Path>, invocation: &str) -> SkmError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        if let Some(dir) = cwd.filter(|d| !d.is_dir()) {
+            return SkmError::Git(format!(
+                "failed to invoke system git ({invocation}): working directory {} does not exist",
+                dir.display()
+            ));
+        }
+        if which::which("git").is_err() {
+            return SkmError::Git(format!(
+                "Git is not installed or not on your PATH. skm needs Git to download skills and presets from GitHub, GitLab, and other Git repositories.\n  {}",
+                git_install_guidance()
+            ));
+        }
+    }
+    SkmError::Git(format!("failed to invoke system git ({invocation}): {e}"))
+}
+
+/// Recognizes git's transfer progress lines (`Receiving objects: 42% ...`,
+/// `remote: Counting objects: ...`), which are noise in an error message.
+fn is_git_progress_line(line: &str) -> bool {
+    let line = line.strip_prefix("remote:").map_or(line, str::trim_start);
+    [
+        "Enumerating objects",
+        "Counting objects",
+        "Compressing objects",
+        "Receiving objects",
+        "Resolving deltas",
+        "Unpacking objects",
+        "Updating files",
+        "Checking out files",
+        "Checking connectivity",
+        "Total ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
+/// Echoes git's stderr to `out` line by line (prefixed and redacted) and
+/// returns only the lines worth keeping for an error message: progress
+/// updates (`\r`-terminated or recognized progress text) are dropped.
+fn stream_git_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) -> String {
+    fn flush_line<W: Write>(raw: &[u8], progress: bool, out: &mut W, kept: &mut String) {
+        let text = String::from_utf8_lossy(raw);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "git: {}", sanitize_git_text(trimmed));
+        if !progress && !is_git_progress_line(trimmed) {
+            kept.push_str(trimmed);
+            kept.push('\n');
+        }
+    }
+
+    let mut kept = String::new();
+    let mut line: Vec<u8> = Vec::new();
+    // A `\r` not followed by `\n` marks an in-place progress update.
+    let mut pending_cr = false;
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        // Split on raw bytes so multibyte characters spanning chunks stay intact.
+        for &b in &chunk[..n] {
+            if pending_cr {
+                pending_cr = false;
+                flush_line(&line, b != b'\n', out, &mut kept);
+                line.clear();
+                if b == b'\n' {
+                    continue;
+                }
+            }
+            match b {
+                b'\r' => pending_cr = true,
+                b'\n' => {
+                    flush_line(&line, false, out, &mut kept);
+                    line.clear();
+                }
+                _ => line.push(b),
+            }
+        }
+    }
+    flush_line(&line, false, out, &mut kept);
+    kept
+}
+
 pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -> Result<String> {
     let stream_progress = verbose_progress_enabled() && is_network_git_op(args);
     let effective_args: Vec<&str> = if stream_progress {
@@ -999,19 +1096,8 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
     }
     cmd.args(&effective_args);
 
-    let map_spawn_err = |e: std::io::Error| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            SkmError::Git(format!(
-                "Git is not installed or not on your PATH. skm needs Git to download skills and presets from GitHub, GitLab, and other Git repositories.\n  {}",
-                git_install_guidance()
-            ))
-        } else {
-            let sanitized_args = sanitize_git_text(&effective_args.join(" "));
-            SkmError::Git(format!(
-                "failed to invoke system git ({sanitized_args}): {e}"
-            ))
-        }
-    };
+    let sanitized_invocation = || sanitize_git_text(&effective_args.join(" "));
+    let map_spawn_err = |e: std::io::Error| map_git_spawn_error(e, cwd, &sanitized_invocation());
 
     if stream_progress {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1025,38 +1111,17 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
             buf
         });
 
-        let mut stderr_buf = String::new();
-        if let Some(mut child_stderr) = child.stderr.take() {
-            let mut chunk = [0u8; 1024];
-            let mut line_buf = String::new();
-            let mut err_out = std::io::stderr();
-            while let Ok(n) = child_stderr.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                stderr_buf.push_str(&text);
-                for ch in text.chars() {
-                    if ch == '\n' || ch == '\r' {
-                        let trimmed = line_buf.trim();
-                        if !trimmed.is_empty() {
-                            let safe = sanitize_git_text(trimmed);
-                            let _ = writeln!(err_out, "git: {safe}");
-                        }
-                        line_buf.clear();
-                    } else {
-                        line_buf.push(ch);
-                    }
-                }
-            }
-            let trimmed = line_buf.trim();
-            if !trimmed.is_empty() {
-                let safe = sanitize_git_text(trimmed);
-                let _ = writeln!(err_out, "git: {safe}");
-            }
-        }
+        let stderr_buf = match child.stderr.take() {
+            Some(child_stderr) => stream_git_stderr(child_stderr, &mut std::io::stderr()),
+            None => String::new(),
+        };
 
-        let status = child.wait().map_err(map_spawn_err)?;
+        let status = child.wait().map_err(|e| {
+            SkmError::Git(format!(
+                "failed to wait for system git ({}): {e}",
+                sanitized_invocation()
+            ))
+        })?;
         let stdout_bytes = stdout_thread.join().unwrap_or_default();
         if !status.success() {
             return Err(SkmError::Git(format_git_failure(
@@ -1657,5 +1722,98 @@ mod tests {
         );
         assert!(ssh_msg.contains("private repositories"), "{ssh_msg}");
         assert!(ssh_msg.contains("gh auth setup-git"), "{ssh_msg}");
+
+        let http_msg = format_git_failure(
+            &["fetch", "https://github.com/org/private.git"],
+            failed_status,
+            "fatal: unable to access 'https://github.com/org/private.git/': The requested URL returned error: 403\n",
+        );
+        assert!(http_msg.contains("gh auth setup-git"), "{http_msg}");
+    }
+
+    fn exit_128_status() -> std::process::ExitStatus {
+        std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .args(if cfg!(windows) {
+                ["/C", "exit 128"]
+            } else {
+                ["-c", "exit 128"]
+            })
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn format_git_failure_does_not_misreport_status_code_digits_as_auth_failure() {
+        let status = exit_128_status();
+        // SHA containing "403"/"401" on a network op must surface the real error.
+        let msg = format_git_failure(
+            &["fetch", "origin", "9f40312ab4013c0ffee"],
+            status,
+            "fatal: remote error: upload-pack: not our ref 9f40312ab4013c0ffee\n",
+        );
+        assert!(!msg.contains("gh auth"), "{msg}");
+        assert!(msg.contains("not our ref 9f40312ab4013c0ffee"), "{msg}");
+
+        // Local ops never get credential guidance, whatever stderr says.
+        let local = format_git_failure(
+            &["show", "abc:path"],
+            status,
+            "remote: Repository not found.\nfatal: authentication failed\n",
+        );
+        assert!(!local.contains("gh auth"), "{local}");
+    }
+
+    #[test]
+    fn stream_git_stderr_drops_progress_and_keeps_errors() {
+        let input: &[u8] =
+            b"remote: Enumerating objects: 1\rremote: Enumerating objects: 5, done.\n\
+Receiving objects:  50% (1/2)\rReceiving objects: 100% (2/2), done.\n\
+fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
+        let mut echoed = Vec::new();
+        let kept = stream_git_stderr(input, &mut echoed);
+        assert_eq!(
+            kept,
+            "fatal: unable to access 'https://u:tok@host/r.git/': boom\n"
+        );
+        let echoed = String::from_utf8(echoed).unwrap();
+        assert!(
+            echoed.contains("git: Receiving objects:  50% (1/2)\n"),
+            "{echoed}"
+        );
+        assert!(echoed.contains("https://***@host/r.git/"), "{echoed}");
+        assert!(!echoed.contains("tok@"), "{echoed}");
+    }
+
+    #[test]
+    fn stream_git_stderr_keeps_multibyte_chars_split_across_reads() {
+        // Reader yielding one byte at a time splits every multibyte character.
+        struct ByteReader<'a>(&'a [u8]);
+        impl Read for ByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.split_first() {
+                    Some((b, rest)) => {
+                        buf[0] = *b;
+                        self.0 = rest;
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+        }
+        let kept = stream_git_stderr(
+            ByteReader("fatal: dépôt introuvable\n".as_bytes()),
+            &mut Vec::new(),
+        );
+        assert_eq!(kept, "fatal: dépôt introuvable\n");
+    }
+
+    #[test]
+    fn spawn_not_found_with_missing_cwd_is_not_reported_as_missing_git() {
+        let missing = std::env::temp_dir().join("skm-definitely-missing-dir-for-test");
+        assert!(!missing.exists());
+        let err = run_git(&["rev-parse", "HEAD"], Some(&missing), &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("not installed"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
     }
 }

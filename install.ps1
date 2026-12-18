@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $Repo = if ($env:SKM_REPO) { $env:SKM_REPO } else { "higamigu/skm" }
 $InstallDir = if ($env:SKM_INSTALL_DIR) {
@@ -63,7 +63,7 @@ try {
   Write-Host "Installed skm $Tag to $Dest"
 
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    Write-Warning "'git' was not found on PATH. skm needs Git to install skills from GitHub/GitLab — install it with: winget install Git.Git"
+    Write-Warning "'git' was not found on PATH. skm needs Git to install skills from GitHub/GitLab - install it with: winget install Git.Git"
   }
 
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
