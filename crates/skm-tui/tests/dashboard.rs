@@ -1886,3 +1886,46 @@ agents = ["claude"]
         "skipped entry beta should still be reported as a conflict"
     );
 }
+
+#[tokio::test]
+async fn doctor_tab_leads_with_plain_language_findings_and_next_action() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Canonical");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Apply initial deploy (vendored -> managed copy)
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    // Modify managed copy to trigger copy_drift
+    let deployed = env.ws.join(".claude/skills/demo-skill/SKILL.md");
+    std::fs::write(&deployed, "---\nname: demo-skill\n---\n# Edited\n").unwrap();
+
+    press(&mut app, KeyCode::Char('4'));
+    assert_eq!(app.tab, Tab::Doctor);
+    press(&mut app, KeyCode::Char('r'));
+    pump(&mut app, &mut worker).await;
+
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        !screen.contains("] copy_drift:"),
+        "Doctor tab should not lead with raw snake_case code:\n{screen}"
+    );
+    assert!(
+        screen.contains("Managed skill copy was edited"),
+        "plain-language finding title missing:\n{screen}"
+    );
+    assert!(
+        screen.contains("Next:"),
+        "suggested next action missing in Doctor details:\n{screen}"
+    );
+    assert!(
+        screen.contains("Code: copy_drift"),
+        "technical code should remain available as secondary detail:\n{screen}"
+    );
+}

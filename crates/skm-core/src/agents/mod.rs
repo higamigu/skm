@@ -127,6 +127,39 @@ impl AgentState {
             AgentState::Active | AgentState::Pinned | AgentState::ProjectVisible
         )
     }
+
+    pub fn plain_label(&self) -> &'static str {
+        match self {
+            AgentState::Active => "Installed",
+            AgentState::ConfigOnly => "Config found (app not detected)",
+            AgentState::ProjectVisible => "Project folder only",
+            AgentState::NotFound => "Not installed",
+            AgentState::Pinned => "Pinned (always sync)",
+            AgentState::Ignored => "Ignored (excluded)",
+        }
+    }
+
+    pub fn plain_short_label(&self) -> &'static str {
+        match self {
+            AgentState::Active => "Installed",
+            AgentState::ConfigOnly => "Config found",
+            AgentState::ProjectVisible => "Project folder only",
+            AgentState::NotFound => "Not installed",
+            AgentState::Pinned => "Pinned (always sync)",
+            AgentState::Ignored => "Ignored (excluded)",
+        }
+    }
+
+    pub fn plain_detail_label(&self) -> &'static str {
+        match self {
+            AgentState::Active => "Installed (syncing automatically)",
+            AgentState::ConfigOnly => "Config found (app not detected)",
+            AgentState::ProjectVisible => "Project folder only (not syncing)",
+            AgentState::NotFound => "Not installed",
+            AgentState::Pinned => "Pinned (always sync)",
+            AgentState::Ignored => "Ignored (excluded from sync)",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

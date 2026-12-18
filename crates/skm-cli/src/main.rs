@@ -583,20 +583,23 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List agents, detection states, matched probes, and manage overrides
+    /// List supported agents, detection status, and manage pin/ignore overrides
     Agents {
-        /// Show all agents including NotFound and Ignored
+        /// Show all agents including Not installed and Ignored
         #[arg(long)]
         all: bool,
-        /// Pin an agent ID so it is always active in sync & matrix
+        /// Always sync to this agent even if not detected on this machine
         #[arg(long, conflicts_with_all = ["ignore", "reset"])]
         pin: Option<String>,
-        /// Ignore an agent ID even if detected
+        /// Exclude this agent from syncing even if installed
         #[arg(long, conflicts_with_all = ["pin", "reset"])]
         ignore: Option<String>,
-        /// Remove an agent ID from pinned/ignored overrides
+        /// Remove pin/ignore override and restore automatic detection
         #[arg(long, conflicts_with_all = ["pin", "ignore"])]
         reset: Option<String>,
+        /// Show detection probes and technical details
+        #[arg(short, long)]
+        verbose: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -1282,6 +1285,7 @@ async fn run(cli: Cli) -> Result<i32> {
             pin,
             ignore,
             reset,
+            verbose,
             json,
         }) => {
             let mut config = GlobalConfig::load(&paths)?;
@@ -1334,22 +1338,51 @@ async fn run(cli: Cli) -> Result<i32> {
                     serde_json::to_string_pretty(&shown).map_err(|e| SkmError::Other(e.into()))?
                 );
             } else {
-                println!(
-                    "{:<12} {:<20} {:<15} {:<30} PROBE",
-                    "ID", "NAME", "STATE", "GLOBAL SKILLS"
-                );
-                for a in &shown {
+                let ansi = Ansi::stdout();
+                if verbose {
                     println!(
-                        "{:<12} {:<20} {:<15} {:<30} {}",
-                        a.id(),
-                        a.descriptor.name,
-                        format!("{:?}", a.state),
-                        a.resolved_global_skills_dir.display(),
-                        a.matched_probe.as_deref().unwrap_or("-")
+                        "{:<12} {:<20} {:<32} {:<30} PROBE",
+                        "ID", "NAME", "STATUS", "SKILLS FOLDER"
                     );
+                    for a in &shown {
+                        println!(
+                            "{:<12} {:<20} {:<32} {:<30} {}",
+                            a.id(),
+                            a.descriptor.name,
+                            a.state.plain_label(),
+                            a.resolved_global_skills_dir.display(),
+                            a.matched_probe.as_deref().unwrap_or("-")
+                        );
+                    }
+                } else {
+                    println!("{:<12} {:<20} {:<32} SKILLS FOLDER", "ID", "NAME", "STATUS");
+                    for a in &shown {
+                        println!(
+                            "{:<12} {:<20} {:<32} {}",
+                            a.id(),
+                            a.descriptor.name,
+                            a.state.plain_label(),
+                            a.resolved_global_skills_dir.display(),
+                        );
+                    }
                 }
                 if shown.is_empty() {
-                    println!("No agents detected. Run `skm agents --all` to view all descriptors.");
+                    println!(
+                        "No agents detected. Run `skm agents --all` to see all supported agents."
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        ansi.dim(
+                            "Overrides: --pin <id> always syncs an agent · --ignore <id> excludes it · --reset <id> restores auto-detection."
+                        )
+                    );
+                    if !verbose {
+                        println!(
+                            "{}",
+                            ansi.dim("Tip: pass `--verbose` to inspect detection probes.")
+                        );
+                    }
                 }
             }
             Ok(0)
@@ -1377,12 +1410,16 @@ async fn run(cli: Cli) -> Result<i32> {
                     } else {
                         String::new()
                     };
-                    let loc = d
-                        .path
-                        .as_ref()
-                        .map(|p| format!(" ({})", p.display()))
-                        .unwrap_or_default();
-                    println!("[{sev}] {}{tag}: {}{loc}", d.code, d.message);
+                    println!("[{sev}] {}{tag}", ansi.bold(d.plain_title()));
+                    println!("        {}", d.message);
+                    if let Some(action) = d.next_action() {
+                        println!("        Next: {action}");
+                    }
+                    let details = match &d.path {
+                        Some(p) => format!("{} [{}]", p.display(), d.code),
+                        None => format!("[{}]", d.code),
+                    };
+                    println!("        {}", ansi.dim(&format!("Details: {details}")));
                 }
                 if !fix && report.has_fixable_issues() {
                     println!(

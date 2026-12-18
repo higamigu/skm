@@ -2204,3 +2204,129 @@ ignored = ["cursor", "opencode", "pi"]
         "should explain undetected codex column:\n{all_stdout}"
     );
 }
+
+#[test]
+fn agents_and_doctor_use_plain_language_states_and_findings() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["pi"]
+"#,
+    );
+    let empty_bin = TempDir::new().unwrap();
+    let empty_path = empty_bin.path().to_string_lossy().to_string();
+
+    let ws = TempDir::new().unwrap();
+    // Initialize project so `.agents/skills` is probed for `ProjectVisible` agents
+    assert!(
+        env.skm_with_env(ws.path(), &["init"], &[("PATH", &empty_path)])
+            .status
+            .success()
+    );
+    // Create `.codex/skills` so `codex` probes as ProjectVisible while `agy`/`opencode` stay NotFound
+    std::fs::create_dir_all(ws.path().join(".codex/skills")).unwrap();
+    // Create `~/.cursor` so `cursor` probes as ConfigOnly
+    std::fs::create_dir_all(env.home_dir.join(".cursor")).unwrap();
+
+    // 1. `skm agents --all` translates internal states and hides raw probe details by default
+    let agents_out = env.skm_with_env(ws.path(), &["agents", "--all"], &[("PATH", &empty_path)]);
+    assert!(agents_out.status.success());
+    let agents_stdout = String::from_utf8_lossy(&agents_out.stdout);
+    for raw_enum in ["ConfigOnly", "ProjectVisible", "NotFound"] {
+        assert!(
+            !agents_stdout.contains(raw_enum),
+            "internal enum '{raw_enum}' leaked into default `skm agents --all`:\n{agents_stdout}"
+        );
+    }
+    assert!(
+        !agents_stdout.contains("PROBE") && !agents_stdout.contains("shared_project_dir:"),
+        "probe column should be behind --verbose:\n{agents_stdout}"
+    );
+    assert!(
+        agents_stdout.contains("Pinned (always sync)"),
+        "{agents_stdout}"
+    );
+    assert!(agents_stdout.contains("Config found"), "{agents_stdout}");
+    assert!(
+        agents_stdout.contains("Project folder only"),
+        "{agents_stdout}"
+    );
+    assert!(agents_stdout.contains("Not installed"), "{agents_stdout}");
+    assert!(
+        agents_stdout.contains("Ignored (excluded)"),
+        "{agents_stdout}"
+    );
+    assert!(
+        agents_stdout.contains("--pin")
+            && agents_stdout.contains("--ignore")
+            && agents_stdout.contains("--reset"),
+        "override flags should be explained inline:\n{agents_stdout}"
+    );
+
+    // `skm agents --all --verbose` exposes probe details for debugging
+    let agents_verbose = env.skm_with_env(
+        ws.path(),
+        &["agents", "--all", "--verbose"],
+        &[("PATH", &empty_path)],
+    );
+    assert!(
+        agents_verbose.status.success(),
+        "{}",
+        String::from_utf8_lossy(&agents_verbose.stderr)
+    );
+    let verbose_stdout = String::from_utf8_lossy(&agents_verbose.stdout);
+    assert!(verbose_stdout.contains("PROBE"), "{verbose_stdout}");
+    assert!(verbose_stdout.contains("config_dir:"), "{verbose_stdout}");
+
+    // 2. `skm doctor` leads with plain-language findings and next actions instead of raw codes
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\n# Canonical\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    assert!(
+        env.skm_with_env(ws.path(), &["sync"], &[("PATH", &empty_path)])
+            .status
+            .success()
+    );
+    // Modify deployed copy to trigger copy_drift
+    std::fs::write(
+        ws.path().join(".claude/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\n# Edited locally\n",
+    )
+    .unwrap();
+
+    let doc_out = env.skm_with_env(ws.path(), &["doctor"], &[("PATH", &empty_path)]);
+    assert_eq!(doc_out.status.code(), Some(2));
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(
+        !doc_stdout.contains("] copy_drift:"),
+        "doctor output should lead with plain language, not snake_case code:\n{doc_stdout}"
+    );
+    assert!(
+        doc_stdout.contains("Managed skill copy was edited"),
+        "plain-language finding title missing:\n{doc_stdout}"
+    );
+    assert!(
+        doc_stdout.contains("Next:"),
+        "suggested next action missing:\n{doc_stdout}"
+    );
+}

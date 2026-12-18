@@ -969,25 +969,11 @@ fn mcp_support_text(
 }
 
 fn agent_state_short(state: skm_core::agents::AgentState) -> &'static str {
-    match state {
-        skm_core::agents::AgentState::Active => "Installed",
-        skm_core::agents::AgentState::ConfigOnly => "Config found",
-        skm_core::agents::AgentState::ProjectVisible => "Project folder only",
-        skm_core::agents::AgentState::NotFound => "Not installed",
-        skm_core::agents::AgentState::Pinned => "Pinned (always sync)",
-        skm_core::agents::AgentState::Ignored => "Ignored (excluded)",
-    }
+    state.plain_short_label()
 }
 
 fn agent_state_detail(state: skm_core::agents::AgentState) -> &'static str {
-    match state {
-        skm_core::agents::AgentState::Active => "Installed (syncing automatically)",
-        skm_core::agents::AgentState::ConfigOnly => "Config found (app not detected)",
-        skm_core::agents::AgentState::ProjectVisible => "Project folder only (not syncing)",
-        skm_core::agents::AgentState::NotFound => "Not installed",
-        skm_core::agents::AgentState::Pinned => "Pinned (always sync)",
-        skm_core::agents::AgentState::Ignored => "Ignored (excluded from sync)",
-    }
+    state.plain_detail_label()
 }
 
 fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
@@ -1176,10 +1162,10 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Doctor (f: repair · r: re-run) ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let block = Block::bordered().title(" Doctor (j/k select · f repair · r re-run) ");
     if let Some(err) = &app.doctor_error {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new(format!("Doctor failed: {err}"))
                 .style(Style::default().fg(Color::Red))
@@ -1189,6 +1175,8 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let Some(report) = &app.doctor else {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new(format!("{} Loading doctor diagnostics…", spinner(app)))
                 .style(Style::default().fg(Color::Yellow)),
@@ -1197,6 +1185,8 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     if report.diagnostics.is_empty() {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new("All checks passed — no issues found.").style(
                 Style::default()
@@ -1207,6 +1197,15 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+
+    let chunks =
+        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area);
+    let list_inner = block.inner(chunks[0]);
+    frame.render_widget(block, chunks[0]);
+
+    let selected_idx = app
+        .doctor_selected
+        .min(report.diagnostics.len().saturating_sub(1));
     let lines: Vec<Line> = report
         .diagnostics
         .iter()
@@ -1220,17 +1219,10 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
             let mut spans = vec![
                 Span::styled(format!("[{tag}] "), style.add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    format!("{}: ", d.code),
+                    d.plain_title().to_string(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(d.message.clone()),
             ];
-            if let Some(path) = &d.path {
-                spans.push(Span::styled(
-                    format!(" ({})", path.display()),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
             if d.fixed {
                 spans.push(Span::styled(
                     " [FIXED]",
@@ -1240,18 +1232,15 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             let mut line = Line::from(spans);
-            if idx == app.doctor_selected {
+            if idx == selected_idx {
                 line = line.style(Style::default().bg(Color::DarkGray));
             }
             line
         })
         .collect();
-    let selected_line = app
-        .doctor_selected
-        .min(report.diagnostics.len().saturating_sub(1));
-    let visible = inner.height as usize;
-    let scroll = if selected_line >= visible && visible > 0 {
-        (selected_line + 1 - visible) as u16
+    let visible = list_inner.height as usize;
+    let scroll = if selected_idx >= visible && visible > 0 {
+        (selected_idx + 1 - visible) as u16
     } else {
         0
     };
@@ -1259,8 +1248,48 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Text::from(lines))
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        inner,
+        list_inner,
     );
+
+    // Selected finding details pane: plain-language finding + next action first, technical details last
+    let detail_block = Block::bordered().title(" Selected finding ");
+    let detail_inner = detail_block.inner(chunks[1]);
+    frame.render_widget(detail_block, chunks[1]);
+    if let Some(d) = report.diagnostics.get(selected_idx) {
+        let mut detail_lines = vec![
+            Line::from(Span::styled(
+                d.plain_title().to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(d.message.clone()),
+        ];
+        if let Some(action) = d.next_action() {
+            let action_color = if d.fixed { Color::Green } else { Color::Yellow };
+            detail_lines.push(Line::from(vec![
+                Span::styled(
+                    "Next: ",
+                    Style::default()
+                        .fg(action_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(action),
+            ]));
+        }
+        if let Some(path) = &d.path {
+            detail_lines.push(Line::from(Span::styled(
+                format!("Path: {}", path.display()),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        detail_lines.push(Line::from(Span::styled(
+            format!("Code: {}", d.code),
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(
+            Paragraph::new(Text::from(detail_lines)).wrap(Wrap { trim: true }),
+            detail_inner,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
