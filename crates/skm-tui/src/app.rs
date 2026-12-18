@@ -5,7 +5,7 @@ use crate::worker::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use skm_core::agents::{AgentState, ResolvedAgent};
 use skm_core::config::{AppPaths, GlobalConfig, atomic_write};
-use skm_core::engine::plan::{ConflictReason, RecipeAction, SyncOp, SyncPlan};
+use skm_core::engine::plan::{ConflictKey, ConflictReason, RecipeAction, SyncOp, SyncPlan};
 use skm_core::engine::{
     CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, McpCellStatus,
 };
@@ -55,7 +55,7 @@ pub enum ModalState {
 #[derive(Debug, Clone, Default)]
 pub struct DiffModal {
     pub selected_op: usize,
-    pub resolutions: BTreeMap<PathBuf, ConflictResolution>,
+    pub resolutions: BTreeMap<ConflictKey, ConflictResolution>,
 }
 
 #[derive(Debug, Clone)]
@@ -451,7 +451,7 @@ impl App {
         });
     }
 
-    fn request_apply(&mut self, resolutions: BTreeMap<PathBuf, ConflictResolution>) {
+    fn request_apply(&mut self, resolutions: BTreeMap<ConflictKey, ConflictResolution>) {
         let id = self.next_id();
         self.apply_request = Some(id);
         self.applying = true;
@@ -1212,7 +1212,11 @@ impl App {
         }
     }
 
-    pub fn cell_conflict(&self, skill_id: &str, agent_id: &str) -> Option<(String, PathBuf)> {
+    pub fn cell_conflict(
+        &self,
+        skill_id: &str,
+        agent_id: &str,
+    ) -> Option<(String, PathBuf, ConflictKey)> {
         for op in &self.plan.ops {
             if let SyncOp::SkipConflict {
                 artifact_id,
@@ -1223,16 +1227,20 @@ impl App {
                 && artifact_id == skill_id
                 && agent_ids.iter().any(|a| a == agent_id)
             {
-                return Some((conflict_reason_plain(reason), target.clone()));
+                return Some((
+                    conflict_reason_plain(reason),
+                    target.clone(),
+                    ConflictKey::for_conflict(target, reason),
+                ));
             }
         }
         None
     }
 
-    pub fn resolution_for(&self, target: &Path) -> ConflictResolution {
+    pub fn resolution_for(&self, key: &ConflictKey) -> ConflictResolution {
         self.diff_modal
             .resolutions
-            .get(target)
+            .get(key)
             .copied()
             .unwrap_or(ConflictResolution::Skip)
     }
@@ -1855,18 +1863,20 @@ impl App {
     /// Plan op indices change on every refresh. Keep the Diff & Apply modal pointing at the
     /// same op where it still exists, and drop choices for conflicts that are gone.
     fn reconcile_diff_modal(&mut self, previously_selected: Option<&SyncOp>) {
-        let conflict_targets: BTreeSet<&PathBuf> = self
+        let conflict_keys: BTreeSet<ConflictKey> = self
             .plan
             .ops
             .iter()
             .filter_map(|op| match op {
-                SyncOp::SkipConflict { target, .. } => Some(target),
+                SyncOp::SkipConflict { target, reason, .. } => {
+                    Some(ConflictKey::for_conflict(target, reason))
+                }
                 _ => None,
             })
             .collect();
         self.diff_modal
             .resolutions
-            .retain(|target, _| conflict_targets.contains(target));
+            .retain(|key, _| conflict_keys.contains(key));
 
         let same_op = previously_selected.and_then(|prev| {
             self.plan.ops.iter().position(|op| match (prev, op) {
@@ -1874,14 +1884,16 @@ impl App {
                     SyncOp::SkipConflict {
                         artifact_id: a,
                         target: t,
+                        reason: r1,
                         ..
                     },
                     SyncOp::SkipConflict {
                         artifact_id: b,
                         target: u,
+                        reason: r2,
                         ..
                     },
-                ) => a == b && t == u,
+                ) => a == b && ConflictKey::for_conflict(t, r1) == ConflictKey::for_conflict(u, r2),
                 // SyncOp has no PartialEq; its Debug form is a faithful identity for this.
                 _ => format!("{op:?}") == format!("{prev:?}"),
             })
@@ -2241,8 +2253,8 @@ impl App {
                     );
                     return;
                 }
-                let target = target.clone();
-                self.diff_modal.resolutions.insert(target, resolution);
+                let key = ConflictKey::for_conflict(target.clone(), reason);
+                self.diff_modal.resolutions.insert(key, resolution);
             }
             _ => {
                 self.toast_info("Select a ⚠ conflict row to change its resolution");

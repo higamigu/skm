@@ -501,7 +501,7 @@ impl ArtifactAdapter for HookAdapter {
         for ((target_file, managed_key), bucket) in desired_native.iter_mut() {
             bucket.agent_ids.sort();
             let ledger_entry = ledger.find_by_target_and_key(target_file, managed_key);
-            let resolution = ctx.conflict_resolutions.get(target_file).copied();
+            let resolution = ctx.resolution_for_entry(target_file, managed_key);
             let resolution_forces = matches!(
                 resolution,
                 Some(ConflictResolution::Adopt | ConflictResolution::Replace)
