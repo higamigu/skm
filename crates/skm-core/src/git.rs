@@ -61,6 +61,175 @@ pub fn validate_git_ref(ref_spec: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSource {
+    pub source: String,
+    pub ref_name: Option<String>,
+    pub subpath: Option<String>,
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn clean_tree_subpath(raw: &str, is_blob: bool) -> Option<String> {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_blob {
+        if trimmed.eq_ignore_ascii_case("SKILL.md") {
+            return None;
+        }
+        if let Some(prefix) = trimmed.strip_suffix("/SKILL.md") {
+            let p = prefix.trim_matches('/');
+            return if p.is_empty() {
+                None
+            } else {
+                Some(p.to_string())
+            };
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Parses human-friendly Git source inputs such as:
+/// - `owner/repo` or `owner/repo@ref`
+/// - `github:owner/repo@ref` or `gitlab:owner/repo@ref`
+/// - `https://github.com/owner/repo/tree/<ref>/<subpath>` (or `/blob/.../SKILL.md`)
+/// - `https://gitlab.com/owner/repo/-/tree/<ref>/<subpath>`
+///
+/// Leaves local paths, SSH URLs, and arbitrary Git URLs untouched.
+pub fn parse_source_shorthand(raw: &str) -> ParsedSource {
+    let trimmed = raw.trim().trim_end_matches('/');
+
+    // GitHub web URL: https://github.com/<owner>/<repo>[/(tree|blob)/<ref>[/<subpath>]]
+    if let Some(rest) = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 4
+            && is_valid_repo_segment(parts[0])
+            && is_valid_repo_segment(parts[1])
+            && matches!(parts[2], "tree" | "blob")
+            && !parts[3].is_empty()
+        {
+            let owner = parts[0];
+            let repo = parts[1].trim_end_matches(".git");
+            let ref_name = parts[3].to_string();
+            let subpath = if parts.len() > 4 {
+                clean_tree_subpath(&parts[4..].join("/"), parts[2] == "blob")
+            } else {
+                None
+            };
+            return ParsedSource {
+                source: format!("github:{owner}/{repo}"),
+                ref_name: Some(ref_name),
+                subpath,
+            };
+        }
+        if parts.len() == 2
+            && is_valid_repo_segment(parts[0])
+            && is_valid_repo_segment(parts[1])
+        {
+            let owner = parts[0];
+            let repo = parts[1].trim_end_matches(".git");
+            return ParsedSource {
+                source: format!("github:{owner}/{repo}"),
+                ref_name: None,
+                subpath: None,
+            };
+        }
+    }
+
+    // GitLab web URL: https://gitlab.com/<owner>/<repo>/-/(tree|blob)/<ref>[/<subpath>]
+    if let Some(rest) = trimmed
+        .strip_prefix("https://gitlab.com/")
+        .or_else(|| trimmed.strip_prefix("http://gitlab.com/"))
+        && let Some((repo_part, tail)) = rest.split_once("/-/")
+    {
+        let tail_parts: Vec<&str> = tail.split('/').collect();
+        if tail_parts.len() >= 2
+            && matches!(tail_parts[0], "tree" | "blob")
+            && !tail_parts[1].is_empty()
+            && repo_part.split('/').all(is_valid_repo_segment)
+        {
+            let repo_clean = repo_part.trim_end_matches(".git");
+            let ref_name = tail_parts[1].to_string();
+            let subpath = if tail_parts.len() > 2 {
+                clean_tree_subpath(&tail_parts[2..].join("/"), tail_parts[0] == "blob")
+            } else {
+                None
+            };
+            return ParsedSource {
+                source: format!("gitlab:{repo_clean}"),
+                ref_name: Some(ref_name),
+                subpath,
+            };
+        }
+    }
+
+    // github:owner/repo[@ref] or gitlab:owner/repo[@ref]
+    for prefix in ["github:", "gitlab:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some((repo_part, ref_part)) = rest.split_once('@')
+                && !repo_part.is_empty()
+                && !ref_part.is_empty()
+            {
+                return ParsedSource {
+                    source: format!("{prefix}{}", repo_part.trim_end_matches(".git")),
+                    ref_name: Some(ref_part.to_string()),
+                    subpath: None,
+                };
+            }
+            return ParsedSource {
+                source: trimmed.to_string(),
+                ref_name: None,
+                subpath: None,
+            };
+        }
+    }
+
+    // Bare GitHub shorthand: owner/repo or owner/repo@ref
+    if !trimmed.starts_with('.')
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('~')
+        && !trimmed.contains("://")
+        && !trimmed.contains(':')
+        && !trimmed.contains('\\')
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        let (repo_spec, ref_opt) = match trimmed.split_once('@') {
+            Some((r, ref_part)) if !ref_part.is_empty() => (r, Some(ref_part.to_string())),
+            _ => (trimmed, None),
+        };
+        let parts: Vec<&str> = repo_spec.split('/').collect();
+        if parts.len() == 2
+            && is_valid_repo_segment(parts[0])
+            && is_valid_repo_segment(parts[1])
+        {
+            let repo = parts[1].trim_end_matches(".git");
+            return ParsedSource {
+                source: format!("github:{}/{repo}", parts[0]),
+                ref_name: ref_opt,
+                subpath: None,
+            };
+        }
+    }
+
+    ParsedSource {
+        source: trimmed.to_string(),
+        ref_name: None,
+        subpath: None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GitCheckoutResult {
     pub canonical_url: String,
@@ -77,7 +246,7 @@ impl GitClient {
         Self { cache_dir }
     }
 
-    /// Expands shorthands like `github:owner/repo` into canonical Git remote URLs.
+    /// Expands shorthands like `github:owner/repo` or `owner/repo` into canonical Git remote URLs.
     pub fn normalize_source_url(source: &str) -> String {
         if let Some(rest) = source.strip_prefix("github:") {
             let trimmed = rest.trim_end_matches(".git");
@@ -86,6 +255,17 @@ impl GitClient {
         if let Some(rest) = source.strip_prefix("gitlab:") {
             let trimmed = rest.trim_end_matches(".git");
             return format!("https://gitlab.com/{trimmed}.git");
+        }
+        if !Path::new(source).exists() {
+            let parsed = parse_source_shorthand(source);
+            if let Some(rest) = parsed.source.strip_prefix("github:") {
+                let trimmed = rest.trim_end_matches(".git");
+                return format!("https://github.com/{trimmed}.git");
+            }
+            if let Some(rest) = parsed.source.strip_prefix("gitlab:") {
+                let trimmed = rest.trim_end_matches(".git");
+                return format!("https://gitlab.com/{trimmed}.git");
+            }
         }
         source.to_string()
     }
@@ -783,5 +963,72 @@ mod tests {
         assert!(validate_git_ref("--upload-pack=id").is_err());
         assert!(validate_git_ref("-u").is_err());
         assert!(validate_git_ref("main --evil").is_err());
+    }
+
+    #[test]
+    fn parse_source_shorthand_handles_repos_refs_and_web_urls() {
+        assert_eq!(
+            parse_source_shorthand("addyosmani/agent-skills"),
+            ParsedSource {
+                source: "github:addyosmani/agent-skills".into(),
+                ref_name: None,
+                subpath: None,
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand("addyosmani/agent-skills@v1.2.0"),
+            ParsedSource {
+                source: "github:addyosmani/agent-skills".into(),
+                ref_name: Some("v1.2.0".into()),
+                subpath: None,
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand("github:org/repo@main"),
+            ParsedSource {
+                source: "github:org/repo".into(),
+                ref_name: Some("main".into()),
+                subpath: None,
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand(
+                "https://github.com/addyosmani/agent-skills/tree/main/skills/spec-driven"
+            ),
+            ParsedSource {
+                source: "github:addyosmani/agent-skills".into(),
+                ref_name: Some("main".into()),
+                subpath: Some("skills/spec-driven".into()),
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand(
+                "https://github.com/org/repo/blob/v2/skills/demo/SKILL.md"
+            ),
+            ParsedSource {
+                source: "github:org/repo".into(),
+                ref_name: Some("v2".into()),
+                subpath: Some("skills/demo".into()),
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand(
+                "https://gitlab.com/org/repo/-/tree/main/skills/deploy"
+            ),
+            ParsedSource {
+                source: "gitlab:org/repo".into(),
+                ref_name: Some("main".into()),
+                subpath: Some("skills/deploy".into()),
+            }
+        );
+        // SSH and local paths stay untouched
+        assert_eq!(
+            parse_source_shorthand("git@github.com:org/repo.git").source,
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            parse_source_shorthand("./skills/local").source,
+            "./skills/local"
+        );
     }
 }
