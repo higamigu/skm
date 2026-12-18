@@ -2026,6 +2026,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         section("Diff & Apply / Conflicts"),
         Line::from("  j/k or arrows      Select planned operation or conflict"),
         Line::from("  a / r / s          Resolve conflict: Adopt / Replace / Skip"),
+        Line::from("  Ctrl+R             Re-scan without closing (keeps your choices)"),
         Line::from("  Enter / Esc        Apply staged changes / close modal"),
         Line::from(""),
         Line::from(Span::styled(
@@ -2391,7 +2392,7 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "j/k move · a Adopt · r Replace · s Skip · Enter apply · Esc cancel",
+            "j/k move · a Adopt · r Replace · s Skip · Ctrl+R re-scan · Enter apply · Esc cancel",
             Style::default().fg(Color::Yellow),
         ))),
         footer_area,
@@ -2519,21 +2520,21 @@ fn render_conflict_guidance(
     } else {
         let guidance = match reason {
             ConflictReason::MissingRecipeBinary { binary } => format!(
-                "Action: Install '{binary}' on your PATH, then press Esc and r to re-scan. (Skipped until resolved.)"
+                "Action: Install '{binary}' on your PATH, then press Ctrl+R to re-scan. (Skipped until resolved.)"
             ),
             ConflictReason::RecipeVersionTooLow {
                 binary, required, ..
             } => format!(
-                "Action: Upgrade '{binary}' to {required} or newer, then press Esc and r to re-scan. (Skipped until resolved.)"
+                "Action: Upgrade '{binary}' to {required} or newer, then press Ctrl+R to re-scan. (Skipped until resolved.)"
             ),
             ConflictReason::InvalidMcpServer { .. } => {
-                "Action: Fix this MCP server where it is declared (project or global skm.toml, or its preset) so the agent's config format can express it — see the reason above — then press Esc and r to re-scan."
+                "Action: Fix this MCP server where it is declared (project or global skm.toml, or its preset) so the agent's config format can express it — see the reason above — then press Ctrl+R to re-scan."
                     .to_string()
             }
             ConflictReason::UntrustedRecipeCommand { hint, .. } => {
                 format!("Skipped for safety. {hint}")
             }
-            _ => "Skipped — fix the underlying issue, then press Esc and r to re-scan.".to_string(),
+            _ => "Skipped — fix the underlying issue, then press Ctrl+R to re-scan.".to_string(),
         };
         lines.push(Line::from(Span::styled(
             guidance,

@@ -2,7 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use skm_core::config::AppPaths;
-use skm_core::engine::CellStatus;
+use skm_core::engine::plan::SyncOp;
+use skm_core::engine::{CellStatus, ConflictResolution};
 use skm_core::ledger::LedgerScope;
 use skm_tui::app::{App, CellGlyph, ModalState, Tab};
 use skm_tui::ui;
@@ -1687,5 +1688,58 @@ async fn agents_tab_and_top_bar_use_plain_language_status_and_capabilities() {
     assert!(
         opencode_screen.contains("i: Unignore (allow skm to sync again)"),
         "{opencode_screen}"
+    );
+}
+
+#[tokio::test]
+async fn ctrl_r_in_conflict_modal_rescans_without_losing_choices() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Canonical Body");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let unmanaged = env.ws.join(".claude/skills/demo-skill");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    std::fs::write(unmanaged.join("CUSTOM.txt"), "precious user note").unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(
+        app.resolution_for(&unmanaged),
+        ConflictResolution::Adopt,
+        "'a' should stage Adopt for the selected conflict"
+    );
+
+    // Ctrl+R must re-scan, not stage Replace, and must keep the modal and the choice.
+    ctrl(&mut app, 'r');
+    assert!(app.refreshing, "Ctrl+R should start a re-scan");
+    assert_eq!(app.resolution_for(&unmanaged), ConflictResolution::Adopt);
+    pump(&mut app, &mut worker).await;
+
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    assert_eq!(
+        app.resolution_for(&unmanaged),
+        ConflictResolution::Adopt,
+        "choice for a conflict that still exists should survive the re-scan"
+    );
+    assert!(
+        matches!(
+            app.plan.ops.get(app.diff_modal.selected_op),
+            Some(SyncOp::SkipConflict { target, .. }) if *target == unmanaged
+        ),
+        "selection should stay on the same conflict after re-scan"
+    );
+
+    // Once the conflict is gone, its stale choice is dropped.
+    std::fs::remove_dir_all(&unmanaged).unwrap();
+    ctrl(&mut app, 'r');
+    pump(&mut app, &mut worker).await;
+    assert!(
+        !app.diff_modal.resolutions.contains_key(&unmanaged),
+        "choice for a resolved conflict should be dropped"
     );
 }
