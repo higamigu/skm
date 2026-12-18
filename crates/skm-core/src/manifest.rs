@@ -853,22 +853,32 @@ fn default_generated_by() -> String {
 // ---------------------------------------------------------------------------
 
 pub fn init_manifest_file(path: &Path, git_mode: GitMode, is_project: bool) -> Result<()> {
-    let mut doc = DocumentMut::new();
-    doc["schema_version"] = toml_edit::value(1);
-    if is_project {
-        let mut proj = Table::new();
+    let contents = if is_project {
         let gm = match git_mode {
             GitMode::LocalExclude => "local_exclude",
             GitMode::Gitignore => "gitignore",
             GitMode::Vendored => "vendored",
         };
-        proj["git_mode"] = toml_edit::value(gm);
-        proj["link_mode"] = toml_edit::value("isolated");
-        doc["project"] = Item::Table(proj);
-    }
-    let skills = Table::new();
-    doc["skills"] = Item::Table(skills);
-    atomic_write(path, doc.to_string().as_bytes())
+        format!(
+            "schema_version = 1\n\
+             \n\
+             [project]\n\
+             # How deployed skill folders are handled in Git:\n\
+             #   local_exclude = hidden only on your machine via .git/info/exclude (default)\n\
+             #   gitignore     = added to .gitignore for everyone\n\
+             #   vendored      = real copies committed to the repository\n\
+             git_mode = \"{gm}\"\n\
+             # Where project skills are deployed:\n\
+             #   isolated    = each agent's own skills folder (default)\n\
+             #   shared_root = shared .agents/skills folder for agents that support it\n\
+             link_mode = \"isolated\"\n\
+             \n\
+             [skills]\n"
+        )
+    } else {
+        "schema_version = 1\n\n[skills]\n".to_string()
+    };
+    atomic_write(path, contents.as_bytes())
 }
 
 pub fn upsert_skill_in_manifest(path: &Path, id: &str, spec: &SkillSpec) -> Result<()> {
@@ -1610,5 +1620,35 @@ agents = "all"
             resolved.skills["deploy"].agents,
             AgentSelection::Only(vec!["claude".into()])
         );
+    }
+
+    #[test]
+    fn init_manifest_file_writes_explanatory_comments_and_survives_edits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        init_manifest_file(&path, GitMode::LocalExclude, true).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# How deployed skill folders are handled in Git:"));
+        assert!(raw.contains("local_exclude = hidden only on your machine"));
+        assert!(raw.contains("# Where project skills are deployed:"));
+        assert!(raw.contains("git_mode = \"local_exclude\""));
+        assert!(raw.contains("link_mode = \"isolated\""));
+
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(parsed.project.git_mode, GitMode::LocalExclude);
+        assert_eq!(parsed.project.link_mode, Some(LinkMode::Isolated));
+
+        upsert_skill_in_manifest(
+            &path,
+            "demo",
+            &SkillSpec {
+                path: Some("./demo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# How deployed skill folders are handled in Git:"));
+        assert!(after.contains("[skills.demo]"));
     }
 }
