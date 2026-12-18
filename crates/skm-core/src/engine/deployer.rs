@@ -3,8 +3,10 @@ use crate::error::{Result, SkmError};
 use crate::ledger::DeployedStrategy;
 use crate::store::copy_dir_recursive;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
 static DEPLOY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns true if `target_path` is a real (non-symlink/non-junction) entry resolving to the
