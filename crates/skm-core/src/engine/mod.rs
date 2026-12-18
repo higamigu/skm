@@ -821,10 +821,14 @@ impl Engine {
             if !known_skill && !known_preset {
                 let mut candidates: Vec<&str> = resolved.skills.keys().map(String::as_str).collect();
                 candidates.extend(resolved.presets.keys().map(String::as_str));
-                return Err(SkmError::UnknownSkill(with_did_you_mean(
+                return Err(self.unknown_artifact_error(
+                    ArtifactKind::Skill,
                     target_id,
+                    scope,
+                    workspace_root,
+                    "skm update",
                     &candidates,
-                )));
+                ));
             }
         }
         let (materialized, skill_lock_dirty) = self.materialize_skills_with_options(
@@ -1646,7 +1650,14 @@ impl Engine {
             if !known_skill && !known_preset {
                 let mut candidates: Vec<&str> = resolved.skills.keys().map(String::as_str).collect();
                 candidates.extend(resolved.presets.keys().map(String::as_str));
-                return Err(SkmError::UnknownSkill(with_did_you_mean(id, &candidates)));
+                return Err(self.unknown_artifact_error(
+                    ArtifactKind::Skill,
+                    id,
+                    scope,
+                    workspace_root,
+                    "skm update --check",
+                    &candidates,
+                ));
             }
         }
 
@@ -2899,10 +2910,14 @@ impl Engine {
             for preset in expanded_presets.values() {
                 candidates.extend(preset.skills.keys().map(String::as_str));
             }
-            return Err(SkmError::UnknownSkill(with_did_you_mean(
+            return Err(self.unknown_artifact_error(
+                ArtifactKind::Skill,
                 skill_id,
+                scope,
+                workspace_root,
+                "skm remove",
                 &candidates,
-            )));
+            ));
         }
 
         // If removing only a local override while base/preset still owns the skill, keep targets & lockfile intact.
@@ -3028,10 +3043,14 @@ impl Engine {
         if !removed {
             let m = Manifest::load(&target_manifest)?;
             let candidates: Vec<&str> = m.mcp.keys().map(String::as_str).collect();
-            return Err(SkmError::UnknownMcp(with_did_you_mean(
+            return Err(self.unknown_artifact_error(
+                ArtifactKind::Mcp,
                 mcp_id,
+                scope,
+                workspace_root,
+                "skm mcp remove",
                 &candidates,
-            )));
+            ));
         }
         Ok(true)
     }
@@ -3113,10 +3132,14 @@ impl Engine {
         if !removed {
             let m = Manifest::load(&target_manifest)?;
             let candidates: Vec<&str> = m.hooks.keys().map(String::as_str).collect();
-            return Err(SkmError::UnknownHook(with_did_you_mean(
+            return Err(self.unknown_artifact_error(
+                ArtifactKind::Hook,
                 hook_id,
+                scope,
+                workspace_root,
+                "skm hooks remove",
                 &candidates,
-            )));
+            ));
         }
         Ok(true)
     }
@@ -3490,6 +3513,78 @@ fn validate_scope_agent_selections(
 }
 
 impl Engine {
+    /// Checks whether a skill, MCP server, or hook ID exists in the *other* scope
+    /// (Global when `current_scope == Project`, or Project when `current_scope == Global`
+    /// and a `workspace_root` is available).
+    pub fn other_scope_contains(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        current_scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> bool {
+        let other_scope = match current_scope {
+            LedgerScope::Project => LedgerScope::Global,
+            LedgerScope::Global => {
+                if workspace_root.is_none() {
+                    return false;
+                }
+                LedgerScope::Project
+            }
+        };
+        let Ok((base_path, local_path, _)) = self.manifest_paths(other_scope, workspace_root) else {
+            return false;
+        };
+        let preset_id = id.strip_prefix("preset:").unwrap_or(id);
+        for path in [base_path, local_path] {
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(m) = Manifest::load(&path) else {
+                continue;
+            };
+            let found = match kind {
+                ArtifactKind::Skill => {
+                    m.skills.contains_key(id) || m.presets.contains_key(preset_id)
+                }
+                ArtifactKind::Mcp => m.mcp.contains_key(id),
+                ArtifactKind::Hook => m.hooks.contains_key(id),
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn unknown_artifact_error(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        cmd: &str,
+        current_candidates: &[&str],
+    ) -> SkmError {
+        let detail = if self.other_scope_contains(kind, id, scope, workspace_root) {
+            match scope {
+                LedgerScope::Project => {
+                    format!("'{id}' (not in this project, but found in Global scope — run: {cmd} -g {id})")
+                }
+                LedgerScope::Global => {
+                    format!("'{id}' (not in Global scope, but found in this project — run: {cmd} {id})")
+                }
+            }
+        } else {
+            with_did_you_mean(id, current_candidates)
+        };
+        match kind {
+            ArtifactKind::Skill => SkmError::UnknownSkill(detail),
+            ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
+            ArtifactKind::Hook => SkmError::UnknownHook(detail),
+        }
+    }
+
     fn validate_config_agent_overrides(&self, known_agents: &[ResolvedAgent]) -> Result<()> {
         let cfg_path = self.paths.config_file();
         let known: HashSet<&str> = known_agents.iter().map(ResolvedAgent::id).collect();

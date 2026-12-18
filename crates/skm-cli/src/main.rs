@@ -8,7 +8,7 @@ use skm_core::engine::{
     SyncOptions, SyncProgress,
 };
 use skm_core::error::{Result, SkmError};
-use skm_core::ledger::LedgerScope;
+use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
     derive_preset_id, AgentSelection, GitMode, HookEvent, HookKind, HookSpec, McpServerSpec,
     McpTransport, PresetSpec,
@@ -952,9 +952,36 @@ async fn run(cli: Cli) -> Result<i32> {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
-            let unlinked =
-                engine.remove_skill_with_force(scope, ws, &id, local, purge_store, force)?;
+            let unlinked = match engine.remove_skill_with_force(
+                scope,
+                ws,
+                &id,
+                local,
+                purge_store,
+                force,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    return Err(enrich_global_scope_miss(
+                        &engine,
+                        err,
+                        ArtifactKind::Skill,
+                        &id,
+                        scope,
+                        workspace_root.as_deref(),
+                        "skm remove",
+                    ));
+                }
+            };
             println!("Removed skill '{id}' from {scope_label} ({unlinked} target(s) unlinked)");
+            print_other_scope_shadow_note(
+                &engine,
+                ArtifactKind::Skill,
+                &id,
+                scope,
+                workspace_root.as_deref(),
+                "skm remove",
+            );
             Ok(0)
         }
         Some(Commands::Sync {
@@ -1057,7 +1084,20 @@ async fn run(cli: Cli) -> Result<i32> {
                             all_items.append(&mut items);
                         }
                         Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if let Some(target_id) = id.as_deref() {
+                                return Err(enrich_global_scope_miss(
+                                    &engine,
+                                    e,
+                                    ArtifactKind::Skill,
+                                    target_id,
+                                    sc,
+                                    workspace_root.as_deref(),
+                                    "skm update --check",
+                                ));
+                            }
+                            return Err(e);
+                        }
                     }
                 }
                 if !matched_any
@@ -1120,7 +1160,20 @@ async fn run(cli: Cli) -> Result<i32> {
                         reports.push(r);
                     }
                     Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if let Some(target_id) = id.as_deref() {
+                            return Err(enrich_global_scope_miss(
+                                &engine,
+                                e,
+                                ArtifactKind::Skill,
+                                target_id,
+                                sc,
+                                workspace_root.as_deref(),
+                                "skm update",
+                            ));
+                        }
+                        return Err(e);
+                    }
                 }
             }
             if reports.is_empty()
@@ -1438,10 +1491,28 @@ async fn run(cli: Cli) -> Result<i32> {
                     no_sync,
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
-                    engine.remove_mcp(scope, ws, &id, local)?;
+                    if let Err(err) = engine.remove_mcp(scope, ws, &id, local) {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            err,
+                            ArtifactKind::Mcp,
+                            &id,
+                            scope,
+                            workspace_root.as_deref(),
+                            "skm mcp remove",
+                        ));
+                    }
                     println!(
                         "Removed MCP server '{id}' from {}",
                         scope_desc(scope, ws)
+                    );
+                    print_other_scope_shadow_note(
+                        &engine,
+                        ArtifactKind::Mcp,
+                        &id,
+                        scope,
+                        workspace_root.as_deref(),
+                        "skm mcp remove",
                     );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
@@ -1616,8 +1687,26 @@ async fn run(cli: Cli) -> Result<i32> {
                     no_sync,
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
-                    engine.remove_hook(scope, ws, &id, local)?;
+                    if let Err(err) = engine.remove_hook(scope, ws, &id, local) {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            err,
+                            ArtifactKind::Hook,
+                            &id,
+                            scope,
+                            workspace_root.as_deref(),
+                            "skm hooks remove",
+                        ));
+                    }
                     println!("Removed hook '{id}' from {}", scope_desc(scope, ws));
+                    print_other_scope_shadow_note(
+                        &engine,
+                        ArtifactKind::Hook,
+                        &id,
+                        scope,
+                        workspace_root.as_deref(),
+                        "skm hooks remove",
+                    );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -2073,6 +2162,59 @@ fn resolve_target_scopes(
             }
         }
     }
+}
+
+fn enrich_global_scope_miss(
+    engine: &Engine,
+    err: SkmError,
+    kind: ArtifactKind,
+    id: &str,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    cmd: &str,
+) -> SkmError {
+    if scope != LedgerScope::Global || workspace_root.is_none() {
+        return err;
+    }
+    let is_matching_unknown = matches!(
+        (&err, kind),
+        (SkmError::UnknownSkill(_), ArtifactKind::Skill)
+            | (SkmError::UnknownMcp(_), ArtifactKind::Mcp)
+            | (SkmError::UnknownHook(_), ArtifactKind::Hook)
+    );
+    if !is_matching_unknown || !engine.other_scope_contains(kind, id, scope, workspace_root) {
+        return err;
+    }
+    let detail =
+        format!("'{id}' (not in Global scope, but found in this project — run: {cmd} {id})");
+    match kind {
+        ArtifactKind::Skill => SkmError::UnknownSkill(detail),
+        ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
+        ArtifactKind::Hook => SkmError::UnknownHook(detail),
+    }
+}
+
+fn print_other_scope_shadow_note(
+    engine: &Engine,
+    kind: ArtifactKind,
+    id: &str,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    cmd: &str,
+) {
+    if !engine.other_scope_contains(kind, id, scope, workspace_root) {
+        return;
+    }
+    let ansi = Ansi::stdout();
+    let msg = match scope {
+        LedgerScope::Project => format!(
+            "Note: '{id}' also exists in Global scope (unchanged; run `{cmd} -g {id}` to remove it there too)."
+        ),
+        LedgerScope::Global => format!(
+            "Note: '{id}' also exists in this project (unchanged; run `{cmd} {id}` to remove it there too)."
+        ),
+    };
+    println!("{}", ansi.dim(&msg));
 }
 
 fn resolve_write_scope(
