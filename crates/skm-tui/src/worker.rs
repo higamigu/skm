@@ -4,7 +4,7 @@ use skm_core::config::{AppPaths, GlobalConfig, expand_path};
 use skm_core::discovery::parse_skill_md_str;
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
-    ConflictResolution, DoctorReport, Engine, SourceSkillCandidate, StatusReport,
+    ConflictKey, ConflictResolution, DoctorReport, Engine, SourceSkillCandidate, StatusReport,
     SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
 use skm_core::ledger::LedgerScope;
@@ -134,7 +134,7 @@ pub enum Command {
         request_id: u64,
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
-        resolutions: BTreeMap<PathBuf, ConflictResolution>,
+        resolutions: BTreeMap<ConflictKey, ConflictResolution>,
     },
     CheckUpdates {
         request_id: u64,

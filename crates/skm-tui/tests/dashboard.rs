@@ -3,7 +3,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use skm_core::config::AppPaths;
 use skm_core::engine::plan::SyncOp;
-use skm_core::engine::{CellStatus, ConflictResolution};
+use skm_core::engine::{CellStatus, ConflictKey, ConflictResolution};
 use skm_core::ledger::LedgerScope;
 use skm_tui::app::{App, CellGlyph, ModalState, Tab};
 use skm_tui::ui;
@@ -1708,8 +1708,9 @@ async fn ctrl_r_in_conflict_modal_rescans_without_losing_choices() {
     press(&mut app, KeyCode::Char('s'));
     assert_eq!(app.modal, Some(ModalState::DiffApply));
     press(&mut app, KeyCode::Char('a'));
+    let unmanaged_key = ConflictKey::path(&unmanaged);
     assert_eq!(
-        app.resolution_for(&unmanaged),
+        app.resolution_for(&unmanaged_key),
         ConflictResolution::Adopt,
         "'a' should stage Adopt for the selected conflict"
     );
@@ -1717,12 +1718,15 @@ async fn ctrl_r_in_conflict_modal_rescans_without_losing_choices() {
     // Ctrl+R must re-scan, not stage Replace, and must keep the modal and the choice.
     ctrl(&mut app, 'r');
     assert!(app.refreshing, "Ctrl+R should start a re-scan");
-    assert_eq!(app.resolution_for(&unmanaged), ConflictResolution::Adopt);
+    assert_eq!(
+        app.resolution_for(&unmanaged_key),
+        ConflictResolution::Adopt
+    );
     pump(&mut app, &mut worker).await;
 
     assert_eq!(app.modal, Some(ModalState::DiffApply));
     assert_eq!(
-        app.resolution_for(&unmanaged),
+        app.resolution_for(&unmanaged_key),
         ConflictResolution::Adopt,
         "choice for a conflict that still exists should survive the re-scan"
     );
@@ -1739,7 +1743,90 @@ async fn ctrl_r_in_conflict_modal_rescans_without_losing_choices() {
     ctrl(&mut app, 'r');
     pump(&mut app, &mut worker).await;
     assert!(
-        !app.diff_modal.resolutions.contains_key(&unmanaged),
+        !app.diff_modal.resolutions.contains_key(&unmanaged_key),
         "choice for a resolved conflict should be dropped"
+    );
+}
+
+#[tokio::test]
+async fn conflict_modal_resolves_config_entries_independently() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[mcp.alpha]
+transport = "stdio"
+command = "npx"
+args = ["skm-alpha"]
+agents = ["claude"]
+
+[mcp.beta]
+transport = "stdio"
+command = "npx"
+args = ["skm-beta"]
+agents = ["claude"]
+"#,
+    );
+    // Pre-create two unmanaged MCP servers in the same .mcp.json file
+    std::fs::write(
+        env.ws.join(".mcp.json"),
+        r#"{
+  "mcpServers": {
+    "alpha": { "command": "custom-alpha", "args": ["keep-alpha"] },
+    "beta": { "command": "custom-beta", "args": ["keep-beta"] }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Open Diff & Apply modal; select `alpha` and choose Adopt, leave `beta` as Skip
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        !screen.contains("whole file") && !screen.contains("every conflicting entry"),
+        "per-entry resolution should not warn about whole-file scope:\n{screen}"
+    );
+
+    // Ensure `alpha` is selected before pressing 'a'
+    let alpha_idx = app
+        .plan
+        .ops
+        .iter()
+        .position(
+            |op| matches!(op, SyncOp::SkipConflict { artifact_id, .. } if artifact_id == "alpha"),
+        )
+        .expect("alpha conflict expected");
+    app.diff_modal.selected_op = alpha_idx;
+    press(&mut app, KeyCode::Char('a'));
+
+    // Apply
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    let raw = std::fs::read_to_string(env.ws.join(".mcp.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["mcpServers"]["alpha"]["command"], "npx",
+        "adopted entry alpha should be updated:\n{raw}"
+    );
+    assert_eq!(
+        parsed["mcpServers"]["beta"]["command"], "custom-beta",
+        "skipped entry beta in the same file must remain untouched:\n{raw}"
+    );
+    assert!(
+        app.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::SkipConflict { artifact_id, .. } if artifact_id == "beta"
+        )),
+        "skipped entry beta should still be reported as a conflict"
     );
 }

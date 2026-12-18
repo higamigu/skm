@@ -10,7 +10,7 @@ use crate::recipes::ResolvedRecipe;
 use crate::store::{hash_directory, validate_skill_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct MaterializedSkill {
@@ -34,9 +34,68 @@ pub struct PlanContext {
     pub agent_filter: Option<Vec<String>>,
     pub adopt: bool,
     pub force: bool,
-    pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
+    pub conflict_resolutions: BTreeMap<ConflictKey, ConflictResolution>,
     /// Allow running inline recipe commands defined in the committed project `skm.toml`.
     pub trust_recipes: bool,
+}
+
+impl PlanContext {
+    pub fn resolution_for_path(&self, target: &Path) -> Option<ConflictResolution> {
+        self.conflict_resolutions
+            .get(&ConflictKey::path(target))
+            .copied()
+    }
+
+    pub fn resolution_for_entry(
+        &self,
+        target: &Path,
+        managed_key: &str,
+    ) -> Option<ConflictResolution> {
+        self.conflict_resolutions
+            .get(&ConflictKey::entry(target, managed_key))
+            .copied()
+    }
+}
+
+/// Identifies a specific conflict target for resolution during sync.
+///
+/// Skill targets use `entry: None` (one item per filesystem path).
+/// Config-key conflicts (MCP servers, native hooks) use `entry: Some(key)` so a
+/// resolution applies only to that entry and not to sibling entries in the same file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ConflictKey {
+    pub target: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+}
+
+impl ConflictKey {
+    pub fn path(target: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            entry: None,
+        }
+    }
+
+    pub fn entry(target: impl Into<PathBuf>, key: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+            entry: Some(key.into()),
+        }
+    }
+
+    pub fn for_conflict(target: impl Into<PathBuf>, reason: &ConflictReason) -> Self {
+        let entry = match reason {
+            ConflictReason::UnmanagedConfigKey { key } | ConflictReason::ConfigKeyDrift { key } => {
+                Some(key.clone())
+            }
+            _ => None,
+        };
+        Self {
+            target: target.into(),
+            entry,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,7 +355,7 @@ impl ArtifactAdapter for SkillAdapter {
             {
                 continue;
             }
-            let resolution = ctx.conflict_resolutions.get(target_path).copied();
+            let resolution = ctx.resolution_for_path(target_path);
             let resolution_forces = matches!(
                 resolution,
                 Some(ConflictResolution::Adopt | ConflictResolution::Replace)
@@ -464,7 +523,7 @@ impl ArtifactAdapter for SkillAdapter {
                 }
             }
             if !desired_buckets.contains_key(&entry.target_path) {
-                let resolution = ctx.conflict_resolutions.get(&entry.target_path).copied();
+                let resolution = ctx.resolution_for_path(&entry.target_path);
                 let resolution_forces = matches!(
                     resolution,
                     Some(ConflictResolution::Adopt | ConflictResolution::Replace)

@@ -21,7 +21,7 @@ use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
     remove_managed_target,
 };
-pub use crate::engine::plan::{ConflictReason, ConflictResolution};
+pub use crate::engine::plan::{ConflictKey, ConflictReason, ConflictResolution};
 use crate::engine::plan::{
     MaterializedSkill, PlanContext, RecipeAction, SkillAdapter, SyncOp, SyncPlan,
 };
@@ -56,7 +56,7 @@ pub struct SyncOptions {
     /// Optional skill or preset ID (with optional `preset:` prefix) to selectively force-fetch during `skm update <id>`.
     pub update_filter: Option<String>,
     pub agent_filter: Option<Vec<String>>,
-    pub conflict_resolutions: BTreeMap<PathBuf, ConflictResolution>,
+    pub conflict_resolutions: BTreeMap<ConflictKey, ConflictResolution>,
     /// Allow running inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`) that are
     /// defined in the committed project `skm.toml`. Commands from team presets are never run.
     pub trust_recipes: bool,
@@ -4044,7 +4044,7 @@ agents = ["claude"]
         )));
 
         let mut resolutions = BTreeMap::new();
-        resolutions.insert(target.clone(), ConflictResolution::Adopt);
+        resolutions.insert(ConflictKey::path(&target), ConflictResolution::Adopt);
         let opts = SyncOptions {
             dry_run: true,
             conflict_resolutions: resolutions.clone(),
@@ -4102,7 +4102,7 @@ agents = ["claude"]
         )));
 
         let mut replace = BTreeMap::new();
-        replace.insert(target.clone(), ConflictResolution::Replace);
+        replace.insert(ConflictKey::path(&target), ConflictResolution::Replace);
         let dry_replace = engine
             .sync(
                 LedgerScope::Project,
@@ -4136,6 +4136,180 @@ agents = ["claude"]
             std::fs::read_to_string(target.join("SKILL.md"))
                 .unwrap()
                 .contains("Canonical")
+        );
+    }
+
+    #[test]
+    fn conflict_resolutions_isolate_config_entries_and_codex_domains() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex"]
+ignored = ["agy", "cursor", "opencode", "pi"]
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".codex")).unwrap();
+
+        // 1. Two unmanaged MCP servers in the same .mcp.json: adopting `a` must leave `b` untouched
+        let claude_mcp = ws.join(".mcp.json");
+        std::fs::write(
+            &claude_mcp,
+            r#"{
+  "mcpServers": {
+    "a": { "command": "user-a", "args": ["keep-a"] },
+    "b": { "command": "user-b", "args": ["keep-b"] }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. Codex config.toml shared by an unmanaged MCP server and an unmanaged hook with the same ID
+        let codex_cfg = ws.join(".codex/config.toml");
+        std::fs::write(
+            &codex_cfg,
+            r#"[mcp_servers.shared]
+command = "user-codex-mcp"
+
+[hooks.shared]
+event = "pre_tool_use"
+command = "./user-codex-hook.sh"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[mcp.a]
+transport = "stdio"
+command = "skm-a"
+agents = ["claude"]
+
+[mcp.b]
+transport = "stdio"
+command = "skm-b"
+agents = ["claude"]
+
+[mcp.shared]
+transport = "stdio"
+command = "skm-codex-mcp"
+agents = ["codex"]
+
+[hooks.shared]
+kind = "command"
+event = "pre_tool_use"
+command = "./skm-codex-hook.sh"
+agents = ["codex"]
+"#,
+        )
+        .unwrap();
+
+        // Adopt only MCP `a` in .mcp.json and only MCP `shared` in .codex/config.toml
+        let mut resolutions = BTreeMap::new();
+        resolutions.insert(
+            ConflictKey::entry(&claude_mcp, "mcpServers.a"),
+            ConflictResolution::Adopt,
+        );
+        resolutions.insert(
+            ConflictKey::entry(&codex_cfg, "mcp_servers.shared"),
+            ConflictResolution::Adopt,
+        );
+
+        let report = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    conflict_resolutions: resolutions,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            report.skipped_conflicts, 2,
+            "expected MCP `b` and Codex hook `shared` to remain skipped conflicts"
+        );
+
+        let claude_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_mcp).unwrap()).unwrap();
+        assert_eq!(claude_json["mcpServers"]["a"]["command"], "skm-a");
+        assert_eq!(
+            claude_json["mcpServers"]["b"]["command"], "user-b",
+            "entry `b` in the same file must not be overwritten"
+        );
+
+        let codex_toml: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+        assert_eq!(
+            codex_toml["mcp_servers"]["shared"]["command"].as_str(),
+            Some("skm-codex-mcp")
+        );
+        assert_eq!(
+            codex_toml["hooks"]["shared"]["command"].as_str(),
+            Some("./user-codex-hook.sh"),
+            "Codex hook entry must not be overwritten when resolving an MCP conflict"
+        );
+
+        // Now test the reverse direction on Codex: drift on MCP `shared` + adopt only hook `shared`
+        std::fs::write(
+            &codex_cfg,
+            r#"[mcp_servers.shared]
+command = "user-edited-mcp"
+
+[hooks.shared]
+event = "pre_tool_use"
+command = "./user-codex-hook.sh"
+"#,
+        )
+        .unwrap();
+
+        let mut hook_only = BTreeMap::new();
+        hook_only.insert(
+            ConflictKey::entry(&codex_cfg, "hooks.shared"),
+            ConflictResolution::Adopt,
+        );
+        let report2 = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    conflict_resolutions: hook_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // MCP `b` (unmanaged) and Codex MCP `shared` (drifted) should both remain skipped
+        assert_eq!(report2.skipped_conflicts, 2);
+
+        let codex_toml2: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+        assert_eq!(
+            codex_toml2["hooks"]["shared"]["command"].as_str(),
+            Some("./skm-codex-hook.sh"),
+            "adopted Codex hook should be updated"
+        );
+        assert_eq!(
+            codex_toml2["mcp_servers"]["shared"]["command"].as_str(),
+            Some("user-edited-mcp"),
+            "drifted Codex MCP entry must not be overwritten when resolving a hook conflict"
         );
     }
 

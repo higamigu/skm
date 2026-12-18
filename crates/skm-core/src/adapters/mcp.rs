@@ -725,7 +725,7 @@ impl ArtifactAdapter for McpAdapter {
             }
 
             let on_disk_val = read_config_key(target_file, bucket.format, managed_key)?;
-            let resolution = ctx.conflict_resolutions.get(target_file).copied();
+            let resolution = ctx.resolution_for_entry(target_file, managed_key);
             let resolution_forces = matches!(
                 resolution,
                 Some(ConflictResolution::Adopt | ConflictResolution::Replace)
@@ -897,7 +897,7 @@ impl ArtifactAdapter for McpAdapter {
             }
 
             let format = infer_format_for_entry(entry, agents);
-            let resolution = ctx.conflict_resolutions.get(&entry.target_path).copied();
+            let resolution = ctx.resolution_for_entry(&entry.target_path, managed_key);
             let resolution_forces = matches!(
                 resolution,
                 Some(ConflictResolution::Adopt | ConflictResolution::Replace)

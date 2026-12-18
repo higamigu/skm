@@ -8,7 +8,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
-use skm_core::engine::{ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus};
+use skm_core::engine::{
+    ConflictKey, ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus,
+};
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::HookKind;
 
@@ -676,9 +678,9 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
 
     // 4. Active cell conflict (keep visible near top when relevant)
     if let Some(agent_id) = app.selected_agent_id()
-        && let Some((reason, target)) = app.cell_conflict(&row.skill_id, &agent_id)
+        && let Some((reason, target, conflict_key)) = app.cell_conflict(&row.skill_id, &agent_id)
     {
-        let resolution = app.resolution_for(&target);
+        let resolution = app.resolution_for(&conflict_key);
         let res_label = match resolution {
             ConflictResolution::Adopt => "Adopt",
             ConflictResolution::Replace => "Replace",
@@ -2231,7 +2233,8 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                         ));
                         if conflict_is_resolvable(reason) {
-                            let resolution = app.resolution_for(target);
+                            let resolution =
+                                app.resolution_for(&ConflictKey::for_conflict(target, reason));
                             for (res, label) in [
                                 (ConflictResolution::Adopt, "[A]dopt"),
                                 (ConflictResolution::Replace, "[R]eplace"),
@@ -2410,15 +2413,7 @@ fn render_conflict_guidance(
 ) {
     use skm_core::engine::plan::ConflictReason;
 
-    let resolution = app.resolution_for(target);
-    // Resolutions are keyed by target file, so one choice covers every conflict there.
-    let other_conflicts_in_target = app
-        .plan
-        .ops
-        .iter()
-        .filter(|op| matches!(op, SyncOp::SkipConflict { target: t, .. } if t == target))
-        .count()
-        .saturating_sub(1);
+    let resolution = app.resolution_for(&ConflictKey::for_conflict(target, reason));
 
     let block = Block::bordered()
         .title(" Conflict details & consequences ")
@@ -2455,19 +2450,19 @@ fn render_conflict_guidance(
             ConflictReason::UnmanagedConfigKey { .. } | ConflictReason::ConfigKeyDrift { .. }
         );
         let adopt_desc = if is_config {
-            "Take ownership in skm and overwrite the conflicting entries in this file with skm's definitions; managed on future syncs."
+            "Take ownership in skm and overwrite this entry in the config file with skm's definition; managed on future syncs."
         } else if matches!(reason, ConflictReason::LocalEditsDetected) {
             "Overwrite local edits with skm's version (or remove if unstaged) and keep managing this target."
         } else {
             "Take ownership in skm by replacing the existing path with skm's version; managed on future syncs."
         };
         let replace_desc = if is_config {
-            "Overwrite the conflicting entries in this file with skm's definitions and track them in skm going forward."
+            "Overwrite this entry in the config file with skm's definition and track it in skm going forward."
         } else {
             "Overwrite the existing files at this target with skm's version and manage going forward."
         };
         let skip_desc = if is_config {
-            "Leave the existing entries in this file untouched and skip syncing them (safe default)."
+            "Leave this existing entry untouched in the config file and skip syncing it (safe default)."
         } else {
             "Leave your existing files untouched on disk and skip syncing this target (safe default)."
         };
@@ -2492,27 +2487,6 @@ fn render_conflict_guidance(
             ]));
         }
 
-        if is_config {
-            let file = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| target.display().to_string());
-            let scope_note = match other_conflicts_in_target {
-                0 => format!(
-                    "Note: the choice applies to the whole file ({file}), not just this entry."
-                ),
-                1 => format!(
-                    "Note: the choice applies to every conflicting entry in {file}, including 1 other."
-                ),
-                n => format!(
-                    "Note: the choice applies to every conflicting entry in {file}, including {n} others."
-                ),
-            };
-            lines.push(Line::from(Span::styled(
-                scope_note,
-                Style::default().fg(Color::Yellow),
-            )));
-        }
         lines.push(Line::from(Span::styled(
             "Warning: Adopt and Replace overwrite existing content with no automatic backup — copy or git-commit files first to keep them.",
             Style::default().fg(Color::Yellow),
