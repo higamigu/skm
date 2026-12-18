@@ -215,6 +215,99 @@ pub struct Diagnostic {
     pub fixed: bool,
 }
 
+impl Diagnostic {
+    /// Human-readable title for CLI/TUI display so raw snake_case codes stay secondary.
+    pub fn plain_title(&self) -> &str {
+        match self.code.as_str() {
+            "stale_workspace" => "Removed project still tracked",
+            "broken_target" => "Missing or broken skill link",
+            "copy_drift" => "Managed skill copy was edited",
+            "invalid_skill_md" => "Invalid SKILL.md metadata",
+            "skill_name_mismatch" => "Skill folder name differs from SKILL.md",
+            "duplicate_shared_root" => "Duplicate skill in shared and agent folders",
+            "scope_shadowing" => "Project skill overrides global skill",
+            "unlocked_skill" => "Skill not yet recorded in skm.lock",
+            "unlocked_preset" => "Preset not yet recorded in skm.lock",
+            "unknown_agent" => "Unknown agent ID in config",
+            "mcp_secret_literal" => "Raw secret found in MCP config",
+            "mcp_missing_env" => "Missing environment variable for MCP server",
+            "recipe_inline_untrusted" => "Untrusted inline hook recipe commands",
+            "recipe_binary_missing" => "Required hook tool is not installed",
+            "recipe_version_too_low" => "Hook tool version is too old",
+            "recipe_status_failed" => "Hook recipe health check failed",
+            "unsupported_driver" => "Agent does not support command hooks",
+            "mcp_missing_key" => "Managed MCP entry missing from agent config",
+            "mcp_config_drift" => "Managed MCP entry was edited outside skm",
+            "hook_config_drift" => "Managed hook entry was changed outside skm",
+            _ => &self.code,
+        }
+    }
+
+    /// Plain-language guidance describing whether a finding matters and what to do next.
+    pub fn next_action(&self) -> Option<&'static str> {
+        if self.fixed {
+            return Some("Already repaired.");
+        }
+        match self.code.as_str() {
+            "stale_workspace" => {
+                Some("Run `skm doctor --fix` or `skm gc` to clean up stale entries.")
+            }
+            "broken_target" => Some("Run `skm doctor --fix` or `skm sync` to recreate it."),
+            "copy_drift" => Some(
+                "Run `skm sync --force` (or `skm doctor --fix`) to restore skm's version, or leave it if you want to keep your edits.",
+            ),
+            "invalid_skill_md" => Some(
+                "Fix the YAML frontmatter in SKILL.md (must include valid `name` and `description`).",
+            ),
+            "skill_name_mismatch" => {
+                Some("Harmless unless you want the manifest skill ID to match SKILL.md's name.")
+            }
+            "duplicate_shared_root" => Some(
+                "Harmless unless copies diverge; remove the extra agent-specific copy or set `link_mode = \"shared_root\"` in skm.toml.",
+            ),
+            "scope_shadowing" => Some(
+                "Expected if you intentionally customize this skill per project; remove one entry if unintentional.",
+            ),
+            "unlocked_skill" => Some("Run `skm sync` to record the pinned revision in skm.lock."),
+            "unlocked_preset" => {
+                Some("Run `skm sync` to record the pinned preset revision in skm.lock.")
+            }
+            "unknown_agent" => {
+                Some("Run `skm agents --all` to see valid agent IDs and fix the typo.")
+            }
+            "mcp_secret_literal" => Some(
+                "Replace the hardcoded secret with an environment variable reference like ${API_TOKEN}.",
+            ),
+            "mcp_missing_env" => Some(
+                "Export the variable in your shell profile (for example ~/.zshrc) and restart your agent.",
+            ),
+            "recipe_inline_untrusted" => Some(
+                "Review the commands in skm.toml, then run `skm sync --trust-recipes` if you trust them.",
+            ),
+            "recipe_binary_missing" => {
+                Some("Install the missing tool on your PATH, then re-run `skm doctor`.")
+            }
+            "recipe_version_too_low" => {
+                Some("Upgrade the tool to the required version, then re-run `skm doctor`.")
+            }
+            "recipe_status_failed" => Some(
+                "Run `skm sync` or run the tool's status command directly to inspect why it failed.",
+            ),
+            "unsupported_driver" => Some(
+                "Informational — this agent only supports plugins, so the command hook is safely skipped for it.",
+            ),
+            "mcp_missing_key" => Some("Run `skm sync` to restore the MCP entry."),
+            "mcp_config_drift" => Some(
+                "Run `skm sync --force` or open `skm` to decide whether to overwrite or keep your edits.",
+            ),
+            "hook_config_drift" => Some(
+                "Run `skm sync --force` or open `skm` to decide whether to overwrite or keep your edits.",
+            ),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub diagnostics: Vec<Diagnostic>,
