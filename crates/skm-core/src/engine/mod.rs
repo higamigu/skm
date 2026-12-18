@@ -2552,11 +2552,8 @@ impl Engine {
                 &planned,
                 opts.replace,
             )?;
-            let mut ids = Vec::with_capacity(planned.len());
-            for (id, spec) in planned {
-                upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
-                ids.push(id);
-            }
+            crate::manifest::upsert_skills_in_manifest(&target_manifest, &planned)?;
+            let ids = planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
             return Ok(ids);
         }
 
@@ -2622,11 +2619,8 @@ impl Engine {
             &planned,
             opts.replace,
         )?;
-        let mut ids = Vec::with_capacity(planned.len());
-        for (id, spec) in planned {
-            upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
-            ids.push(id);
-        }
+        crate::manifest::upsert_skills_in_manifest(&target_manifest, &planned)?;
+        let ids = planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         Ok(ids)
     }
 
@@ -2761,11 +2755,8 @@ impl Engine {
             &planned,
             replace,
         )?;
-        let mut ids = Vec::with_capacity(planned.len());
-        for (id, spec) in planned {
-            upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
-            ids.push(id);
-        }
+        crate::manifest::upsert_skills_in_manifest(&target_manifest, &planned)?;
+        let ids = planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         Ok(ids)
     }
 
