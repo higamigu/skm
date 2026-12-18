@@ -819,7 +819,12 @@ impl Engine {
             let known_skill = resolved.skills.contains_key(target_id);
             let known_preset = resolved.presets.contains_key(preset_id);
             if !known_skill && !known_preset {
-                return Err(SkmError::UnknownSkill(target_id.to_string()));
+                let mut candidates: Vec<&str> = resolved.skills.keys().map(String::as_str).collect();
+                candidates.extend(resolved.presets.keys().map(String::as_str));
+                return Err(SkmError::UnknownSkill(with_did_you_mean(
+                    target_id,
+                    &candidates,
+                )));
             }
         }
         let (materialized, skill_lock_dirty) = self.materialize_skills_with_options(
@@ -1639,7 +1644,9 @@ impl Engine {
             let known_skill = resolved.skills.contains_key(id);
             let known_preset = resolved.presets.contains_key(preset_id);
             if !known_skill && !known_preset {
-                return Err(SkmError::UnknownSkill(id.to_string()));
+                let mut candidates: Vec<&str> = resolved.skills.keys().map(String::as_str).collect();
+                candidates.extend(resolved.presets.keys().map(String::as_str));
+                return Err(SkmError::UnknownSkill(with_did_you_mean(id, &candidates)));
             }
         }
 
@@ -2428,6 +2435,10 @@ impl Engine {
         let candidate_local = resolve_local_path(&base_dir, source);
         let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
 
+        if !is_local_dir && looks_like_local_path(source) {
+            validate_missing_local_path(source, &candidate_local)?;
+        }
+
         if is_local_dir {
             let discovered = discover_skills(&candidate_local)?;
             if discovered.is_empty() {
@@ -2537,6 +2548,9 @@ impl Engine {
     ) -> Result<Vec<SourceSkillCandidate>> {
         let candidate_local = resolve_local_path(base_dir, source);
         let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        if !is_local_dir && looks_like_local_path(source) {
+            validate_missing_local_path(source, &candidate_local)?;
+        }
         let discovered = if is_local_dir {
             discover_skills(&candidate_local)?
         } else {
@@ -2603,6 +2617,9 @@ impl Engine {
         };
         let candidate_local = resolve_local_path(&base_dir, source);
         let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        if !is_local_dir && looks_like_local_path(source) {
+            validate_missing_local_path(source, &candidate_local)?;
+        }
         let parsed = if is_local_dir {
             None
         } else {
@@ -2875,7 +2892,17 @@ impl Engine {
             .any(|p| p.skills.contains_key(skill_id));
 
         if !in_target_manifest && !in_preset && matching.is_empty() {
-            return Err(SkmError::UnknownSkill(skill_id.to_string()));
+            let mut candidates: Vec<&str> = base_m.skills.keys().map(String::as_str).collect();
+            if let Some(loc) = local_m.as_ref() {
+                candidates.extend(loc.skills.keys().map(String::as_str));
+            }
+            for preset in expanded_presets.values() {
+                candidates.extend(preset.skills.keys().map(String::as_str));
+            }
+            return Err(SkmError::UnknownSkill(with_did_you_mean(
+                skill_id,
+                &candidates,
+            )));
         }
 
         // If removing only a local override while base/preset still owns the skill, keep targets & lockfile intact.
@@ -2999,7 +3026,12 @@ impl Engine {
         };
         let removed = remove_mcp_from_manifest(&target_manifest, mcp_id)?;
         if !removed {
-            return Err(SkmError::UnknownMcp(mcp_id.to_string()));
+            let m = Manifest::load(&target_manifest)?;
+            let candidates: Vec<&str> = m.mcp.keys().map(String::as_str).collect();
+            return Err(SkmError::UnknownMcp(with_did_you_mean(
+                mcp_id,
+                &candidates,
+            )));
         }
         Ok(true)
     }
@@ -3079,7 +3111,12 @@ impl Engine {
         };
         let removed = remove_hook_from_manifest(&target_manifest, hook_id)?;
         if !removed {
-            return Err(SkmError::UnknownHook(hook_id.to_string()));
+            let m = Manifest::load(&target_manifest)?;
+            let candidates: Vec<&str> = m.hooks.keys().map(String::as_str).collect();
+            return Err(SkmError::UnknownHook(with_did_you_mean(
+                hook_id,
+                &candidates,
+            )));
         }
         Ok(true)
     }
@@ -3140,7 +3177,10 @@ fn select_discovered<'a>(
             let found = discovered
                 .iter()
                 .find(|d| d.name == name || d.rel_subpath == name)
-                .ok_or_else(|| SkmError::UnknownSkill(name.to_string()))?;
+                .ok_or_else(|| {
+                    let candidates: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
+                    SkmError::UnknownSkill(with_did_you_mean(name, &candidates))
+                })?;
             if !out
                 .iter()
                 .any(|existing: &&crate::discovery::DiscoveredSkill| existing.name == found.name)
@@ -3227,6 +3267,51 @@ fn format_manifest_local_path(
     } else {
         format!("{}/{}", raw_source.trim_end_matches('/'), rel_subpath)
     }
+}
+
+fn with_did_you_mean(input: &str, candidates: &[&str]) -> String {
+    match crate::config::suggest_closest(input, candidates) {
+        Some(closest) => format!("'{input}' (did you mean '{closest}'?)"),
+        None => input.to_string(),
+    }
+}
+
+fn looks_like_local_path(source: &str) -> bool {
+    let s = source.trim();
+    if s == "." || s == ".." {
+        return true;
+    }
+    if s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('/')
+        || s == "~"
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || s.starts_with(".\\")
+        || s.starts_with("..\\")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn validate_missing_local_path(source: &str, candidate_local: &Path) -> Result<()> {
+    if !candidate_local.exists() {
+        return Err(SkmError::InvalidArgument(format!(
+            "folder '{source}' not found (checked {})",
+            candidate_local.display()
+        )));
+    }
+    if !candidate_local.is_dir() {
+        return Err(SkmError::InvalidArgument(format!(
+            "'{source}' is a file, expected a skill folder containing SKILL.md"
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_local_path(base_dir: &Path, raw: &str) -> PathBuf {

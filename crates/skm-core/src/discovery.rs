@@ -35,13 +35,28 @@ pub fn parse_skill_md(path: &Path) -> Result<ParsedSkillMd> {
     parse_skill_md_str(&raw, path)
 }
 
+fn example_skill_header(source_path: &Path) -> String {
+    let example_name = source_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.starts_with('.'))
+        .unwrap_or("my-skill");
+    format!(
+        "  ---\n  name: {example_name}\n  description: What this skill does\n  ---"
+    )
+}
+
 pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd> {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed = normalized.trim_start_matches('\u{feff}');
     if !trimmed.starts_with("---\n") && trimmed != "---" {
-        return Err(SkmError::Manifest {
+        return Err(SkmError::SkillMd {
             path: source_path.to_path_buf(),
-            message: "SKILL.md missing opening YAML frontmatter delimiter '---'".into(),
+            message: format!(
+                "needs a header at the top, like:\n{}",
+                example_skill_header(source_path)
+            ),
         });
     }
 
@@ -55,9 +70,12 @@ pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd
                 None
             }
         })
-        .ok_or_else(|| SkmError::Manifest {
+        .ok_or_else(|| SkmError::SkillMd {
             path: source_path.to_path_buf(),
-            message: "SKILL.md missing closing YAML frontmatter delimiter '---'".into(),
+            message: format!(
+                "missing closing '---' in the top header; expected:\n{}",
+                example_skill_header(source_path)
+            ),
         })?;
 
     let yaml_block = &after_open[..close_idx];
@@ -65,15 +83,21 @@ pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd
     let body = after_open[body_start..].trim_start_matches('\n').to_string();
 
     let frontmatter: SkillFrontmatter =
-        serde_yml::from_str(yaml_block).map_err(|e| SkmError::Manifest {
+        serde_yml::from_str(yaml_block).map_err(|e| SkmError::SkillMd {
             path: source_path.to_path_buf(),
-            message: format!("invalid SKILL.md YAML frontmatter: {e}"),
+            message: format!(
+                "invalid top YAML header ({e}); expected:\n{}",
+                example_skill_header(source_path)
+            ),
         })?;
 
     if frontmatter.name.trim().is_empty() {
-        return Err(SkmError::Manifest {
+        return Err(SkmError::SkillMd {
             path: source_path.to_path_buf(),
-            message: "SKILL.md frontmatter 'name' cannot be empty".into(),
+            message: format!(
+                "top header 'name' cannot be empty; expected:\n{}",
+                example_skill_header(source_path)
+            ),
         });
     }
 
@@ -369,9 +393,14 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].name, "good-skill");
 
-        // When ONLY malformed SKILL.md exists, return the parse error
+        // When ONLY malformed SKILL.md exists, return the parse error with a helpful header example
         let only_bad = TempDir::new().unwrap();
-        std::fs::write(only_bad.path().join("SKILL.md"), "# Missing frontmatter\n").unwrap();
-        assert!(discover_skills(only_bad.path()).is_err());
+        let bad_dir = only_bad.path().join("badskill");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("SKILL.md"), "# Missing frontmatter\n").unwrap();
+        let err = discover_skills(&bad_dir).unwrap_err().to_string();
+        assert!(!err.contains("manifest error"), "{err}");
+        assert!(err.contains("needs a header at the top"), "{err}");
+        assert!(err.contains("name: badskill"), "{err}");
     }
 }

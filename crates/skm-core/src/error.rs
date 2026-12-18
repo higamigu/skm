@@ -54,6 +54,9 @@ pub enum SkmError {
     #[error("manifest error in {path}: {message}")]
     Manifest { path: PathBuf, message: String },
 
+    #[error("{path}: {message}")]
+    SkillMd { path: PathBuf, message: String },
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
