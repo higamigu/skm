@@ -6,6 +6,9 @@ pub enum SkmError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("{0}")]
+    SelectionRequired(String),
+
     #[error("unknown agent id: {0}")]
     UnknownAgent(String),
 
@@ -63,10 +66,11 @@ pub type Result<T> = std::result::Result<T, SkmError>;
 impl SkmError {
     /// Maps domain errors to the CLI exit code contract:
     /// 1 = runtime / IO / integrity / git / manifest error
-    /// 3 = invalid CLI argument / unknown agent or skill ID
+    /// 3 = invalid CLI argument / unknown agent or skill ID / selection required
     pub fn exit_code(&self) -> i32 {
         match self {
             SkmError::InvalidArgument(_)
+            | SkmError::SelectionRequired(_)
             | SkmError::UnknownAgent(_)
             | SkmError::UnknownSkill(_)
             | SkmError::UnknownMcp(_)

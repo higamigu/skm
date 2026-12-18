@@ -1244,3 +1244,35 @@ fn add_relativizes_in_project_absolute_path_and_warns_for_external_path() {
         "should not warn when --local is used"
     );
 }
+
+#[test]
+fn add_multi_skill_non_tty_lists_skills_one_per_line_with_descriptions() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let pack = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    for (name, desc) in [
+        ("alpha-skill", "Handles alpha tasks"),
+        ("beta-skill", "Handles beta workflows"),
+    ] {
+        let dir = pack.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\n"),
+        )
+        .unwrap();
+    }
+
+    let pack_arg = pack.path().to_string_lossy().to_string();
+    let out = env.skm(ws.path(), &["add", &pack_arg, "--no-sync"]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("invalid argument:"), "{stderr}");
+    assert!(stderr.contains("This source contains 2 skills."), "{stderr}");
+    assert!(stderr.contains("  - alpha-skill — Handles alpha tasks"), "{stderr}");
+    assert!(stderr.contains("  - beta-skill — Handles beta workflows"), "{stderr}");
+    assert!(stderr.contains("--skill <name> [--skill <name2>]"), "{stderr}");
+    assert!(stderr.contains("--all"), "{stderr}");
+}
