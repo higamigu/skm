@@ -2296,23 +2296,11 @@ impl App {
             },
             KeyCode::Char(c) if !ctrl && !alt => match self.discover.focus {
                 DiscoverFocus::Search => {
-                    if self.discover.query.is_empty()
-                        && let Some(tab) = tab_for_digit(c)
-                    {
-                        self.set_tab(tab);
-                        return;
-                    }
                     self.discover.query.push(c);
                     self.discover.last_edit = Some(Instant::now());
                     self.discover.search_error = None;
                 }
                 DiscoverFocus::Source => {
-                    if self.discover.source_input.is_empty()
-                        && let Some(tab) = tab_for_digit(c)
-                    {
-                        self.set_tab(tab);
-                        return;
-                    }
                     self.discover.source_input.push(c);
                     self.discover.source_error = None;
                 }

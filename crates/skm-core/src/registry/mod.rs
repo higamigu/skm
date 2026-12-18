@@ -60,7 +60,7 @@ pub enum RegistryProviderKind {
 }
 
 pub fn classify_provider_kind(source: &RegistrySourceConfig) -> RegistryProviderKind {
-    match source.provider.to_ascii_lowercase().as_str() {
+    match source.provider.trim().to_ascii_lowercase().as_str() {
         "skills_sh" | "community" | "community_index" => RegistryProviderKind::Community,
         _ => RegistryProviderKind::Static,
     }
@@ -267,7 +267,7 @@ fn strip_file_url_prefix(raw: &str) -> &str {
 }
 
 fn is_git_catalog_source(source: &RegistrySourceConfig, raw_url: &str) -> bool {
-    let provider = source.provider.to_ascii_lowercase();
+    let provider = source.provider.trim().to_ascii_lowercase();
     if matches!(provider.as_str(), "static_git" | "git" | "git_catalog") {
         return true;
     }
@@ -1336,6 +1336,24 @@ default_ref = "main"
             .await
             .unwrap_err();
         assert!(matches!(bad_provider, SkmError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn provider_dispatch_trims_whitespace_like_validation() {
+        let community = source("community", " skills_sh ", "https://skills.sh");
+        crate::config::validate_registry_provider(&community.provider, &community.id, None)
+            .unwrap();
+        assert_eq!(
+            classify_provider_kind(&community),
+            RegistryProviderKind::Community
+        );
+
+        let git = source("company", " static_git", "https://example.com/catalog.json");
+        crate::config::validate_registry_provider(&git.provider, &git.id, None).unwrap();
+        assert!(is_git_catalog_source(
+            &git,
+            "https://example.com/catalog.json"
+        ));
     }
 
     #[tokio::test]

@@ -1308,7 +1308,7 @@ async fn unified_discover_and_project_init_modal_flow() {
 }
 
 #[tokio::test]
-async fn discover_tab_switches_with_digits_when_empty_and_alt_digits_anytime() {
+async fn discover_keeps_digits_in_input_and_switches_tabs_with_alt_digits() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n");
 
@@ -1316,7 +1316,6 @@ async fn discover_tab_switches_with_digits_when_empty_and_alt_digits_anytime() {
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
-    // Empty Discover search input: pressing 3 switches to Agents without typing into query
     press(&mut app, KeyCode::Char('2'));
     assert_eq!(app.tab, Tab::Discover);
     let discover_screen = render_text(&app, 140, 35);
@@ -1324,20 +1323,17 @@ async fn discover_tab_switches_with_digits_when_empty_and_alt_digits_anytime() {
         discover_screen.contains("Tab/Alt+1-6"),
         "Discover footer should advertise Tab/Alt+1-6 tab switching:\n{discover_screen}"
     );
-    press(&mut app, KeyCode::Char('3'));
-    assert_eq!(app.tab, Tab::Agents);
-    assert!(app.discover.query.is_empty());
 
-    // Non-empty Discover query: typing a digit stays in query (e.g. web3), while Alt+3 switches tabs
-    press(&mut app, KeyCode::Char('2'));
+    // A leading digit in an empty input is text, not a tab switch: pasted/typed queries such as
+    // `1password` must not switch tabs and replay the remaining characters as hotkeys.
+    type_text(&mut app, "1password");
     assert_eq!(app.tab, Tab::Discover);
-    type_text(&mut app, "web3");
-    assert_eq!(app.tab, Tab::Discover);
-    assert_eq!(app.discover.query, "web3");
+    assert_eq!(app.discover.query, "1password");
 
+    // Alt+digit switches tabs regardless of input contents.
     app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
     assert_eq!(app.tab, Tab::Agents);
-    assert_eq!(app.discover.query, "web3");
+    assert_eq!(app.discover.query, "1password");
 
     app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT));
     assert_eq!(app.tab, Tab::Hooks);
