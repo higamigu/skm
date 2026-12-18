@@ -3151,13 +3151,35 @@ fn select_discovered<'a>(
     if discovered.len() == 1 || all_skills {
         return Ok(discovered.iter().collect());
     }
-    let names: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
-    let example = names.first().copied().unwrap_or("<name>");
-    Err(SkmError::InvalidArgument(format!(
-        "source contains {} skills ({}); run `skm add {source_label} --skill {example}` or `--all`",
-        discovered.len(),
-        names.join(", ")
+    let list = discovered
+        .iter()
+        .map(format_skill_choice_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(SkmError::SelectionRequired(format!(
+        "This source contains {} skills. Pick one or more with `--skill <name>` (repeatable) or add them all with `--all`:\n{list}\n\nExamples:\n  skm add {source_label} --skill <name> [--skill <name2>]\n  skm add {source_label} --all",
+        discovered.len()
     )))
+}
+
+fn format_skill_choice_line(skill: &crate::discovery::DiscoveredSkill) -> String {
+    match skill
+        .description
+        .as_deref()
+        .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|d| !d.is_empty())
+    {
+        Some(desc) => {
+            let short = if desc.chars().count() > 80 {
+                let head: String = desc.chars().take(77).collect();
+                format!("{head}...")
+            } else {
+                desc
+            };
+            format!("  - {} — {}", skill.name, short)
+        }
+        None => format!("  - {}", skill.name),
+    }
 }
 
 fn format_manifest_local_path(

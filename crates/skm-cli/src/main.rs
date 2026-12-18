@@ -643,7 +643,11 @@ async fn main() -> ExitCode {
     match run(cli).await {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
-            eprintln!("error: {err}");
+            if matches!(err, SkmError::SelectionRequired(_)) {
+                eprintln!("{err}");
+            } else {
+                eprintln!("error: {err}");
+            }
             ExitCode::from(err.exit_code() as u8)
         }
     }
