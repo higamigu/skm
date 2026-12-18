@@ -7,6 +7,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static DEPLOY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Returns true if `target_path` is a real (non-symlink/non-junction) entry resolving to the
+/// same filesystem location as `source_dir` (e.g. an in-place direct local skill).
+pub fn is_same_in_place_dir(source_dir: &Path, target_path: &Path) -> bool {
+    if is_link_target(target_path) {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(source_dir),
+        std::fs::canonicalize(target_path),
+    ) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => source_dir == target_path,
+    }
+}
+
 /// Deploys a skill directory from `source_dir` (canonical blob or local direct path) to `target_path`.
 /// Follows the cross-OS fallback chain: Symlink -> Windows Junction -> Managed Copy.
 pub fn deploy_target(
@@ -16,6 +31,9 @@ pub fn deploy_target(
     agent_supports_symlinks: bool,
     force_copy: bool,
 ) -> Result<DeployedStrategy> {
+    if is_same_in_place_dir(source_dir, target_path) {
+        return Ok(DeployedStrategy::Copy);
+    }
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

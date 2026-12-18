@@ -1091,8 +1091,14 @@ impl Engine {
                                 }
                             }
                             (true, None, true) => {
-                                conflicts += 1;
-                                CellStatus::Conflict
+                                if expected_source_dir.as_deref().is_some_and(|sd| {
+                                    crate::engine::deployer::is_same_in_place_dir(sd, &t)
+                                }) {
+                                    CellStatus::Linked
+                                } else {
+                                    conflicts += 1;
+                                    CellStatus::Conflict
+                                }
                             }
                             (true, _, false) => {
                                 pending_ops += 1;

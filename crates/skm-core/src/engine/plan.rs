@@ -281,6 +281,14 @@ impl ArtifactAdapter for SkillAdapter {
             }
             let mat = &ctx.materialized[&bucket.artifact_id];
             let exists_on_disk = std::fs::symlink_metadata(target_path).is_ok();
+            // If a direct local skill already lives in place at this agent's target directory,
+            // never overwrite or delete the user's source directory.
+            if exists_on_disk
+                && ledger_entry.is_none()
+                && crate::engine::deployer::is_same_in_place_dir(&mat.source_dir, target_path)
+            {
+                continue;
+            }
             let resolution = ctx.conflict_resolutions.get(target_path).copied();
             let resolution_forces = matches!(
                 resolution,
