@@ -2100,3 +2100,107 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(stdout.contains("none of the selected agents"), "{stdout}");
     assert!(stdout.contains("Active agents: claude"), "{stdout}");
 }
+
+#[test]
+fn status_explains_legend_copies_undetected_columns_and_global_scope() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["agy", "claude"]
+ignored = ["cursor", "opencode", "pi"]
+"#,
+    );
+    let empty_bin = TempDir::new().unwrap();
+    let empty_path = empty_bin.path().to_string_lossy().to_string();
+
+    // 1. Running `skm status` outside a project explains why Global scope is shown and how to init
+    let outside = TempDir::new().unwrap();
+    let out_global_fallback =
+        env.skm_with_env(outside.path(), &["status"], &[("PATH", &empty_path)]);
+    assert!(out_global_fallback.status.success());
+    let g_stdout = String::from_utf8_lossy(&out_global_fallback.stdout);
+    assert!(g_stdout.contains("No project here"), "{g_stdout}");
+    assert!(g_stdout.contains("skm init"), "{g_stdout}");
+
+    // Explicit `--global` does not say "No project here"
+    let out_explicit_global = env.skm_with_env(
+        outside.path(),
+        &["status", "--global"],
+        &[("PATH", &empty_path)],
+    );
+    assert!(out_explicit_global.status.success());
+    let eg_stdout = String::from_utf8_lossy(&out_explicit_global.stdout);
+    assert!(!eg_stdout.contains("No project here"), "{eg_stdout}");
+
+    // 2. Project with `agy` (copy) + `claude` (symlink) creates `.agents/skills`, making `codex`
+    // ProjectVisible even though codex is not installed.
+    let ws = TempDir::new().unwrap();
+    let skill_dir = ws.path().join("my-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: my-skill\ndescription: Demo\n---\n# Demo\n",
+    )
+    .unwrap();
+    assert!(
+        env.skm_with_env(ws.path(), &["init"], &[("PATH", &empty_path)])
+            .status
+            .success()
+    );
+    assert!(
+        env.skm_with_env(ws.path(), &["add", "./my-skill"], &[("PATH", &empty_path)])
+            .status
+            .success()
+    );
+
+    // Default `skm status` hides undetected `codex` column, prints legend, and explains copies
+    let out_status = env.skm_with_env(ws.path(), &["status"], &[("PATH", &empty_path)]);
+    assert!(out_status.status.success());
+    let s_stdout = String::from_utf8_lossy(&out_status.stdout);
+    let header_line = s_stdout
+        .lines()
+        .find(|l| l.starts_with("SKILL"))
+        .unwrap_or("");
+    assert!(header_line.contains("agy"), "{s_stdout}");
+    assert!(header_line.contains("claude"), "{s_stdout}");
+    assert!(
+        !header_line.contains("codex"),
+        "undetected codex should be hidden unless --all is passed:\n{s_stdout}"
+    );
+    assert!(s_stdout.contains("Legend:"), "{s_stdout}");
+    assert!(s_stdout.contains("● linked"), "{s_stdout}");
+    assert!(s_stdout.contains("◐ copy"), "{s_stdout}");
+    assert!(
+        s_stdout.contains("agy") && s_stdout.contains("symlink"),
+        "should explain why agy uses copies:\n{s_stdout}"
+    );
+    assert!(
+        s_stdout.contains("skm sync"),
+        "should explain copies need skm sync on source changes:\n{s_stdout}"
+    );
+    assert!(
+        s_stdout.contains("codex") && s_stdout.contains("--all"),
+        "should mention hidden project-visible codex and --all:\n{s_stdout}"
+    );
+
+    // `skm status --all` includes the undetected `codex` column and explains its shared state
+    let out_all = env.skm_with_env(ws.path(), &["status", "--all"], &[("PATH", &empty_path)]);
+    assert!(
+        out_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_all.stderr)
+    );
+    let all_stdout = String::from_utf8_lossy(&out_all.stdout);
+    let all_header = all_stdout
+        .lines()
+        .find(|l| l.starts_with("SKILL"))
+        .unwrap_or("");
+    assert!(all_header.contains("codex"), "{all_stdout}");
+    assert!(all_stdout.contains("⫘ shared"), "{all_stdout}");
+    assert!(
+        all_stdout.contains("codex") && all_stdout.contains("not installed"),
+        "should explain undetected codex column:\n{all_stdout}"
+    );
+}
