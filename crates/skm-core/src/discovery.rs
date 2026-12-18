@@ -56,9 +56,7 @@ fn example_skill_header(source_path: &Path) -> String {
         .map(slugify_skill_name)
         .filter(|n| !n.is_empty() && crate::store::validate_skill_id(n).is_ok())
         .unwrap_or_else(|| "my-skill".to_string());
-    format!(
-        "  ---\n  name: {example_name}\n  description: What this skill does\n  ---"
-    )
+    format!("  ---\n  name: {example_name}\n  description: What this skill does\n  ---")
 }
 
 pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd> {
@@ -94,7 +92,9 @@ pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd
 
     let yaml_block = &after_open[..close_idx];
     let body_start = (close_idx + 5).min(after_open.len());
-    let body = after_open[body_start..].trim_start_matches('\n').to_string();
+    let body = after_open[body_start..]
+        .trim_start_matches('\n')
+        .to_string();
 
     let frontmatter: SkillFrontmatter =
         serde_yml::from_str(yaml_block).map_err(|e| SkmError::SkillMd {
@@ -141,10 +141,7 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
             continue;
         }
         let skill_md_path = entry.path();
-        let leaf_dir = skill_md_path
-            .parent()
-            .unwrap_or(root)
-            .to_path_buf();
+        let leaf_dir = skill_md_path.parent().unwrap_or(root).to_path_buf();
 
         let parsed = match parse_skill_md(skill_md_path) {
             Ok(p) => p,
@@ -165,11 +162,7 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
             })
             .collect::<Vec<_>>()
             .join("/");
-        let rel_subpath = if rel.is_empty() {
-            ".".to_string()
-        } else {
-            rel
-        };
+        let rel_subpath = if rel.is_empty() { ".".to_string() } else { rel };
 
         found.push(DiscoveredSkill {
             name: parsed.frontmatter.name,
@@ -256,11 +249,7 @@ pub fn discover_skills_git(
     let contents = git.read_files_at_commit(canonical_url, commit, &skill_paths)?;
     let mut found = Vec::with_capacity(contents.len());
     let mut first_parse_error: Option<SkmError> = None;
-    for ((path, rel_dir), raw) in skill_paths
-        .iter()
-        .zip(rel_dirs.iter())
-        .zip(contents)
-    {
+    for ((path, rel_dir), raw) in skill_paths.iter().zip(rel_dirs.iter()).zip(contents) {
         let parsed = match parse_skill_md_str(&raw, Path::new(path)) {
             Ok(p) => p,
             Err(e) => {
@@ -374,16 +363,8 @@ mod tests {
             "---\nname: alpha-skill\ndescription: First skill\n---\n# Alpha\nBody text\n",
         )
         .unwrap();
-        std::fs::write(
-            s2.join("SKILL.md"),
-            "---\nname: beta-skill\n---\n# Beta\n",
-        )
-        .unwrap();
-        std::fs::write(
-            ignored.join("SKILL.md"),
-            "---\nname: should-skip\n---\n",
-        )
-        .unwrap();
+        std::fs::write(s2.join("SKILL.md"), "---\nname: beta-skill\n---\n# Beta\n").unwrap();
+        std::fs::write(ignored.join("SKILL.md"), "---\nname: should-skip\n---\n").unwrap();
 
         let discovered = discover_skills(tmp.path()).unwrap();
         assert_eq!(discovered.len(), 2);
@@ -400,7 +381,11 @@ mod tests {
         let bad = tmp.path().join("templates/broken");
         std::fs::create_dir_all(&good).unwrap();
         std::fs::create_dir_all(&bad).unwrap();
-        std::fs::write(good.join("SKILL.md"), "---\nname: good-skill\n---\n# Good\n").unwrap();
+        std::fs::write(
+            good.join("SKILL.md"),
+            "---\nname: good-skill\n---\n# Good\n",
+        )
+        .unwrap();
         std::fs::write(bad.join("SKILL.md"), "# No frontmatter template\n").unwrap();
 
         let discovered = discover_skills(tmp.path()).unwrap();

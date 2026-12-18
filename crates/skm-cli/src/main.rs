@@ -1,7 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use skm_core::agents::{probe_agents, AgentState};
-use skm_core::config::{find_git_root, find_workspace_root, AppPaths, GlobalConfig};
+use skm_core::agents::{AgentState, probe_agents};
+use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
@@ -10,8 +10,8 @@ use skm_core::engine::{
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
-    derive_preset_id, AgentSelection, GitMode, HookEvent, HookKind, HookSpec, McpServerSpec,
-    McpTransport, PresetSpec,
+    AgentSelection, GitMode, HookEvent, HookKind, HookSpec, McpServerSpec, McpTransport,
+    PresetSpec, derive_preset_id,
 };
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::RegistryManager;
@@ -109,7 +109,9 @@ fn shorten_source(source: &str) -> &str {
         .or_else(|| source.strip_prefix("http://"))
         .or_else(|| source.strip_prefix("ssh://"))
         .unwrap_or(source);
-    without_scheme.strip_suffix(".git").unwrap_or(without_scheme)
+    without_scheme
+        .strip_suffix(".git")
+        .unwrap_or(without_scheme)
 }
 
 fn truncate_progress(msg: &str, max_chars: usize) -> String {
@@ -730,25 +732,28 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             // skm.toml is already written at this point, so a failed agent probe must not turn
             // a successful init into a non-zero exit; warn and skip the summary instead.
-            let active_agents: Option<Vec<String>> =
-                match probe_agents(&engine.paths, &engine.config, Some(&cwd)) {
-                    Ok(probed) => Some(
-                        probed
-                            .into_iter()
-                            .filter(|a| a.state.included_in_sync())
-                            .map(|a| a.descriptor.name)
-                            .collect(),
-                    ),
-                    Err(err) => {
-                        eprintln!(
+            let active_agents: Option<Vec<String>> = match probe_agents(
+                &engine.paths,
+                &engine.config,
+                Some(&cwd),
+            ) {
+                Ok(probed) => Some(
+                    probed
+                        .into_iter()
+                        .filter(|a| a.state.included_in_sync())
+                        .map(|a| a.descriptor.name)
+                        .collect(),
+                ),
+                Err(err) => {
+                    eprintln!(
                             "{}",
                             Ansi::stderr().yellow(&format!(
                                 "Warning: could not detect agents ({err}); run `skm agents --all` to check."
                             ))
                         );
-                        None
-                    }
-                };
+                    None
+                }
+            };
             match active_agents {
                 Some(agents) if agents.is_empty() => {
                     println!(
@@ -856,10 +861,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         &resolved.entry,
                         local,
                     )?;
-                    println!(
-                        "{} 1 skill to {scope_label}: {added}",
-                        ansi.green("Added")
-                    );
+                    println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
                 } else if skills.is_empty()
                     && !all
                     && std::io::stdin().is_terminal()
@@ -928,13 +930,8 @@ async fn run(cli: Cli) -> Result<i32> {
             }
 
             if !no_sync {
-                let report = run_sync_with_progress(
-                    &engine,
-                    scope,
-                    ws,
-                    &SyncOptions::default(),
-                    true,
-                )?;
+                let report =
+                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
                 print_sync_human(&report);
                 if report.skipped_conflicts > 0 {
                     return Ok(2);
@@ -952,27 +949,21 @@ async fn run(cli: Cli) -> Result<i32> {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
-            let unlinked = match engine.remove_skill_with_force(
-                scope,
-                ws,
-                &id,
-                local,
-                purge_store,
-                force,
-            ) {
-                Ok(n) => n,
-                Err(err) => {
-                    return Err(enrich_global_scope_miss(
-                        &engine,
-                        err,
-                        ArtifactKind::Skill,
-                        &id,
-                        scope,
-                        workspace_root.as_deref(),
-                        "skm remove",
-                    ));
-                }
-            };
+            let unlinked =
+                match engine.remove_skill_with_force(scope, ws, &id, local, purge_store, force) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            err,
+                            ArtifactKind::Skill,
+                            &id,
+                            scope,
+                            workspace_root.as_deref(),
+                            "skm remove",
+                        ));
+                    }
+                };
             println!("Removed skill '{id}' from {scope_label} ({unlinked} target(s) unlinked)");
             print_other_scope_shadow_note(
                 &engine,
@@ -1065,7 +1056,11 @@ async fn run(cli: Cli) -> Result<i32> {
             json,
         }) => {
             let engine = Engine::open(paths)?;
-            let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+            let effective_scope = if global {
+                Some(ScopeArg::Global)
+            } else {
+                scope
+            };
             let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
 
             if check {
@@ -1100,9 +1095,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
-                if !matched_any
-                    && let Some(target_id) = id
-                {
+                if !matched_any && let Some(target_id) = id {
                     return Err(SkmError::UnknownSkill(target_id));
                 }
                 let has_updates = all_items.iter().any(|i| i.has_update);
@@ -1208,7 +1201,11 @@ async fn run(cli: Cli) -> Result<i32> {
             json,
         }) => {
             let engine = Engine::open(paths)?;
-            let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+            let effective_scope = if global {
+                Some(ScopeArg::Global)
+            } else {
+                scope
+            };
             cmd_status(&engine, effective_scope, workspace_root.as_deref(), json)
         }
         Some(Commands::Search { query, limit, json }) => {
@@ -1218,8 +1215,7 @@ async fn run(cli: Cli) -> Result<i32> {
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&hits)
-                        .map_err(|e| SkmError::Other(e.into()))?
+                    serde_json::to_string_pretty(&hits).map_err(|e| SkmError::Other(e.into()))?
                 );
             } else if hits.is_empty() {
                 println!("No matching skills found.");
@@ -1350,7 +1346,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 if !fix && report.has_fixable_issues() {
                     println!(
                         "{}",
-                        ansi.dim("Tip: run `skm doctor --fix` to repair safe issues automatically.")
+                        ansi.dim(
+                            "Tip: run `skm doctor --fix` to repair safe issues automatically."
+                        )
                     );
                 }
             }
@@ -1365,7 +1363,11 @@ async fn run(cli: Cli) -> Result<i32> {
                     serde_json::to_string_pretty(&report).map_err(|e| SkmError::Other(e.into()))?
                 );
             } else {
-                let prefix = if dry_run { "[dry-run] Would prune" } else { "Pruned" };
+                let prefix = if dry_run {
+                    "[dry-run] Would prune"
+                } else {
+                    "Pruned"
+                };
                 println!(
                     "{prefix} {} stale workspace entry(s) and {} unreferenced store blob(s).",
                     report.pruned_workspaces,
@@ -1382,7 +1384,11 @@ async fn run(cli: Cli) -> Result<i32> {
                     global,
                     json,
                 } => {
-                    let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+                    let effective_scope = if global {
+                        Some(ScopeArg::Global)
+                    } else {
+                        scope
+                    };
                     let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
                     let mut reports = Vec::new();
                     for sc in scopes {
@@ -1394,7 +1400,8 @@ async fn run(cli: Cli) -> Result<i32> {
                         reports.push(engine.status(sc, ws)?);
                     }
                     if json {
-                        let rows: Vec<_> = reports.iter().flat_map(|r| r.mcp_rows.clone()).collect();
+                        let rows: Vec<_> =
+                            reports.iter().flat_map(|r| r.mcp_rows.clone()).collect();
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&rows)
@@ -1471,10 +1478,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         enabled: None,
                     };
                     engine.add_mcp(scope, ws, &id, &spec, local)?;
-                    println!(
-                        "Added MCP server '{id}' to {}",
-                        scope_desc(scope, ws)
-                    );
+                    println!("Added MCP server '{id}' to {}", scope_desc(scope, ws));
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -1502,10 +1506,7 @@ async fn run(cli: Cli) -> Result<i32> {
                             "skm mcp remove",
                         ));
                     }
-                    println!(
-                        "Removed MCP server '{id}' from {}",
-                        scope_desc(scope, ws)
-                    );
+                    println!("Removed MCP server '{id}' from {}", scope_desc(scope, ws));
                     print_other_scope_shadow_note(
                         &engine,
                         ArtifactKind::Mcp,
@@ -1533,7 +1534,11 @@ async fn run(cli: Cli) -> Result<i32> {
                     global,
                     json,
                 } => {
-                    let effective_scope = if global { Some(ScopeArg::Global) } else { scope };
+                    let effective_scope = if global {
+                        Some(ScopeArg::Global)
+                    } else {
+                        scope
+                    };
                     let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
                     let mut reports = Vec::new();
                     for sc in scopes {
@@ -1667,10 +1672,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         ..Default::default()
                     };
                     engine.add_hook(scope, ws, &id, &spec, local)?;
-                    println!(
-                        "Added native hook '{id}' to {}",
-                        scope_desc(scope, ws)
-                    );
+                    println!("Added native hook '{id}' to {}", scope_desc(scope, ws));
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -1853,14 +1855,15 @@ fn cmd_status(
             for row in &report.rows {
                 print!("{:<28}", row.skill_id);
                 for a in &visible_agents {
-                    let (raw, painted) = match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
-                        CellStatus::Linked => ("● linked", ansi.green("● linked")),
-                        CellStatus::Copied => ("◐ copy", ansi.cyan("◐ copy")),
-                        CellStatus::InheritedShared => ("⫘ shared", ansi.yellow("⫘ shared")),
-                        CellStatus::Conflict => ("⚠ conflict", ansi.red("⚠ conflict")),
-                        CellStatus::Missing => ("◇ pending", ansi.yellow("◇ pending")),
-                        CellStatus::Off => ("○ off", ansi.dim("○ off")),
-                    };
+                    let (raw, painted) =
+                        match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
+                            CellStatus::Linked => ("● linked", ansi.green("● linked")),
+                            CellStatus::Copied => ("◐ copy", ansi.cyan("◐ copy")),
+                            CellStatus::InheritedShared => ("⫘ shared", ansi.yellow("⫘ shared")),
+                            CellStatus::Conflict => ("⚠ conflict", ansi.red("⚠ conflict")),
+                            CellStatus::Missing => ("◇ pending", ansi.yellow("◇ pending")),
+                            CellStatus::Off => ("○ off", ansi.dim("○ off")),
+                        };
                     let pad = 10usize.saturating_sub(raw.chars().count());
                     print!(" {painted}{}", " ".repeat(pad));
                 }
@@ -1893,10 +1896,15 @@ fn print_status_summary(report: &skm_core::engine::StatusReport, ansi: &Ansi) {
     if report.conflicts > 0 {
         println!(
             "{}",
-            ansi.dim("Tip: run `skm sync --adopt`, `skm sync --force`, or `skm` to resolve conflicts.")
+            ansi.dim(
+                "Tip: run `skm sync --adopt`, `skm sync --force`, or `skm` to resolve conflicts."
+            )
         );
     } else if report.pending_ops > 0 {
-        println!("{}", ansi.dim("Tip: run `skm sync` to apply pending changes."));
+        println!(
+            "{}",
+            ansi.dim("Tip: run `skm sync` to apply pending changes.")
+        );
     }
 }
 
@@ -1957,7 +1965,12 @@ fn print_hooks_section(report: &skm_core::engine::StatusReport) {
         };
         print!("{:<28}", label);
         for a in &visible_agents {
-            let glyph = match row.cells.get(a.id()).copied().unwrap_or(HookCellStatus::Off) {
+            let glyph = match row
+                .cells
+                .get(a.id())
+                .copied()
+                .unwrap_or(HookCellStatus::Off)
+            {
                 HookCellStatus::Synced => "● synced",
                 HookCellStatus::Pending => "◇ pending",
                 HookCellStatus::Conflict => "⚠ conflict",
@@ -1993,8 +2006,7 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
     let ansi = Ansi::stdout();
     let tag = if report.dry_run { " [dry-run]" } else { "" };
     println!("{}", ansi.bold(&format!("Sync ({:?}){tag}:", report.scope)));
-    let no_agents_warning =
-        report.active_agents.is_empty() && report.configured_artifacts > 0;
+    let no_agents_warning = report.active_agents.is_empty() && report.configured_artifacts > 0;
     if report.plan.ops.is_empty() {
         if no_agents_warning {
             print_no_agents_sync_warning(&ansi, report);
@@ -2166,12 +2178,7 @@ fn print_no_agents_sync_warning(ansi: &Ansi, report: &skm_core::engine::SyncExec
 
 /// Warns when a local skill path outside the project is written to the committed skm.toml,
 /// since that path will not resolve on other machines.
-fn warn_if_external_local_source(
-    scope: LedgerScope,
-    local: bool,
-    ws: Option<&Path>,
-    source: &str,
-) {
+fn warn_if_external_local_source(scope: LedgerScope, local: bool, ws: Option<&Path>, source: &str) {
     if scope == LedgerScope::Project
         && !local
         && let Some(ws_root) = ws
@@ -2317,8 +2324,7 @@ fn enrich_global_scope_miss(
     let Some(hint) = engine.cross_scope_command(kind, id, scope, workspace_root, cmd) else {
         return err;
     };
-    let detail =
-        format!("'{id}' (not in Global scope, but found in this project — run: {hint})");
+    let detail = format!("'{id}' (not in Global scope, but found in this project — run: {hint})");
     match kind {
         ArtifactKind::Skill => SkmError::UnknownSkill(detail),
         ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
@@ -2389,7 +2395,9 @@ fn validate_known_agent(
 mod tests {
     use super::*;
 
-    fn engine_with_skill_in_scopes(in_global: bool) -> (tempfile::TempDir, Engine, std::path::PathBuf) {
+    fn engine_with_skill_in_scopes(
+        in_global: bool,
+    ) -> (tempfile::TempDir, Engine, std::path::PathBuf) {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths {
             config_dir: tmp.path().join("config"),
@@ -2421,7 +2429,10 @@ mod tests {
             "skm update",
         );
         let msg = err.to_string();
-        assert!(msg.contains("found in this project — run: skm update foo"), "{msg}");
+        assert!(
+            msg.contains("found in this project — run: skm update foo"),
+            "{msg}"
+        );
 
         // Declared in both scopes: a Global failure (e.g. upstream skill vanished) must surface as-is.
         let (_tmp, engine, ws) = engine_with_skill_in_scopes(true);
@@ -2549,4 +2560,3 @@ mod tests {
         check_command(&cmd, "skm");
     }
 }
-

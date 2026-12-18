@@ -1,4 +1,4 @@
-use crate::config::{expand_path, AppPaths, GlobalConfig, LinkMode};
+use crate::config::{AppPaths, GlobalConfig, LinkMode, expand_path};
 use crate::error::{Result, SkmError};
 use crate::ledger::LedgerScope;
 use serde::{Deserialize, Serialize};
@@ -293,7 +293,10 @@ pub fn ensure_user_descriptor_file(paths: &AppPaths, agent_id: &str) -> Result<P
     if path.exists() {
         return Ok(path);
     }
-    if let Some((_, raw)) = BUILTIN_DESCRIPTORS.iter().find(|(name, _)| *name == agent_id) {
+    if let Some((_, raw)) = BUILTIN_DESCRIPTORS
+        .iter()
+        .find(|(name, _)| *name == agent_id)
+    {
         crate::config::atomic_write(&path, raw.as_bytes())?;
         return Ok(path);
     }
@@ -313,12 +316,8 @@ pub fn probe_agents(
     for (desc, is_custom) in descriptors {
         let global_dir = resolve_agent_global_dir(&desc);
         let project_dir = workspace_root.map(|ws| ws.join(&desc.skills.project_dir));
-        let shared_project_dir = workspace_root.and_then(|ws| {
-            desc.skills
-                .shared_project_dir
-                .as_ref()
-                .map(|s| ws.join(s))
-        });
+        let shared_project_dir = workspace_root
+            .and_then(|ws| desc.skills.shared_project_dir.as_ref().map(|s| ws.join(s)));
 
         let (state, matched_probe) = detect_agent_state(
             &desc,
@@ -344,9 +343,10 @@ pub fn probe_agents(
 fn resolve_agent_global_dir(desc: &AgentDescriptor) -> PathBuf {
     if let Some(env_var) = &desc.detect.env_home
         && let Ok(home_override) = std::env::var(env_var)
-            && !home_override.trim().is_empty() {
-                return PathBuf::from(home_override).join("skills");
-            }
+        && !home_override.trim().is_empty()
+    {
+        return PathBuf::from(home_override).join("skills");
+    }
     expand_path(&desc.skills.global_dir)
 }
 
@@ -375,10 +375,22 @@ fn detect_agent_state(
     project_dir: Option<&Path>,
     shared_project_dir: Option<&Path>,
 ) -> (AgentState, Option<String>) {
-    if config.agents.overrides.ignored.iter().any(|id| id == &desc.id) {
+    if config
+        .agents
+        .overrides
+        .ignored
+        .iter()
+        .any(|id| id == &desc.id)
+    {
         return (AgentState::Ignored, Some("override: ignored".into()));
     }
-    if config.agents.overrides.pinned.iter().any(|id| id == &desc.id) {
+    if config
+        .agents
+        .overrides
+        .pinned
+        .iter()
+        .any(|id| id == &desc.id)
+    {
         let probe = find_binary_or_app_probe(desc).unwrap_or_else(|| "override: pinned".into());
         return (AgentState::Pinned, Some(probe));
     }
@@ -389,15 +401,16 @@ fn detect_agent_state(
 
     // Check env_home or config_dirs
     if let Some(env_var) = &desc.detect.env_home
-        && let Ok(val) = std::env::var(env_var) {
-            let p = PathBuf::from(&val);
-            if !val.trim().is_empty() && p.exists() {
-                return (
-                    AgentState::ConfigOnly,
-                    Some(format!("env_home: ${env_var} ({})", p.display())),
-                );
-            }
+        && let Ok(val) = std::env::var(env_var)
+    {
+        let p = PathBuf::from(&val);
+        if !val.trim().is_empty() && p.exists() {
+            return (
+                AgentState::ConfigOnly,
+                Some(format!("env_home: ${env_var} ({})", p.display())),
+            );
         }
+    }
     for cfg_dir in &desc.detect.config_dirs {
         let expanded = expand_path(cfg_dir);
         if expanded.exists() {
@@ -410,19 +423,21 @@ fn detect_agent_state(
 
     // Check project dir visibility
     if let Some(proj) = project_dir
-        && proj.exists() {
-            return (
-                AgentState::ProjectVisible,
-                Some(format!("project_dir: {}", proj.display())),
-            );
-        }
+        && proj.exists()
+    {
+        return (
+            AgentState::ProjectVisible,
+            Some(format!("project_dir: {}", proj.display())),
+        );
+    }
     if let Some(shared) = shared_project_dir
-        && shared.exists() {
-            return (
-                AgentState::ProjectVisible,
-                Some(format!("shared_project_dir: {}", shared.display())),
-            );
-        }
+        && shared.exists()
+    {
+        return (
+            AgentState::ProjectVisible,
+            Some(format!("shared_project_dir: {}", shared.display())),
+        );
+    }
 
     (AgentState::NotFound, None)
 }
@@ -475,7 +490,10 @@ mod tests {
         };
         let descs = load_descriptors(&paths).unwrap();
         let ids: Vec<&str> = descs.iter().map(|(d, _)| d.id.as_str()).collect();
-        assert_eq!(ids, vec!["agy", "claude", "codex", "cursor", "opencode", "pi"]);
+        assert_eq!(
+            ids,
+            vec!["agy", "claude", "codex", "cursor", "opencode", "pi"]
+        );
 
         let agy = descs.iter().find(|(d, _)| d.id == "agy").unwrap();
         assert!(agy.0.skills.shared_root_only);

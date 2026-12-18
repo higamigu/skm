@@ -1,6 +1,6 @@
 use skm_core::adapters::mcp::collect_mcp_env_refs;
-use skm_core::agents::{ensure_user_descriptor_file, probe_agents, ResolvedAgent};
-use skm_core::config::{expand_path, AppPaths, GlobalConfig};
+use skm_core::agents::{ResolvedAgent, ensure_user_descriptor_file, probe_agents};
+use skm_core::config::{AppPaths, GlobalConfig, expand_path};
 use skm_core::discovery::parse_skill_md_str;
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
@@ -9,11 +9,11 @@ use skm_core::engine::{
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{
-    derive_preset_id, AgentSelection, GitMode, HookEvent, HookKind, Lockfile, McpTransport,
-    PresetSpec,
+    AgentSelection, GitMode, HookEvent, HookKind, Lockfile, McpTransport, PresetSpec,
+    derive_preset_id,
 };
-use skm_core::registry::{RegistryEntry, RegistryManager};
 pub use skm_core::registry::RegistrySearchHit;
+use skm_core::registry::{RegistryEntry, RegistryManager};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
@@ -355,8 +355,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &opts)
                     .map_err(|e| e.to_string())?;
-                let refresh = build_refresh(&paths, scope, workspace_root)
-                    .map_err(|e| e.to_string())?;
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(ApplyOutcome { report, refresh })
             })
             .await;
@@ -392,8 +392,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &opts)
                     .map_err(|e| e.to_string())?;
-                let refresh = build_refresh(&paths, scope, workspace_root)
-                    .map_err(|e| e.to_string())?;
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(ApplyOutcome { report, refresh })
             })
             .await;
@@ -440,8 +440,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let report = engine
                     .doctor(workspace_root.as_deref(), true)
                     .map_err(|e| e.to_string())?;
-                let refresh = build_refresh(&paths, scope, workspace_root)
-                    .map_err(|e| e.to_string())?;
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(DoctorFixOutcome { report, refresh })
             })
             .await;
@@ -490,8 +490,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
-                let path = ensure_user_descriptor_file(&paths, &agent_id)
-                    .map_err(|e| e.to_string())?;
+                let path =
+                    ensure_user_descriptor_file(&paths, &agent_id).map_err(|e| e.to_string())?;
                 if let Err(e) = open_with_os(&path) {
                     return Err(format!(
                         "descriptor available at {} (could not launch opener: {e})",
@@ -560,8 +560,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
                     .map_err(|e| e.to_string())?;
-                let refresh = build_refresh(&paths, scope, workspace_root)
-                    .map_err(|e| e.to_string())?;
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(AddOutcome {
                     added,
                     report,
@@ -593,8 +593,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
                     .map_err(|e| e.to_string())?;
-                let refresh = build_refresh(&paths, scope, workspace_root)
-                    .map_err(|e| e.to_string())?;
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(AddOutcome {
                     added: vec![id],
                     report,
@@ -631,8 +631,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
                     .map_err(|e| e.to_string())?;
-                let refresh = build_refresh(&paths, scope, workspace_root)
-                    .map_err(|e| e.to_string())?;
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(PresetAddOutcome {
                     preset_id,
                     report,
@@ -645,11 +645,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
     }
 }
 
-fn scope_base_dir(
-    paths: &AppPaths,
-    scope: LedgerScope,
-    workspace_root: Option<&Path>,
-) -> PathBuf {
+fn scope_base_dir(paths: &AppPaths, scope: LedgerScope, workspace_root: Option<&Path>) -> PathBuf {
     match scope {
         LedgerScope::Global => paths.config_dir.clone(),
         LedgerScope::Project => workspace_root
@@ -782,22 +778,23 @@ pub fn build_refresh(
                 let mut parse_error = None;
 
                 if let Some(md_path) = skill_md_path
-                    && md_path.is_file() {
-                        match std::fs::read_to_string(&md_path) {
-                            Ok(raw) => {
-                                match parse_skill_md_str(&raw, &md_path) {
-                                    Ok(parsed) => {
-                                        frontmatter_name = Some(parsed.frontmatter.name);
-                                        frontmatter_description = parsed.frontmatter.description;
-                                        body = Some(parsed.body);
-                                    }
-                                    Err(e) => parse_error = Some(e.to_string()),
+                    && md_path.is_file()
+                {
+                    match std::fs::read_to_string(&md_path) {
+                        Ok(raw) => {
+                            match parse_skill_md_str(&raw, &md_path) {
+                                Ok(parsed) => {
+                                    frontmatter_name = Some(parsed.frontmatter.name);
+                                    frontmatter_description = parsed.frontmatter.description;
+                                    body = Some(parsed.body);
                                 }
-                                skill_md_raw = Some(raw);
+                                Err(e) => parse_error = Some(e.to_string()),
                             }
-                            Err(e) => parse_error = Some(e.to_string()),
+                            skill_md_raw = Some(raw);
                         }
+                        Err(e) => parse_error = Some(e.to_string()),
                     }
+                }
 
                 details.insert(
                     id.clone(),
@@ -849,7 +846,10 @@ async fn search_registries(
 fn open_with_os(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(path).spawn().map(|_| ())
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
     }
     #[cfg(windows)]
     {
@@ -861,7 +861,9 @@ fn open_with_os(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
     }
 }
-

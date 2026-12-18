@@ -53,9 +53,15 @@ pub enum ConflictReason {
     UnmanagedExisting,
     LocalEditsDetected,
     BrokenLink,
-    UnmanagedConfigKey { key: String },
-    ConfigKeyDrift { key: String },
-    MissingRecipeBinary { binary: String },
+    UnmanagedConfigKey {
+        key: String,
+    },
+    ConfigKeyDrift {
+        key: String,
+    },
+    MissingRecipeBinary {
+        binary: String,
+    },
     RecipeVersionTooLow {
         binary: String,
         found: String,
@@ -63,10 +69,15 @@ pub enum ConflictReason {
     },
     /// The MCP server spec failed validation (missing fields, raw secret literal, or a value
     /// the target agent's config format cannot express). Only this server is skipped.
-    InvalidMcpServer { message: String },
+    InvalidMcpServer {
+        message: String,
+    },
     /// A recipe hook runs commands defined in a manifest skm does not trust by default
     /// (a team preset, or a committed project `skm.toml`).
-    UntrustedRecipeCommand { source: String, hint: String },
+    UntrustedRecipeCommand {
+        source: String,
+        hint: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,8 +223,7 @@ impl ArtifactAdapter for SkillAdapter {
         ledger: &OwnershipLedger,
         ctx: &PlanContext,
     ) -> Result<Vec<SyncOp>> {
-        let force_copy =
-            ctx.scope == LedgerScope::Project && ctx.git_mode == GitMode::Vendored;
+        let force_copy = ctx.scope == LedgerScope::Project && ctx.git_mode == GitMode::Vendored;
 
         // Compute desired targets across ALL active/pinned agents first so shared-root
         // ownership (e.g. `.agents/skills/<id>`) is never truncated by `--agent` filters.
@@ -270,11 +280,8 @@ impl ArtifactAdapter for SkillAdapter {
                     .agent_ids
                     .iter()
                     .any(|id| filter.iter().any(|f| f == id));
-                let touches_existing = ledger_entry.is_some_and(|e| {
-                    e.agent_ids
-                        .iter()
-                        .any(|id| filter.iter().any(|f| f == id))
-                });
+                let touches_existing = ledger_entry
+                    .is_some_and(|e| e.agent_ids.iter().any(|id| filter.iter().any(|f| f == id)));
                 if !touches_desired && !touches_existing {
                     continue;
                 }
@@ -472,14 +479,14 @@ impl ArtifactAdapter for SkillAdapter {
                     && (resolution == Some(ConflictResolution::Skip)
                         || !(ctx.force || resolution_forces))
                 {
-                            ops.push(SyncOp::SkipConflict {
-                                artifact_id: entry.artifact_id.clone(),
-                                agent_ids: entry.agent_ids.clone(),
-                                target: entry.target_path.clone(),
-                                reason: ConflictReason::LocalEditsDetected,
-                            });
-                            continue;
-                        }
+                    ops.push(SyncOp::SkipConflict {
+                        artifact_id: entry.artifact_id.clone(),
+                        agent_ids: entry.agent_ids.clone(),
+                        target: entry.target_path.clone(),
+                        reason: ConflictReason::LocalEditsDetected,
+                    });
+                    continue;
+                }
                 ops.push(SyncOp::Remove {
                     artifact_id: entry.artifact_id.clone(),
                     agent_ids: entry.agent_ids.clone(),

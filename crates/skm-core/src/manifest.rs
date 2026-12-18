@@ -1,4 +1,4 @@
-use crate::config::{atomic_write, LinkMode};
+use crate::config::{LinkMode, atomic_write};
 use crate::error::{Result, SkmError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -30,15 +30,13 @@ pub struct ProjectSection {
     pub link_mode: Option<LinkMode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AgentSelection {
     #[default]
     All,
     Only(Vec<String>),
     Exclude(Vec<String>),
 }
-
 
 impl AgentSelection {
     pub fn matches(&self, agent_id: &str) -> bool {
@@ -386,9 +384,14 @@ impl HookCommandOrigins {
 
     /// All layers that contributed an inline command-bearing field.
     pub fn layers(&self) -> impl Iterator<Item = ManifestLayer> {
-        [self.binary, self.install_cmd, self.uninstall_cmd, self.status_cmd]
-            .into_iter()
-            .flatten()
+        [
+            self.binary,
+            self.install_cmd,
+            self.uninstall_cmd,
+            self.status_cmd,
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -416,7 +419,11 @@ pub fn resolve_manifest(
         .skills
         .keys()
         .map(String::as_str)
-        .chain(local.into_iter().flat_map(|l| l.skills.keys().map(String::as_str)))
+        .chain(
+            local
+                .into_iter()
+                .flat_map(|l| l.skills.keys().map(String::as_str)),
+        )
         .collect();
 
     let mut merged: BTreeMap<String, ResolvedSkillEntry> = BTreeMap::new();
@@ -425,13 +432,14 @@ pub fn resolve_manifest(
     for (preset_id, preset_manifest) in expanded_presets {
         for (skill_id, spec) in &preset_manifest.skills {
             if let Some(existing) = merged.get(skill_id)
-                && !explicit_override_ids.contains(skill_id.as_str()) {
-                    return Err(SkmError::PresetCollision {
-                        skill_id: skill_id.clone(),
-                        first: existing.from_preset.clone().unwrap_or_default(),
-                        second: preset_id.clone(),
-                    });
-                }
+                && !explicit_override_ids.contains(skill_id.as_str())
+            {
+                return Err(SkmError::PresetCollision {
+                    skill_id: skill_id.clone(),
+                    first: existing.from_preset.clone().unwrap_or_default(),
+                    second: preset_id.clone(),
+                });
+            }
             merged.insert(
                 skill_id.clone(),
                 ResolvedSkillEntry {
@@ -1056,7 +1064,11 @@ fn ensure_skill_entry_table<'a>(
 }
 
 /// Losslessly updates only `[skills.<id>].agents`, creating a minimal override table when needed.
-pub fn set_skill_agents_in_manifest(path: &Path, id: &str, selection: &AgentSelection) -> Result<()> {
+pub fn set_skill_agents_in_manifest(
+    path: &Path,
+    id: &str,
+    selection: &AgentSelection,
+) -> Result<()> {
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
     let entry_table = ensure_skill_entry_table(&mut doc, path, id)?;
@@ -1300,7 +1312,11 @@ pub fn remove_hook_from_manifest(path: &Path, id: &str) -> Result<bool> {
     Ok(removed)
 }
 
-pub fn set_hook_agents_in_manifest(path: &Path, id: &str, selection: &AgentSelection) -> Result<()> {
+pub fn set_hook_agents_in_manifest(
+    path: &Path,
+    id: &str,
+    selection: &AgentSelection,
+) -> Result<()> {
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
     let entry = ensure_section_entry_table(&mut doc, path, "hooks", id)?;
@@ -1431,11 +1447,18 @@ agents = "all"
             parsed.skills["alpha"].agents,
             Some(AgentSelection::Only(vec!["claude".into()]))
         );
-        assert_eq!(parsed.skills["alpha"].subpath.as_deref(), Some("skills/alpha"));
+        assert_eq!(
+            parsed.skills["alpha"].subpath.as_deref(),
+            Some("skills/alpha")
+        );
 
         // Creating a minimal override for a preset-provided skill adds ONLY `agents`
-        set_skill_agents_in_manifest(&path, "from-preset", &AgentSelection::Exclude(vec!["pi".into()]))
-            .unwrap();
+        set_skill_agents_in_manifest(
+            &path,
+            "from-preset",
+            &AgentSelection::Exclude(vec!["pi".into()]),
+        )
+        .unwrap();
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("[skills.from-preset]"));
         let parsed = Manifest::load(&path).unwrap();
@@ -1543,7 +1566,10 @@ agents = "all"
         let parsed = Manifest::load(&path).unwrap();
         assert!(parsed.skills["my-skill"].path.is_none());
         assert!(parsed.skills["my-skill"].link_mode.is_none());
-        assert_eq!(parsed.skills["my-skill"].source.as_deref(), Some("github:org/repo"));
+        assert_eq!(
+            parsed.skills["my-skill"].source.as_deref(),
+            Some("github:org/repo")
+        );
 
         // Overwrite again without subpath/ref -> old subpath/ref must be cleared
         upsert_skill_in_manifest(

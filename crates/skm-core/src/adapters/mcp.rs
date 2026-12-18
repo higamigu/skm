@@ -1,5 +1,5 @@
 use crate::adapters::patcher::{
-    encode_key_path, patcher_for_format, read_config_key, ConfigFormat,
+    ConfigFormat, encode_key_path, patcher_for_format, read_config_key,
 };
 use crate::adapters::{ArtifactAdapter, PatchOp};
 use crate::agents::ResolvedAgent;
@@ -24,7 +24,8 @@ pub fn extract_env_var_refs(input: &str) -> Vec<String> {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i + 3 < bytes.len() {
-        if bytes[i] == b'$' && bytes[i + 1] == b'{'
+        if bytes[i] == b'$'
+            && bytes[i + 1] == b'{'
             && let Some(end_rel) = input[i + 2..].find('}')
         {
             let name = &input[i + 2..i + 2 + end_rel];
@@ -252,9 +253,9 @@ fn match_secret_token(token: &str) -> Option<&'static str> {
         "pypi-",
     ];
     PREFIXES.into_iter().find(|prefix| {
-        token.strip_prefix(prefix).is_some_and(|rest| {
-            rest.len() >= 16 && rest.chars().any(|c| c.is_ascii_digit())
-        })
+        token
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.len() >= 16 && rest.chars().any(|c| c.is_ascii_digit()))
     })
 }
 
@@ -524,7 +525,10 @@ fn render_codex_entry(
         McpTransport::Http | McpTransport::Sse => {
             if let Some(url) = &spec.url {
                 if !extract_env_var_refs(url).is_empty() {
-                    return Err(unsupported("url", "use a literal URL and move secrets to headers"));
+                    return Err(unsupported(
+                        "url",
+                        "use a literal URL and move secrets to headers",
+                    ));
                 }
                 obj.insert("url".into(), JsonValue::String(url.clone()));
             }
@@ -541,7 +545,10 @@ fn render_codex_entry(
                     } else if let Some(name) = k
                         .eq_ignore_ascii_case("authorization")
                         .then(|| v.trim())
-                        .and_then(|t| t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")))
+                        .and_then(|t| {
+                            t.strip_prefix("Bearer ")
+                                .or_else(|| t.strip_prefix("bearer "))
+                        })
                         .and_then(whole_env_ref)
                     {
                         obj.insert("bearer_token_env_var".into(), JsonValue::String(name));
@@ -614,8 +621,12 @@ impl ArtifactAdapter for McpAdapter {
                 // One invalid server must not fail the whole sync (skills and other servers
                 // still deploy); report it as a per-server conflict instead.
                 let mut targets: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-                for agent in all_sync_agents.iter().filter(|a| entry.agents.matches(a.id())) {
-                    if let Some(t) = agent.target_mcp_file(ctx.scope, ctx.workspace_root.as_deref()) {
+                for agent in all_sync_agents
+                    .iter()
+                    .filter(|a| entry.agents.matches(a.id()))
+                {
+                    if let Some(t) = agent.target_mcp_file(ctx.scope, ctx.workspace_root.as_deref())
+                    {
                         targets.entry(t).or_default().push(agent.id().to_string());
                     }
                 }
@@ -706,11 +717,8 @@ impl ArtifactAdapter for McpAdapter {
                     .agent_ids
                     .iter()
                     .any(|id| filter.iter().any(|f| f == id));
-                let touches_existing = ledger_entry.is_some_and(|e| {
-                    e.agent_ids
-                        .iter()
-                        .any(|id| filter.iter().any(|f| f == id))
-                });
+                let touches_existing = ledger_entry
+                    .is_some_and(|e| e.agent_ids.iter().any(|id| filter.iter().any(|f| f == id)));
                 if !touches_desired && !touches_existing {
                     continue;
                 }
@@ -751,15 +759,15 @@ impl ArtifactAdapter for McpAdapter {
                             });
                             continue;
                         }
-                        let acc = file_patches
-                            .entry(target_file.clone())
-                            .or_insert_with(|| FilePatchAccumulator {
+                        let acc = file_patches.entry(target_file.clone()).or_insert_with(|| {
+                            FilePatchAccumulator {
                                 format: bucket.format,
                                 artifact_ids: BTreeSet::new(),
                                 agent_ids: BTreeSet::new(),
                                 patch_ops: Vec::new(),
                                 managed_entries: Vec::new(),
-                            });
+                            }
+                        });
                         acc.artifact_ids.insert(bucket.artifact_id.clone());
                         for a in &bucket.agent_ids {
                             acc.agent_ids.insert(a.clone());
@@ -779,15 +787,15 @@ impl ArtifactAdapter for McpAdapter {
                             remove: false,
                         });
                     } else {
-                        let acc = file_patches
-                            .entry(target_file.clone())
-                            .or_insert_with(|| FilePatchAccumulator {
+                        let acc = file_patches.entry(target_file.clone()).or_insert_with(|| {
+                            FilePatchAccumulator {
                                 format: bucket.format,
                                 artifact_ids: BTreeSet::new(),
                                 agent_ids: BTreeSet::new(),
                                 patch_ops: Vec::new(),
                                 managed_entries: Vec::new(),
-                            });
+                            }
+                        });
                         acc.artifact_ids.insert(bucket.artifact_id.clone());
                         for a in &bucket.agent_ids {
                             acc.agent_ids.insert(a.clone());
@@ -834,15 +842,15 @@ impl ArtifactAdapter for McpAdapter {
                     };
 
                     if needs_patch {
-                        let acc = file_patches
-                            .entry(target_file.clone())
-                            .or_insert_with(|| FilePatchAccumulator {
+                        let acc = file_patches.entry(target_file.clone()).or_insert_with(|| {
+                            FilePatchAccumulator {
                                 format: bucket.format,
                                 artifact_ids: BTreeSet::new(),
                                 agent_ids: BTreeSet::new(),
                                 patch_ops: Vec::new(),
                                 managed_entries: Vec::new(),
-                            });
+                            }
+                        });
                         acc.artifact_ids.insert(bucket.artifact_id.clone());
                         for a in &bucket.agent_ids {
                             acc.agent_ids.insert(a.clone());
@@ -865,11 +873,9 @@ impl ArtifactAdapter for McpAdapter {
         }
 
         // 2. Plan key-level removals for previously managed MCP entries no longer desired
-        for entry in ledger.entries_for_scope(
-            ctx.scope,
-            ctx.workspace_root.as_deref(),
-            ArtifactKind::Mcp,
-        ) {
+        for entry in
+            ledger.entries_for_scope(ctx.scope, ctx.workspace_root.as_deref(), ArtifactKind::Mcp)
+        {
             let Some(managed_key) = entry.managed_key.as_ref() else {
                 continue;
             };
@@ -961,7 +967,10 @@ impl ArtifactAdapter for McpAdapter {
     }
 }
 
-fn infer_format_for_entry(entry: &crate::ledger::LedgerEntry, agents: &[ResolvedAgent]) -> ConfigFormat {
+fn infer_format_for_entry(
+    entry: &crate::ledger::LedgerEntry,
+    agents: &[ResolvedAgent],
+) -> ConfigFormat {
     for aid in &entry.agent_ids {
         if let Some(agent) = agents.iter().find(|a| a.id() == aid)
             && let Some(fmt) = agent.mcp_format()
@@ -988,7 +997,10 @@ mod tests {
         let ok_spec = McpServerSpec {
             transport: Some(McpTransport::Stdio),
             command: Some("npx".into()),
-            args: Some(vec!["-y".into(), "@modelcontextprotocol/server-postgres".into()]),
+            args: Some(vec![
+                "-y".into(),
+                "@modelcontextprotocol/server-postgres".into(),
+            ]),
             env: Some(ok_env),
             ..Default::default()
         };
@@ -1093,7 +1105,11 @@ mod tests {
             ("AUTHOR", "jane"),
             ("TOKENIZER_PATH", "/models/tok.json"),
         ]);
-        assert!(validate_mcp_spec("srv", &ok).is_ok(), "{:?}", validate_mcp_spec("srv", &ok));
+        assert!(
+            validate_mcp_spec("srv", &ok).is_ok(),
+            "{:?}",
+            validate_mcp_spec("srv", &ok)
+        );
 
         for (k, v) in [
             ("MY_VAR", "ghp_1234567890abcdef1234"),
@@ -1106,7 +1122,10 @@ mod tests {
         ] {
             let bad = stdio_with_env(&[(k, v)]);
             assert!(
-                matches!(validate_mcp_spec("srv", &bad), Err(SkmError::SecretLiteral { .. })),
+                matches!(
+                    validate_mcp_spec("srv", &bad),
+                    Err(SkmError::SecretLiteral { .. })
+                ),
                 "{k}={v} should be rejected"
             );
         }
@@ -1134,7 +1153,10 @@ mod tests {
         assert!(render_mcp_entry(&renamed, "codex_toml_mcp").is_err());
 
         let mut headers = BTreeMap::new();
-        headers.insert("Authorization".to_string(), "Bearer ${API_TOKEN}".to_string());
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ${API_TOKEN}".to_string(),
+        );
         headers.insert("X-Team".to_string(), "${TEAM_ID}".to_string());
         headers.insert("X-Static".to_string(), "v1".to_string());
         let http = McpServerSpec {

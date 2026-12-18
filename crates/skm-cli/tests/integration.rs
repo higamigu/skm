@@ -153,7 +153,11 @@ ignored = ["agy", "cursor", "opencode", "pi"]
 
     // 1. skm init
     let out = env.skm(ws.path(), &["init"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(ws.path().join("skm.toml").is_file());
 
     // 2. skm add multi-skill repo without --skill or --all fails with exit 3
@@ -164,20 +168,25 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     // 3. skm add --skill alpha-skill
     let out = env.skm(
         ws.path(),
-        &[
-            "add",
-            &bare_arg,
-            "--skill",
-            "alpha-skill",
-            "--ref",
-            "main",
-        ],
+        &["add", &bare_arg, "--skill", "alpha-skill", "--ref", "main"],
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Targets created for both pinned agents
-    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
-    assert!(ws.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        ws.path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        ws.path()
+            .join(".codex/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
     assert!(ws.path().join("skm.lock").is_file());
 
     // local_exclude kept git status clean (only skm.toml and skm.lock untracked, NOT .claude/ or .codex/)
@@ -207,16 +216,29 @@ ignored = ["agy", "cursor", "opencode", "pi"]
 
     // 6. `skm update` updates lockfile and deployed content to v2
     let out = env.skm(ws.path(), &["update"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let deployed = std::fs::read_to_string(ws.path().join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deployed =
+        std::fs::read_to_string(ws.path().join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
     assert!(deployed.contains("# Alpha v2"));
 
     // 7. Offline sync: delete upstream bare repo completely, remove symlink/junction, re-sync from store/cache
     std::fs::remove_dir_all(&bare).unwrap();
     skm_core::engine::cleanup_path(&ws.path().join(".claude/skills/alpha-skill")).unwrap();
     let out = env.skm(ws.path(), &["sync"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws.path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
 
     // 8. Lockfile integrity check: tamper with skm.lock content_hash -> exit 1
     let lock_path = ws.path().join("skm.lock");
@@ -236,7 +258,11 @@ ignored = ["agy", "cursor", "opencode", "pi"]
 
     // 9. Remove skill + GC cleans up store blobs
     let out = env.skm(ws.path(), &["remove", "alpha-skill", "--purge-store"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(!ws.path().join(".claude/skills/alpha-skill").exists());
 
     // Stale workspace GC test: delete workspace after re-adding a local skill
@@ -280,7 +306,11 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let ws = TempDir::new().unwrap();
     let src = ws.path().join("src-skill");
     std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("SKILL.md"), "---\nname: safe-skill\n---\noriginal\n").unwrap();
+    std::fs::write(
+        src.join("SKILL.md"),
+        "---\nname: safe-skill\n---\noriginal\n",
+    )
+    .unwrap();
 
     // Pre-create an unmanaged directory at .claude/skills/safe-skill
     let target = ws.path().join(".claude/skills/safe-skill");
@@ -311,34 +341,53 @@ agents = ["claude"]
 
     // 2. `--adopt` takes ownership cleanly (vendored forces Managed Copy)
     let out = env.skm(ws.path(), &["sync", "--adopt"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert!(target.join("SKILL.md").is_file());
 
     // 3. Local edit to managed copy is protected on next sync (exit code 2)
-    std::fs::write(target.join("SKILL.md"), "---\nname: safe-skill\n---\nmy local edit\n").unwrap();
+    std::fs::write(
+        target.join("SKILL.md"),
+        "---\nname: safe-skill\n---\nmy local edit\n",
+    )
+    .unwrap();
     let out = env.skm(ws.path(), &["sync"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(std::fs::read_to_string(target.join("SKILL.md"))
-        .unwrap()
-        .contains("my local edit"));
+    assert!(
+        std::fs::read_to_string(target.join("SKILL.md"))
+            .unwrap()
+            .contains("my local edit")
+    );
 
     // 4. `skm doctor` detects copy_drift (exit code 2)
     let out = env.skm(ws.path(), &["doctor", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(doc["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d["code"] == "copy_drift"));
+    assert!(
+        doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "copy_drift")
+    );
 
     // 5. `--force` restores original content
     let out = env.skm(ws.path(), &["sync", "--force"]);
     assert!(out.status.success());
-    assert!(std::fs::read_to_string(target.join("SKILL.md"))
-        .unwrap()
-        .contains("original"));
+    assert!(
+        std::fs::read_to_string(target.join("SKILL.md"))
+            .unwrap()
+            .contains("original")
+    );
 }
 
 #[test]
@@ -388,7 +437,11 @@ agents = "all"
     .unwrap();
 
     let out = env.skm(&wt, &["sync", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Only ONE target materialized under `.agents/skills/shared-one`
     assert!(wt.join(".agents/skills/shared-one/SKILL.md").is_file());
@@ -444,10 +497,18 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     .unwrap();
 
     let out = env.skm(ws.path(), &["sync"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Preset expanded & locked in skm.lock, but local override limited deployment to claude only
-    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        ws.path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
     assert!(!ws.path().join(".codex/skills/alpha-skill").exists());
 
     let lock = std::fs::read_to_string(ws.path().join("skm.lock")).unwrap();
@@ -493,7 +554,11 @@ fn registry_search_and_add_uses_static_catalog_references() {
             }
         ]
     });
-    std::fs::write(&catalog_path, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    std::fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog_json).unwrap(),
+    )
+    .unwrap();
     env.write_config(&format!(
         r#"
 schema_version = 1
@@ -516,11 +581,19 @@ enabled = true
     let ws = TempDir::new().unwrap();
     init_git_workspace(ws.path());
     let out = env.skm(ws.path(), &["init"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Search JSON + human output
     let out = env.skm(ws.path(), &["search", "alpha", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let hits = hits.as_array().unwrap();
     assert_eq!(hits.len(), 1);
@@ -538,20 +611,45 @@ enabled = true
 
     // Explicit registry reference
     let out = env.skm(ws.path(), &["add", "registry:company/alpha-skill"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
-    assert!(ws.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws.path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        ws.path()
+            .join(".codex/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
-    assert!(manifest.contains("registry = \"company\""), "manifest: {manifest}");
+    assert!(
+        manifest.contains("registry = \"company\""),
+        "manifest: {manifest}"
+    );
     assert!(manifest.contains("subpath = \"skills/alpha-skill\""));
 
     // Bare skill-id reference resolved against enabled registries
     let out = env.skm(ws.path(), &["add", "beta-skill"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ws.path().join(".claude/skills/beta-skill/SKILL.md").is_file());
-    assert!(std::fs::read_to_string(ws.path().join("skm.toml"))
-        .unwrap()
-        .contains("[skills.beta-skill]"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws.path()
+            .join(".claude/skills/beta-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("[skills.beta-skill]")
+    );
 
     // Unknown/malformed references exit 3
     let out = env.skm(ws.path(), &["add", "missing-skill"]);
@@ -582,49 +680,112 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     let ws_base = TempDir::new().unwrap();
     init_git_workspace(ws_base.path());
     let out = env.skm(ws_base.path(), &["init"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = env.skm(
         ws_base.path(),
-        &["add", toml_path(&bare).as_str(), "--preset", "--ref", "main"],
+        &[
+            "add",
+            toml_path(&bare).as_str(),
+            "--preset",
+            "--ref",
+            "main",
+        ],
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let manifest = std::fs::read_to_string(ws_base.path().join("skm.toml")).unwrap();
-    assert!(manifest.contains("[presets.upstream]"), "manifest: {manifest}");
+    assert!(
+        manifest.contains("[presets.upstream]"),
+        "manifest: {manifest}"
+    );
     let lock = std::fs::read_to_string(ws_base.path().join("skm.lock")).unwrap();
     assert!(lock.contains("[[presets]]"), "lock: {lock}");
     assert!(lock.contains("id = \"upstream\""));
     assert!(lock.contains("from_preset = \"upstream\""));
-    assert!(ws_base.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
-    assert!(ws_base.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        ws_base
+            .path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        ws_base
+            .path()
+            .join(".codex/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
     assert!(!ws_base.path().join(".claude/skills/beta-skill").exists());
 
     // 2. Local manifest preset add + skm.local.toml skill override merging
     let ws_local = TempDir::new().unwrap();
     init_git_workspace(ws_local.path());
     let out = env.skm(ws_local.path(), &["init"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = env.skm(
         ws_local.path(),
-        &["add", toml_path(&bare).as_str(), "--preset", "--local", "--ref", "main"],
+        &[
+            "add",
+            toml_path(&bare).as_str(),
+            "--preset",
+            "--local",
+            "--ref",
+            "main",
+        ],
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let local_manifest = std::fs::read_to_string(ws_local.path().join("skm.local.toml")).unwrap();
     assert!(local_manifest.contains("[presets.upstream]"));
-    assert!(!std::fs::read_to_string(ws_local.path().join("skm.toml"))
-        .unwrap()
-        .contains("[presets.upstream]"));
+    assert!(
+        !std::fs::read_to_string(ws_local.path().join("skm.toml"))
+            .unwrap()
+            .contains("[presets.upstream]")
+    );
     let lock = std::fs::read_to_string(ws_local.path().join("skm.lock")).unwrap();
     assert!(lock.contains("[[presets]]"));
-    assert!(ws_local.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
-    assert!(ws_local.path().join(".codex/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        ws_local
+            .path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        ws_local
+            .path()
+            .join(".codex/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
 
     // Narrow the preset skill via skm.local.toml override -> codex target removed
     let mut updated_local = local_manifest;
     updated_local.push_str("\n[skills.alpha-skill]\nagents = [\"claude\"]\n");
     std::fs::write(ws_local.path().join("skm.local.toml"), updated_local).unwrap();
     let out = env.skm(ws_local.path(), &["sync"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ws_local.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws_local
+            .path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
     assert!(!ws_local.path().join(".codex/skills/alpha-skill").exists());
 
     // 3. Tampered preset lock content hash fails integrity check with exit 1
@@ -646,11 +807,13 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     let out = env.skm(ws_local.path(), &["doctor", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d["code"] == "unlocked_preset"));
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "unlocked_preset")
+    );
     std::fs::write(&lock_path, original_lock).unwrap();
 
     // 5. Removing the local preset prunes it from skm.lock and removes deployed targets
@@ -660,7 +823,11 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     )
     .unwrap();
     let out = env.skm(ws_local.path(), &["sync"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(!ws_local.path().join(".claude/skills/alpha-skill").exists());
     let lock = std::fs::read_to_string(&lock_path).unwrap();
     assert!(!lock.contains("[[presets]]"), "lock: {lock}");
@@ -682,14 +849,32 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let ws = TempDir::new().unwrap();
     init_git_workspace(ws.path());
     let out = env.skm(ws.path(), &["init"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let out = env.skm(
         ws.path(),
-        &["add", toml_path(&bare).as_str(), "--preset", "--ref", "main"],
+        &[
+            "add",
+            toml_path(&bare).as_str(),
+            "--preset",
+            "--ref",
+            "main",
+        ],
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws.path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
     assert!(!ws.path().join(".claude/skills/beta-skill").exists());
 
     // Upstream preset revision adds beta-skill
@@ -714,21 +899,30 @@ agents = "all"
     std::fs::write(work.join("preset.toml"), preset_v2).unwrap();
     git(&work, &["add", "preset.toml"]);
     git(&work, &["commit", "-m", "preset v2"]);
-    git(
-        &work,
-        &["push", toml_path(&bare).as_str(), "main"],
-    );
+    git(&work, &["push", toml_path(&bare).as_str(), "main"]);
 
     let out = env.skm(ws.path(), &["update", "--check", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     let items: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(items.as_array().unwrap().iter().any(|item| {
-        item["skill_id"] == "preset:upstream" && item["has_update"] == true
-    }));
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["skill_id"] == "preset:upstream" && item["has_update"] == true })
+    );
 
     let out = env.skm(ws.path(), &["update"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ws.path().join(".claude/skills/beta-skill/SKILL.md").is_file());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws.path()
+            .join(".claude/skills/beta-skill/SKILL.md")
+            .is_file()
+    );
     let lock = std::fs::read_to_string(ws.path().join("skm.lock")).unwrap();
     assert!(lock.contains("from_preset = \"upstream\""));
 }
@@ -772,7 +966,11 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 
     let bare_arg = toml_path(&bare);
     let out = env.skm(ws.path(), &["add", &bare_arg, "--all", "--ref", "main"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Push updates to BOTH alpha-skill and beta-skill
     std::fs::write(
@@ -795,31 +993,57 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 
     // `skm update alpha-skill --json` updates ONLY alpha-skill and emits a single JSON object
     let out = env.skm(ws.path(), &["update", "alpha-skill", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(parsed.is_object(), "single-scope update --json should be object: {parsed}");
+    assert!(
+        parsed.is_object(),
+        "single-scope update --json should be object: {parsed}"
+    );
 
-    let alpha = std::fs::read_to_string(ws.path().join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
-    let beta = std::fs::read_to_string(ws.path().join(".claude/skills/beta-skill/SKILL.md")).unwrap();
+    let alpha =
+        std::fs::read_to_string(ws.path().join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
+    let beta =
+        std::fs::read_to_string(ws.path().join(".claude/skills/beta-skill/SKILL.md")).unwrap();
     assert!(alpha.contains("# Alpha v2"), "alpha was: {alpha}");
-    assert!(beta.contains("# Beta v1"), "beta should stay pinned at v1, was: {beta}");
+    assert!(
+        beta.contains("# Beta v1"),
+        "beta should stay pinned at v1, was: {beta}"
+    );
 
     // Manifest edit changing subpath invalidates stale lockfile fast-path
     let manifest_path = ws.path().join("skm.toml");
     let manifest_raw = std::fs::read_to_string(&manifest_path).unwrap();
-    let edited = manifest_raw.replace("subpath = \"skills/beta-skill\"", "subpath = \"skills/alpha-skill\"");
+    let edited = manifest_raw.replace(
+        "subpath = \"skills/beta-skill\"",
+        "subpath = \"skills/alpha-skill\"",
+    );
     std::fs::write(&manifest_path, edited).unwrap();
     let out = env.skm(ws.path(), &["sync"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let beta_now = std::fs::read_to_string(ws.path().join(".claude/skills/beta-skill/SKILL.md")).unwrap();
-    assert!(beta_now.contains("# Alpha v2"), "manifest subpath edit should re-materialize: {beta_now}");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let beta_now =
+        std::fs::read_to_string(ws.path().join(".claude/skills/beta-skill/SKILL.md")).unwrap();
+    assert!(
+        beta_now.contains("# Alpha v2"),
+        "manifest subpath edit should re-materialize: {beta_now}"
+    );
 }
 
 #[test]
 fn agents_cli_rejects_conflicting_override_flags() {
     let env = TestEnv::new();
     let ws = TempDir::new().unwrap();
-    let out = env.skm(ws.path(), &["agents", "--pin", "claude", "--ignore", "claude"]);
+    let out = env.skm(
+        ws.path(),
+        &["agents", "--pin", "claude", "--ignore", "claude"],
+    );
     assert_eq!(out.status.code(), Some(3));
 }
 
@@ -892,7 +1116,11 @@ ignored = ["agy", "cursor", "pi"]
             "DATABASE_URL=${DATABASE_URL}",
         ],
     );
-    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 
     let opencode_raw = std::fs::read_to_string(ws.path().join("opencode.json")).unwrap();
     assert!(opencode_raw.contains("// Keep my comment"));
@@ -945,15 +1173,25 @@ ignored = ["agy", "cursor", "pi"]
     let rec = env.skm(ws.path(), &["hooks", "recipes", "--json"]);
     assert!(rec.status.success());
     let rec_json: serde_json::Value = serde_json::from_slice(&rec.stdout).unwrap();
-    assert!(rec_json
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["recipe_id"] == "rtk"));
+    assert!(
+        rec_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["recipe_id"] == "rtk")
+    );
 
     // 6. Removing MCP and Hook cleans up managed entries while preserving comments
-    assert!(env.skm(ws.path(), &["mcp", "remove", "postgres"]).status.success());
-    assert!(env.skm(ws.path(), &["hooks", "remove", "lint-guard"]).status.success());
+    assert!(
+        env.skm(ws.path(), &["mcp", "remove", "postgres"])
+            .status
+            .success()
+    );
+    assert!(
+        env.skm(ws.path(), &["hooks", "remove", "lint-guard"])
+            .status
+            .success()
+    );
     let opencode_after = std::fs::read_to_string(ws.path().join("opencode.json")).unwrap();
     assert!(opencode_after.contains("// Keep my comment"));
     assert!(!opencode_after.contains("\"postgres\""));
@@ -1012,7 +1250,11 @@ ignored = ["codex", "cursor", "opencode", "pi"]
     assert_eq!(status_json["rows"][0]["cells"]["claude"], "linked");
 
     let rm = env.skm(tmp.path(), &["remove", "alpha-skill", "--global"]);
-    assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
+    assert!(
+        rm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
     assert!(std::fs::symlink_metadata(&agy_target).is_err());
     assert!(std::fs::symlink_metadata(&claude_target).is_err());
 }
@@ -1077,8 +1319,16 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{}",
         String::from_utf8_lossy(&add_out.stderr)
     );
-    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
-    assert!(ws.path().join(".claude/skills/beta-skill/SKILL.md").is_file());
+    assert!(
+        ws.path()
+            .join(".claude/skills/alpha-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        ws.path()
+            .join(".claude/skills/beta-skill/SKILL.md")
+            .is_file()
+    );
 
     // 3. `skm ls` alias works
     let ls_out = env.skm(ws.path(), &["ls"]);
@@ -1107,8 +1357,14 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         String::from_utf8_lossy(&mcp_http.stderr)
     );
     let manifest_after = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
-    assert!(manifest_after.contains("command = \"npx\""), "{manifest_after}");
-    assert!(manifest_after.contains("transport = \"http\""), "{manifest_after}");
+    assert!(
+        manifest_after.contains("command = \"npx\""),
+        "{manifest_after}"
+    );
+    assert!(
+        manifest_after.contains("transport = \"http\""),
+        "{manifest_after}"
+    );
     assert!(
         manifest_after.contains("url = \"https://mcp.example.com/v1\""),
         "{manifest_after}"
@@ -1117,14 +1373,26 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     // 5. `skm hooks add` with `-- <cmd>` and `skm hooks disable` alias
     let hook_out = env.skm(
         ws.path(),
-        &["hooks", "add", "guard", "-e", "pre-tool-use", "--", "./scripts/guard.sh"],
+        &[
+            "hooks",
+            "add",
+            "guard",
+            "-e",
+            "pre-tool-use",
+            "--",
+            "./scripts/guard.sh",
+        ],
     );
     assert!(
         hook_out.status.success(),
         "{}",
         String::from_utf8_lossy(&hook_out.stderr)
     );
-    assert!(env.skm(ws.path(), &["hooks", "disable", "guard"]).status.success());
+    assert!(
+        env.skm(ws.path(), &["hooks", "disable", "guard"])
+            .status
+            .success()
+    );
     assert!(env.skm(ws.path(), &["rm", "beta-skill"]).status.success());
     assert!(!ws.path().join(".claude/skills/beta-skill").exists());
 }
@@ -1220,7 +1488,10 @@ ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
     let out2 = empty_env.skm(ws2.path(), &["init"]);
     assert!(out2.status.success());
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
-    assert!(stdout2.contains("No supported agents detected yet"), "{stdout2}");
+    assert!(
+        stdout2.contains("No supported agents detected yet"),
+        "{stdout2}"
+    );
 }
 
 #[test]
@@ -1251,7 +1522,10 @@ fn add_relativizes_in_project_absolute_path_and_warns_for_external_path() {
         "unexpected warning for in-project skill"
     );
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
-    assert!(manifest.contains("path = \"./skills/inside\""), "{manifest}");
+    assert!(
+        manifest.contains("path = \"./skills/inside\""),
+        "{manifest}"
+    );
 
     // 2. External absolute path in committed skm.toml emits a portability warning
     let ext_dir = outside.path().join("ext-skill");
@@ -1302,10 +1576,22 @@ fn add_multi_skill_non_tty_lists_skills_one_per_line_with_descriptions() {
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("invalid argument:"), "{stderr}");
-    assert!(stderr.contains("This source contains 2 skills."), "{stderr}");
-    assert!(stderr.contains("  - alpha-skill — Handles alpha tasks"), "{stderr}");
-    assert!(stderr.contains("  - beta-skill — Handles beta workflows"), "{stderr}");
-    assert!(stderr.contains("--skill <name> [--skill <name2>]"), "{stderr}");
+    assert!(
+        stderr.contains("This source contains 2 skills."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("  - alpha-skill — Handles alpha tasks"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("  - beta-skill — Handles beta workflows"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--skill <name> [--skill <name2>]"),
+        "{stderr}"
+    );
     assert!(stderr.contains("--all"), "{stderr}");
 }
 
@@ -1327,7 +1613,10 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let missing = env.skm(ws.path(), &["add", "./nope", "--no-sync"]);
     assert_eq!(missing.status.code(), Some(3));
     let missing_err = String::from_utf8_lossy(&missing.stderr);
-    assert!(missing_err.contains("folder './nope' not found"), "{missing_err}");
+    assert!(
+        missing_err.contains("folder './nope' not found"),
+        "{missing_err}"
+    );
     assert!(!missing_err.contains("git command failed"), "{missing_err}");
 
     // 2. SKILL.md without frontmatter shows a copy-pasteable header example (no "manifest error")
@@ -1349,17 +1638,27 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "---\nname: my-skill\ndescription: Good\n---\n# Good\n",
     )
     .unwrap();
-    assert!(env.skm(ws.path(), &["add", "./my-skill", "--no-sync"]).status.success());
+    assert!(
+        env.skm(ws.path(), &["add", "./my-skill", "--no-sync"])
+            .status
+            .success()
+    );
 
     let typo_rm = env.skm(ws.path(), &["remove", "my-skil"]);
     assert_eq!(typo_rm.status.code(), Some(3));
     let typo_rm_err = String::from_utf8_lossy(&typo_rm.stderr);
-    assert!(typo_rm_err.contains("did you mean 'my-skill'"), "{typo_rm_err}");
+    assert!(
+        typo_rm_err.contains("did you mean 'my-skill'"),
+        "{typo_rm_err}"
+    );
 
     let typo_agent = env.skm(ws.path(), &["agents", "--pin", "claud"]);
     assert_eq!(typo_agent.status.code(), Some(3));
     let typo_agent_err = String::from_utf8_lossy(&typo_agent.stderr);
-    assert!(typo_agent_err.contains("did you mean 'claude'"), "{typo_agent_err}");
+    assert!(
+        typo_agent_err.contains("did you mean 'claude'"),
+        "{typo_agent_err}"
+    );
 }
 
 #[test]
@@ -1391,65 +1690,134 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(env.skm(ws.path(), &["init"]).status.success());
     let g_arg = global_skill_src.path().to_string_lossy().to_string();
     let p_arg = proj_skill_src.path().to_string_lossy().to_string();
-    assert!(env.skm(ws.path(), &["add", &g_arg, "-g", "--no-sync"]).status.success());
-    assert!(env.skm(ws.path(), &["add", &p_arg, "--no-sync"]).status.success());
     assert!(
-        env.skm(ws.path(), &["mcp", "add", "gmcp", "-g", "--no-sync", "--", "npx", "srv"])
+        env.skm(ws.path(), &["add", &g_arg, "-g", "--no-sync"])
             .status
             .success()
     );
     assert!(
-        env.skm(ws.path(), &["hooks", "add", "ghook", "-g", "--no-sync", "-e", "pre-tool-use", "--", "echo", "hi"])
+        env.skm(ws.path(), &["add", &p_arg, "--no-sync"])
             .status
             .success()
+    );
+    assert!(
+        env.skm(
+            ws.path(),
+            &["mcp", "add", "gmcp", "-g", "--no-sync", "--", "npx", "srv"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.skm(
+            ws.path(),
+            &[
+                "hooks",
+                "add",
+                "ghook",
+                "-g",
+                "--no-sync",
+                "-e",
+                "pre-tool-use",
+                "--",
+                "echo",
+                "hi"
+            ]
+        )
+        .status
+        .success()
     );
 
     assert!(
-        env.skm(ws.path(), &["mcp", "add", "glocal", "-g", "--local", "--no-sync", "--", "npx", "srv"])
-            .status
-            .success()
+        env.skm(
+            ws.path(),
+            &[
+                "mcp",
+                "add",
+                "glocal",
+                "-g",
+                "--local",
+                "--no-sync",
+                "--",
+                "npx",
+                "srv"
+            ]
+        )
+        .status
+        .success()
     );
 
     // Project -> Global hints
     let mcp_local = env.skm(ws.path(), &["mcp", "remove", "glocal", "--no-sync"]);
     assert_eq!(mcp_local.status.code(), Some(3));
     let mcp_local_err = String::from_utf8_lossy(&mcp_local.stderr);
-    assert!(mcp_local_err.contains("skm mcp remove -g glocal --local"), "{mcp_local_err}");
+    assert!(
+        mcp_local_err.contains("skm mcp remove -g glocal --local"),
+        "{mcp_local_err}"
+    );
 
     let rm_proj = env.skm(ws.path(), &["remove", "global-only"]);
     assert_eq!(rm_proj.status.code(), Some(3));
     let rm_proj_err = String::from_utf8_lossy(&rm_proj.stderr);
-    assert!(rm_proj_err.contains("found in Global scope"), "{rm_proj_err}");
-    assert!(rm_proj_err.contains("skm remove -g global-only"), "{rm_proj_err}");
+    assert!(
+        rm_proj_err.contains("found in Global scope"),
+        "{rm_proj_err}"
+    );
+    assert!(
+        rm_proj_err.contains("skm remove -g global-only"),
+        "{rm_proj_err}"
+    );
 
     let up_proj = env.skm(ws.path(), &["update", "--check", "global-only"]);
     assert_eq!(up_proj.status.code(), Some(3));
     let up_proj_err = String::from_utf8_lossy(&up_proj.stderr);
-    assert!(up_proj_err.contains("skm update --check -g global-only"), "{up_proj_err}");
+    assert!(
+        up_proj_err.contains("skm update --check -g global-only"),
+        "{up_proj_err}"
+    );
 
     let mcp_proj = env.skm(ws.path(), &["mcp", "remove", "gmcp", "--no-sync"]);
     assert_eq!(mcp_proj.status.code(), Some(3));
     let mcp_proj_err = String::from_utf8_lossy(&mcp_proj.stderr);
-    assert!(mcp_proj_err.contains("skm mcp remove -g gmcp"), "{mcp_proj_err}");
+    assert!(
+        mcp_proj_err.contains("skm mcp remove -g gmcp"),
+        "{mcp_proj_err}"
+    );
 
     let hook_proj = env.skm(ws.path(), &["hooks", "remove", "ghook", "--no-sync"]);
     assert_eq!(hook_proj.status.code(), Some(3));
     let hook_proj_err = String::from_utf8_lossy(&hook_proj.stderr);
-    assert!(hook_proj_err.contains("skm hooks remove -g ghook"), "{hook_proj_err}");
+    assert!(
+        hook_proj_err.contains("skm hooks remove -g ghook"),
+        "{hook_proj_err}"
+    );
 
     // Global -> Project reverse hint (-g passed for a project-only skill)
     let rm_global = env.skm(ws.path(), &["remove", "-g", "proj-only"]);
     assert_eq!(rm_global.status.code(), Some(3));
     let rm_global_err = String::from_utf8_lossy(&rm_global.stderr);
-    assert!(rm_global_err.contains("found in this project"), "{rm_global_err}");
-    assert!(rm_global_err.contains("skm remove proj-only"), "{rm_global_err}");
+    assert!(
+        rm_global_err.contains("found in this project"),
+        "{rm_global_err}"
+    );
+    assert!(
+        rm_global_err.contains("skm remove proj-only"),
+        "{rm_global_err}"
+    );
 
     // Same-named skill in both scopes: removing from project notes global copy is unchanged
-    assert!(env.skm(ws.path(), &["add", &p_arg, "-g", "--no-sync"]).status.success());
+    assert!(
+        env.skm(ws.path(), &["add", &p_arg, "-g", "--no-sync"])
+            .status
+            .success()
+    );
     let rm_both = env.skm(ws.path(), &["remove", "proj-only"]);
     assert!(rm_both.status.success());
     let rm_both_out = String::from_utf8_lossy(&rm_both.stdout);
-    assert!(rm_both_out.contains("also exists in Global scope"), "{rm_both_out}");
+    assert!(
+        rm_both_out.contains("also exists in Global scope"),
+        "{rm_both_out}"
+    );
 }
 
 #[test]
@@ -1481,7 +1849,10 @@ ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
     );
     let add_stdout = String::from_utf8_lossy(&add_out.stdout);
     assert!(!add_stdout.contains("Already in sync."), "{add_stdout}");
-    assert!(add_stdout.contains("no supported agents detected"), "{add_stdout}");
+    assert!(
+        add_stdout.contains("no supported agents detected"),
+        "{add_stdout}"
+    );
     assert!(add_stdout.contains("nothing was deployed"), "{add_stdout}");
     assert!(add_stdout.contains("Claude Code (claude)"), "{add_stdout}");
     assert!(add_stdout.contains("skm agents --pin"), "{add_stdout}");
@@ -1499,8 +1870,14 @@ ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
 
     let sync_out = env.skm(ws.path(), &["sync"]);
     let sync_stdout = String::from_utf8_lossy(&sync_out.stdout);
-    assert!(sync_stdout.contains("no supported agents detected"), "{sync_stdout}");
-    assert!(!sync_stdout.contains("Saved to the manifest"), "{sync_stdout}");
+    assert!(
+        sync_stdout.contains("no supported agents detected"),
+        "{sync_stdout}"
+    );
+    assert!(
+        !sync_stdout.contains("Saved to the manifest"),
+        "{sync_stdout}"
+    );
 }
 
 #[test]
@@ -1523,7 +1900,11 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     )
     .unwrap();
     assert!(env.skm(ws.path(), &["init"]).status.success());
-    assert!(env.skm(ws.path(), &["add", "./myskill", "--no-sync"]).status.success());
+    assert!(
+        env.skm(ws.path(), &["add", "./myskill", "--no-sync"])
+            .status
+            .success()
+    );
 
     let out = env.skm(ws.path(), &["sync", "--agent", "cursor"]);
     let stdout = String::from_utf8_lossy(&out.stdout);

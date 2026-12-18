@@ -12,8 +12,9 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn resolve() -> Result<Self> {
-        let proj = ProjectDirs::from("", "", "skm")
-            .ok_or_else(|| SkmError::Other(anyhow::anyhow!("could not resolve OS home directories")))?;
+        let proj = ProjectDirs::from("", "", "skm").ok_or_else(|| {
+            SkmError::Other(anyhow::anyhow!("could not resolve OS home directories"))
+        })?;
 
         let config_dir = if let Ok(v) = std::env::var("SKM_CONFIG_DIR") {
             if !v.trim().is_empty() {
@@ -246,9 +247,7 @@ fn levenshtein_ci(a: &str, b: &str) -> usize {
         curr[0] = i + 1;
         for (j, &cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -321,8 +320,9 @@ impl GlobalConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let serialized = toml::to_string_pretty(self)
-            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to serialize config.toml: {e}")))?;
+        let serialized = toml::to_string_pretty(self).map_err(|e| {
+            SkmError::Other(anyhow::anyhow!("failed to serialize config.toml: {e}"))
+        })?;
         atomic_write(&path, serialized.as_bytes())
     }
 }
@@ -340,13 +340,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| SkmError::InvalidArgument(format!("path has no parent: {}", path.display())))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let parent = path.parent().ok_or_else(|| {
+        SkmError::InvalidArgument(format!("path has no parent: {}", path.display()))
+    })?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let prefix = format!(".{file_name}.skm-tmp-");
     let mut tmp = tempfile::Builder::new()
         .prefix(&prefix)
@@ -370,14 +367,15 @@ pub fn expand_path(raw: &str) -> PathBuf {
 
     // Expand leading ~
     if (s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
-        && let Some(home) = home_dir() {
-            let suffix = if s.len() > 2 { &s[2..] } else { "" };
-            return if suffix.is_empty() {
-                home
-            } else {
-                home.join(suffix)
-            };
-        }
+        && let Some(home) = home_dir()
+    {
+        let suffix = if s.len() > 2 { &s[2..] } else { "" };
+        return if suffix.is_empty() {
+            home
+        } else {
+            home.join(suffix)
+        };
+    }
 
     PathBuf::from(s)
 }
@@ -445,13 +443,15 @@ fn expand_unix_env_vars(input: &str) -> String {
 
 pub fn home_dir() -> Option<PathBuf> {
     if let Ok(h) = std::env::var("HOME")
-        && !h.is_empty() {
-            return Some(PathBuf::from(h));
-        }
+        && !h.is_empty()
+    {
+        return Some(PathBuf::from(h));
+    }
     if let Ok(h) = std::env::var("USERPROFILE")
-        && !h.is_empty() {
-            return Some(PathBuf::from(h));
-        }
+        && !h.is_empty()
+    {
+        return Some(PathBuf::from(h));
+    }
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 

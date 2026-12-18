@@ -196,10 +196,11 @@ impl OwnershipLedger {
         self.entries.retain(|entry| {
             if entry.scope == LedgerScope::Project
                 && let Some(ws) = &entry.workspace_root
-                    && !ws.exists() {
-                        pruned.push(entry.clone());
-                        return false;
-                    }
+                && !ws.exists()
+            {
+                pruned.push(entry.clone());
+                return false;
+            }
             true
         });
         pruned

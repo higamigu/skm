@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use skm_core::config::AppPaths;
 use skm_core::engine::CellStatus;
 use skm_core::ledger::LedgerScope;
@@ -180,7 +180,11 @@ async fn dashboard_flow_refresh_stage_toggle_undo_and_apply() {
         "claude should be off before toggling"
     );
     assert!(
-        app.details["demo-skill"].body.as_deref().unwrap().contains("Hello preview world")
+        app.details["demo-skill"]
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("Hello preview world")
     );
 
     // Preview drawer renders SKILL.md content and the matrix tab chrome
@@ -214,9 +218,11 @@ async fn dashboard_flow_refresh_stage_toggle_undo_and_apply() {
     // Undo restores the previous manifest and clears the staged plan
     press(&mut app, KeyCode::Char('u'));
     pump(&mut app, &mut worker).await;
-    assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
-        .unwrap()
-        .contains("agents = [\"claude\"]"));
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("agents = [\"claude\"]")
+    );
     assert!(app.plan.ops.is_empty());
 
     // Stage again, open Diff & Apply modal, and apply
@@ -252,11 +258,16 @@ async fn conflict_modal_adopts_unmanaged_target_per_conflict() {
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
-    assert!(app.plan.ops.iter().any(|op| matches!(
-        op,
-        skm_core::engine::plan::SyncOp::SkipConflict { .. }
-    )));
-    assert_eq!(app.display_cell("demo-skill", "claude"), CellGlyph::Conflict);
+    assert!(
+        app.plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, skm_core::engine::plan::SyncOp::SkipConflict { .. }))
+    );
+    assert_eq!(
+        app.display_cell("demo-skill", "claude"),
+        CellGlyph::Conflict
+    );
     let screen = render_text(&app, 140, 35);
     assert!(screen.contains('⚠'));
 
@@ -269,17 +280,24 @@ async fn conflict_modal_adopts_unmanaged_target_per_conflict() {
 
     // Select conflict and mark it Adopt
     press(&mut app, KeyCode::Char('a'));
-    assert!(app.diff_modal.resolutions.values().any(|r| *r == skm_core::engine::ConflictResolution::Adopt));
+    assert!(
+        app.diff_modal
+            .resolutions
+            .values()
+            .any(|r| *r == skm_core::engine::ConflictResolution::Adopt)
+    );
 
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
     assert_eq!(app.modal, None);
     assert!(unmanaged.join("SKILL.md").is_file());
     assert!(!unmanaged.join("CUSTOM.txt").exists());
-    assert!(!app.plan.ops.iter().any(|op| matches!(
-        op,
-        skm_core::engine::plan::SyncOp::SkipConflict { .. }
-    )));
+    assert!(
+        !app.plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, skm_core::engine::plan::SyncOp::SkipConflict { .. }))
+    );
 }
 
 #[tokio::test]
@@ -315,18 +333,23 @@ async fn discover_source_dedupes_duplicate_skill_names() {
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
 
-    let picker = app.source_picker.as_ref().expect("multi-skill picker opens");
+    let picker = app
+        .source_picker
+        .as_ref()
+        .expect("multi-skill picker opens");
     let names: Vec<&str> = picker.candidates.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["banner-design", "unique-skill"]);
 
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
-    let deployed = std::fs::read_to_string(
-        env.ws.join(".claude/skills/banner-design/SKILL.md"),
-    )
-    .unwrap();
+    let deployed =
+        std::fs::read_to_string(env.ws.join(".claude/skills/banner-design/SKILL.md")).unwrap();
     assert!(deployed.contains("canonical copy"), "deployed: {deployed}");
-    assert!(env.ws.join(".claude/skills/unique-skill/SKILL.md").is_file());
+    assert!(
+        env.ws
+            .join(".claude/skills/unique-skill/SKILL.md")
+            .is_file()
+    );
 }
 
 #[tokio::test]
@@ -368,10 +391,11 @@ async fn discover_tab_picker_adds_selected_local_skills() {
     assert_eq!(app.modal, None);
     assert!(!env.ws.join(".claude/skills/one-skill").exists());
     assert!(env.ws.join(".claude/skills/two-skill/SKILL.md").is_file());
-    assert!(app
-        .matrix_skill_rows()
-        .iter()
-        .any(|r| r.skill_id == "two-skill"));
+    assert!(
+        app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "two-skill")
+    );
 }
 
 #[tokio::test]
@@ -482,11 +506,21 @@ async fn agents_tab_renders_catalog_and_worker_updates_overrides() {
     app.handle_event(evt);
     let config = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
     assert!(
-        config.agents.overrides.ignored.contains(&"claude".to_string()),
+        config
+            .agents
+            .overrides
+            .ignored
+            .contains(&"claude".to_string()),
         "config: {:?}",
         config.agents.overrides
     );
-    assert!(!config.agents.overrides.pinned.contains(&"claude".to_string()));
+    assert!(
+        !config
+            .agents
+            .overrides
+            .pinned
+            .contains(&"claude".to_string())
+    );
 
     // refresh triggered by app after override event
     pump(&mut app, &mut worker).await;
@@ -623,14 +657,19 @@ async fn instant_apply_toggle_deploys_immediately_and_supports_undo() {
     let mut app = env.new_app();
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
-    assert!(app.instant_apply, "instant_apply should be enabled by default");
+    assert!(
+        app.instant_apply,
+        "instant_apply should be enabled by default"
+    );
 
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
     assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
-    assert!(std::fs::read_to_string(env.ws.join("skm.toml"))
-        .unwrap()
-        .contains("agents = [\"claude\"]"));
+    assert!(
+        std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("agents = [\"claude\"]")
+    );
     assert!(app.plan.ops.is_empty());
     assert!(!app.has_pending_changes());
     assert_eq!(app.modal, None);
@@ -639,9 +678,11 @@ async fn instant_apply_toggle_deploys_immediately_and_supports_undo() {
     press(&mut app, KeyCode::Char('u'));
     pump(&mut app, &mut worker).await;
     assert!(!env.ws.join(".claude/skills/demo-skill").exists());
-    assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
-        .unwrap()
-        .contains("agents = [\"claude\"]"));
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("agents = [\"claude\"]")
+    );
 }
 
 #[tokio::test]
@@ -663,25 +704,37 @@ async fn stage_removal_ghost_row_and_undo() {
     press(&mut app, KeyCode::Char('m'));
     press(&mut app, KeyCode::Char('d'));
     pump(&mut app, &mut worker).await;
-    assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
-        .unwrap()
-        .contains("[skills.demo-skill]"));
-    assert!(app.plan.ops.iter().any(|op| matches!(
-        op,
-        skm_core::engine::plan::SyncOp::Remove { .. }
-    )));
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[skills.demo-skill]")
+    );
+    assert!(
+        app.plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, skm_core::engine::plan::SyncOp::Remove { .. }))
+    );
     let rows = app.matrix_skill_rows();
-    assert!(rows.iter().any(|r| r.skill_id == "demo-skill" && r.is_removed));
-    assert_eq!(app.display_cell("demo-skill", "claude"), CellGlyph::StagedRemove);
+    assert!(
+        rows.iter()
+            .any(|r| r.skill_id == "demo-skill" && r.is_removed)
+    );
+    assert_eq!(
+        app.display_cell("demo-skill", "claude"),
+        CellGlyph::StagedRemove
+    );
     let screen = render_text(&app, 140, 35);
     assert!(screen.contains('×'));
     assert!(screen.contains("staged") && screen.contains("removal"));
 
     press(&mut app, KeyCode::Char('u'));
     pump(&mut app, &mut worker).await;
-    assert!(std::fs::read_to_string(env.ws.join("skm.toml"))
-        .unwrap()
-        .contains("[skills.demo-skill]"));
+    assert!(
+        std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[skills.demo-skill]")
+    );
     assert!(!app.matrix_skill_rows().iter().any(|r| r.is_removed));
     assert!(app.plan.ops.is_empty());
 }
@@ -703,10 +756,16 @@ async fn discover_git_source_updates_and_update_indicator() {
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
     assert!(
-        env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file(),
+        env.ws
+            .join(".claude/skills/remote-skill/SKILL.md")
+            .is_file(),
         "single Git skill should auto-add + sync"
     );
-    assert!(app.matrix_skill_rows().iter().any(|r| r.skill_id == "remote-skill"));
+    assert!(
+        app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "remote-skill")
+    );
 
     // Upstream v2
     std::fs::write(
@@ -748,7 +807,11 @@ async fn registry_live_search_and_add_marks_registry_badge() {
             "default_ref": "main"
         }]
     });
-    std::fs::write(&catalog, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    std::fs::write(
+        &catalog,
+        serde_json::to_string_pretty(&catalog_json).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         env.paths.config_file(),
         format!(
@@ -788,7 +851,11 @@ enabled = true
 
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
-    assert!(env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file());
+    assert!(
+        env.ws
+            .join(".claude/skills/remote-skill/SKILL.md")
+            .is_file()
+    );
     assert_eq!(app.details["remote-skill"].source_badge, "reg");
     app.set_tab(Tab::Matrix);
     let screen = render_text(&app, 140, 35);
@@ -887,10 +954,17 @@ agents = "all"
     pump(&mut app, &mut worker).await;
 
     let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
-    assert!(manifest.contains("[presets.upstream]"), "manifest: {manifest}");
+    assert!(
+        manifest.contains("[presets.upstream]"),
+        "manifest: {manifest}"
+    );
     let lock = std::fs::read_to_string(env.ws.join("skm.lock")).unwrap();
     assert!(lock.contains("[[presets]]"), "lock: {lock}");
-    assert!(env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file());
+    assert!(
+        env.ws
+            .join(".claude/skills/remote-skill/SKILL.md")
+            .is_file()
+    );
     assert!(
         app.toast
             .as_ref()
@@ -902,7 +976,11 @@ agents = "all"
     app.set_tab(Tab::Matrix);
     let screen = render_text(&app, 140, 35);
     assert!(screen.contains("[preset]"), "screen: {screen}");
-    assert!(app.matrix_skill_rows().iter().any(|r| r.skill_id == "remote-skill"));
+    assert!(
+        app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "remote-skill")
+    );
 }
 
 #[tokio::test]
@@ -934,12 +1012,7 @@ async fn project_visible_agent_column_renders_repo_badge() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n");
     std::fs::create_dir_all(env.paths.user_agents_dir()).unwrap();
-    let global_dir = env
-        .paths
-        .config_dir
-        .parent()
-        .unwrap()
-        .join("dummy-global");
+    let global_dir = env.paths.config_dir.parent().unwrap().join("dummy-global");
     std::fs::write(
         env.paths.user_agents_dir().join("dummy.toml"),
         format!(
@@ -1013,7 +1086,10 @@ async fn scope_toggle_clears_stale_details_and_scopes_undo_and_matrix_highlights
                 && cell.modifier.contains(ratatui::style::Modifier::REVERSED)
         })
     });
-    assert!(has_reversed_glyph, "focused matrix cell should be visually highlighted");
+    assert!(
+        has_reversed_glyph,
+        "focused matrix cell should be visually highlighted"
+    );
 
     // Stage a change in Project scope, then switch to Global scope
     press(&mut app, KeyCode::Char(' '));
@@ -1057,7 +1133,11 @@ async fn discover_enter_researches_when_query_edited_instead_of_installing_stale
             "default_ref": "main"
         }]
     });
-    std::fs::write(&catalog, serde_json::to_string_pretty(&catalog_json).unwrap()).unwrap();
+    std::fs::write(
+        &catalog,
+        serde_json::to_string_pretty(&catalog_json).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         env.paths.config_file(),
         format!(
@@ -1150,7 +1230,10 @@ agents = ["claude", "opencode"]
     press(&mut app, KeyCode::Char('s'));
     assert_eq!(app.modal, Some(ModalState::DiffApply));
     let modal_screen = render_text(&app, 140, 35);
-    assert!(modal_screen.contains("Config Patches"), "modal: {modal_screen}");
+    assert!(
+        modal_screen.contains("Config Patches"),
+        "modal: {modal_screen}"
+    );
     assert!(modal_screen.contains("Notices"), "modal: {modal_screen}");
 
     // Apply via Enter -> writes .mcp.json and .claude/settings.json
@@ -1166,7 +1249,10 @@ agents = ["claude", "opencode"]
     assert!(hooks_screen.contains("6: Hooks"), "hooks: {hooks_screen}");
     assert!(hooks_screen.contains("lint-guard"), "hooks: {hooks_screen}");
     assert!(hooks_screen.contains("rtk"), "hooks: {hooks_screen}");
-    assert!(hooks_screen.contains('⊘'), "unsupported driver glyph missing: {hooks_screen}");
+    assert!(
+        hooks_screen.contains('⊘'),
+        "unsupported driver glyph missing: {hooks_screen}"
+    );
 
     // Navigate down to available `rtk` recipe and press Space to stage enabling it, then undo with `u`
     press(&mut app, KeyCode::Char('j'));
@@ -1223,7 +1309,11 @@ agents = ["claude"]
     press(&mut app, KeyCode::Char('s'));
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
-    assert!(env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file());
+    assert!(
+        env.ws
+            .join(".claude/skills/remote-skill/SKILL.md")
+            .is_file()
+    );
 
     // Focus local-skill (row 0 alphabetically) and press Space in default Instant mode:
     // conflict should auto-open DiffApply modal for resolution!
@@ -1286,10 +1376,11 @@ async fn unified_discover_and_project_init_modal_flow() {
     pump(&mut app, &mut worker).await;
     assert_eq!(app.scope, LedgerScope::Project);
     assert!(env.ws.join("skm.toml").is_file());
-    assert!(app
-        .matrix_skill_rows()
-        .iter()
-        .any(|r| r.skill_id == "existing-skill"));
+    assert!(
+        app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "existing-skill")
+    );
 
     // Press `+` on Matrix to jump to Discover, paste `./extra-skill` right into the main box (no Ctrl+u!)
     press(&mut app, KeyCode::Char('+'));
@@ -1301,10 +1392,11 @@ async fn unified_discover_and_project_init_modal_flow() {
     // Automatically returns to Matrix with extra-skill added and synced
     assert_eq!(app.tab, Tab::Matrix);
     assert!(env.ws.join(".claude/skills/extra-skill/SKILL.md").is_file());
-    assert!(app
-        .matrix_skill_rows()
-        .iter()
-        .any(|r| r.skill_id == "extra-skill"));
+    assert!(
+        app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "extra-skill")
+    );
 }
 
 #[tokio::test]

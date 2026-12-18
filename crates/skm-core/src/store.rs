@@ -46,12 +46,13 @@ impl ContentStore {
 
         if dest.exists() {
             if let Ok(existing_hash) = hash_directory(&dest)
-                && existing_hash == content_hash {
-                    return Ok(StoredBlob {
-                        content_hash,
-                        blob_path: dest,
-                    });
-                }
+                && existing_hash == content_hash
+            {
+                return Ok(StoredBlob {
+                    content_hash,
+                    blob_path: dest,
+                });
+            }
             // Corrupted blob dir: replace atomically below
             std::fs::remove_dir_all(&dest)?;
         }
@@ -192,10 +193,13 @@ pub fn validate_leaf_tree_no_escape(root: &Path) -> Result<()> {
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
         if entry.path_is_symlink() {
-            let resolved = entry.path().canonicalize().map_err(|_| SkmError::UnsafePath {
-                value: entry.path().display().to_string(),
-                reason: "dangling symlink inside skill directory".into(),
-            })?;
+            let resolved = entry
+                .path()
+                .canonicalize()
+                .map_err(|_| SkmError::UnsafePath {
+                    value: entry.path().display().to_string(),
+                    reason: "dangling symlink inside skill directory".into(),
+                })?;
             if !resolved.starts_with(&canonical_root) {
                 return Err(SkmError::UnsafePath {
                     value: entry.path().display().to_string(),
@@ -229,8 +233,8 @@ fn collect_tree_entries(
     files: &mut Vec<(String, PathBuf)>,
     dirs: &mut Vec<String>,
 ) -> Result<()> {
-    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut entries: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -291,7 +295,14 @@ pub fn hash_directory(root: &Path) -> Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     let mut ancestors = vec![canonical_root.clone()];
-    collect_tree_entries(root, "", &canonical_root, &mut ancestors, &mut files, &mut dirs)?;
+    collect_tree_entries(
+        root,
+        "",
+        &canonical_root,
+        &mut ancestors,
+        &mut files,
+        &mut dirs,
+    )?;
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -314,7 +325,14 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     let mut ancestors = vec![canonical_root.clone()];
-    collect_tree_entries(src, "", &canonical_root, &mut ancestors, &mut files, &mut dirs)?;
+    collect_tree_entries(
+        src,
+        "",
+        &canonical_root,
+        &mut ancestors,
+        &mut files,
+        &mut dirs,
+    )?;
 
     for rel_dir in dirs {
         let mut target = dst.to_path_buf();
@@ -387,7 +405,11 @@ mod tests {
         let blob1 = store.ingest_directory(&skill_src).unwrap();
         let blob2 = store.ingest_directory(&skill_src).unwrap();
         assert_eq!(blob1.blob_path, blob2.blob_path);
-        assert!(store.verify_blob(&blob1.blob_path, &blob1.content_hash).unwrap());
+        assert!(
+            store
+                .verify_blob(&blob1.blob_path, &blob1.content_hash)
+                .unwrap()
+        );
 
         let mut refs = HashSet::new();
         refs.insert(blob1.blob_path.clone());
@@ -411,7 +433,11 @@ mod tests {
             .unwrap();
 
         let blob = store.ingest_directory(&skill_src).unwrap();
-        assert!(store.verify_blob(&blob.blob_path, &blob.content_hash).unwrap());
+        assert!(
+            store
+                .verify_blob(&blob.blob_path, &blob.content_hash)
+                .unwrap()
+        );
         assert!(blob.blob_path.join("docs_link/guide.md").is_file());
 
         // Cyclic directory symlink pointing to skill root must be rejected
