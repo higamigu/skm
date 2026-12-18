@@ -795,14 +795,16 @@ impl Engine {
         F: FnMut(SyncProgress),
     {
         let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+        self.validate_config_agent_overrides(&agents)?;
         if let Some(filter) = &opts.agent_filter {
             for req in filter {
                 if !agents.iter().any(|a| a.id() == req) {
-                    return Err(SkmError::UnknownAgent(req.clone()));
+                    return Err(unknown_agent_error(req, "CLI --agent", &agents));
                 }
             }
         }
 
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
         let (resolved, mut lockfile, preset_lock_dirty) = self
             .load_and_resolve_manifest_filtered(
                 scope,
@@ -811,6 +813,7 @@ impl Engine {
                 opts.update_filter.as_deref(),
                 &mut on_progress,
             )?;
+        validate_scope_agent_selections(&base_path, &local_path, &resolved, &agents)?;
         if let Some(target_id) = opts.update_filter.as_deref() {
             let preset_id = target_id.strip_prefix("preset:").unwrap_or(target_id);
             let known_skill = resolved.skills.contains_key(target_id);
@@ -1107,6 +1110,7 @@ impl Engine {
         workspace_root: Option<&Path>,
     ) -> Result<StatusReport> {
         let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+        self.validate_config_agent_overrides(&agents)?;
         let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
         let base = Manifest::load(&base_path)?;
         let local = if local_path.exists() {
@@ -1114,6 +1118,10 @@ impl Engine {
         } else {
             None
         };
+        validate_manifest_agents(&base, &base_path, &agents)?;
+        if let Some(loc) = local.as_ref() {
+            validate_manifest_agents(loc, &local_path, &agents)?;
+        }
         let lockfile = Lockfile::load(&lock_path)?;
         let ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
 
@@ -1131,6 +1139,7 @@ impl Engine {
                     }
         }
         let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
+        validate_resolved_agents(&resolved, &base_path, &agents)?;
         let link_mode = resolved
             .project
             .link_mode
@@ -1974,6 +1983,28 @@ impl Engine {
         let all_agents = probe_agents(&self.paths, &self.config, workspace_root)?;
         let recipes = probe_recipes(&self.paths)?;
 
+        // Check config.toml agent overrides for unknown agent IDs
+        let cfg_path = self.paths.config_file();
+        for (field, list) in [
+            ("agents.overrides.pinned", &self.config.agents.overrides.pinned),
+            ("agents.overrides.ignored", &self.config.agents.overrides.ignored),
+        ] {
+            for bad in list.iter().filter(|id| !all_agents.iter().any(|a| a.id() == id.as_str())) {
+                let err = unknown_agent_error(
+                    bad,
+                    &format!("{} ({field})", cfg_path.display()),
+                    &all_agents,
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "unknown_agent".into(),
+                    message: err.to_string(),
+                    path: Some(cfg_path.clone()),
+                    fixed: false,
+                });
+            }
+        }
+
         // Check global and (if present) project manifests for MCP secret literals, missing env vars,
         // recipe health, and unsupported native hook drivers.
         let mut manifests_to_check: Vec<(LedgerScope, Option<&Path>, PathBuf)> =
@@ -2003,6 +2034,15 @@ impl Engine {
             let Ok(m) = Manifest::load(&mpath) else {
                 continue;
             };
+            for diag_err in collect_manifest_unknown_agent_errors(&m, &mpath, &all_agents) {
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "unknown_agent".into(),
+                    message: diag_err.to_string(),
+                    path: Some(mpath.clone()),
+                    fixed: false,
+                });
+            }
             for (mcp_id, spec) in &m.mcp {
                 if spec.enabled == Some(false) {
                     continue;
@@ -2920,6 +2960,18 @@ impl Engine {
         local_override_file: bool,
     ) -> Result<()> {
         validate_mcp_spec(mcp_id, spec)?;
+        if let Some(sel) = &spec.agents {
+            let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+            for agent_id in sel.referenced_agents() {
+                if !agents.iter().any(|a| a.id() == agent_id) {
+                    return Err(unknown_agent_error(
+                        agent_id,
+                        &format!("[mcp.{mcp_id}].agents"),
+                        &agents,
+                    ));
+                }
+            }
+        }
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
         let target_manifest = if local_override_file {
             local_path
@@ -2960,6 +3012,18 @@ impl Engine {
         local_override_file: bool,
     ) -> Result<()> {
         validate_skill_id(hook_id)?;
+        if let Some(sel) = &spec.agents {
+            let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+            for agent_id in sel.referenced_agents() {
+                if !agents.iter().any(|a| a.id() == agent_id) {
+                    return Err(unknown_agent_error(
+                        agent_id,
+                        &format!("[hooks.{hook_id}].agents"),
+                        &agents,
+                    ));
+                }
+            }
+        }
         match spec.resolved_kind() {
             Some(HookKind::Recipe) => {
                 let recipes = probe_recipes(&self.paths)?;
@@ -3150,6 +3214,147 @@ fn compute_desired_exclude_entries(
 /// Helper exposed for tests/CLI to safely clean an existing path.
 pub fn cleanup_path(path: &Path) -> Result<()> {
     remove_existing_path_safely(path)
+}
+
+fn unknown_agent_error(bad_id: &str, context: &str, known_agents: &[ResolvedAgent]) -> SkmError {
+    let mut valid: Vec<&str> = known_agents.iter().map(ResolvedAgent::id).collect();
+    valid.sort_unstable();
+    valid.dedup();
+    let hint = crate::config::suggest_closest(bad_id, &valid)
+        .map(|s| format!(" (did you mean '{s}'?)"))
+        .unwrap_or_default();
+    SkmError::UnknownAgent(format!(
+        "'{bad_id}' in {context}; valid agents: {}{hint}",
+        valid.join(", ")
+    ))
+}
+
+fn collect_manifest_unknown_agent_errors(
+    manifest: &Manifest,
+    manifest_path: &Path,
+    known_agents: &[ResolvedAgent],
+) -> Vec<SkmError> {
+    let known: HashSet<&str> = known_agents.iter().map(ResolvedAgent::id).collect();
+    let mut errors = Vec::new();
+    let mut check = |section: &str, entry_id: &str, sel: Option<&AgentSelection>| {
+        if let Some(sel) = sel {
+            for agent_id in sel.referenced_agents() {
+                if !known.contains(agent_id.as_str()) {
+                    errors.push(unknown_agent_error(
+                        agent_id,
+                        &format!("{} ([{section}.{entry_id}].agents)", manifest_path.display()),
+                        known_agents,
+                    ));
+                }
+            }
+        }
+    };
+    for (id, spec) in &manifest.skills {
+        check("skills", id, spec.agents.as_ref());
+    }
+    for (id, spec) in &manifest.mcp {
+        check("mcp", id, spec.agents.as_ref());
+    }
+    for (id, spec) in &manifest.hooks {
+        check("hooks", id, spec.agents.as_ref());
+    }
+    errors
+}
+
+fn validate_manifest_agents(
+    manifest: &Manifest,
+    manifest_path: &Path,
+    known_agents: &[ResolvedAgent],
+) -> Result<()> {
+    if let Some(err) = collect_manifest_unknown_agent_errors(manifest, manifest_path, known_agents)
+        .into_iter()
+        .next()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_resolved_agents(
+    resolved: &ResolvedManifest,
+    fallback_path: &Path,
+    known_agents: &[ResolvedAgent],
+) -> Result<()> {
+    let known: HashSet<&str> = known_agents.iter().map(ResolvedAgent::id).collect();
+    for (id, entry) in &resolved.skills {
+        for agent_id in entry.agents.referenced_agents() {
+            if !known.contains(agent_id.as_str()) {
+                let origin = entry
+                    .from_preset
+                    .as_deref()
+                    .map(|p| format!("preset '{p}' ([skills.{id}].agents)"))
+                    .unwrap_or_else(|| format!("{} ([skills.{id}].agents)", fallback_path.display()));
+                return Err(unknown_agent_error(agent_id, &origin, known_agents));
+            }
+        }
+    }
+    for (id, entry) in &resolved.mcp {
+        for agent_id in entry.agents.referenced_agents() {
+            if !known.contains(agent_id.as_str()) {
+                let origin = entry
+                    .from_preset
+                    .as_deref()
+                    .map(|p| format!("preset '{p}' ([mcp.{id}].agents)"))
+                    .unwrap_or_else(|| format!("{} ([mcp.{id}].agents)", fallback_path.display()));
+                return Err(unknown_agent_error(agent_id, &origin, known_agents));
+            }
+        }
+    }
+    for (id, entry) in &resolved.hooks {
+        for agent_id in entry.agents.referenced_agents() {
+            if !known.contains(agent_id.as_str()) {
+                let origin = entry
+                    .from_preset
+                    .as_deref()
+                    .map(|p| format!("preset '{p}' ([hooks.{id}].agents)"))
+                    .unwrap_or_else(|| format!("{} ([hooks.{id}].agents)", fallback_path.display()));
+                return Err(unknown_agent_error(agent_id, &origin, known_agents));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_scope_agent_selections(
+    base_path: &Path,
+    local_path: &Path,
+    resolved: &ResolvedManifest,
+    known_agents: &[ResolvedAgent],
+) -> Result<()> {
+    let base = Manifest::load(base_path)?;
+    validate_manifest_agents(&base, base_path, known_agents)?;
+    if local_path.exists() {
+        let local = Manifest::load(local_path)?;
+        validate_manifest_agents(&local, local_path, known_agents)?;
+    }
+    validate_resolved_agents(resolved, base_path, known_agents)
+}
+
+impl Engine {
+    fn validate_config_agent_overrides(&self, known_agents: &[ResolvedAgent]) -> Result<()> {
+        let cfg_path = self.paths.config_file();
+        let known: HashSet<&str> = known_agents.iter().map(ResolvedAgent::id).collect();
+        for (field, list) in [
+            ("agents.overrides.pinned", &self.config.agents.overrides.pinned),
+            ("agents.overrides.ignored", &self.config.agents.overrides.ignored),
+        ] {
+            for agent_id in list {
+                if !known.contains(agent_id.as_str()) {
+                    return Err(unknown_agent_error(
+                        agent_id,
+                        &format!("{} ({field})", cfg_path.display()),
+                        known_agents,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3648,6 +3853,67 @@ agents = ["agy", "opencode"]
             !report.has_fixable_issues(),
             "duplicate_shared_root is not auto-fixable, so --fix tip should not trigger"
         );
+    }
+
+    #[test]
+    fn manifest_unknown_agent_id_is_rejected_by_status_sync_and_flagged_by_doctor() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "typo-skill", "# Typo");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[skills.typo-skill]
+path = "./src-skill"
+agents = ["claude", "claud"]
+"#,
+        )
+        .unwrap();
+
+        let status_err = engine.status(LedgerScope::Project, Some(&ws)).unwrap_err();
+        assert_eq!(status_err.exit_code(), 3);
+        let msg = status_err.to_string();
+        assert!(msg.contains("claud"), "{msg}");
+        assert!(msg.contains("skm.toml"), "{msg}");
+        assert!(msg.contains("[skills.typo-skill].agents"), "{msg}");
+        assert!(msg.contains("did you mean 'claude'"), "{msg}");
+
+        let sync_err = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap_err();
+        assert_eq!(sync_err.exit_code(), 3);
+        assert!(sync_err.to_string().contains("claud"));
+
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        assert!(
+            doc.diagnostics
+                .iter()
+                .any(|d| d.code == "unknown_agent" && d.message.contains("claud")),
+            "expected unknown_agent diagnostic, got: {:?}",
+            doc.diagnostics
+        );
+    }
+
+    #[test]
+    fn config_unknown_agent_override_is_rejected_with_suggestion() {
+        let (tmp, paths) = test_env();
+        let mut cfg = GlobalConfig::load(&paths).unwrap();
+        cfg.agents.overrides.pinned.push("cursro".into());
+        cfg.save(&paths).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+
+        let err = engine.status(LedgerScope::Project, Some(&ws)).unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        let msg = err.to_string();
+        assert!(msg.contains("cursro"), "{msg}");
+        assert!(msg.contains("agents.overrides.pinned"), "{msg}");
+        assert!(msg.contains("did you mean 'cursor'"), "{msg}");
     }
 
     #[test]

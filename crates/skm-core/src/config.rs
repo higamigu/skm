@@ -225,6 +225,76 @@ impl Default for GlobalConfig {
     }
 }
 
+pub const CANONICAL_REGISTRY_PROVIDERS: &[&str] = &["skills_sh", "static", "static_git"];
+pub const ACCEPTED_REGISTRY_PROVIDERS: &[&str] = &[
+    "skills_sh",
+    "community",
+    "community_index",
+    "static",
+    "static_git",
+    "git",
+    "git_catalog",
+];
+
+/// Computes Levenshtein edit distance between two ASCII/UTF-8 strings (case-insensitive).
+fn levenshtein_ci(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_ascii_lowercase().chars().collect();
+    let b: Vec<char> = b.to_ascii_lowercase().chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// Returns the closest candidate to `input` when within a reasonable typo distance.
+pub fn suggest_closest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let max_dist = (trimmed.chars().count() / 2).clamp(1, 3);
+    candidates
+        .iter()
+        .copied()
+        .filter_map(|cand| {
+            let d = levenshtein_ci(trimmed, cand);
+            (d > 0 && d <= max_dist).then_some((d, cand))
+        })
+        .min_by_key(|(d, cand)| (*d, *cand))
+        .map(|(_, cand)| cand)
+}
+
+/// Validates a registry source's `provider` field, returning an actionable error on typos.
+pub fn validate_registry_provider(
+    provider: &str,
+    source_id: &str,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    let normalized = provider.trim().to_ascii_lowercase();
+    if ACCEPTED_REGISTRY_PROVIDERS.contains(&normalized.as_str()) {
+        return Ok(());
+    }
+    let valid = CANONICAL_REGISTRY_PROVIDERS.join(", ");
+    let hint = suggest_closest(provider, ACCEPTED_REGISTRY_PROVIDERS)
+        .map(|s| format!(" (did you mean '{s}'?)"))
+        .unwrap_or_default();
+    let location = config_path
+        .map(|p| format!(" in {}", p.display()))
+        .unwrap_or_default();
+    Err(SkmError::InvalidArgument(format!(
+        "unknown registry provider '{provider}' for source '{source_id}'{location} (registries.sources[].provider); valid providers: {valid}{hint}"
+    )))
+}
+
 impl GlobalConfig {
     pub fn load(paths: &AppPaths) -> Result<Self> {
         let path = paths.config_file();
@@ -232,10 +302,14 @@ impl GlobalConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(&path)?;
-        toml::from_str(&raw).map_err(|e| SkmError::Manifest {
-            path,
+        let cfg: Self = toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+            path: path.clone(),
             message: e.to_string(),
-        })
+        })?;
+        for source in &cfg.registries.sources {
+            validate_registry_provider(&source.provider, &source.id, Some(&path))?;
+        }
+        Ok(cfg)
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
@@ -425,5 +499,50 @@ mod tests {
         assert!(with_path.starts_with("prefix/%SKM_UNSET%/"));
         assert!(with_path.ends_with("/suffix"));
         assert!(!with_path.contains("%PATH%"));
+    }
+
+    #[test]
+    fn suggest_closest_matches_typos_and_ignores_unrelated() {
+        let agents = ["agy", "claude", "codex", "cursor", "opencode", "pi"];
+        assert_eq!(suggest_closest("claud", &agents), Some("claude"));
+        assert_eq!(suggest_closest("opnecode", &agents), Some("opencode"));
+        assert_eq!(suggest_closest("bogus-agent", &agents), None);
+        assert_eq!(
+            suggest_closest("static_gti", ACCEPTED_REGISTRY_PROVIDERS),
+            Some("static_git")
+        );
+    }
+
+    #[test]
+    fn global_config_load_rejects_unknown_registry_provider_with_suggestion() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"
+schema_version = 1
+
+[[registries.sources]]
+id = "company"
+provider = "static_gti"
+url = "https://example.com/catalog.json"
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let err = GlobalConfig::load(&paths).unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        let msg = err.to_string();
+        assert!(msg.contains("static_gti"), "{msg}");
+        assert!(msg.contains("config.toml"), "{msg}");
+        assert!(msg.contains("registries.sources[].provider"), "{msg}");
+        assert!(msg.contains("skills_sh, static, static_git"), "{msg}");
+        assert!(msg.contains("did you mean 'static_git'"), "{msg}");
     }
 }
