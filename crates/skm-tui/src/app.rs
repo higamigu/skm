@@ -17,6 +17,7 @@ use skm_core::manifest::{
     set_skill_agents_in_manifest, set_skill_enabled_in_manifest, upsert_hook_in_manifest,
 };
 use skm_core::recipes::ResolvedRecipe;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -279,6 +280,9 @@ pub struct App {
     pub fixing_doctor: bool,
     pub toast: Option<Toast>,
     pub modal: Option<ModalState>,
+    pub help_scroll: u16,
+    pub(crate) help_max_scroll: Cell<Option<u16>>,
+    pub(crate) help_page_height: Cell<u16>,
     pub diff_modal: DiffModal,
     pub source_picker: Option<SourcePicker>,
     pub filter: String,
@@ -365,6 +369,9 @@ impl App {
             fixing_doctor: false,
             toast: None,
             modal: None,
+            help_scroll: 0,
+            help_max_scroll: Cell::new(None),
+            help_page_height: Cell::new(10),
             diff_modal: DiffModal::default(),
             source_picker: None,
             filter: String::new(),
@@ -2001,6 +2008,8 @@ impl App {
             }
             match c {
                 '?' => {
+                    self.help_scroll = 0;
+                    self.help_max_scroll.set(None);
                     self.modal = Some(ModalState::Help);
                     return;
                 }
@@ -2070,14 +2079,32 @@ impl App {
             return;
         };
         match modal {
-            ModalState::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')
-                ) {
+            ModalState::Help => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') => {
                     self.modal = None;
+                    self.help_scroll = 0;
+                    self.help_max_scroll.set(None);
                 }
-            }
+                KeyCode::Char('j') | KeyCode::Down => self.scroll_help(1),
+                KeyCode::Char('k') | KeyCode::Up => self.scroll_help(-1),
+                KeyCode::PageDown => {
+                    let step = self.help_page_height.get().saturating_sub(1).max(1) as isize;
+                    self.scroll_help(step);
+                }
+                KeyCode::PageUp => {
+                    let step = self.help_page_height.get().saturating_sub(1).max(1) as isize;
+                    self.scroll_help(-step);
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.help_scroll = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    if let Some(max) = self.help_max_scroll.get() {
+                        self.help_scroll = max;
+                    }
+                }
+                _ => {}
+            },
             ModalState::QuitConfirm => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter | KeyCode::Char('q') => {
                     self.modal = None;
@@ -2101,6 +2128,18 @@ impl App {
                 _ => {}
             },
         }
+    }
+
+    fn scroll_help(&mut self, delta: isize) {
+        let next = if delta >= 0 {
+            self.help_scroll.saturating_add(delta as u16)
+        } else {
+            self.help_scroll.saturating_sub(delta.unsigned_abs() as u16)
+        };
+        self.help_scroll = match self.help_max_scroll.get() {
+            Some(max) => next.min(max),
+            None => next,
+        };
     }
 
     fn handle_diff_modal_key(&mut self, key: KeyEvent) {

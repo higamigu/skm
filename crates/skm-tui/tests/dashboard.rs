@@ -1446,3 +1446,66 @@ async fn matrix_empty_state_names_supported_agents_when_none_detected() {
     assert!(screen.contains("Cursor"), "{screen}");
     assert!(screen.contains("Agents (3)"), "{screen}");
 }
+
+#[tokio::test]
+async fn help_overlay_scrolls_at_80x24_and_lists_mcp_hooks_and_picker() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('?'));
+    assert_eq!(app.modal, Some(ModalState::Help));
+
+    let top = render_text(&app, 80, 24);
+    assert!(top.contains("Help — keybindings"), "{top}");
+    assert!(top.contains("Global"), "{top}");
+    assert!(
+        top.contains("↓ more"),
+        "expected overflow indicator:\n{top}"
+    );
+    assert!(
+        !top.contains("Cell glyphs"),
+        "expected bottom section to start below fold at 80x24:\n{top}"
+    );
+
+    // PageDown / j scrolls through Discover picker, MCP, Hooks, Diff & Apply, and Cell glyphs
+    let mut combined = top.clone();
+    for _ in 0..8 {
+        press(&mut app, KeyCode::PageDown);
+        combined.push('\n');
+        combined.push_str(&render_text(&app, 80, 24));
+    }
+    assert!(
+        combined.contains("Discover (2) & Source Picker"),
+        "{combined}"
+    );
+    assert!(combined.contains("Picker: Space"), "{combined}");
+    assert!(combined.contains("MCP (5) & Hooks (6)"), "{combined}");
+    assert!(combined.contains("MCP: Space / a"), "{combined}");
+    assert!(combined.contains("Hooks: Space / a"), "{combined}");
+    assert!(combined.contains("Diff & Apply / Conflicts"), "{combined}");
+    assert!(combined.contains("Cell glyphs"), "{combined}");
+    assert!(combined.contains("⊘ hooks unsupported"), "{combined}");
+
+    let bottom = render_text(&app, 80, 24);
+    assert!(
+        bottom.contains("↑ top"),
+        "expected top indicator at end:\n{bottom}"
+    );
+    assert!(app.help_scroll > 0);
+
+    // Scrolling back up works and reopening resets to top
+    press(&mut app, KeyCode::Char('k'));
+    let after_k = app.help_scroll;
+    press(&mut app, KeyCode::PageUp);
+    assert!(app.help_scroll < after_k);
+
+    press(&mut app, KeyCode::Char('?'));
+    assert_eq!(app.modal, None);
+    press(&mut app, KeyCode::Char('?'));
+    assert_eq!(app.modal, Some(ModalState::Help));
+    assert_eq!(app.help_scroll, 0);
+}

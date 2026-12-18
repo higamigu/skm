@@ -1805,7 +1805,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
     match modal {
-        ModalState::Help => render_help_modal(frame, area),
+        ModalState::Help => render_help_modal(frame, app, area),
         ModalState::QuitConfirm => render_quit_modal(frame, app, area),
         ModalState::DiffApply => render_diff_modal(frame, app, area),
         ModalState::SourcePicker => render_source_picker(frame, app, area),
@@ -1829,57 +1829,165 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     horizontal[1]
 }
 
-fn render_help_modal(frame: &mut Frame, area: Rect) {
-    let rect = centered_rect(72, 78, area);
+fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let rect = centered_rect(82, 86, area);
     frame.render_widget(Clear, rect);
-    let block = Block::bordered().title(" Help — keybindings (Esc/Enter/? to close) ");
+    let block = Block::bordered().title(" Help — keybindings (? / Esc / q to close) ");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+
+    let section = |title: &str| {
+        Line::from(Span::styled(
+            title.to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+
     let lines = vec![
-        Line::from("h/j/k/l or arrows    Navigate skills list and agent matrix cells"),
-        Line::from("Space                Toggle focused skill/MCP/hook for focused agent"),
-        Line::from("a                    Toggle all agents for focused item"),
-        Line::from("+ / n                Jump to Discover tab to add a skill"),
-        Line::from("d                    Remove focused skill/MCP/hook"),
-        Line::from("u                    Undo last edit (re-syncs in Instant mode)"),
-        Line::from("U                    Check upstream updates; press again to apply updates"),
-        Line::from("m                    Toggle Instant apply vs Staged review mode"),
-        Line::from("s                    Open Diff & Apply / Conflict Resolution modal"),
-        Line::from("Enter / p            Open or toggle preview drawer"),
-        Line::from("/ / Esc              Fuzzy filter active skill list / clear filter"),
-        Line::from("g                    Toggle Global vs Project scope (or init project)"),
+        section("Global"),
         Line::from(
-            "1-6 / Alt+1-6 / Tab  Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks",
+            "  1-6 / Alt+1-6      Switch tabs (use Alt+1-6 or Tab while typing in Discover)",
         ),
-        Line::from("r                    Re-scan filesystem & recompute SyncPlan"),
-        Line::from("? / q                Toggle this help overlay / quit"),
+        Line::from("  Tab / Shift+Tab    Cycle tabs forward / backward"),
+        Line::from("  g                  Toggle Global vs Project scope (or initialize project)"),
+        Line::from("  m                  Toggle Instant apply vs Staged review mode"),
+        Line::from("  s                  Open Diff & Apply / Conflict Resolution modal"),
+        Line::from("  u / U              Undo last edit / check or apply upstream updates"),
+        Line::from("  r                  Re-scan filesystem & recompute SyncPlan"),
+        Line::from("  ? / q              Toggle this help overlay / quit"),
+        Line::from(""),
+        section("Matrix (1)"),
+        Line::from("  h/j/k/l or arrows  Move across skills and agent columns"),
+        Line::from("  Space / a          Toggle focused skill for one agent / all agents"),
+        Line::from("  d / + or n         Remove focused skill / jump to Discover to add"),
+        Line::from("  Enter / p          Open or toggle skill preview drawer"),
+        Line::from("  / / Esc            Fuzzy filter skills / clear active filter"),
+        Line::from(""),
+        section("Discover (2) & Source Picker"),
+        Line::from(
+            "  Type + Enter       Search registries or paste owner/repo, URL, ./path, preset:<url>",
+        ),
+        Line::from("  Up/Down / Ctrl+u   Select result / toggle Search vs Direct Source input"),
+        Line::from("  Esc                Clear input or return to Matrix"),
+        Line::from("  Picker: j/k        Move through discovered skills"),
+        Line::from("  Picker: Space / a  Toggle skill / select or deselect all"),
+        Line::from("  Picker: Enter/Esc  Add selected skills / cancel"),
+        Line::from(""),
+        section("Agents (3) & Doctor (4)"),
+        Line::from("  Agents: j/k        Move across detected and undetected agents"),
+        Line::from("  Agents: p / i      Pin or unpin / ignore or unignore selected agent"),
+        Line::from("  Agents: o / a      Open agent TOML / show or hide undetected agents"),
+        Line::from("  Doctor: j/k / f    Move across diagnostics / repair safe diagnostics"),
+        Line::from(""),
+        section("MCP (5) & Hooks (6)"),
+        Line::from("  MCP: h/j/k/l       Navigate MCP servers and agent columns"),
+        Line::from("  MCP: Space / a     Toggle server for focused agent / all MCP agents"),
+        Line::from("  MCP: d / Enter,p   Remove focused MCP server / toggle preview"),
+        Line::from("  Hooks: h/j/k/l     Navigate hooks/recipes and agent columns"),
+        Line::from("  Hooks: Space / a   Toggle hook for agent (or enable recipe) / all agents"),
+        Line::from("  Hooks: d / Enter,p Remove or uninstall hook / toggle preview"),
+        Line::from(""),
+        section("Diff & Apply / Conflicts"),
+        Line::from("  j/k or arrows      Select planned operation or conflict"),
+        Line::from("  a / r / s          Resolve conflict: Adopt / Replace / Skip"),
+        Line::from("  Enter / Esc        Apply staged changes / close modal"),
         Line::from(""),
         Line::from(Span::styled(
-            "Diff & Apply modal: j/k move · a Adopt · r Replace · s Skip · Enter apply · Esc cancel",
-            Style::default().fg(Color::Yellow),
+            "Cell glyphs",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            "Discover tab: search registries OR paste owner/repo, GitHub URL, ./path, or preset:<url> and press Enter",
-            Style::default().fg(Color::Yellow),
+            "  ● linked/synced  ◐ copied  ⫘ shared-root  ◇ pending  × remove",
+            Style::default().fg(Color::Cyan),
         )),
         Line::from(Span::styled(
-            "Agents tab: p pin · i ignore · o open TOML · a show/hide undetected",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(Span::styled(
-            "Doctor tab: f repair safe diagnostics · j/k move",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Cell glyphs: ● linked  ◐ copied  ⫘ shared-root inherited  ◇ pending  × remove  ⚠ conflict  ○ off",
+            "  ⚠ conflict  ⊘ hooks unsupported  — MCP unsupported  ○ off",
             Style::default().fg(Color::Cyan),
         )),
     ];
+
+    let content_width = chunks[0].width.max(1);
+    let visible_height = chunks[0].height as usize;
+    let total_lines = wrapped_line_count(&lines, content_width);
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let max_scroll = total_lines
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
+    app.help_max_scroll.set(Some(max_scroll));
+    app.help_page_height.set(chunks[0].height.max(1));
+    let scroll = app.help_scroll.min(max_scroll);
+
+    frame.render_widget(paragraph.scroll((scroll, 0)), chunks[0]);
+
+    let footer = if max_scroll > 0 {
+        let first = scroll as usize + 1;
+        let last = (scroll as usize + visible_height).min(total_lines);
+        let dir = match (scroll > 0, scroll < max_scroll) {
+            (true, true) => "↑↓ more",
+            (false, true) => "↓ more",
+            (true, false) => "↑ top",
+            (false, false) => "",
+        };
+        format!("Lines {first}-{last}/{total_lines} ({dir}) · j/k PgUp/PgDn scroll · ?/Esc/q close")
+    } else {
+        "All keybindings shown · ? / Esc / Enter / q to close".to_string()
+    };
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
-        inner,
+        Paragraph::new(Line::from(Span::styled(
+            footer,
+            Style::default().fg(Color::Yellow),
+        ))),
+        chunks[1],
     );
+}
+
+fn wrapped_line_count(lines: &[Line], width: u16) -> usize {
+    let max_w = (width as usize).max(1);
+    lines
+        .iter()
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let line_width = line.width();
+            if line_width <= max_w {
+                return 1;
+            }
+            let mut rows = 1usize;
+            let mut col = 0usize;
+            let mut chars = text.chars().peekable();
+            while chars.peek().is_some() {
+                let mut token_len = 0usize;
+                let is_space = chars.peek().is_some_and(|c| c.is_whitespace());
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() != is_space {
+                        break;
+                    }
+                    chars.next();
+                    token_len += 1;
+                }
+                if col > 0 && col + token_len > max_w {
+                    rows += 1;
+                    col = 0;
+                    if is_space {
+                        continue;
+                    }
+                }
+                while token_len > max_w {
+                    rows += 1;
+                    token_len -= max_w;
+                }
+                col += token_len;
+            }
+            rows
+        })
+        .sum()
 }
 
 fn render_quit_modal(frame: &mut Frame, app: &App, area: Rect) {
