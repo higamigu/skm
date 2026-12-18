@@ -400,6 +400,62 @@ async fn discover_tab_picker_adds_selected_local_skills() {
 }
 
 #[tokio::test]
+async fn discover_add_conflicting_skill_id_asks_before_replacing() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("pack-a/dup", "dup", "From A", "# A");
+    env.write_skill("pack-b/dup", "dup", "From B", "# B");
+    env.write_skill("pack-b/fresh", "fresh", "Fresh", "# Fresh");
+    env.write_manifest(
+        "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\n[skills.dup]\npath = \"./pack-a/dup\"\n",
+    );
+    let read_manifest = || std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    let open_picker_and_add = |app: &mut App| {
+        press(app, KeyCode::Char('2'));
+        ctrl(app, 'u');
+        type_text(app, "./pack-b");
+        press(app, KeyCode::Enter);
+    };
+
+    // Declining keeps the existing entry and writes nothing
+    open_picker_and_add(&mut app);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::SourcePicker));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::ReplaceConfirm));
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("./pack-a/dup"), "{screen}");
+    assert!(screen.contains("./pack-b/dup"), "{screen}");
+    assert!(screen.contains("[y] Replace"), "{screen}");
+    assert!(!screen.contains("--replace"), "{screen}");
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.modal, None);
+    let manifest = read_manifest();
+    assert!(manifest.contains("./pack-a/dup"), "{manifest}");
+    assert!(!manifest.contains("fresh"), "{manifest}");
+
+    // Confirming writes the reviewed entries
+    open_picker_and_add(&mut app);
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::ReplaceConfirm));
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    let manifest = read_manifest();
+    assert!(manifest.contains("./pack-b/dup"), "{manifest}");
+    assert!(!manifest.contains("./pack-a/dup"), "{manifest}");
+    assert!(manifest.contains("[skills.fresh]"), "{manifest}");
+    assert!(env.ws.join(".claude/skills/fresh/SKILL.md").is_file());
+}
+
+#[tokio::test]
 async fn shared_root_inherited_glyph_and_doctor_tab_fix() {
     let env = TuiEnv::all_ignored_except(&["agy", "codex"]);
     env.write_skill("demo-skill", "demo-skill", "Shared demo", "# Shared Body");
