@@ -185,10 +185,7 @@ fn is_local_path_outside_workspace(ws: &Path, raw_source: &str) -> bool {
     if !resolved.is_dir() || resolved.join("HEAD").is_file() {
         return false;
     }
-    match (ws.canonicalize(), resolved.canonicalize()) {
-        (Ok(c_ws), Ok(c_dir)) => !c_dir.starts_with(&c_ws),
-        _ => !resolved.starts_with(ws),
-    }
+    skm_core::config::strip_workspace_prefix(ws, &resolved).is_none()
 }
 
 fn scope_desc(scope: LedgerScope, ws: Option<&Path>) -> String {
