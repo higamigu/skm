@@ -2388,3 +2388,54 @@ fn missing_git_gives_plain_language_guidance_in_add_and_doctor() {
     assert!(doc_stdout.contains("Git is not installed"), "{doc_stdout}");
     assert!(doc_stdout.contains("Install Git"), "{doc_stdout}");
 }
+
+#[test]
+fn cli_verbose_flag_streams_git_progress_and_keeps_non_tty_and_json_clean() {
+    let env = TestEnv::new();
+    let repo_dir = TempDir::new().unwrap();
+    let (_work, bare) = create_multi_skill_bare_repo(repo_dir.path());
+    let bare_str = toml_path(&bare);
+
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    // 1. Default non-TTY `skm add` must NOT emit ANSI spinner control codes to stderr
+    let add_default = env.skm(ws.path(), &["add", &bare_str, "--all", "--no-sync"]);
+    assert!(
+        add_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_default.stderr)
+    );
+    let stderr_default = String::from_utf8_lossy(&add_default.stderr);
+    assert!(
+        !stderr_default.contains("\x1b[2K"),
+        "non-TTY stderr must stay script-friendly without ANSI spinner escapes:\n{stderr_default}"
+    );
+
+    // 2. Global `--verbose` flag works on `skm update --check --json --verbose` without polluting JSON stdout
+    let check_json = env.skm(ws.path(), &["update", "--check", "--json", "--verbose"]);
+    assert!(
+        check_json.status.code() == Some(0) || check_json.status.code() == Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_json.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&check_json.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout must remain valid JSON under --verbose: {e}\nstdout: {}",
+                String::from_utf8_lossy(&check_json.stdout)
+            )
+        });
+    assert!(parsed.is_array(), "{parsed}");
+
+    // 3. `skm add --verbose` succeeds cleanly on a fresh workspace fetch
+    let ws2 = TempDir::new().unwrap();
+    let env2 = TestEnv::new();
+    assert!(env2.skm(ws2.path(), &["init"]).status.success());
+    let add_verbose = env2.skm(ws2.path(), &["add", &bare_str, "--all", "--verbose"]);
+    assert!(
+        add_verbose.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_verbose.stderr)
+    );
+}

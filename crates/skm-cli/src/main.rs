@@ -59,18 +59,34 @@ impl Ansi {
     }
 }
 
+struct ProgressState {
+    message: Option<String>,
+    stopped: bool,
+}
+
 struct ProgressLine {
     enabled: bool,
     ansi: Ansi,
+    shared: std::sync::Arc<(std::sync::Mutex<ProgressState>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
     active: bool,
 }
 
 impl ProgressLine {
     fn stderr(enabled: bool) -> Self {
         let is_tty = std::io::stderr().is_terminal();
+        let active_enabled = enabled && is_tty && !skm_core::git::verbose_progress_enabled();
         Self {
-            enabled: enabled && is_tty,
+            enabled: active_enabled,
             ansi: Ansi(is_tty && std::env::var_os("NO_COLOR").is_none()),
+            shared: std::sync::Arc::new((
+                std::sync::Mutex::new(ProgressState {
+                    message: None,
+                    stopped: false,
+                }),
+                std::sync::Condvar::new(),
+            )),
+            handle: None,
             active: false,
         }
     }
@@ -79,14 +95,57 @@ impl ProgressLine {
         if !self.enabled {
             return;
         }
-        let clipped = truncate_progress(msg, 78);
-        let mut err = std::io::stderr();
-        let _ = write!(err, "\r\x1b[2K{}", self.ansi.dim(&clipped));
-        let _ = err.flush();
+        let safe = skm_core::git::sanitize_git_text(msg);
+        let clipped = truncate_progress(&safe, 76);
+        {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut state) = lock.lock() {
+                state.message = Some(clipped);
+                state.stopped = false;
+                cvar.notify_one();
+            }
+        }
         self.active = true;
+        if self.handle.is_none() {
+            let shared = std::sync::Arc::clone(&self.shared);
+            let ansi = Ansi(self.ansi.0);
+            self.handle = Some(std::thread::spawn(move || {
+                const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let mut tick = 0usize;
+                let (lock, cvar) = &*shared;
+                let mut state = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                while !state.stopped {
+                    if let Some(ref msg) = state.message {
+                        let frame = FRAMES[tick % FRAMES.len()];
+                        tick = tick.wrapping_add(1);
+                        let line = format!("{frame} {msg}");
+                        let mut err = std::io::stderr();
+                        let _ = write!(err, "\r\x1b[2K{}", ansi.dim(&line));
+                        let _ = err.flush();
+                    }
+                    let (next, _) =
+                        match cvar.wait_timeout(state, std::time::Duration::from_millis(100)) {
+                            Ok(res) => res,
+                            Err(_) => return,
+                        };
+                    state = next;
+                }
+            }));
+        }
     }
 
     fn clear(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut state) = lock.lock() {
+                state.stopped = true;
+                cvar.notify_one();
+            }
+            let _ = handle.join();
+        }
         if !self.active {
             return;
         }
@@ -103,15 +162,27 @@ impl Drop for ProgressLine {
     }
 }
 
-fn shorten_source(source: &str) -> &str {
-    let without_scheme = source
+fn shorten_source(source: &str) -> String {
+    let without_scheme = if let Some(rest) = source
         .strip_prefix("https://")
         .or_else(|| source.strip_prefix("http://"))
         .or_else(|| source.strip_prefix("ssh://"))
-        .unwrap_or(source);
+    {
+        // Strip embedded credentials (`user:token@host/...` -> `host/...`)
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            format!("{}{}", &authority[at_pos + 1..], &rest[auth_end..])
+        } else {
+            rest.to_string()
+        }
+    } else {
+        source.to_string()
+    };
     without_scheme
         .strip_suffix(".git")
-        .unwrap_or(without_scheme)
+        .unwrap_or(&without_scheme)
+        .to_string()
 }
 
 fn truncate_progress(msg: &str, max_chars: usize) -> String {
@@ -425,6 +496,10 @@ struct Cli {
     #[arg(long, value_enum)]
     scope: Option<ScopeArg>,
 
+    /// Show verbose progress (including Git transfer output) and diagnostic details
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -597,9 +672,6 @@ enum Commands {
         /// Remove pin/ignore override and restore automatic detection
         #[arg(long, conflicts_with_all = ["pin", "ignore"])]
         reset: Option<String>,
-        /// Show detection probes and technical details
-        #[arg(short, long)]
-        verbose: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -665,6 +737,8 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
+    skm_core::git::set_verbose_progress(cli.verbose);
+    let verbose = cli.verbose;
     let cwd = std::env::current_dir()?;
     let paths = AppPaths::resolve()?;
     let workspace_root = find_workspace_root(&cwd);
@@ -849,6 +923,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     target_manifest.display()
                 );
             } else {
+                let mut progress = ProgressLine::stderr(true);
+                let display_source = shorten_source(&source);
+                progress.update(&format!("Resolving {display_source}..."));
                 let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
                 if let Some(mut resolved) = manager.resolve_source(&source).await? {
                     if let Some(requested) = skills.first().map(String::as_str)
@@ -860,11 +937,16 @@ async fn run(cli: Cli) -> Result<i32> {
                             .next()
                             .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
                     {
+                        progress.clear();
                         return Err(SkmError::UnknownSkill(requested.to_string()));
                     }
                     if let Some(override_ref) = &ref_name {
                         resolved.entry.default_ref = Some(override_ref.clone());
                     }
+                    progress.update(&format!(
+                        "Fetching {}...",
+                        shorten_source(&resolved.entry.source)
+                    ));
                     let plan = engine.plan_add_registry_skill(
                         scope,
                         ws,
@@ -872,6 +954,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         &resolved.entry,
                         local,
                     )?;
+                    progress.clear();
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
                         engine.apply_skill_add_plan(&plan, allow_rep)
                     })? {
@@ -889,8 +972,10 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                         LedgerScope::Global => engine.paths.config_dir.clone(),
                     };
+                    progress.update(&format!("Fetching {display_source}..."));
                     let candidates =
                         engine.discover_source(&base_dir, &source, ref_name.as_deref())?;
+                    progress.clear();
                     if candidates.is_empty() {
                         return Err(SkmError::InvalidArgument(format!(
                             "no SKILL.md found in {source}"
@@ -934,6 +1019,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 } else {
                     // Resolve (and for Git sources, fetch) once: confirming a replacement
                     // writes exactly the entries listed in the prompt.
+                    progress.update(&format!("Fetching {display_source}..."));
                     let plan = engine.plan_add_source(
                         scope,
                         ws,
@@ -947,6 +1033,7 @@ async fn run(cli: Cli) -> Result<i32> {
                             replace,
                         },
                     )?;
+                    progress.clear();
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
                         engine.apply_skill_add_plan(&plan, allow_rep)
                     })? {
@@ -1102,6 +1189,8 @@ async fn run(cli: Cli) -> Result<i32> {
 
             if check {
                 let mut all_items = Vec::new();
+                let mut progress = ProgressLine::stderr(!json);
+                progress.update("Checking for upstream updates...");
                 let mut matched_any = false;
                 let multi_scope = scopes.len() > 1;
                 for sc in scopes {
@@ -1117,6 +1206,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                         Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
                         Err(e) => {
+                            progress.clear();
                             if let Some(target_id) = id.as_deref() {
                                 return Err(enrich_global_scope_miss(
                                     &engine,
@@ -1132,6 +1222,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
+                progress.clear();
                 if !matched_any && let Some(target_id) = id {
                     return Err(SkmError::UnknownSkill(target_id));
                 }
@@ -1254,8 +1345,11 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Some(Commands::Search { query, limit, json }) => {
             let engine = Engine::open(paths)?;
+            let mut progress = ProgressLine::stderr(!json);
+            progress.update(&format!("Searching registries for '{query}'..."));
             let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
             let hits = manager.search(&query, limit).await?;
+            progress.clear();
             if json {
                 println!(
                     "{}",
@@ -1285,7 +1379,6 @@ async fn run(cli: Cli) -> Result<i32> {
             pin,
             ignore,
             reset,
-            verbose,
             json,
         }) => {
             let mut config = GlobalConfig::load(&paths)?;
@@ -2709,6 +2802,14 @@ mod tests {
         assert_eq!(
             shorten_source("git@github.com:obra/superpowers.git"),
             "git@github.com:obra/superpowers"
+        );
+        assert_eq!(
+            shorten_source("https://alice:ghp_secret123@github.com/obra/superpowers.git"),
+            "github.com/obra/superpowers"
+        );
+        assert_eq!(
+            shorten_source("ssh://token@gitlab.com/org/private.git"),
+            "gitlab.com/org/private"
         );
     }
 
