@@ -257,7 +257,7 @@ impl Diagnostic {
                 "Run `skm sync --force` (or `skm doctor --fix`) to restore skm's version, or leave it if you want to keep your edits.",
             ),
             "invalid_skill_md" => Some(
-                "Fix the YAML frontmatter in SKILL.md (must include valid `name` and `description`).",
+                "Fix the YAML frontmatter in SKILL.md (must include a valid `name`; `description` is optional but recommended).",
             ),
             "skill_name_mismatch" => {
                 Some("Harmless unless you want the manifest skill ID to match SKILL.md's name.")
@@ -294,7 +294,7 @@ impl Diagnostic {
                 "Run `skm sync` or run the tool's status command directly to inspect why it failed.",
             ),
             "unsupported_driver" => Some(
-                "Informational — this agent only supports plugins, so the command hook is safely skipped for it.",
+                "Informational — this agent doesn't support declarative command hooks, so the hook is skipped for it.",
             ),
             "mcp_missing_key" => Some("Run `skm sync` to restore the MCP entry."),
             "mcp_config_drift" => Some(
