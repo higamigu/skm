@@ -275,6 +275,18 @@ impl GitClient {
         self.cache_dir.join(&hash[..16])
     }
 
+    /// Returns true if the shared bare cache repo for `canonical_url` is a partial clone
+    /// configured with a promisor remote.
+    pub fn is_promisor_repo(&self, canonical_url: &str) -> bool {
+        is_promisor_bare_dir(&self.cache_repo_path(canonical_url))
+    }
+
+    /// Returns true if `sha` is already present as a commit in the local bare cache.
+    pub fn has_commit(&self, canonical_url: &str, sha: &str) -> bool {
+        let bare_dir = self.cache_repo_path(canonical_url);
+        bare_dir.exists() && commit_exists(&bare_dir, sha)
+    }
+
     /// Ensures the shared bare cache repo for `canonical_url` has `target` fetched,
     /// returning the resolved 40-char commit SHA.
     pub fn ensure_commit(
@@ -373,6 +385,79 @@ impl GitClient {
         })
     }
 
+    /// Lists object IDs referenced by `subpaths` at `commit` that are currently missing
+    /// from a promisor bare cache, without triggering any lazy network fetches.
+    pub fn missing_objects_for_trees(
+        &self,
+        canonical_url: &str,
+        commit: &str,
+        subpaths: &[Option<&str>],
+    ) -> Result<Vec<String>> {
+        validate_git_ref(commit)?;
+        if subpaths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        if !is_promisor_bare_dir(&bare_dir) {
+            return Ok(Vec::new());
+        }
+
+        let mut tree_specs = Vec::with_capacity(subpaths.len());
+        for subpath in subpaths {
+            let spec = tree_spec_for_subpath(commit, *subpath)?;
+            if !tree_specs.contains(&spec) {
+                tree_specs.push(spec);
+            }
+        }
+
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+        let mut args: Vec<&str> = vec![
+            "--git-dir",
+            bare_str.as_str(),
+            "rev-list",
+            "--objects",
+            "--missing=print",
+        ];
+        for spec in &tree_specs {
+            args.push(spec.as_str());
+        }
+
+        let raw = run_git(&args, None, &[])?;
+        let mut missing = Vec::new();
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix('?')
+                && let Some(oid) = rest.split_whitespace().next()
+                && !oid.is_empty()
+            {
+                missing.push(oid.to_string());
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        Ok(missing)
+    }
+
+    /// Batch-prefetches all missing blobs for `subpaths` at `commit` in a promisor cache.
+    /// Returns the number of missing objects fetched.
+    pub fn prefetch_trees(
+        &self,
+        canonical_url: &str,
+        commit: &str,
+        subpaths: &[Option<&str>],
+    ) -> Result<usize> {
+        let missing = self.missing_objects_for_trees(canonical_url, commit, subpaths)?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        self.fetch_object_ids(canonical_url, &missing)?;
+        Ok(missing.len())
+    }
+
     /// Exports `commit` (optionally scoped to `subpath`) into `dest_dir` with `-c core.autocrlf=false`
     /// and zero mutation of the shared bare cache's HEAD or index.
     pub fn export_tree(
@@ -382,7 +467,7 @@ impl GitClient {
         subpath: Option<&str>,
         dest_dir: &Path,
     ) -> Result<()> {
-        validate_git_ref(commit)?;
+        let tree_spec = tree_spec_for_subpath(commit, subpath)?;
         let bare_dir = self.cache_repo_path(canonical_url);
         if !bare_dir.exists() {
             return Err(SkmError::Git(format!(
@@ -391,26 +476,9 @@ impl GitClient {
         }
         std::fs::create_dir_all(dest_dir)?;
 
-        let clean_sub = match subpath {
-            Some(s) if !s.trim().is_empty() && s.trim() != "." => Some(validate_subpath(s)?),
-            _ => None,
-        };
-
-        let tree_spec = match &clean_sub {
-            Some(rel) => {
-                let rel_slash = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if rel_slash.is_empty() {
-                    commit.to_string()
-                } else {
-                    format!("{commit}:{rel_slash}")
-                }
-            }
-            None => commit.to_string(),
-        };
+        // Batch-prefetch any missing promisor blobs up front so `checkout-index` does not
+        // spawn one lazy `git fetch` per file.
+        let _ = self.prefetch_trees(canonical_url, commit, &[subpath]);
 
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
@@ -455,22 +523,35 @@ impl GitClient {
         res
     }
 
-    /// Fetches specific object IDs (e.g. SKILL.md blobs) into the shared cache in bounded batches.
+    /// Fetches specific object IDs (e.g. SKILL.md or skill tree blobs) into the shared cache
+    /// in bounded batches, preferring `git fetch --stdin` with `fetch.negotiationAlgorithm=noop`
+    /// to avoid per-file round-trips and argv limits.
     pub fn fetch_object_ids(&self, canonical_url: &str, oids: &[String]) -> Result<()> {
         if oids.is_empty() {
             return Ok(());
         }
+        let mut unique: Vec<&str> = Vec::with_capacity(oids.len());
         for oid in oids {
             validate_git_ref(oid)?;
+            unique.push(oid.as_str());
         }
+        unique.sort_unstable();
+        unique.dedup();
+
         let bare_dir = self.cache_repo_path(canonical_url);
         if !bare_dir.exists() {
             return Err(SkmError::Git(format!(
                 "cache repo missing for {canonical_url}"
             )));
         }
+
+        if fetch_oids_via_stdin(&bare_dir, &unique).is_ok() {
+            return Ok(());
+        }
+
+        // Fallback for older Git versions without `fetch --stdin` or remotes needing `--depth 1`.
         let bare_str = bare_dir.to_string_lossy().into_owned();
-        for chunk in oids.chunks(200) {
+        for chunk in unique.chunks(200) {
             let mut args: Vec<&str> = vec![
                 "--git-dir",
                 bare_str.as_str(),
@@ -484,7 +565,7 @@ impl GitClient {
                 "origin",
             ];
             for oid in chunk {
-                args.push(oid.as_str());
+                args.push(oid);
             }
             run_git(&args, None, &[])?;
         }
@@ -614,6 +695,95 @@ impl GitClient {
             &[],
         )
     }
+}
+
+fn is_promisor_bare_dir(bare_dir: &Path) -> bool {
+    std::fs::read_to_string(bare_dir.join("config"))
+        .map(|cfg| cfg.contains("promisor = true"))
+        .unwrap_or(false)
+}
+
+fn tree_spec_for_subpath(commit: &str, subpath: Option<&str>) -> Result<String> {
+    validate_git_ref(commit)?;
+    let clean_sub = match subpath {
+        Some(s) if !s.trim().is_empty() && s.trim() != "." => Some(validate_subpath(s)?),
+        _ => None,
+    };
+    Ok(match &clean_sub {
+        Some(rel) => {
+            let rel_slash = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_slash.is_empty() {
+                format!("{commit}^{{tree}}")
+            } else {
+                format!("{commit}:{rel_slash}")
+            }
+        }
+        None => format!("{commit}^{{tree}}"),
+    })
+}
+
+fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str]) -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for chunk in oids.chunks(2000) {
+        let mut child = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "fetch.negotiationAlgorithm=noop",
+                "--git-dir",
+            ])
+            .arg(bare_dir)
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--recurse-submodules=no",
+                "--stdin",
+                "--",
+                "origin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                SkmError::Git(format!("failed to invoke system git (fetch --stdin): {e}"))
+            })?;
+
+        let mut input = String::with_capacity(chunk.len() * 41);
+        for oid in chunk {
+            input.push_str(oid);
+            input.push('\n');
+        }
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SkmError::Git("failed to open git fetch stdin".into()))?;
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        let output = child.wait_with_output().map_err(|e| {
+            SkmError::Git(format!("failed to wait for git fetch --stdin: {e}"))
+        })?;
+        let _ = writer.join();
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(SkmError::Git(format!(
+                "git fetch --stdin exited with {}: {}",
+                output.status, stderr
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn commit_exists(bare_dir: &Path, sha: &str) -> bool {
@@ -1030,5 +1200,184 @@ mod tests {
             parse_source_shorthand("./skills/local").source,
             "./skills/local"
         );
+    }
+
+    fn count_pack_files(bare_dir: &Path) -> usize {
+        let pack_dir = bare_dir.join("objects/pack");
+        let Ok(entries) = std::fs::read_dir(pack_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pack"))
+            .count()
+    }
+
+    fn create_promisor_test_remote(parent: &Path) -> (PathBuf, String) {
+        let work = parent.join("work");
+        let remote = parent.join("remote.git");
+        std::fs::create_dir_all(work.join("skills/alpha/sub")).unwrap();
+        std::fs::create_dir_all(work.join("skills/beta")).unwrap();
+        run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        run_git(&["config", "user.email", "test@example.com"], Some(&work), &[]).unwrap();
+        run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+
+        std::fs::write(
+            work.join("skills/alpha/SKILL.md"),
+            "---\nname: alpha\n---\n# Alpha\n",
+        )
+        .unwrap();
+        for i in 1..=6 {
+            std::fs::write(
+                work.join(format!("skills/alpha/file_{i}.txt")),
+                format!("alpha content {i}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(work.join("skills/alpha/sub/nested.txt"), "nested content\n").unwrap();
+
+        std::fs::write(
+            work.join("skills/beta/SKILL.md"),
+            "---\nname: beta\n---\n# Beta\n",
+        )
+        .unwrap();
+        for i in 1..=5 {
+            std::fs::write(
+                work.join(format!("skills/beta/doc_{i}.txt")),
+                format!("beta content {i}\n"),
+            )
+            .unwrap();
+        }
+
+        run_git(&["add", "."], Some(&work), &[]).unwrap();
+        run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+        run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                remote.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                remote.to_string_lossy().as_ref(),
+                "config",
+                "uploadpack.allowFilter",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                remote.to_string_lossy().as_ref(),
+                "config",
+                "uploadpack.allowAnySHA1InWant",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let file_url = format!("file://{}", remote.to_string_lossy().replace('\\', "/"));
+        (remote, file_url)
+    }
+
+    #[test]
+    fn export_tree_batch_prefetches_promisor_blobs_in_single_fetch() {
+        let tmp = TempDir::new().unwrap();
+        let (_remote, file_url) = create_promisor_test_remote(tmp.path());
+        let client = GitClient::new(tmp.path().join("cache"));
+
+        let checkout = client
+            .ensure_commit(&file_url, Some("main"), None, false)
+            .unwrap();
+        let bare_dir = client.cache_repo_path(&checkout.canonical_url);
+        let cfg = std::fs::read_to_string(bare_dir.join("config")).unwrap();
+        assert!(cfg.contains("promisor = true"), "expected partial clone promisor cache");
+        assert_eq!(count_pack_files(&bare_dir), 1);
+
+        let dest = tmp.path().join("export-alpha");
+        client
+            .export_tree(&checkout.canonical_url, &checkout.resolved_commit, Some("skills/alpha"), &dest)
+            .unwrap();
+
+        assert!(dest.join("SKILL.md").is_file());
+        assert!(dest.join("sub/nested.txt").is_file());
+        assert!(dest.join("file_6.txt").is_file());
+
+        // Should have fetched all 8 blobs in ONE batch pack (1 initial + 1 batch = 2),
+        // NOT 1 pack per file (which would be 9 packs).
+        let packs = count_pack_files(&bare_dir);
+        assert!(
+            packs <= 2,
+            "expected at most 2 packs (1 initial + 1 batch prefetch), got {packs}"
+        );
+    }
+
+    #[test]
+    fn prefetch_trees_batches_multiple_subpaths_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let (_remote, file_url) = create_promisor_test_remote(tmp.path());
+        let client = GitClient::new(tmp.path().join("cache"));
+
+        let checkout = client
+            .ensure_commit(&file_url, Some("main"), None, false)
+            .unwrap();
+        let bare_dir = client.cache_repo_path(&checkout.canonical_url);
+        assert!(client.is_promisor_repo(&checkout.canonical_url));
+        assert_eq!(count_pack_files(&bare_dir), 1);
+
+        // Prefetch both alpha (8 files) and beta (6 files) in a single batch fetch.
+        let fetched = client
+            .prefetch_trees(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                &[Some("skills/alpha"), Some("skills/beta")],
+            )
+            .unwrap();
+        assert_eq!(fetched, 14);
+        assert_eq!(count_pack_files(&bare_dir), 2);
+
+        // Subsequent prefetch is a no-op since blobs are already local.
+        let fetched_again = client
+            .prefetch_trees(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                &[Some("skills/alpha"), Some("skills/beta")],
+            )
+            .unwrap();
+        assert_eq!(fetched_again, 0);
+
+        // Exporting both skills now requires zero extra network fetches.
+        let dest_a = tmp.path().join("export-a");
+        let dest_b = tmp.path().join("export-b");
+        client
+            .export_tree(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                Some("skills/alpha"),
+                &dest_a,
+            )
+            .unwrap();
+        client
+            .export_tree(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                Some("skills/beta"),
+                &dest_b,
+            )
+            .unwrap();
+        assert!(dest_a.join("sub/nested.txt").is_file());
+        assert!(dest_b.join("doc_5.txt").is_file());
+        assert_eq!(count_pack_files(&bare_dir), 2);
     }
 }

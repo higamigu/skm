@@ -5,7 +5,7 @@ use skm_core::config::{find_workspace_root, AppPaths, GlobalConfig};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
-    SyncOptions,
+    SyncOptions, SyncProgress,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::LedgerScope;
@@ -53,6 +53,110 @@ impl Ansi {
     fn cyan(&self, s: &str) -> String {
         self.paint("36", s)
     }
+}
+
+struct ProgressLine {
+    enabled: bool,
+    ansi: Ansi,
+    active: bool,
+}
+
+impl ProgressLine {
+    fn stderr(enabled: bool) -> Self {
+        let is_tty = std::io::stderr().is_terminal();
+        Self {
+            enabled: enabled && is_tty,
+            ansi: Ansi(is_tty && std::env::var_os("NO_COLOR").is_none()),
+            active: false,
+        }
+    }
+
+    fn update(&mut self, msg: &str) {
+        if !self.enabled {
+            return;
+        }
+        let clipped = truncate_progress(msg, 78);
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\r\x1b[2K{}", self.ansi.dim(&clipped));
+        let _ = err.flush();
+        self.active = true;
+    }
+
+    fn clear(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\r\x1b[2K");
+        let _ = err.flush();
+        self.active = false;
+    }
+}
+
+impl Drop for ProgressLine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn shorten_source(source: &str) -> &str {
+    let without_scheme = source
+        .strip_prefix("https://")
+        .or_else(|| source.strip_prefix("http://"))
+        .or_else(|| source.strip_prefix("ssh://"))
+        .unwrap_or(source);
+    without_scheme.strip_suffix(".git").unwrap_or(without_scheme)
+}
+
+fn truncate_progress(msg: &str, max_chars: usize) -> String {
+    if msg.chars().count() <= max_chars {
+        return msg.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = msg.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn format_sync_progress(event: &SyncProgress) -> String {
+    match event {
+        SyncProgress::ResolvingPreset { preset_id, source } => {
+            format!(
+                "Resolving preset '{preset_id}' ({})...",
+                shorten_source(source)
+            )
+        }
+        SyncProgress::FetchingRepo { source } => {
+            format!("Fetching {}...", shorten_source(source))
+        }
+        SyncProgress::PrefetchingBlobs { source, count } => {
+            format!(
+                "Downloading {count} file(s) from {}...",
+                shorten_source(source)
+            )
+        }
+        SyncProgress::MaterializingSkill {
+            index,
+            total,
+            skill_id,
+        } => format!("Materializing skills ({index}/{total}): {skill_id}..."),
+        SyncProgress::ApplyingOps { total } => format!("Applying {total} change(s)..."),
+    }
+}
+
+fn run_sync_with_progress(
+    engine: &Engine,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    opts: &SyncOptions,
+    show_progress: bool,
+) -> Result<skm_core::engine::SyncExecutionReport> {
+    let mut progress = ProgressLine::stderr(show_progress);
+    let report = engine.sync_with_progress(scope, workspace_root, opts, |ev| {
+        progress.update(&format_sync_progress(&ev));
+    })?;
+    progress.clear();
+    Ok(report)
 }
 
 fn scope_desc(scope: LedgerScope, ws: Option<&Path>) -> String {
@@ -543,13 +647,15 @@ async fn run(cli: Cli) -> Result<i32> {
                     added.join(", ")
                 );
                 if !no_sync {
-                    let report = engine.sync(
+                    let report = run_sync_with_progress(
+                        &engine,
                         LedgerScope::Project,
                         Some(&cwd),
                         &SyncOptions {
                             adopt: true,
                             ..Default::default()
                         },
+                        true,
                     )?;
                     print_sync_human(&report);
                 }
@@ -699,7 +805,13 @@ async fn run(cli: Cli) -> Result<i32> {
             }
 
             if !no_sync {
-                let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                let report = run_sync_with_progress(
+                    &engine,
+                    scope,
+                    ws,
+                    &SyncOptions::default(),
+                    true,
+                )?;
                 print_sync_human(&report);
                 if report.skipped_conflicts > 0 {
                     return Ok(2);
@@ -765,7 +877,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 } else {
                     None
                 };
-                let report = engine.sync(sc, ws, &opts)?;
+                let report = run_sync_with_progress(&engine, sc, ws, &opts, !json)?;
                 if report.skipped_conflicts > 0 {
                     has_conflicts = true;
                 }
@@ -877,7 +989,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 } else {
                     None
                 };
-                match engine.sync(sc, ws, &opts) {
+                match run_sync_with_progress(&engine, sc, ws, &opts, !json) {
                     Ok(r) => {
                         if r.skipped_conflicts > 0 {
                             has_conflicts = true;
@@ -1841,6 +1953,66 @@ fn validate_known_agent(
         Ok(())
     } else {
         Err(SkmError::UnknownAgent(agent_id.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorten_source_strips_scheme_and_dot_git() {
+        assert_eq!(
+            shorten_source("https://github.com/obra/superpowers.git"),
+            "github.com/obra/superpowers"
+        );
+        assert_eq!(
+            shorten_source("http://gitlab.com/org/repo.git"),
+            "gitlab.com/org/repo"
+        );
+        assert_eq!(
+            shorten_source("git@github.com:obra/superpowers.git"),
+            "git@github.com:obra/superpowers"
+        );
+    }
+
+    #[test]
+    fn format_sync_progress_renders_clear_messages() {
+        assert_eq!(
+            format_sync_progress(&SyncProgress::FetchingRepo {
+                source: "https://github.com/obra/superpowers.git".into(),
+            }),
+            "Fetching github.com/obra/superpowers..."
+        );
+        assert_eq!(
+            format_sync_progress(&SyncProgress::PrefetchingBlobs {
+                source: "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git".into(),
+                count: 200,
+            }),
+            "Downloading 200 file(s) from github.com/nextlevelbuilder/ui-ux-pro-max-skill..."
+        );
+        assert_eq!(
+            format_sync_progress(&SyncProgress::MaterializingSkill {
+                index: 3,
+                total: 22,
+                skill_id: "brand".into(),
+            }),
+            "Materializing skills (3/22): brand..."
+        );
+        assert_eq!(
+            format_sync_progress(&SyncProgress::ApplyingOps { total: 12 }),
+            "Applying 12 change(s)..."
+        );
+    }
+
+    #[test]
+    fn truncate_progress_clips_long_lines() {
+        let short = "Fetching github.com/obra/superpowers...";
+        assert_eq!(truncate_progress(short, 78), short);
+        let long = "Downloading 200 file(s) from github.com/some-very-long-organization-name/some-very-long-repo-name...";
+        let clipped = truncate_progress(long, 50);
+        assert_eq!(clipped.chars().count(), 50);
+        assert!(clipped.ends_with("..."));
     }
 }
 

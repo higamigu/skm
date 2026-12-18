@@ -209,11 +209,7 @@ pub fn discover_skills_git(
 
     // Partial (treeless/blobless) caches can prefetch just the SKILL.md blobs in one request,
     // avoiding one lazy network fetch per file.
-    if !blob_oids.is_empty()
-        && std::fs::read_to_string(bare_dir.join("config"))
-            .map(|cfg| cfg.contains("promisor = true"))
-            .unwrap_or(false)
-    {
+    if !blob_oids.is_empty() && git.is_promisor_repo(canonical_url) {
         blob_oids.sort();
         blob_oids.dedup();
         let _ = git.fetch_object_ids(canonical_url, &blob_oids);
