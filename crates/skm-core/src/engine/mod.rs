@@ -2489,10 +2489,10 @@ impl Engine {
         let ref_name = opts.ref_name;
         let local_override_file = opts.local_override_file;
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let target_manifest = if local_override_file {
-            local_path
+        let (target_manifest, sibling_manifest) = if local_override_file {
+            (local_path, base_path)
         } else {
-            base_path
+            (base_path, local_path)
         };
 
         let base_dir = match scope {
@@ -2545,7 +2545,13 @@ impl Engine {
                     },
                 ));
             }
-            check_skill_source_conflicts(&target_manifest, &base_dir, &planned, opts.replace)?;
+            check_skill_source_conflicts(
+                &target_manifest,
+                &sibling_manifest,
+                &base_dir,
+                &planned,
+                opts.replace,
+            )?;
             let mut ids = Vec::with_capacity(planned.len());
             for (id, spec) in planned {
                 upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
@@ -2609,7 +2615,13 @@ impl Engine {
                 },
             ));
         }
-        check_skill_source_conflicts(&target_manifest, &base_dir, &planned, opts.replace)?;
+        check_skill_source_conflicts(
+            &target_manifest,
+            &sibling_manifest,
+            &base_dir,
+            &planned,
+            opts.replace,
+        )?;
         let mut ids = Vec::with_capacity(planned.len());
         for (id, spec) in planned {
             upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
@@ -2685,10 +2697,10 @@ impl Engine {
             ));
         }
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let target_manifest = if local_override_file {
-            local_path
+        let (target_manifest, sibling_manifest) = if local_override_file {
+            (local_path, base_path)
         } else {
-            base_path
+            (base_path, local_path)
         };
         let base_dir = match scope {
             LedgerScope::Project => workspace_root
@@ -2742,7 +2754,13 @@ impl Engine {
             };
             planned.push((candidate.name.clone(), spec));
         }
-        check_skill_source_conflicts(&target_manifest, &base_dir, &planned, replace)?;
+        check_skill_source_conflicts(
+            &target_manifest,
+            &sibling_manifest,
+            &base_dir,
+            &planned,
+            replace,
+        )?;
         let mut ids = Vec::with_capacity(planned.len());
         for (id, spec) in planned {
             upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
@@ -2770,10 +2788,10 @@ impl Engine {
             )));
         }
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let target_manifest = if local_override_file {
-            local_path
+        let (target_manifest, sibling_manifest) = if local_override_file {
+            (local_path, base_path)
         } else {
-            base_path
+            (base_path, local_path)
         };
         let base_dir = match scope {
             LedgerScope::Project => workspace_root
@@ -2795,6 +2813,7 @@ impl Engine {
         };
         check_skill_source_conflicts(
             &target_manifest,
+            &sibling_manifest,
             &base_dir,
             &[(skill_id.to_string(), spec.clone())],
             replace,
@@ -3325,8 +3344,14 @@ fn format_skill_choice_line(skill: &crate::discovery::DiscoveredSkill) -> String
     }
 }
 
+/// Rejects planned skill entries whose IDs already exist from a different origin.
+///
+/// Both manifest files of the scope are checked: an entry in the sibling file either
+/// shadows the new one (`skm.local.toml` over `skm.toml`) or is shadowed by it, so
+/// writing the new entry would silently change or have no effect on which source wins.
 fn check_skill_source_conflicts(
-    manifest_path: &Path,
+    target_manifest: &Path,
+    sibling_manifest: &Path,
     base_dir: &Path,
     planned: &[(String, SkillSpec)],
     allow_replace: bool,
@@ -3334,20 +3359,33 @@ fn check_skill_source_conflicts(
     if allow_replace {
         return Ok(());
     }
-    if !manifest_path.exists() {
-        return Ok(());
-    }
-    let existing_manifest = Manifest::load(manifest_path)?;
     let mut conflicts = Vec::new();
-    for (id, new_spec) in planned {
-        if let Some(existing_spec) = existing_manifest.skills.get(id)
-            && !skill_spec_same_origin(base_dir, existing_spec, new_spec)
-        {
-            conflicts.push(SkillSourceConflict {
-                skill_id: id.clone(),
-                existing_source: describe_skill_origin(existing_spec),
-                new_source: describe_skill_origin(new_spec),
-            });
+    for (manifest_path, is_sibling) in [(target_manifest, false), (sibling_manifest, true)] {
+        if !manifest_path.exists() {
+            continue;
+        }
+        let existing_manifest = Manifest::load(manifest_path)?;
+        for (id, new_spec) in planned {
+            if conflicts
+                .iter()
+                .any(|c: &SkillSourceConflict| &c.skill_id == id)
+            {
+                continue;
+            }
+            if let Some(existing_spec) = existing_manifest.skills.get(id)
+                && !skill_spec_same_origin(base_dir, existing_spec, new_spec)
+            {
+                let mut existing_source = describe_skill_origin(existing_spec);
+                if is_sibling && let Some(name) = manifest_path.file_name().and_then(|n| n.to_str())
+                {
+                    existing_source.push_str(&format!(" (in {name})"));
+                }
+                conflicts.push(SkillSourceConflict {
+                    skill_id: id.clone(),
+                    existing_source,
+                    new_source: describe_skill_origin(new_spec),
+                });
+            }
         }
     }
     if conflicts.is_empty() {
@@ -4741,6 +4779,88 @@ agents = ["claude", "claud"]
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn add_detects_skill_id_conflicts_across_base_and_local_manifests() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        engine
+            .init_project(&ws, GitMode::LocalExclude, None)
+            .unwrap();
+        write_skill(&ws.join("pack-a/dup"), "dup", "# From A");
+        write_skill(&ws.join("pack-b/dup"), "dup", "# From B");
+
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-a/dup",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // `--local` with a different origin would shadow the team entry
+        let local_opts = AddSourceOptions {
+            source: "./pack-b/dup",
+            local_override_file: true,
+            ..Default::default()
+        };
+        let err = engine
+            .add_source(LedgerScope::Project, Some(&ws), &local_opts)
+            .unwrap_err();
+        match &err {
+            SkmError::SkillIdConflict { conflicts } => {
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].existing_source, "./pack-a/dup (in skm.toml)");
+            }
+            other => panic!("expected SkillIdConflict, got {other}"),
+        }
+        assert!(!ws.join("skm.local.toml").exists());
+
+        // Same origin in the sibling file is fine
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-a/dup",
+                    local_override_file: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // An explicit replace writes the local override
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    replace: true,
+                    ..local_opts
+                },
+            )
+            .unwrap();
+        let local = Manifest::load(&ws.join("skm.local.toml")).unwrap();
+        assert_eq!(local.skills["dup"].path.as_deref(), Some("./pack-b/dup"));
+
+        // Adding to skm.toml while skm.local.toml shadows it with another origin also conflicts
+        let err = engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-a/dup",
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, SkmError::SkillIdConflict { .. }), "{err}");
     }
 
     #[test]
