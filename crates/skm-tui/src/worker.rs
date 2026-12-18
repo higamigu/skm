@@ -4,9 +4,10 @@ use skm_core::config::{AppPaths, GlobalConfig, expand_path};
 use skm_core::discovery::parse_skill_md_str;
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
-    ConflictKey, ConflictResolution, DoctorReport, Engine, SourceSkillCandidate, StatusReport,
-    SyncExecutionReport, SyncOptions, UpdateCheckItem,
+    ConflictKey, ConflictResolution, DoctorReport, Engine, SkillAddPlan, SourceSkillCandidate,
+    StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
+use skm_core::error::{SkillSourceConflict, SkmError};
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, Lockfile, McpTransport, PresetSpec,
@@ -101,6 +102,40 @@ pub struct AddOutcome {
     pub refresh: RefreshPayload,
 }
 
+/// Why a skill add did not complete.
+#[derive(Debug)]
+pub enum AddError {
+    /// Planned IDs already exist from a different source; nothing was written.
+    /// Carries the plan so the user can confirm and write exactly these entries.
+    Conflict {
+        conflicts: Vec<SkillSourceConflict>,
+        plan: Box<SkillAddPlan>,
+    },
+    Failed(String),
+}
+
+impl std::fmt::Display for AddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddError::Conflict { conflicts, .. } => {
+                let ids: Vec<&str> = conflicts.iter().map(|c| c.skill_id.as_str()).collect();
+                write!(
+                    f,
+                    "skill ID(s) already defined from a different source: {}",
+                    ids.join(", ")
+                )
+            }
+            AddError::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for AddError {
+    fn from(msg: String) -> Self {
+        AddError::Failed(msg)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PresetAddOutcome {
     pub preset_id: String,
@@ -190,6 +225,13 @@ pub enum Command {
         provider_id: String,
         entry: RegistryEntry,
     },
+    /// Writes a previously planned add, replacing conflicting IDs the user confirmed.
+    ReplaceSkills {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        plan: Box<SkillAddPlan>,
+    },
     AddPreset {
         request_id: u64,
         scope: LedgerScope,
@@ -244,11 +286,15 @@ pub enum Event {
     },
     SourceSkillsAdded {
         request_id: u64,
-        result: Result<AddOutcome, String>,
+        result: Result<AddOutcome, AddError>,
     },
     RegistrySkillAdded {
         request_id: u64,
-        result: Result<AddOutcome, String>,
+        result: Result<AddOutcome, AddError>,
+    },
+    SkillsReplaced {
+        request_id: u64,
+        result: Result<AddOutcome, AddError>,
     },
     PresetAdded {
         request_id: u64,
@@ -315,15 +361,47 @@ fn is_concurrent_read_command(cmd: &Command) -> bool {
     )
 }
 
-async fn run_blocking<T, F>(f: F) -> Result<T, String>
+async fn run_blocking<T, E, F>(f: F) -> Result<T, E>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
+    E: From<String> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
 {
     match tokio::task::spawn_blocking(f).await {
         Ok(res) => res,
-        Err(e) => Err(format!("background task failed: {e}")),
+        Err(e) => Err(E::from(format!("background task failed: {e}"))),
     }
+}
+
+/// Writes `plan`, then syncs and refreshes. A skill ID conflict (only possible when
+/// `replace` is false) comes back with the plan so the UI can offer to replace.
+fn apply_add_plan_and_sync(
+    engine: &Engine,
+    paths: &AppPaths,
+    scope: LedgerScope,
+    workspace_root: Option<PathBuf>,
+    plan: SkillAddPlan,
+    replace: bool,
+) -> Result<AddOutcome, AddError> {
+    let added = match engine.apply_skill_add_plan(&plan, replace) {
+        Ok(ids) => ids,
+        Err(SkmError::SkillIdConflict { conflicts }) => {
+            return Err(AddError::Conflict {
+                conflicts,
+                plan: Box::new(plan),
+            });
+        }
+        Err(e) => return Err(AddError::Failed(e.to_string())),
+    };
+    let report = engine
+        .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+        .map_err(|e| e.to_string())?;
+    let refresh = build_refresh(paths, scope, workspace_root).map_err(|e| e.to_string())?;
+    Ok(AddOutcome {
+        added,
+        report,
+        refresh,
+    })
 }
 
 async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
@@ -548,27 +626,17 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let added = engine
-                    .add_source_candidates(
+                let plan = engine
+                    .plan_add_source_candidates(
                         scope,
                         workspace_root.as_deref(),
                         &source,
                         ref_name.as_deref(),
                         &skills,
                         false,
-                        false,
                     )
                     .map_err(|e| e.to_string())?;
-                let report = engine
-                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
-                    .map_err(|e| e.to_string())?;
-                let refresh =
-                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
-                Ok(AddOutcome {
-                    added,
-                    report,
-                    refresh,
-                })
+                apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, plan, false)
             })
             .await;
             vec![Event::SourceSkillsAdded { request_id, result }]
@@ -583,29 +651,33 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let id = engine
-                    .add_registry_skill(
+                let plan = engine
+                    .plan_add_registry_skill(
                         scope,
                         workspace_root.as_deref(),
                         &provider_id,
                         &entry,
                         false,
-                        false,
                     )
                     .map_err(|e| e.to_string())?;
-                let report = engine
-                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
-                    .map_err(|e| e.to_string())?;
-                let refresh =
-                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
-                Ok(AddOutcome {
-                    added: vec![id],
-                    report,
-                    refresh,
-                })
+                apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, plan, false)
             })
             .await;
             vec![Event::RegistrySkillAdded { request_id, result }]
+        }
+        Command::ReplaceSkills {
+            request_id,
+            scope,
+            workspace_root,
+            plan,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, *plan, true)
+            })
+            .await;
+            vec![Event::SkillsReplaced { request_id, result }]
         }
         Command::AddPreset {
             request_id,

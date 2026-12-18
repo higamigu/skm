@@ -50,6 +50,15 @@ pub enum ModalState {
     QuitConfirm,
     SourcePicker,
     InitProject,
+    ReplaceConfirm,
+}
+
+/// A skill add that was refused because its IDs already exist from another source,
+/// waiting for the user to confirm replacing them.
+#[derive(Debug, Clone)]
+pub struct PendingReplace {
+    pub conflicts: Vec<skm_core::error::SkillSourceConflict>,
+    pub plan: Box<skm_core::engine::SkillAddPlan>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -285,6 +294,7 @@ pub struct App {
     pub(crate) help_page_height: Cell<u16>,
     pub diff_modal: DiffModal,
     pub source_picker: Option<SourcePicker>,
+    pub pending_replace: Option<PendingReplace>,
     pub filter: String,
     pub filter_editing: bool,
     pub selected_skill: usize,
@@ -374,6 +384,7 @@ impl App {
             help_page_height: Cell::new(10),
             diff_modal: DiffModal::default(),
             source_picker: None,
+            pending_replace: None,
             filter: String::new(),
             filter_editing: false,
             selected_skill: 0,
@@ -905,10 +916,7 @@ impl App {
                         }
                         self.finish_add(outcome, "Added");
                     }
-                    Err(e) => {
-                        self.toast_error(format!("Add failed: {e}"));
-                        self.request_refresh();
-                    }
+                    Err(e) => self.handle_add_error(e),
                 }
             }
             Event::RegistrySkillAdded { request_id, result } => {
@@ -918,10 +926,17 @@ impl App {
                 self.discover.add_loading = false;
                 match result {
                     Ok(outcome) => self.finish_add(outcome, "Added"),
-                    Err(e) => {
-                        self.toast_error(format!("Add failed: {e}"));
-                        self.request_refresh();
-                    }
+                    Err(e) => self.handle_add_error(e),
+                }
+            }
+            Event::SkillsReplaced { request_id, result } => {
+                if self.discover.add_request.is_some_and(|id| id != request_id) {
+                    return;
+                }
+                self.discover.add_loading = false;
+                match result {
+                    Ok(outcome) => self.finish_add(outcome, "Replaced"),
+                    Err(e) => self.handle_add_error(e),
                 }
             }
             Event::PresetAdded { request_id, result } => {
@@ -996,6 +1011,43 @@ impl App {
             .count();
         self.apply_refresh(outcome.refresh);
         self.toast_info(format!("Doctor repaired {fixed} diagnostic(s)"));
+    }
+
+    fn handle_add_error(&mut self, err: crate::worker::AddError) {
+        match err {
+            crate::worker::AddError::Conflict { conflicts, plan } => {
+                self.source_picker = None;
+                self.pending_replace = Some(PendingReplace { conflicts, plan });
+                self.modal = Some(ModalState::ReplaceConfirm);
+            }
+            crate::worker::AddError::Failed(e) => {
+                self.toast_error(format!("Add failed: {e}"));
+                self.request_refresh();
+            }
+        }
+    }
+
+    fn confirm_pending_replace(&mut self) {
+        self.modal = None;
+        let Some(pending) = self.pending_replace.take() else {
+            return;
+        };
+        let id = self.next_id();
+        self.discover.add_request = Some(id);
+        self.discover.add_loading = true;
+        self.commands.push_back(Command::ReplaceSkills {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+            plan: pending.plan,
+        });
+    }
+
+    fn cancel_pending_replace(&mut self) {
+        self.modal = None;
+        if self.pending_replace.take().is_some() {
+            self.toast_info("Add cancelled; existing skills kept");
+        }
     }
 
     fn finish_add(&mut self, outcome: crate::worker::AddOutcome, verb: &str) {
@@ -2172,6 +2224,13 @@ impl App {
             },
             ModalState::DiffApply => self.handle_diff_modal_key(key),
             ModalState::SourcePicker => self.handle_source_picker_key(key),
+            ModalState::ReplaceConfirm => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_pending_replace(),
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.cancel_pending_replace();
+                }
+                _ => {}
+            },
             ModalState::InitProject => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.modal = None;

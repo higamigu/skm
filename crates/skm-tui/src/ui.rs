@@ -1942,6 +1942,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::DiffApply => render_diff_modal(frame, app, area),
         ModalState::SourcePicker => render_source_picker(frame, app, area),
         ModalState::InitProject => render_init_modal(frame, app, area),
+        ModalState::ReplaceConfirm => render_replace_modal(frame, app, area),
     }
 }
 
@@ -2583,6 +2584,54 @@ fn render_source_picker(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Yellow),
         ))),
         chunks[1],
+    );
+}
+
+fn render_replace_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let rect = centered_rect(72, 40, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(" Skill ID already in use ")
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let Some(pending) = app.pending_replace.as_ref() else {
+        return;
+    };
+    let dim = Style::default().fg(Color::Gray);
+    let mut lines = vec![Line::from(if pending.conflicts.len() == 1 {
+        "This skill ID is already defined from a different source:".to_string()
+    } else {
+        format!(
+            "{} skill IDs are already defined from different sources:",
+            pending.conflicts.len()
+        )
+    })];
+    for c in &pending.conflicts {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            c.skill_id.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("  current: ", dim),
+            Span::raw(c.existing_source.clone()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  new:     ", dim),
+            Span::raw(c.new_source.clone()),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[y] Replace with the new source    [n / Esc] Keep existing",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        inner,
     );
 }
 
