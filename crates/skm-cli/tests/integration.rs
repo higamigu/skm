@@ -1119,3 +1119,51 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(env.skm(ws.path(), &["rm", "beta-skill"]).status.success());
     assert!(!ws.path().join(".claude/skills/beta-skill").exists());
 }
+
+#[test]
+fn init_in_subfolder_refuses_shadowing_parent_unless_nested_flag_passed() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let sub = ws.path().join("packages/app");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // Initialize parent project
+    let parent_init = env.skm(ws.path(), &["init"]);
+    assert!(
+        parent_init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parent_init.stderr)
+    );
+    assert!(ws.path().join("skm.toml").is_file());
+
+    // Running `skm init` in a subfolder must fail with exit code 3 and not create a nested skm.toml
+    let blocked = env.skm(&sub, &["init"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(stderr.contains("already inside an skm project"), "{stderr}");
+    assert!(stderr.contains("--nested"), "{stderr}");
+    assert!(!sub.join("skm.toml").exists());
+
+    // Passing `--nested` explicitly opts into a nested project
+    let allowed = env.skm(&sub, &["init", "--nested"]);
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(sub.join("skm.toml").is_file());
+
+    // Running `skm init` in a git repo subfolder with no enclosing skm.toml notes the git root
+    let git_ws = TempDir::new().unwrap();
+    git(git_ws.path(), &["init", "-b", "main"]);
+    let git_sub = git_ws.path().join("nested-dir");
+    std::fs::create_dir_all(&git_sub).unwrap();
+    let sub_init = env.skm(&git_sub, &["init"]);
+    assert!(
+        sub_init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sub_init.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&sub_init.stdout);
+    assert!(stdout.contains("Git repository root is"), "{stdout}");
+}

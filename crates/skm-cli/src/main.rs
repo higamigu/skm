@@ -1,7 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use skm_core::agents::{probe_agents, AgentState};
-use skm_core::config::{find_workspace_root, AppPaths, GlobalConfig};
+use skm_core::config::{find_git_root, find_workspace_root, AppPaths, GlobalConfig};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
@@ -157,6 +157,16 @@ fn run_sync_with_progress(
     })?;
     progress.clear();
     Ok(report)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn scope_desc(scope: LedgerScope, ws: Option<&Path>) -> String {
@@ -416,6 +426,9 @@ enum Commands {
         /// Skip syncing adopted skills after initialization
         #[arg(long)]
         no_sync: bool,
+        /// Allow creating a nested skm.toml inside an existing parent project
+        #[arg(long)]
+        nested: bool,
     },
     /// Add skill(s) or a preset from owner/repo, GitHub URL, Git URL, local path, or registry
     #[command(visible_aliases = ["install", "i"])]
@@ -646,7 +659,19 @@ async fn run(cli: Cli) -> Result<i32> {
             empty,
             git_mode,
             no_sync,
+            nested,
         }) => {
+            if let Some(parent) = workspace_root.as_deref()
+                && !same_dir(parent, &cwd)
+                && !nested
+            {
+                return Err(SkmError::InvalidArgument(format!(
+                    "already inside an skm project at {} (found {}). Use that project, or pass `--nested` to initialize a separate project in {}.",
+                    parent.display(),
+                    parent.join("skm.toml").display(),
+                    cwd.display()
+                )));
+            }
             let engine = Engine::open(paths)?;
             let effective_existing = if empty {
                 None
@@ -660,6 +685,18 @@ async fn run(cli: Cli) -> Result<i32> {
                 ansi.green("Initialized"),
                 cwd.join("skm.toml").display()
             );
+            if let Some(git_root) = find_git_root(&cwd)
+                && !same_dir(&git_root, &cwd)
+            {
+                println!(
+                    "{}",
+                    ansi.yellow(&format!(
+                        "Note: initialized in subfolder '{}'; Git repository root is '{}'.",
+                        cwd.display(),
+                        git_root.display()
+                    ))
+                );
+            }
             if !added.is_empty() {
                 println!(
                     "Adopted {} existing skill(s): {}",
