@@ -3915,6 +3915,7 @@ ignored = ["cursor"]
         let engine = Engine::open(paths.clone()).unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(ws.join(".codex")).unwrap();
+        std::fs::create_dir_all(ws.join(".pi")).unwrap();
 
         // Pre-seed manual configs with comments and sibling servers
         std::fs::write(
@@ -3930,6 +3931,11 @@ ignored = ["cursor"]
         std::fs::write(
             ws.join("opencode.json"),
             "{\n  // User OpenCode comment\n  \"mcp\": {\n    \"manual\": { \"type\": \"local\", \"command\": [\"echo\"] }\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".pi/mcp.json"),
+            "{\n  \"mcpServers\": {\n    \"manual\": { \"command\": \"echo\", \"args\": [\"keep\"] }\n  }\n}\n",
         )
         .unwrap();
 
@@ -3954,8 +3960,7 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
         assert_eq!(report.skipped_conflicts, 0);
-        // Pi explicitly targeted emits unsupported_mcp notice
-        assert!(report.plan.ops.iter().any(|op| matches!(
+        assert!(!report.plan.ops.iter().any(|op| matches!(
             op,
             SyncOp::Notice {
                 agent_id,
@@ -3989,7 +3994,16 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
 
         assert!(ws.join(".agents/mcp_config.json").is_file());
 
-        // Second sync is a clean no-op (only the informational notice for pi remains)
+        let pi_raw = std::fs::read_to_string(ws.join(".pi/mcp.json")).unwrap();
+        let pi_json: serde_json::Value = serde_json::from_str(&pi_raw).unwrap();
+        assert_eq!(pi_json["mcpServers"]["manual"]["command"], "echo");
+        assert_eq!(pi_json["mcpServers"]["postgres"]["command"], "npx");
+        assert_eq!(
+            pi_json["mcpServers"]["postgres"]["env"]["DATABASE_URL"],
+            "${DATABASE_URL}"
+        );
+
+        // Second sync is a clean no-op
         let second = engine
             .sync(
                 LedgerScope::Project,
@@ -4059,6 +4073,10 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
         assert!(oc_after.contains("// User OpenCode comment"));
         assert!(oc_after.contains("\"manual\""));
         assert!(!oc_after.contains("\"postgres\""));
+        let pi_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ws.join(".pi/mcp.json")).unwrap()).unwrap();
+        assert!(pi_after["mcpServers"].get("manual").is_some());
+        assert!(pi_after["mcpServers"].get("postgres").is_none());
     }
 
     #[test]
