@@ -536,14 +536,32 @@ fn glyph_style(glyph: CellGlyph) -> Style {
     }
 }
 
+/// Turns a Git source spec (`github:owner/repo@ref`, bare `owner/repo`, GitHub/GitLab
+/// web URLs) into a browsable https URL. Anything else (SSH, arbitrary Git URLs) is shown as-is.
 fn format_readable_source(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("github:") {
-        format!("https://github.com/{}", rest.trim_start_matches('/'))
-    } else if let Some(rest) = raw.strip_prefix("gitlab:") {
-        format!("https://gitlab.com/{}", rest.trim_start_matches('/'))
+    let parsed = skm_core::git::parse_source_shorthand(raw);
+    let (host, repo) = if let Some(r) = parsed.source.strip_prefix("github:") {
+        ("github.com", r)
+    } else if let Some(r) = parsed.source.strip_prefix("gitlab:") {
+        ("gitlab.com", r)
     } else {
-        raw.to_string()
+        return raw.to_string();
+    };
+    let repo = repo.trim_matches('/').trim_end_matches(".git");
+    let mut url = format!("https://{host}/{repo}");
+    if let Some(ref_name) = &parsed.ref_name {
+        url.push_str(if host == "gitlab.com" {
+            "/-/tree/"
+        } else {
+            "/tree/"
+        });
+        url.push_str(ref_name);
+        if let Some(sub) = &parsed.subpath {
+            url.push('/');
+            url.push_str(sub);
+        }
     }
+    url
 }
 
 fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
@@ -597,24 +615,52 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    // 3. Plain-language origin + readable source
-    let origin_label = if let Some(preset) = &row.from_preset {
-        Some((format!("from preset: {preset}"), Color::Magenta))
-    } else if let Some(reg) = detail.and_then(|d| d.registry_id.as_deref()) {
-        Some((format!("from registry: {reg}"), Color::Cyan))
-    } else if row.badge == "reg" {
-        Some(("from registry".to_string(), Color::Cyan))
-    } else if row.badge == "local" {
-        Some(("local skill".to_string(), Color::Green))
-    } else {
-        Some(("from git".to_string(), Color::Blue))
+    // 3. Plain-language origin + readable source. Follows the same precedence as the
+    // matrix badge (path → local, then preset, then registry, then git) so the two agree.
+    let origin_label = match detail {
+        Some(d) => {
+            let via_preset = d
+                .from_preset
+                .as_deref()
+                .map(|p| format!(" (via preset: {p})"))
+                .unwrap_or_default();
+            match d.source_badge.as_str() {
+                "local" => Some((format!("local skill{via_preset}"), Color::Green)),
+                "preset" => Some((
+                    match &d.from_preset {
+                        Some(p) => format!("from preset: {p}"),
+                        None => "from preset".to_string(),
+                    },
+                    Color::Magenta,
+                )),
+                "reg" => Some((
+                    match &d.registry_id {
+                        Some(reg) => format!("from registry: {reg}"),
+                        None => "from registry".to_string(),
+                    },
+                    Color::Cyan,
+                )),
+                _ => Some(("from git".to_string(), Color::Blue)),
+            }
+        }
+        // Without details we only know about a preset for sure; don't guess the rest.
+        None => row
+            .from_preset
+            .as_ref()
+            .map(|p| (format!("from preset: {p}"), Color::Magenta)),
     };
     if let Some((label, color)) = origin_label {
         lines.push(Line::from(Span::styled(label, Style::default().fg(color))));
     }
     if let Some(d) = detail {
         if let Some(origin) = &d.source_hint {
-            let readable = format_readable_source(origin);
+            // Local paths are shown verbatim; `parse_source_shorthand` would otherwise
+            // mistake a two-segment relative path like `skills/foo` for `owner/repo`.
+            let readable = if d.source_badge == "local" {
+                origin.clone()
+            } else {
+                format_readable_source(origin)
+            };
             lines.push(Line::from(Span::styled(
                 format!("source: {readable}"),
                 Style::default().fg(Color::Gray),
@@ -659,7 +705,38 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
 
-    // 5. SKILL.md body
+    // 5. Store & lock details. Kept above the SKILL.md body because the preview does not
+    // scroll: anything after a long body would be clipped out of view.
+    if let Some(d) = detail {
+        if let Some(store) = &d.store_path {
+            lines.push(Line::from(Span::styled(
+                format!("store: {}", store.display()),
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else if row.badge == "local" {
+            lines.push(Line::from(Span::styled(
+                "store: (local direct — not snapshotted)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "store: (not materialized yet)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    match &row.locked_commit {
+        Some(commit) => lines.push(Line::from(vec![
+            Span::styled("lock: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(commit.clone(), Style::default().fg(Color::Gray)),
+        ])),
+        None => lines.push(Line::from(Span::styled(
+            "lock: (unlocked)",
+            Style::default().fg(Color::Yellow),
+        ))),
+    }
+
+    // 6. SKILL.md body
     lines.push(Line::from(Span::styled(
         "── SKILL.md ──",
         Style::default().fg(Color::DarkGray),
@@ -695,41 +772,6 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
                 )));
             }
         }
-    }
-
-    // 6. Internal store & lock details moved to the bottom
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "── Details ──",
-        Style::default().fg(Color::DarkGray),
-    )));
-    if let Some(d) = detail {
-        if let Some(store) = &d.store_path {
-            lines.push(Line::from(Span::styled(
-                format!("store: {}", store.display()),
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else if row.badge == "local" {
-            lines.push(Line::from(Span::styled(
-                "store: (local direct — not snapshotted)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "store: (not materialized yet)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-    }
-    match &row.locked_commit {
-        Some(commit) => lines.push(Line::from(vec![
-            Span::styled("lock: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(commit.clone(), Style::default().fg(Color::DarkGray)),
-        ])),
-        None => lines.push(Line::from(Span::styled(
-            "lock: (unlocked)",
-            Style::default().fg(Color::DarkGray),
-        ))),
     }
 
     let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
@@ -891,6 +933,39 @@ fn focus_border(focused: bool) -> Style {
 // Agents tab
 // ---------------------------------------------------------------------------
 
+/// Hook support in plain language. Shared by the Agents tab and the Hooks preview so the
+/// two never disagree.
+fn hooks_support_text(agent: &skm_core::agents::ResolvedAgent) -> &'static str {
+    if agent.supports_native_hooks() {
+        "command hooks supported"
+    } else if agent.hooks_driver() == Some("plugin_dir") {
+        "plugin-only (command hooks not supported)"
+    } else {
+        "not supported"
+    }
+}
+
+fn mcp_support_text(
+    agent: &skm_core::agents::ResolvedAgent,
+    scope: LedgerScope,
+    workspace_root: Option<&std::path::Path>,
+) -> String {
+    if let Some(p) = agent.target_mcp_file(scope, workspace_root) {
+        return format!("supported ({})", p.display());
+    }
+    let Some(mcp) = agent.descriptor.mcp.as_ref() else {
+        return "not supported".to_string();
+    };
+    match scope {
+        LedgerScope::Project if mcp.project_file.is_some() => {
+            "supported (no project root found)".to_string()
+        }
+        LedgerScope::Project if mcp.global_file.is_some() => "global scope only".to_string(),
+        LedgerScope::Global if mcp.project_file.is_some() => "project scope only".to_string(),
+        _ => "not supported".to_string(),
+    }
+}
+
 fn agent_state_short(state: skm_core::agents::AgentState) -> &'static str {
     match state {
         skm_core::agents::AgentState::Active => "Installed",
@@ -990,20 +1065,12 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
             skm_core::agents::AgentState::Ignored => Style::default().fg(Color::Red),
             _ => Style::default().fg(Color::Gray),
         };
-        let mcp_text = match agent.target_mcp_file(app.scope, app.workspace_root.as_deref()) {
-            Some(p) => format!("supported ({})", p.display()),
-            None if agent.supports_mcp() => "supported (in the other scope)".to_string(),
-            None => "not supported".to_string(),
-        };
-        let hooks_text = if agent.supports_native_hooks() {
-            match agent.target_hooks_file(app.scope, app.workspace_root.as_deref()) {
-                Some(p) => format!("command hooks supported ({})", p.display()),
-                None => "command hooks supported".to_string(),
+        let mcp_text = mcp_support_text(agent, app.scope, app.workspace_root.as_deref());
+        let hooks_text = match agent.target_hooks_file(app.scope, app.workspace_root.as_deref()) {
+            Some(p) if agent.supports_native_hooks() => {
+                format!("command hooks supported ({})", p.display())
             }
-        } else if agent.hooks_driver() == Some("plugin_dir") {
-            "plugin-only (command hooks not supported)".to_string()
-        } else {
-            "not supported".to_string()
+            _ => hooks_support_text(agent).to_string(),
         };
         let pin_hint = if agent.state == skm_core::agents::AgentState::Pinned {
             "p: Unpin (return to automatic detection)"
@@ -1771,8 +1838,9 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                             format!("── Agent: {} ──", agent.id()),
                             Style::default().fg(Color::DarkGray),
                         )));
+                        let hooks_text = hooks_support_text(agent);
                         if agent.supports_native_hooks() {
-                            lines.push(Line::from("hooks: command hooks supported"));
+                            lines.push(Line::from(format!("hooks: {hooks_text}")));
                             if let Some(p) =
                                 agent.target_hooks_file(app.scope, app.workspace_root.as_deref())
                             {
@@ -1780,7 +1848,7 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                             }
                         } else {
                             lines.push(Line::from(Span::styled(
-                                "hooks: plugin-only (command hooks not supported)",
+                                format!("hooks: {hooks_text}"),
                                 Style::default().fg(Color::Yellow),
                             )));
                         }
@@ -1978,8 +2046,10 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
 
     let content_width = chunks[0].width.max(1);
     let visible_height = chunks[0].height as usize;
-    let total_lines = wrapped_line_count(&lines, content_width);
     let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    // Ask ratatui itself how many rows the wrapped text takes, so the scroll limit matches
+    // what is actually drawn (wide glyphs and whitespace at wrap points included).
+    let total_lines = paragraph.line_count(content_width);
     let max_scroll = total_lines
         .saturating_sub(visible_height)
         .min(u16::MAX as usize) as u16;
@@ -2009,47 +2079,6 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         ))),
         chunks[1],
     );
-}
-
-fn wrapped_line_count(lines: &[Line], width: u16) -> usize {
-    let max_w = (width as usize).max(1);
-    lines
-        .iter()
-        .map(|line| {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            let line_width = line.width();
-            if line_width <= max_w {
-                return 1;
-            }
-            let mut rows = 1usize;
-            let mut col = 0usize;
-            let mut chars = text.chars().peekable();
-            while chars.peek().is_some() {
-                let mut token_len = 0usize;
-                let is_space = chars.peek().is_some_and(|c| c.is_whitespace());
-                while let Some(&c) = chars.peek() {
-                    if c.is_whitespace() != is_space {
-                        break;
-                    }
-                    chars.next();
-                    token_len += 1;
-                }
-                if col > 0 && col + token_len > max_w {
-                    rows += 1;
-                    col = 0;
-                    if is_space {
-                        continue;
-                    }
-                }
-                while token_len > max_w {
-                    rows += 1;
-                    token_len -= max_w;
-                }
-                col += token_len;
-            }
-            rows
-        })
-        .sum()
 }
 
 fn render_quit_modal(frame: &mut Frame, app: &App, area: Rect) {
@@ -2357,15 +2386,7 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
     if let (Some(g_area), Some((artifact_id, agent_ids, target, reason))) =
         (guidance_area, selected_conflict)
     {
-        render_conflict_guidance(
-            frame,
-            g_area,
-            artifact_id,
-            agent_ids,
-            target,
-            reason,
-            app.resolution_for(target),
-        );
+        render_conflict_guidance(frame, g_area, app, artifact_id, agent_ids, target, reason);
     }
 
     frame.render_widget(
@@ -2380,13 +2401,23 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
 fn render_conflict_guidance(
     frame: &mut Frame,
     area: Rect,
+    app: &App,
     artifact_id: &str,
     agent_ids: &[String],
     target: &std::path::Path,
     reason: &skm_core::engine::plan::ConflictReason,
-    resolution: ConflictResolution,
 ) {
     use skm_core::engine::plan::ConflictReason;
+
+    let resolution = app.resolution_for(target);
+    // Resolutions are keyed by target file, so one choice covers every conflict there.
+    let other_conflicts_in_target = app
+        .plan
+        .ops
+        .iter()
+        .filter(|op| matches!(op, SyncOp::SkipConflict { target: t, .. } if t == target))
+        .count()
+        .saturating_sub(1);
 
     let block = Block::bordered()
         .title(" Conflict details & consequences ")
@@ -2423,19 +2454,19 @@ fn render_conflict_guidance(
             ConflictReason::UnmanagedConfigKey { .. } | ConflictReason::ConfigKeyDrift { .. }
         );
         let adopt_desc = if is_config {
-            "Take ownership in skm and overwrite this config entry with skm's definition; managed on future syncs."
+            "Take ownership in skm and overwrite the conflicting entries in this file with skm's definitions; managed on future syncs."
         } else if matches!(reason, ConflictReason::LocalEditsDetected) {
             "Overwrite local edits with skm's version (or remove if unstaged) and keep managing this target."
         } else {
             "Take ownership in skm by replacing the existing path with skm's version; managed on future syncs."
         };
         let replace_desc = if is_config {
-            "Overwrite this config entry with skm's definition and track it in skm going forward."
+            "Overwrite the conflicting entries in this file with skm's definitions and track them in skm going forward."
         } else {
             "Overwrite the existing files at this target with skm's version and manage going forward."
         };
         let skip_desc = if is_config {
-            "Leave your existing config entry untouched and skip syncing this item (safe default)."
+            "Leave the existing entries in this file untouched and skip syncing them (safe default)."
         } else {
             "Leave your existing files untouched on disk and skip syncing this target (safe default)."
         };
@@ -2460,6 +2491,27 @@ fn render_conflict_guidance(
             ]));
         }
 
+        if is_config {
+            let file = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.display().to_string());
+            let scope_note = match other_conflicts_in_target {
+                0 => format!(
+                    "Note: the choice applies to the whole file ({file}), not just this entry."
+                ),
+                1 => format!(
+                    "Note: the choice applies to every conflicting entry in {file}, including 1 other."
+                ),
+                n => format!(
+                    "Note: the choice applies to every conflicting entry in {file}, including {n} others."
+                ),
+            };
+            lines.push(Line::from(Span::styled(
+                scope_note,
+                Style::default().fg(Color::Yellow),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             "Warning: Adopt and Replace overwrite existing content with no automatic backup — copy or git-commit files first to keep them.",
             Style::default().fg(Color::Yellow),
@@ -2467,21 +2519,21 @@ fn render_conflict_guidance(
     } else {
         let guidance = match reason {
             ConflictReason::MissingRecipeBinary { binary } => format!(
-                "Action: Install '{binary}' on your PATH, then press r to re-scan. (Skipped until resolved.)"
+                "Action: Install '{binary}' on your PATH, then press Esc and r to re-scan. (Skipped until resolved.)"
             ),
             ConflictReason::RecipeVersionTooLow {
                 binary, required, ..
             } => format!(
-                "Action: Upgrade '{binary}' to {required} or newer, then press r to re-scan. (Skipped until resolved.)"
+                "Action: Upgrade '{binary}' to {required} or newer, then press Esc and r to re-scan. (Skipped until resolved.)"
             ),
             ConflictReason::InvalidMcpServer { .. } => {
-                "Action: Fix the invalid MCP server entry in skm.toml, then press r to re-scan."
+                "Action: Fix this MCP server where it is declared (project or global skm.toml, or its preset) so the agent's config format can express it — see the reason above — then press Esc and r to re-scan."
                     .to_string()
             }
             ConflictReason::UntrustedRecipeCommand { hint, .. } => {
                 format!("Skipped for safety. {hint}")
             }
-            _ => "Skipped — fix the underlying issue and press r to re-scan.".to_string(),
+            _ => "Skipped — fix the underlying issue, then press Esc and r to re-scan.".to_string(),
         };
         lines.push(Line::from(Span::styled(
             guidance,
@@ -2588,4 +2640,47 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
         inner,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_readable_source;
+
+    #[test]
+    fn readable_source_turns_shorthands_into_working_links() {
+        assert_eq!(
+            format_readable_source("github:acme/skills"),
+            "https://github.com/acme/skills"
+        );
+        assert_eq!(
+            format_readable_source("github:acme/skills@v1.2"),
+            "https://github.com/acme/skills/tree/v1.2"
+        );
+        assert_eq!(
+            format_readable_source("github:acme/skills.git@main"),
+            "https://github.com/acme/skills/tree/main"
+        );
+        assert_eq!(
+            format_readable_source("acme/skills"),
+            "https://github.com/acme/skills"
+        );
+        assert_eq!(
+            format_readable_source("gitlab:grp/proj@dev"),
+            "https://gitlab.com/grp/proj/-/tree/dev"
+        );
+        assert_eq!(
+            format_readable_source("https://github.com/acme/skills/tree/main/pdf"),
+            "https://github.com/acme/skills/tree/main/pdf"
+        );
+    }
+
+    #[test]
+    fn readable_source_leaves_other_git_urls_alone() {
+        for raw in [
+            "git@github.com:acme/skills.git",
+            "https://example.com/acme/skills.git",
+        ] {
+            assert_eq!(format_readable_source(raw), raw);
+        }
+    }
 }

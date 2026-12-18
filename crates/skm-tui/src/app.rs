@@ -2185,7 +2185,7 @@ impl App {
             Some(SyncOp::SkipConflict { target, reason, .. }) => {
                 if !conflict_is_resolvable(reason) && resolution != ConflictResolution::Skip {
                     self.toast_info(
-                        "This conflict cannot be resolved with Adopt/Replace — fix the underlying issue and press r to re-scan",
+                        "This conflict cannot be resolved with Adopt/Replace — fix the underlying issue, then press Esc and r to re-scan",
                     );
                     return;
                 }

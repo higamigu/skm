@@ -9,7 +9,8 @@ description = "Ratatui dashboard for skm"
 anyhow.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
-ratatui.workspace = true
+# `unstable-rendered-line-info` gives Paragraph::line_count, used to size the help scroll.
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde.workspace = true
 serde_json.workspace = true
 skm-core = { path = "../skm-core" }
