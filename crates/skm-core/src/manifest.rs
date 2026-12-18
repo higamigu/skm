@@ -48,6 +48,13 @@ impl AgentSelection {
             AgentSelection::Exclude(list) => !list.iter().any(|a| a == agent_id),
         }
     }
+
+    pub fn referenced_agents(&self) -> &[String] {
+        match self {
+            AgentSelection::All => &[],
+            AgentSelection::Only(list) | AgentSelection::Exclude(list) => list.as_slice(),
+        }
+    }
 }
 
 impl Serialize for AgentSelection {

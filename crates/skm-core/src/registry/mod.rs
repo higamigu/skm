@@ -268,7 +268,7 @@ fn strip_file_url_prefix(raw: &str) -> &str {
 
 fn is_git_catalog_source(source: &RegistrySourceConfig, raw_url: &str) -> bool {
     let provider = source.provider.to_ascii_lowercase();
-    if provider == "git" || provider == "git_catalog" {
+    if matches!(provider.as_str(), "static_git" | "git" | "git_catalog") {
         return true;
     }
     let lower = raw_url.to_ascii_lowercase();
@@ -913,6 +913,16 @@ impl RegistryManager {
 
     /// Searches all enabled registries concurrently, returning hits in configured priority order.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistrySearchHit>> {
+        let config_path = self.paths.config_file();
+        for source in &self.registries.sources {
+            if source.enabled {
+                crate::config::validate_registry_provider(
+                    &source.provider,
+                    &source.id,
+                    Some(&config_path),
+                )?;
+            }
+        }
         let enabled_sources: Vec<&RegistrySourceConfig> = self
             .registries
             .sources
@@ -951,6 +961,7 @@ impl RegistryManager {
     }
 
     pub async fn resolve_reference(&self, reference: RegistryReference) -> Result<ResolvedRegistrySkill> {
+        let config_path = self.paths.config_file();
         match reference {
             RegistryReference::Explicit {
                 provider_id,
@@ -962,10 +973,24 @@ impl RegistryManager {
                     .iter()
                     .find(|s| s.id == provider_id)
                     .ok_or_else(|| {
+                        let valid: Vec<&str> = self
+                            .registries
+                            .sources
+                            .iter()
+                            .map(|s| s.id.as_str())
+                            .collect();
+                        let hint = crate::config::suggest_closest(&provider_id, &valid)
+                            .map(|s| format!(" (did you mean '{s}'?)"))
+                            .unwrap_or_default();
                         SkmError::InvalidArgument(format!(
-                            "unknown registry provider '{provider_id}'"
+                            "unknown registry provider '{provider_id}'{hint}"
                         ))
                     })?;
+                crate::config::validate_registry_provider(
+                    &source.provider,
+                    &source.id,
+                    Some(&config_path),
+                )?;
                 if !self.source_enabled(source) {
                     return Err(SkmError::Registry(format!(
                         "registry provider '{provider_id}' is disabled"
@@ -980,6 +1005,15 @@ impl RegistryManager {
                 }
             }
             RegistryReference::Bare { skill_id } => {
+                for source in &self.registries.sources {
+                    if source.enabled {
+                        crate::config::validate_registry_provider(
+                            &source.provider,
+                            &source.id,
+                            Some(&config_path),
+                        )?;
+                    }
+                }
                 let mut errors = Vec::new();
                 for source in &self.registries.sources {
                     if !self.source_enabled(source) {
@@ -1302,6 +1336,26 @@ default_ref = "main"
             .await
             .unwrap_err();
         assert!(matches!(bad_provider, SkmError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn manager_rejects_typo_registry_provider_before_network() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "company",
+                "static_gti",
+                "http://127.0.0.1:1/never-fetched.json",
+            )],
+            false,
+        );
+        let err = mgr.search("deploy", 5).await.unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        let msg = err.to_string();
+        assert!(msg.contains("static_gti"), "{msg}");
+        assert!(msg.contains("did you mean 'static_git'"), "{msg}");
     }
 
     #[tokio::test]
