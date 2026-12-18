@@ -890,9 +890,21 @@ pub fn init_manifest_file(path: &Path, git_mode: GitMode, is_project: bool) -> R
 }
 
 pub fn upsert_skill_in_manifest(path: &Path, id: &str, spec: &SkillSpec) -> Result<()> {
+    upsert_skills_in_manifest(path, std::slice::from_ref(&(id.to_string(), spec.clone())))
+}
+
+/// Inserts or updates several `[skills.<id>]` entries with a single write, so either
+/// every entry lands in the manifest or (on error) the file is left untouched.
+pub fn upsert_skills_in_manifest(path: &Path, entries: &[(String, SkillSpec)]) -> Result<()> {
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
+    for (id, spec) in entries {
+        apply_skill_spec(&mut doc, path, id, spec)?;
+    }
+    atomic_write(path, doc.to_string().as_bytes())
+}
 
+fn apply_skill_spec(doc: &mut DocumentMut, path: &Path, id: &str, spec: &SkillSpec) -> Result<()> {
     let skills_table = doc
         .entry("skills")
         .or_insert_with(|| Item::Table(Table::new()))
@@ -982,8 +994,7 @@ pub fn upsert_skill_in_manifest(path: &Path, id: &str, spec: &SkillSpec) -> Resu
     if let Some(enabled) = spec.enabled {
         entry_table["enabled"] = toml_edit::value(enabled);
     }
-
-    atomic_write(path, doc.to_string().as_bytes())
+    Ok(())
 }
 
 pub fn upsert_preset_in_manifest(path: &Path, id: &str, spec: &PresetSpec) -> Result<()> {
@@ -1676,5 +1687,31 @@ agents = "all"
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("# How deployed skill folders are handled in Git:"));
         assert!(after.contains("[skills.demo]"));
+    }
+
+    #[test]
+    fn batch_skill_upsert_writes_nothing_when_any_entry_fails() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        let original = "schema_version = 1\n\n[skills]\nbroken = \"not a table\"\n";
+        std::fs::write(&path, original).unwrap();
+        let spec = |p: &str| SkillSpec {
+            path: Some(p.to_string()),
+            ..Default::default()
+        };
+        let err = upsert_skills_in_manifest(
+            &path,
+            &[
+                ("one".to_string(), spec("./one")),
+                ("two".to_string(), spec("./two")),
+                ("broken".to_string(), spec("./broken")),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("[skills.broken] is not a table"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }
