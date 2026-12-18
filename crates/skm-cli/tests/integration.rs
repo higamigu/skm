@@ -1723,6 +1723,27 @@ fn add_refuses_silently_replacing_existing_skill_from_different_source_unless_re
 }
 
 #[test]
+fn add_rejects_replace_with_preset() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+    let out = env.skm(
+        ws.path(),
+        &[
+            "add",
+            "github:org/kit",
+            "--preset",
+            "--replace",
+            "--no-sync",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--replace"), "{stderr}");
+    assert!(stderr.contains("--preset"), "{stderr}");
+}
+
+#[test]
 fn add_multi_skill_non_tty_lists_skills_one_per_line_with_descriptions() {
     let env = TestEnv::new();
     let ws = TempDir::new().unwrap();
