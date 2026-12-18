@@ -21,7 +21,7 @@ pub enum SkmError {
     #[error("unknown hook id: {0}")]
     UnknownHook(String),
 
-    #[error("secret literal detected in '{artifact_id}' ({field}): {reason}; use ${{ENV_VAR}} indirection instead")]
+    #[error("{}", format_secret_literal_error(.artifact_id, .field, .reason))]
     SecretLiteral {
         artifact_id: String,
         field: String,
@@ -78,5 +78,98 @@ impl SkmError {
             | SkmError::UnsafePath { .. } => 3,
             _ => 1,
         }
+    }
+}
+
+fn suggest_env_var_name(raw: &str) -> String {
+    if raw.eq_ignore_ascii_case("authorization") {
+        return "API_TOKEN".to_string();
+    }
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() {
+        "MCP_SECRET".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_secret_literal_error(artifact_id: &str, field: &str, reason: &str) -> String {
+    let (usage_hint, env_var) = if let Some(var) = field.strip_prefix("env.") {
+        (format!("-e '{var}=${{{var}}}'"), var.to_string())
+    } else if let Some(header) = field.strip_prefix("headers.") {
+        let var = suggest_env_var_name(header);
+        let example = if header.eq_ignore_ascii_case("authorization") {
+            format!("-H '{header}=Bearer ${{{var}}}'")
+        } else {
+            format!("-H '{header}=${{{var}}}'")
+        };
+        (example, var)
+    } else if field == "url" {
+        (
+            "'https://user:${MCP_PASSWORD}@host/...'".to_string(),
+            "MCP_PASSWORD".to_string(),
+        )
+    } else {
+        ("${ENV_VAR}".to_string(), "ENV_VAR".to_string())
+    };
+
+    format!(
+        "secret literal detected in '{artifact_id}' ({field}): {reason}. Don't store raw secrets in skm.toml.\n\
+         \n\
+           Use an environment variable reference instead (single-quoted so your shell doesn't expand it):\n\
+             {usage_hint}\n\
+         \n\
+           Then set the real value where your agent can read it (e.g. in ~/.zshrc or ~/.bashrc) and restart your agent:\n\
+             export {env_var}=<your-secret>\n\
+         \n\
+           Run `skm doctor` to verify the variable is set in your environment."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_literal_error_guides_env_header_and_url_references() {
+        let env_err = SkmError::SecretLiteral {
+            artifact_id: "gh".into(),
+            field: "env.GITHUB_TOKEN".into(),
+            reason: "value appears to contain a raw secret token ('ghp_...')".into(),
+        }
+        .to_string();
+        assert!(env_err.contains("secret literal detected in 'gh' (env.GITHUB_TOKEN)"));
+        assert!(env_err.contains("-e 'GITHUB_TOKEN=${GITHUB_TOKEN}'"), "{env_err}");
+        assert!(env_err.contains("export GITHUB_TOKEN=<your-secret>"), "{env_err}");
+        assert!(env_err.contains("skm doctor"), "{env_err}");
+
+        let hdr_err = SkmError::SecretLiteral {
+            artifact_id: "api".into(),
+            field: "headers.Authorization".into(),
+            reason: "header contains a raw bearer token".into(),
+        }
+        .to_string();
+        assert!(hdr_err.contains("-H 'Authorization=Bearer ${API_TOKEN}'"), "{hdr_err}");
+        assert!(hdr_err.contains("export API_TOKEN=<your-secret>"), "{hdr_err}");
+
+        let url_err = SkmError::SecretLiteral {
+            artifact_id: "db".into(),
+            field: "url".into(),
+            reason: "URL contains a hardcoded password in userinfo".into(),
+        }
+        .to_string();
+        assert!(url_err.contains("${MCP_PASSWORD}"), "{url_err}");
+        assert!(url_err.contains("export MCP_PASSWORD=<your-secret>"), "{url_err}");
     }
 }
