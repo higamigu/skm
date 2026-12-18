@@ -1685,8 +1685,8 @@ fn add_refuses_silently_replacing_existing_skill_from_different_source_unless_re
     let out_diff = env.skm(ws.path(), &["add", &b_str, "--no-sync"]);
     assert_eq!(
         out_diff.status.code(),
-        Some(2),
-        "expected conflict exit code 2, got {:?}\nstdout: {}\nstderr: {}",
+        Some(4),
+        "expected skill ID conflict exit code 4, got {:?}\nstdout: {}\nstderr: {}",
         out_diff.status.code(),
         String::from_utf8_lossy(&out_diff.stdout),
         String::from_utf8_lossy(&out_diff.stderr)

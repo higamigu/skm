@@ -5030,7 +5030,7 @@ agents = ["claude", "claud"]
                 },
             )
             .unwrap_err();
-        assert_eq!(err.exit_code(), 2);
+        assert_eq!(err.exit_code(), 4);
         assert!(matches!(err, SkmError::SkillIdConflict { .. }), "{err}");
         let manifest_mid = Manifest::load(&ws.join("skm.toml")).unwrap();
         assert_eq!(
