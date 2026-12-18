@@ -555,7 +555,7 @@ enum Commands {
     /// Show desired vs. actual Skills x Agents matrix and drift summary
     #[command(
         visible_aliases = ["ls", "list"],
-        after_help = "Legend:\n  ● linked    Live symlink to the skill source/store\n  ◐ copy      Managed copy (doesn't auto-update on source edits; run `skm sync`)\n  ⫘ shared    Inherited through a shared folder such as .agents/skills\n  ◇ pending   Waiting to be deployed (run `skm sync`)\n  ⚠ conflict  Blocked by existing files or local edits\n  ○ off       Disabled for this agent"
+        after_help = "Legend:\n  ● linked    Live link (symlink or junction) to the skill source/store\n  ◐ copy      Managed copy (doesn't auto-update on source edits; run `skm sync`)\n  ⫘ shared    Inherited through a shared folder such as .agents/skills\n  ◇ pending   Waiting to be deployed (run `skm sync`)\n  ⚠ conflict  Blocked by existing files or local edits\n  ○ off       Disabled for this agent"
     )]
     Status {
         /// Target scope (default: project if inside one, else global)
@@ -1991,7 +1991,7 @@ fn cmd_status(
             println!(
                 "{}",
                 ansi.dim(
-                    "Legend: ● linked (live link) · ◐ copy (managed copy) · ⫘ shared (via .agents/skills) · ◇ pending · ⚠ conflict · ○ off"
+                    "Legend: ● linked (live link — symlink or junction) · ◐ copy (managed copy) · ⫘ shared (via .agents/skills) · ◇ pending · ⚠ conflict · ○ off"
                 )
             );
             if any_copied {
