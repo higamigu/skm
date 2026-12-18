@@ -95,6 +95,12 @@ pub struct SyncExecutionReport {
     pub applied_ops: usize,
     pub skipped_conflicts: usize,
     pub lockfile_updated: bool,
+    #[serde(default)]
+    pub active_agents: Vec<String>,
+    #[serde(default)]
+    pub available_agents: Vec<String>,
+    #[serde(default)]
+    pub configured_artifacts: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -911,6 +917,22 @@ impl Engine {
             .iter()
             .filter(|op| matches!(op, SyncOp::SkipConflict { .. }))
             .count();
+        let active_agents: Vec<String> = agents
+            .iter()
+            .filter(|a| {
+                a.state.included_in_sync()
+                    && opts
+                        .agent_filter
+                        .as_ref()
+                        .is_none_or(|f| f.iter().any(|req| req == a.id()))
+            })
+            .map(|a| a.id().to_string())
+            .collect();
+        let available_agents: Vec<String> = agents
+            .iter()
+            .map(|a| format!("{} ({})", a.descriptor.name, a.id()))
+            .collect();
+        let configured_artifacts = resolved.skills.len() + resolved.mcp.len() + resolved.hooks.len();
 
         if opts.dry_run {
             return Ok(SyncExecutionReport {
@@ -921,6 +943,9 @@ impl Engine {
                 applied_ops: 0,
                 skipped_conflicts,
                 lockfile_updated: false,
+                active_agents,
+                available_agents,
+                configured_artifacts,
             });
         }
 
@@ -1109,6 +1134,9 @@ impl Engine {
             applied_ops,
             skipped_conflicts,
             lockfile_updated: lock_dirty,
+            active_agents,
+            available_agents,
+            configured_artifacts,
         })
     }
 

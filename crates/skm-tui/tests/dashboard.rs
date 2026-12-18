@@ -1338,3 +1338,19 @@ async fn discover_keeps_digits_in_input_and_switches_tabs_with_alt_digits() {
     app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT));
     assert_eq!(app.tab, Tab::Hooks);
 }
+
+#[tokio::test]
+async fn matrix_empty_state_names_supported_agents_when_none_detected() {
+    let env = TuiEnv::all_ignored_except(&[]);
+    env.write_manifest("schema_version = 1\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("No supported agents detected."), "{screen}");
+    assert!(screen.contains("Claude Code"), "{screen}");
+    assert!(screen.contains("Cursor"), "{screen}");
+    assert!(screen.contains("Agents (3)"), "{screen}");
+}

@@ -248,6 +248,37 @@ fn render_matrix_tab(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn render_no_agents_state(frame: &mut Frame, app: &App, area: Rect) {
+    let supported: Vec<&str> = app
+        .status
+        .as_ref()
+        .map(|s| s.agents.iter().map(|a| a.descriptor.name.as_str()).collect())
+        .unwrap_or_default();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "No supported agents detected.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("Items are saved in your manifest, but nothing is deployed until an agent is detected or pinned."),
+    ];
+    if !supported.is_empty() {
+        lines.push(Line::from(format!(
+            "Supported agents: {}",
+            supported.join(", ")
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Install a supported agent and press 'r' to re-scan, or open Agents (3) and press 'a' then 'p' to pin one.",
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
 fn badge_style(badge: &str) -> Style {
     match badge {
         "local" => Style::default().fg(Color::Green),
@@ -299,13 +330,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
 
     let visible = app.visible_agents();
     if visible.is_empty() {
-        frame.render_widget(
-            Paragraph::new(
-                "No visible agents detected.\nPin an agent in Agents (3) or run inside a project.",
-            )
-            .style(Style::default().fg(Color::DarkGray)),
-            chunks[1],
-        );
+        render_no_agents_state(frame, app, chunks[1]);
         return;
     }
 
@@ -1116,11 +1141,7 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
     let visible = app.visible_agents();
     if visible.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No visible agents detected.")
-                .style(Style::default().fg(Color::DarkGray)),
-            chunks[0],
-        );
+        render_no_agents_state(frame, app, chunks[0]);
         return;
     }
 
@@ -1346,11 +1367,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
     let visible = app.visible_agents();
     if visible.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No visible agents detected.")
-                .style(Style::default().fg(Color::DarkGray)),
-            chunks[0],
-        );
+        render_no_agents_state(frame, app, chunks[0]);
         return;
     }
 
