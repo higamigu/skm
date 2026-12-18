@@ -984,23 +984,21 @@ fn verbose_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
-/// Maps an error from spawning git. `NotFound` is also returned when the
-/// working directory is missing, so only report "Git is not installed" when
-/// git really cannot be found on PATH.
+/// Maps an error from spawning git. A missing working directory surfaces as
+/// `NotFound` on Unix (and as `ERROR_DIRECTORY` on Windows), so check it first
+/// and only report "Git is not installed" when git really is not on PATH.
 fn map_git_spawn_error(e: std::io::Error, cwd: Option<&Path>, invocation: &str) -> SkmError {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        if let Some(dir) = cwd.filter(|d| !d.is_dir()) {
-            return SkmError::Git(format!(
-                "failed to invoke system git ({invocation}): working directory {} does not exist",
-                dir.display()
-            ));
-        }
-        if which::which("git").is_err() {
-            return SkmError::Git(format!(
-                "Git is not installed or not on your PATH. skm needs Git to download skills and presets from GitHub, GitLab, and other Git repositories.\n  {}",
-                git_install_guidance()
-            ));
-        }
+    if let Some(dir) = cwd.filter(|d| !d.is_dir()) {
+        return SkmError::Git(format!(
+            "failed to invoke system git ({invocation}): working directory {} does not exist",
+            dir.display()
+        ));
+    }
+    if e.kind() == std::io::ErrorKind::NotFound && which::which("git").is_err() {
+        return SkmError::Git(format!(
+            "Git is not installed or not on your PATH. skm needs Git to download skills and presets from GitHub, GitLab, and other Git repositories.\n  {}",
+            git_install_guidance()
+        ));
     }
     SkmError::Git(format!("failed to invoke system git ({invocation}): {e}"))
 }
