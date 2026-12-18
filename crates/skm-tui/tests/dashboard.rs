@@ -1594,3 +1594,86 @@ async fn conflict_modal_explains_reason_and_consequences_in_plain_language() {
     assert!(screen.contains("no automatic backup"), "{screen}");
     assert!(screen.contains("safe default"), "{screen}");
 }
+
+#[tokio::test]
+async fn agents_tab_and_top_bar_use_plain_language_status_and_capabilities() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Top bar uses plain language instead of "dormant"
+    let top_screen = render_text(&app, 140, 35);
+    assert!(top_screen.contains("1 syncing"), "{top_screen}");
+    assert!(top_screen.contains("not synced"), "{top_screen}");
+    assert!(!top_screen.contains("dormant"), "{top_screen}");
+
+    // Switch to Agents tab and inspect Claude (Pinned)
+    press(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.tab, Tab::Agents);
+    let claude_idx = app
+        .agent_rows()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .unwrap();
+    app.agents_selected = claude_idx;
+
+    let claude_screen = render_text(&app, 140, 35);
+    assert!(
+        claude_screen.contains("Pinned (always sync)"),
+        "{claude_screen}"
+    );
+    assert!(
+        claude_screen.contains("Ignored (excluded)"),
+        "{claude_screen}"
+    );
+    assert!(claude_screen.contains("MCP: supported"), "{claude_screen}");
+    assert!(
+        claude_screen.contains("Hooks: command hooks supported"),
+        "{claude_screen}"
+    );
+    assert!(
+        claude_screen.contains("p: Unpin (return to automatic detection)"),
+        "{claude_screen}"
+    );
+    assert!(
+        claude_screen.contains("i: Ignore (exclude so skm never touches it)"),
+        "{claude_screen}"
+    );
+    for jargon in [
+        "ConfigOnly",
+        "ProjectVisible",
+        "NotFound",
+        "matched probe",
+        "standard_mcp",
+        "UnsupportedDriver",
+    ] {
+        assert!(
+            !claude_screen.contains(jargon),
+            "jargon '{jargon}' should not appear on Agents tab:\n{claude_screen}"
+        );
+    }
+
+    // Select OpenCode (plugin-only hooks, currently Ignored)
+    let opencode_idx = app
+        .agent_rows()
+        .iter()
+        .position(|a| a.id() == "opencode")
+        .unwrap();
+    app.agents_selected = opencode_idx;
+    let opencode_screen = render_text(&app, 140, 35);
+    assert!(
+        opencode_screen.contains("Hooks: plugin-only (command hooks not supported)"),
+        "{opencode_screen}"
+    );
+    assert!(
+        opencode_screen.contains("p: Pin (always sync even if undetected)"),
+        "{opencode_screen}"
+    );
+    assert!(
+        opencode_screen.contains("i: Unignore (allow skm to sync again)"),
+        "{opencode_screen}"
+    );
+}

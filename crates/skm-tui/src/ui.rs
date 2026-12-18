@@ -86,14 +86,19 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0],
     );
 
-    let active = app
+    let syncing = app
         .all_agents
         .iter()
         .filter(|a| a.state.included_in_sync())
         .count();
-    let dormant = app.all_agents.len().saturating_sub(active);
+    let not_synced = app.all_agents.len().saturating_sub(syncing);
+    let agents_summary = if not_synced == 0 {
+        format!("{syncing} syncing")
+    } else {
+        format!("{syncing} syncing · {not_synced} not synced")
+    };
     let mut middle = vec![Span::styled(
-        format!("{active} active · {dormant} dormant"),
+        agents_summary,
         Style::default().fg(Color::Gray),
     )];
     if app.refreshing {
@@ -886,9 +891,31 @@ fn focus_border(focused: bool) -> Style {
 // Agents tab
 // ---------------------------------------------------------------------------
 
+fn agent_state_short(state: skm_core::agents::AgentState) -> &'static str {
+    match state {
+        skm_core::agents::AgentState::Active => "Installed",
+        skm_core::agents::AgentState::ConfigOnly => "Config found",
+        skm_core::agents::AgentState::ProjectVisible => "Project folder only",
+        skm_core::agents::AgentState::NotFound => "Not installed",
+        skm_core::agents::AgentState::Pinned => "Pinned (always sync)",
+        skm_core::agents::AgentState::Ignored => "Ignored (excluded)",
+    }
+}
+
+fn agent_state_detail(state: skm_core::agents::AgentState) -> &'static str {
+    match state {
+        skm_core::agents::AgentState::Active => "Installed (syncing automatically)",
+        skm_core::agents::AgentState::ConfigOnly => "Config found (app not detected)",
+        skm_core::agents::AgentState::ProjectVisible => "Project folder only (not syncing)",
+        skm_core::agents::AgentState::NotFound => "Not installed",
+        skm_core::agents::AgentState::Pinned => "Pinned (always sync)",
+        skm_core::agents::AgentState::Ignored => "Ignored (excluded from sync)",
+    }
+}
+
 fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
     let chunks =
-        Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).split(area);
+        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area);
     let agents = app.agent_rows();
     let title = format!(
         " Agents — {} of {} shown (a: toggle undetected) ",
@@ -899,7 +926,7 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(chunks[0]);
     frame.render_widget(block, chunks[0]);
 
-    let header = Row::new(vec!["ID", "NAME", "STATE", "PROBE"])
+    let header = Row::new(vec!["ID", "NAME", "STATUS", "DETECTED VIA"])
         .style(Style::default().add_modifier(Modifier::BOLD));
     let max_rows = (inner.height as usize).saturating_sub(1);
     let start = if agents.len() > max_rows && max_rows > 0 {
@@ -915,14 +942,7 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
         .skip(start)
         .take(end.saturating_sub(start))
         .map(|(idx, agent)| {
-            let state_text = match agent.state {
-                skm_core::agents::AgentState::Active => "Active",
-                skm_core::agents::AgentState::ConfigOnly => "ConfigOnly",
-                skm_core::agents::AgentState::ProjectVisible => "ProjectVisible",
-                skm_core::agents::AgentState::NotFound => "NotFound",
-                skm_core::agents::AgentState::Pinned => "Pinned",
-                skm_core::agents::AgentState::Ignored => "Ignored",
-            };
+            let state_text = agent_state_short(agent.state);
             let state_style = match agent.state {
                 skm_core::agents::AgentState::Active => Style::default().fg(Color::Green),
                 skm_core::agents::AgentState::Pinned => Style::default().fg(Color::Yellow),
@@ -937,7 +957,7 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                     agent
                         .matched_probe
                         .clone()
-                        .unwrap_or_else(|| "-".to_string()),
+                        .unwrap_or_else(|| "—".to_string()),
                 ),
             ]);
             if idx == app.agents_selected {
@@ -950,9 +970,9 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
         rows,
         [
             Constraint::Length(10),
-            Constraint::Length(22),
-            Constraint::Length(15),
-            Constraint::Min(20),
+            Constraint::Length(20),
+            Constraint::Length(21),
+            Constraint::Min(16),
         ],
     )
     .header(header)
@@ -963,14 +983,39 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
     let detail_inner = detail_block.inner(chunks[1]);
     frame.render_widget(detail_block, chunks[1]);
     if let Some(agent) = agents.get(app.agents_selected) {
-        let state_label = match agent.state {
-            skm_core::agents::AgentState::Active => "Active",
-            skm_core::agents::AgentState::ConfigOnly => "ConfigOnly",
-            skm_core::agents::AgentState::ProjectVisible => "ProjectVisible",
-            skm_core::agents::AgentState::NotFound => "NotFound",
-            skm_core::agents::AgentState::Pinned => "Pinned",
-            skm_core::agents::AgentState::Ignored => "Ignored",
+        let state_label = agent_state_detail(agent.state);
+        let state_style = match agent.state {
+            skm_core::agents::AgentState::Active => Style::default().fg(Color::Green),
+            skm_core::agents::AgentState::Pinned => Style::default().fg(Color::Yellow),
+            skm_core::agents::AgentState::Ignored => Style::default().fg(Color::Red),
+            _ => Style::default().fg(Color::Gray),
         };
+        let mcp_text = match agent.target_mcp_file(app.scope, app.workspace_root.as_deref()) {
+            Some(p) => format!("supported ({})", p.display()),
+            None if agent.supports_mcp() => "supported (in the other scope)".to_string(),
+            None => "not supported".to_string(),
+        };
+        let hooks_text = if agent.supports_native_hooks() {
+            match agent.target_hooks_file(app.scope, app.workspace_root.as_deref()) {
+                Some(p) => format!("command hooks supported ({})", p.display()),
+                None => "command hooks supported".to_string(),
+            }
+        } else if agent.hooks_driver() == Some("plugin_dir") {
+            "plugin-only (command hooks not supported)".to_string()
+        } else {
+            "not supported".to_string()
+        };
+        let pin_hint = if agent.state == skm_core::agents::AgentState::Pinned {
+            "p: Unpin (return to automatic detection)"
+        } else {
+            "p: Pin (always sync even if undetected)"
+        };
+        let ignore_hint = if agent.state == skm_core::agents::AgentState::Ignored {
+            "i: Unignore (allow skm to sync again)"
+        } else {
+            "i: Ignore (exclude so skm never touches it)"
+        };
+
         let mut lines = vec![
             Line::from(vec![
                 Span::styled(
@@ -982,7 +1027,7 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::Gray),
                 ),
                 Span::raw("  "),
-                Span::styled(state_label, Style::default().fg(Color::Yellow)),
+                Span::styled(state_label, state_style),
                 if agent.is_custom {
                     Span::styled("  custom TOML", Style::default().fg(Color::Magenta))
                 } else {
@@ -990,12 +1035,12 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                 },
             ]),
             Line::from(vec![
-                Span::styled("matched probe: ", Style::default().fg(Color::Gray)),
+                Span::styled("detected via: ", Style::default().fg(Color::Gray)),
                 Span::raw(
                     agent
                         .matched_probe
                         .clone()
-                        .unwrap_or_else(|| "-".to_string()),
+                        .unwrap_or_else(|| "not detected".to_string()),
                 ),
             ]),
             Line::from(vec![
@@ -1013,49 +1058,20 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             ]),
             Line::from(vec![
-                Span::styled("shared project: ", Style::default().fg(Color::Gray)),
-                Span::raw(
-                    agent
-                        .resolved_shared_project_skills_dir
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "—".to_string()),
-                ),
+                Span::styled("MCP: ", Style::default().fg(Color::Gray)),
+                Span::raw(mcp_text),
             ]),
             Line::from(vec![
-                Span::styled("mcp config: ", Style::default().fg(Color::Gray)),
-                Span::raw(
-                    agent
-                        .target_mcp_file(app.scope, app.workspace_root.as_deref())
-                        .map(|p| {
-                            format!(
-                                "{} ({:?} / {})",
-                                p.display(),
-                                agent
-                                    .mcp_format()
-                                    .unwrap_or(skm_core::adapters::patcher::ConfigFormat::Json),
-                                agent.mcp_adapter_name().unwrap_or("standard_mcp")
-                            )
-                        })
-                        .unwrap_or_else(|| "— (unsupported)".to_string()),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("hooks driver: ", Style::default().fg(Color::Gray)),
-                Span::raw(match agent.hooks_driver() {
-                    Some(driver) => {
-                        let file_part = agent
-                            .target_hooks_file(app.scope, app.workspace_root.as_deref())
-                            .map(|p| format!(" -> {}", p.display()))
-                            .unwrap_or_default();
-                        format!("{driver}{file_part}")
-                    }
-                    None => "—".to_string(),
-                }),
+                Span::styled("Hooks: ", Style::default().fg(Color::Gray)),
+                Span::raw(hooks_text),
             ]),
             Line::from(Span::styled(
+                format!("{pin_hint} · {ignore_hint}"),
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(Span::styled(
                 format!(
-                    "descriptor: {}",
+                    "o: open custom TOML · a: toggle undetected · file: {}",
                     app.paths
                         .user_agents_dir()
                         .join(format!("{}.toml", agent.id()))
@@ -1063,11 +1079,16 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Style::default().fg(Color::DarkGray),
             )),
-            Line::from(Span::styled(
-                "p: pin/unpin · i: ignore/unignore · o: open TOML · a: toggle undetected",
-                Style::default().fg(Color::DarkGray),
-            )),
         ];
+        if let Some(shared) = &agent.resolved_shared_project_skills_dir {
+            lines.insert(
+                4,
+                Line::from(vec![
+                    Span::styled("shared project: ", Style::default().fg(Color::Gray)),
+                    Span::raw(shared.display().to_string()),
+                ]),
+            );
+        }
         lines.shrink_to_fit();
         frame.render_widget(
             Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
@@ -1750,9 +1771,8 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                             format!("── Agent: {} ──", agent.id()),
                             Style::default().fg(Color::DarkGray),
                         )));
-                        let drv = agent.hooks_driver().unwrap_or("none");
                         if agent.supports_native_hooks() {
-                            lines.push(Line::from(format!("driver: {drv} (supported)")));
+                            lines.push(Line::from("hooks: command hooks supported"));
                             if let Some(p) =
                                 agent.target_hooks_file(app.scope, app.workspace_root.as_deref())
                             {
@@ -1760,7 +1780,7 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                             }
                         } else {
                             lines.push(Line::from(Span::styled(
-                                format!("driver: {drv} (plugin-only — UnsupportedDriver)"),
+                                "hooks: plugin-only (command hooks not supported)",
                                 Style::default().fg(Color::Yellow),
                             )));
                         }
