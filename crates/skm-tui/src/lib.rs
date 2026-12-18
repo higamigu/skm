@@ -30,7 +30,7 @@ pub async fn run_tui(paths: &AppPaths, scope: Option<&str>) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let workspace_root = find_workspace_root(&cwd);
     let initial_scope = parse_initial_scope(scope, workspace_root.is_some());
-    let mut app = App::new(paths.clone(), workspace_root, initial_scope);
+    let mut app = App::with_cwd(paths.clone(), cwd, workspace_root, initial_scope);
     let mut worker = Worker::spawn(paths.clone());
     let mut terminal = ratatui::try_init()
         .map_err(|e| anyhow::anyhow!("failed to initialize terminal UI: {e}"))?;

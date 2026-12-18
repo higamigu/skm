@@ -48,6 +48,7 @@ pub enum ModalState {
     Help,
     QuitConfirm,
     SourcePicker,
+    InitProject,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -255,6 +256,7 @@ pub struct UndoEntry {
 
 pub struct App {
     pub paths: AppPaths,
+    pub cwd: PathBuf,
     pub workspace_root: Option<PathBuf>,
     pub scope: LedgerScope,
     pub tab: Tab,
@@ -272,6 +274,8 @@ pub struct App {
     pub refreshing: bool,
     pub applying: bool,
     pub checking_updates: bool,
+    pub updating: bool,
+    pub initializing: bool,
     pub fixing_doctor: bool,
     pub toast: Option<Toast>,
     pub modal: Option<ModalState>,
@@ -300,6 +304,8 @@ pub struct App {
     refresh_request: Option<u64>,
     apply_request: Option<u64>,
     updates_request: Option<u64>,
+    apply_updates_request: Option<u64>,
+    init_request: Option<u64>,
     doctor_fix_request: Option<u64>,
     override_request: Option<u64>,
 }
@@ -307,6 +313,18 @@ pub struct App {
 impl App {
     pub fn new(
         paths: AppPaths,
+        workspace_root: Option<PathBuf>,
+        initial_scope: Option<LedgerScope>,
+    ) -> Self {
+        let cwd = workspace_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        Self::with_cwd(paths, cwd, workspace_root, initial_scope)
+    }
+
+    pub fn with_cwd(
+        paths: AppPaths,
+        cwd: PathBuf,
         workspace_root: Option<PathBuf>,
         initial_scope: Option<LedgerScope>,
     ) -> Self {
@@ -324,6 +342,7 @@ impl App {
         };
         let mut app = Self {
             paths,
+            cwd,
             workspace_root,
             scope,
             tab: Tab::Matrix,
@@ -341,6 +360,8 @@ impl App {
             refreshing: false,
             applying: false,
             checking_updates: false,
+            updating: false,
+            initializing: false,
             fixing_doctor: false,
             toast: None,
             modal: None,
@@ -369,6 +390,8 @@ impl App {
             refresh_request: None,
             apply_request: None,
             updates_request: None,
+            apply_updates_request: None,
+            init_request: None,
             doctor_fix_request: None,
             override_request: None,
         };
@@ -434,7 +457,7 @@ impl App {
     }
 
     fn request_check_updates(&mut self) {
-        if self.checking_updates {
+        if self.checking_updates || self.updating {
             return;
         }
         let id = self.next_id();
@@ -445,6 +468,41 @@ impl App {
             scope: self.scope,
             workspace_root: self.workspace_root.clone(),
         });
+    }
+
+    fn request_apply_updates(&mut self) {
+        if self.updating || self.applying {
+            return;
+        }
+        let id = self.next_id();
+        self.apply_updates_request = Some(id);
+        self.updating = true;
+        self.commands.push_back(Command::ApplyUpdates {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+        });
+    }
+
+    fn request_init_project(&mut self) {
+        if self.initializing {
+            return;
+        }
+        let id = self.next_id();
+        self.init_request = Some(id);
+        self.initializing = true;
+        self.commands.push_back(Command::InitProject {
+            request_id: id,
+            dir: self.cwd.clone(),
+        });
+    }
+
+    fn handle_update_action(&mut self) {
+        if self.updates_checked && !self.update_available.is_empty() {
+            self.request_apply_updates();
+        } else {
+            self.request_check_updates();
+        }
     }
 
     fn request_doctor_fix(&mut self) {
@@ -495,8 +553,13 @@ impl App {
 
     fn request_discover_source(&mut self) {
         let source = self.discover.source_input.trim().to_string();
+        self.request_discover_source_raw(source);
+    }
+
+    fn request_discover_source_raw(&mut self, source: String) {
+        let source = source.trim().to_string();
         if source.is_empty() {
-            self.toast_error("Enter a Git URL or local path first");
+            self.toast_error("Enter a Git URL, owner/repo, or local path first");
             return;
         }
         let id = self.next_id();
@@ -505,7 +568,7 @@ impl App {
             let preset_source = preset_source.trim().to_string();
             if preset_source.is_empty() {
                 self.discover.source_loading = false;
-                self.toast_error("Enter a Git URL after preset:");
+                self.toast_error("Enter a Git URL or owner/repo after preset:");
                 return;
             }
             self.discover.discover_request = None;
@@ -672,10 +735,64 @@ impl App {
                         if count == 0 {
                             self.toast_info("All Git-sourced skills are up to date");
                         } else {
-                            self.toast_info(format!("{count} skill(s) have upstream updates"));
+                            self.toast_info(format!(
+                                "{count} skill(s) have upstream updates — press U again to apply"
+                            ));
                         }
                     }
                     Err(e) => self.toast_error(format!("Update check failed: {e}")),
+                }
+            }
+            Event::UpdatesApplied { request_id, result } => {
+                if self.apply_updates_request.is_some_and(|id| id != request_id) {
+                    return;
+                }
+                self.updating = false;
+                match result {
+                    Ok(outcome) => {
+                        let applied = outcome.report.applied_ops;
+                        let skipped = outcome.report.skipped_conflicts;
+                        self.apply_refresh(outcome.refresh);
+                        self.update_available.clear();
+                        self.updates_checked = true;
+                        if skipped > 0 {
+                            self.toast_error(format!(
+                                "Updated ({applied} op(s)); {skipped} conflict(s) need review"
+                            ));
+                            if self.modal.is_none() {
+                                self.open_diff_modal();
+                            }
+                        } else {
+                            self.toast_info(format!("Updated skills ({applied} op(s) applied)"));
+                        }
+                    }
+                    Err(e) => {
+                        self.toast_error(format!("Update failed: {e}"));
+                        self.request_refresh();
+                    }
+                }
+            }
+            Event::ProjectInitialized { request_id, result } => {
+                if self.init_request.is_some_and(|id| id != request_id) {
+                    return;
+                }
+                self.initializing = false;
+                match result {
+                    Ok(outcome) => {
+                        self.workspace_root = Some(outcome.workspace_root);
+                        self.apply_refresh(outcome.refresh);
+                        self.tab = Tab::Matrix;
+                        if outcome.adopted.is_empty() {
+                            self.toast_info("Initialized project skm.toml");
+                        } else {
+                            self.toast_info(format!(
+                                "Initialized project & adopted {} skill(s): {}",
+                                outcome.adopted.len(),
+                                outcome.adopted.join(", ")
+                            ));
+                        }
+                    }
+                    Err(e) => self.toast_error(format!("Project init failed: {e}")),
                 }
             }
             Event::DoctorFixed { request_id, result } => {
@@ -805,12 +922,21 @@ impl App {
                         let skipped = outcome.report.skipped_conflicts;
                         self.apply_refresh(outcome.refresh);
                         let scope = self.scope;
-                        self.undo_stack.retain(|e| e.scope != scope);
+                        if !self.instant_apply {
+                            self.undo_stack.retain(|e| e.scope != scope);
+                        }
                         self.update_available.clear();
+                        self.discover.query.clear();
+                        self.discover.source_input.clear();
+                        self.discover.results.clear();
+                        self.tab = Tab::Matrix;
                         if skipped > 0 {
                             self.toast_error(format!(
-                                "Added preset '{preset_id}' ({applied} op(s)); skipped {skipped} conflict(s)"
+                                "Added preset '{preset_id}' ({applied} op(s)); {skipped} conflict(s) need review"
                             ));
+                            if self.modal.is_none() {
+                                self.open_diff_modal();
+                            }
                         } else {
                             self.toast_info(format!(
                                 "Added preset '{preset_id}' ({applied} op(s) applied)"
@@ -831,12 +957,17 @@ impl App {
         let skipped = outcome.report.skipped_conflicts;
         self.apply_refresh(outcome.refresh);
         let scope = self.scope;
-        self.undo_stack.retain(|e| e.scope != scope);
+        if !self.instant_apply {
+            self.undo_stack.retain(|e| e.scope != scope);
+        }
         self.update_available.clear();
         if skipped > 0 {
             self.toast_error(format!(
-                "Applied {applied_ops} operation(s); skipped {skipped} unresolved conflict(s)"
+                "Applied {applied_ops} operation(s); {skipped} conflict(s) need review"
             ));
+            if self.modal.is_none() {
+                self.open_diff_modal();
+            }
         } else {
             self.toast_info(format!("Applied {applied_ops} operation(s)"));
         }
@@ -853,14 +984,23 @@ impl App {
         let skipped = outcome.report.skipped_conflicts;
         self.apply_refresh(outcome.refresh);
         let scope = self.scope;
-        self.undo_stack.retain(|e| e.scope != scope);
+        if !self.instant_apply {
+            self.undo_stack.retain(|e| e.scope != scope);
+        }
         self.update_available.clear();
+        self.discover.query.clear();
+        self.discover.source_input.clear();
+        self.discover.results.clear();
+        self.tab = Tab::Matrix;
         if skipped > 0 {
             self.toast_error(format!(
-                "{verb} {} skill(s): {}; skipped {skipped} conflict(s)",
+                "{verb} {} skill(s): {}; {skipped} conflict(s) need review",
                 added.len(),
                 added.join(", ")
             ));
+            if self.modal.is_none() {
+                self.open_diff_modal();
+            }
         } else {
             self.toast_info(format!("{verb} {} skill(s): {}", added.len(), added.join(", ")));
         }
@@ -1401,7 +1541,6 @@ impl App {
             .ops
             .iter()
             .any(|op| !matches!(op, SyncOp::Notice { .. }))
-            || !self.undo_stack.is_empty()
     }
 
     fn clamp_selection(&mut self) {
@@ -1664,13 +1803,27 @@ impl App {
         };
         match restore {
             Ok(()) => {
-                self.toast_info("Undid last staged change");
-                self.request_refresh();
+                if self.instant_apply {
+                    self.toast_info("Undid last change — syncing…");
+                    self.request_apply(BTreeMap::new());
+                } else {
+                    self.toast_info("Undid last staged change");
+                    self.request_refresh();
+                }
             }
             Err(e) => {
                 self.undo_stack.insert(pos, entry);
                 self.toast_error(format!("Undo failed: {e}"));
             }
+        }
+    }
+
+    fn toggle_instant_apply(&mut self) {
+        self.instant_apply = !self.instant_apply;
+        if self.instant_apply {
+            self.toast_info("Instant apply mode enabled (edits sync immediately)");
+        } else {
+            self.toast_info("Staged mode enabled (press s to review & apply)");
         }
     }
 
@@ -1715,9 +1868,21 @@ impl App {
         self.set_tab(next);
     }
 
+    pub fn cycle_tab_back(&mut self) {
+        let prev = match self.tab {
+            Tab::Matrix => Tab::Hooks,
+            Tab::Discover => Tab::Matrix,
+            Tab::Agents => Tab::Discover,
+            Tab::Doctor => Tab::Agents,
+            Tab::Mcp => Tab::Doctor,
+            Tab::Hooks => Tab::Mcp,
+        };
+        self.set_tab(prev);
+    }
+
     fn toggle_scope(&mut self) {
         if self.workspace_root.is_none() {
-            self.toast_info("No workspace skm.toml found; staying in Global scope");
+            self.modal = Some(ModalState::InitProject);
             return;
         }
         self.scope = match self.scope {
@@ -1787,6 +1952,10 @@ impl App {
             self.cycle_tab();
             return;
         }
+        if key.code == KeyCode::BackTab {
+            self.cycle_tab_back();
+            return;
+        }
         if self.tab == Tab::Discover {
             if ctrl && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U')) {
                 self.discover.focus = match self.discover.focus {
@@ -1849,12 +2018,16 @@ impl App {
                     self.open_diff_modal();
                     return;
                 }
+                'm' => {
+                    self.toggle_instant_apply();
+                    return;
+                }
                 'U' => {
-                    self.request_check_updates();
+                    self.handle_update_action();
                     return;
                 }
                 'u' if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    self.request_check_updates();
+                    self.handle_update_action();
                     return;
                 }
                 'u' => {
@@ -1915,6 +2088,16 @@ impl App {
             },
             ModalState::DiffApply => self.handle_diff_modal_key(key),
             ModalState::SourcePicker => self.handle_source_picker_key(key),
+            ModalState::InitProject => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.modal = None;
+                    self.request_init_project();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.modal = None;
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1993,6 +2176,13 @@ impl App {
                     picker.chosen.insert(picker.selected);
                 }
             }
+            KeyCode::Char('a') => {
+                if picker.chosen.len() == picker.candidates.len() {
+                    picker.chosen.clear();
+                } else {
+                    picker.chosen = (0..picker.candidates.len()).collect();
+                }
+            }
             KeyCode::Enter => {
                 if picker.chosen.is_empty() {
                     self.toast_error("Select at least one skill with Space");
@@ -2018,6 +2208,9 @@ impl App {
         match key.code {
             KeyCode::Char('/') => {
                 self.filter_editing = true;
+            }
+            KeyCode::Char('+') | KeyCode::Char('n') => {
+                self.set_tab(Tab::Discover);
             }
             KeyCode::Char('p') => {
                 self.preview_visible = !self.preview_visible;
@@ -2069,7 +2262,12 @@ impl App {
             KeyCode::Enter => match self.discover.focus {
                 DiscoverFocus::Source => self.request_discover_source(),
                 DiscoverFocus::Search => {
-                    if self.discover.results.is_empty()
+                    let q = self.discover.query.trim().to_string();
+                    if q.starts_with("preset:")
+                        || skm_core::registry::looks_like_git_or_local(&q)
+                    {
+                        self.request_discover_source_raw(q);
+                    } else if self.discover.results.is_empty()
                         || self.discover.last_sent_query != self.discover.query
                     {
                         self.request_search();
@@ -2089,6 +2287,8 @@ impl App {
                         self.discover.search_error = None;
                         self.discover.last_sent_query.clear();
                         self.discover.last_edit = None;
+                    } else {
+                        self.set_tab(Tab::Matrix);
                     }
                 }
             },
@@ -2396,7 +2596,11 @@ impl App {
                     self.toast_error(format!("Failed to enable recipe '{id}': {e}"));
                     return;
                 }
-                self.toast_info(format!("Staged hook recipe '{id}' (press s to apply)"));
+                if self.instant_apply {
+                    self.toast_info(format!("Enabling hook recipe '{id}'…"));
+                } else {
+                    self.toast_info(format!("Staged hook recipe '{id}' (press s to apply)"));
+                }
                 self.after_manifest_edit();
             }
             HookListItem::Configured {
@@ -2529,9 +2733,13 @@ impl App {
 
     pub fn on_tick_at(&mut self, now: Instant) {
         self.tick = self.tick.wrapping_add(1);
+        let q = self.discover.query.trim();
+        let is_direct_source =
+            q.starts_with("preset:") || skm_core::registry::looks_like_git_or_local(q);
         if self.tab == Tab::Discover
             && self.discover.focus == DiscoverFocus::Search
-            && !self.discover.query.trim().is_empty()
+            && !q.is_empty()
+            && !is_direct_source
             && self.discover.last_sent_query != self.discover.query
             && !self.discover.search_loading
             && self

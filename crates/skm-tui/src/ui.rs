@@ -119,6 +119,20 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Yellow),
         ));
     }
+    if app.updating {
+        middle.push(Span::raw("  "));
+        middle.push(Span::styled(
+            format!("{} updating", spinner(app)),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if app.initializing {
+        middle.push(Span::raw("  "));
+        middle.push(Span::styled(
+            format!("{} initializing", spinner(app)),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
     if app.fixing_doctor {
         middle.push(Span::raw("  "));
         middle.push(Span::styled(
@@ -128,9 +142,15 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_widget(Paragraph::new(Line::from(middle)), chunks[1]);
 
+    let mode_tag = if app.instant_apply { "Instant" } else { "Staged" };
+    let mode_style = if app.instant_apply {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
     let badge_text = app.staged_badge_text();
     let (adds, updates, removes, conflicts) = app.staged_counts();
-    let badge_style = if app.applying || app.refreshing {
+    let badge_style = if app.applying || app.refreshing || app.updating || app.initializing {
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else if app.plan_error.is_some() || conflicts > 0 {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -140,16 +160,36 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(badge_text, badge_style)))
-            .alignment(Alignment::Right),
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("[{mode_tag}] "), mode_style),
+            Span::styled(badge_text, badge_style),
+        ]))
+        .alignment(Alignment::Right),
         chunks[2],
     );
 }
 
 fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
+    let doctor_issues = app
+        .doctor
+        .as_ref()
+        .map(|d| {
+            d.diagnostics
+                .iter()
+                .filter(|diag| {
+                    !diag.fixed
+                        && matches!(
+                            diag.severity,
+                            DiagnosticSeverity::Error | DiagnosticSeverity::Warning
+                        )
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let update_count = app.update_available.len();
     for (idx, tab) in Tab::ALL.iter().enumerate() {
-        let (num, label) = match tab {
+        let (num, base_label) = match tab {
             Tab::Matrix => ("1", "Matrix"),
             Tab::Discover => ("2", "Discover"),
             Tab::Agents => ("3", "Agents"),
@@ -157,12 +197,19 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
             Tab::Mcp => ("5", "MCP"),
             Tab::Hooks => ("6", "Hooks"),
         };
+        let label = match tab {
+            Tab::Matrix if update_count > 0 => format!("{base_label} ↑{update_count}"),
+            Tab::Doctor if doctor_issues > 0 => format!("{base_label} ({doctor_issues})"),
+            _ => base_label.to_string(),
+        };
         let active = app.tab == *tab;
         let style = if active {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
+        } else if *tab == Tab::Doctor && doctor_issues > 0 {
+            Style::default().fg(Color::Yellow)
         } else {
             Style::default().fg(Color::Gray)
         };
@@ -175,127 +222,30 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// Matrix tab
+// Matrix tab (unified 2-pane layout: Skills x Agents | Preview)
 // ---------------------------------------------------------------------------
 
 fn render_matrix_tab(frame: &mut Frame, app: &App, area: Rect) {
     if app.preview_visible {
-        if area.width >= 110 {
+        if area.width >= 100 {
             let chunks = Layout::horizontal([
-                Constraint::Percentage(33),
-                Constraint::Percentage(45),
-                Constraint::Percentage(22),
+                Constraint::Percentage(62),
+                Constraint::Percentage(38),
             ])
             .split(area);
-            render_skill_list(frame, app, chunks[0]);
-            render_matrix_grid(frame, app, chunks[1]);
-            render_preview(frame, app, chunks[2]);
+            render_matrix_grid(frame, app, chunks[0]);
+            render_preview(frame, app, chunks[1]);
         } else {
             // Narrow terminals: bottom drawer keeps the matrix readable
             let rows =
-                Layout::vertical([Constraint::Percentage(68), Constraint::Percentage(32)])
+                Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
                     .split(area);
-            let top = Layout::horizontal([
-                Constraint::Percentage(38),
-                Constraint::Percentage(62),
-            ])
-            .split(rows[0]);
-            render_skill_list(frame, app, top[0]);
-            render_matrix_grid(frame, app, top[1]);
+            render_matrix_grid(frame, app, rows[0]);
             render_preview(frame, app, rows[1]);
         }
     } else {
-        let chunks =
-            Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).split(area);
-        render_skill_list(frame, app, chunks[0]);
-        render_matrix_grid(frame, app, chunks[1]);
+        render_matrix_grid(frame, app, area);
     }
-}
-
-fn render_skill_list(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = app.filtered_skill_rows();
-    let total = app.matrix_skill_rows().len();
-    let title = format!(" Skills ({}/{}) ", rows.len(), total);
-    let block = Block::bordered().title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 {
-        return;
-    }
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-
-    let filter_line = if app.filter_editing {
-        Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw(app.filter.clone()),
-            Span::styled("▌", Style::default().fg(Color::Yellow)),
-        ])
-    } else if !app.filter.is_empty() {
-        Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(Color::Yellow)),
-            Span::raw(app.filter.clone()),
-            Span::styled("  (Esc clears)", Style::default().fg(Color::DarkGray)),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "Press / to filter",
-            Style::default().fg(Color::DarkGray),
-        ))
-    };
-    frame.render_widget(Paragraph::new(filter_line), chunks[0]);
-
-    if rows.is_empty() {
-        let msg = if total == 0 {
-            "No skills configured.\nAdd one from Discover (2)."
-        } else {
-            "No skills match the filter."
-        };
-        frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(Color::DarkGray)),
-            chunks[1],
-        );
-        return;
-    }
-
-    let items: Vec<ListItem> = rows
-        .iter()
-        .map(|row| {
-            let mut spans = vec![Span::raw(" ")];
-            spans.push(Span::styled(
-                row.skill_id.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(
-                format!("[{}]", row.badge),
-                badge_style(&row.badge),
-            ));
-            if row.update_available {
-                spans.push(Span::styled(
-                    " ↑",
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ));
-            }
-            if row.is_removed {
-                spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
-            }
-            if let Some(rev) = row.locked_commit.as_deref() {
-                let short: String = rev.chars().take(7).collect();
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(short, Style::default().fg(Color::DarkGray)));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let selected = if rows.is_empty() {
-        None
-    } else {
-        Some(app.selected_skill.min(rows.len() - 1))
-    };
-    let list = List::new(items)
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, chunks[1], &mut state);
 }
 
 fn badge_style(badge: &str) -> Style {
@@ -308,13 +258,45 @@ fn badge_style(badge: &str) -> Style {
 }
 
 fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Skills × Agents ");
+    let rows_data = app.filtered_skill_rows();
+    let total = app.matrix_skill_rows().len();
+    let title = format!(" Skills × Agents ({}/{}) ", rows_data.len(), total);
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {
         return;
     }
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let filter_line = if app.filter_editing {
+        Line::from(vec![
+            Span::styled(
+                "Filter: ",
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(app.filter.clone()),
+            Span::styled("▌", Style::default().fg(Color::Yellow)),
+        ])
+    } else if !app.filter.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(Color::Yellow)),
+            Span::raw(app.filter.clone()),
+            Span::styled("  (Esc clears)", Style::default().fg(Color::DarkGray)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "/ filter · + add skill · Space toggle · a all · d remove · m mode",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+    frame.render_widget(Paragraph::new(filter_line), chunks[0]);
+
     let visible = app.visible_agents();
     if visible.is_empty() {
         frame.render_widget(
@@ -322,7 +304,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 "No visible agents detected.\nPin an agent in Agents (3) or run inside a project.",
             )
             .style(Style::default().fg(Color::DarkGray)),
-            chunks[0],
+            chunks[1],
         );
         return;
     }
@@ -381,8 +363,46 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         .height(header_height)
         .style(Style::default().add_modifier(Modifier::BOLD));
 
-    let rows_data = app.filtered_skill_rows();
-    let max_rows = (chunks[0].height as usize).saturating_sub(header_height as usize);
+    let mut widths = vec![Constraint::Min(18)];
+    for width in label_widths {
+        widths.push(Constraint::Length(width.max(3)));
+    }
+
+    if rows_data.is_empty() {
+        let empty_chunks = Layout::vertical([
+            Constraint::Length(header_height),
+            Constraint::Min(1),
+        ])
+        .split(chunks[1]);
+        let empty_table = Table::new(Vec::<Row>::new(), widths)
+            .header(header)
+            .column_spacing(1);
+        frame.render_widget(empty_table, empty_chunks[0]);
+
+        let msg = if total == 0 {
+            if app.workspace_root.is_none() {
+                "\nNo skills configured yet.\nPress + (or 2) to add a skill, or g to initialize skm.toml in this folder."
+            } else {
+                "\nNo skills configured yet.\nPress + (or 2) to search registries or paste an owner/repo or URL."
+            }
+        } else {
+            "\nNo skills match the filter."
+        };
+        frame.render_widget(
+            Paragraph::new(msg)
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true }),
+            empty_chunks[1],
+        );
+        let legend = Line::from(vec![Span::styled(
+            "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
+            Style::default().fg(Color::DarkGray),
+        )]);
+        frame.render_widget(Paragraph::new(legend), chunks[2]);
+        return;
+    }
+
+    let max_rows = (chunks[1].height as usize).saturating_sub(header_height as usize);
     let start = if rows_data.len() > max_rows && max_rows > 0 {
         let sel = app.selected_skill.min(rows_data.len() - 1);
         sel.saturating_sub(max_rows.saturating_sub(1))
@@ -391,15 +411,36 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
     };
     let end = (start + max_rows.max(1)).min(rows_data.len());
     let mut table_rows = Vec::new();
-    for (idx, row) in rows_data.iter().enumerate().skip(start).take(end.saturating_sub(start)) {
-        let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
-            row.skill_id.clone(),
-            Style::default().add_modifier(if row.is_removed {
-                Modifier::CROSSED_OUT
-            } else {
-                Modifier::empty()
-            }),
-        ))];
+    for (idx, row) in rows_data
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
+        let mut name_spans = vec![
+            Span::styled(
+                row.skill_id.clone(),
+                Style::default().add_modifier(if row.is_removed {
+                    Modifier::BOLD | Modifier::CROSSED_OUT
+                } else {
+                    Modifier::BOLD
+                }),
+            ),
+            Span::raw(" "),
+            Span::styled(format!("[{}]", row.badge), badge_style(&row.badge)),
+        ];
+        if row.update_available {
+            name_spans.push(Span::styled(
+                " ↑",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if row.is_removed {
+            name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
+        }
+        let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
         for (col_idx, agent) in visible.iter().enumerate() {
             let base = row
                 .cells
@@ -422,20 +463,16 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         table_rows.push(table_row);
     }
 
-    let mut widths = vec![Constraint::Min(10)];
-    for width in label_widths {
-        widths.push(Constraint::Length(width.max(2)));
-    }
     let table = Table::new(table_rows, widths)
         .header(header)
         .column_spacing(1);
-    frame.render_widget(table, chunks[0]);
+    frame.render_widget(table, chunks[1]);
 
     let legend = Line::from(vec![Span::styled(
-        "● linked  ◐ copy  ⫘ shared  ◇ staged  × remove  ⚠ conflict  ○ off",
+        "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
         Style::default().fg(Color::DarkGray),
     )]);
-    frame.render_widget(Paragraph::new(legend), chunks[1]);
+    frame.render_widget(Paragraph::new(legend), chunks[2]);
 }
 
 fn glyph_style(glyph: CellGlyph) -> Style {
@@ -622,10 +659,10 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     let search_focused = app.discover.focus == DiscoverFocus::Search;
     let search_block = Block::bordered()
-        .title(" Search registries ")
+        .title(" Search registries or paste owner/repo · GitHub URL · ./path · preset:<url> ")
         .border_style(focus_border(search_focused));
     let query_line = Line::from(vec![
-        Span::styled("Query: ", Style::default().fg(Color::Gray)),
+        Span::styled("Add / Search: ", Style::default().fg(Color::Gray)),
         Span::raw(app.discover.query.clone()),
         if search_focused {
             Span::styled("▌", Style::default().fg(Color::Yellow))
@@ -638,6 +675,9 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
     let mut results_title = format!(" Results ({}) ", app.discover.results.len());
     if app.discover.search_loading {
         results_title = format!(" Results — {} searching… ", spinner(app));
+    }
+    if app.discover.source_loading {
+        results_title = format!(" Results — {} discovering… ", spinner(app));
     }
     if app.discover.add_loading {
         results_title = format!(" Results — {} adding… ", spinner(app));
@@ -661,9 +701,10 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.discover.results.is_empty() {
         frame.render_widget(
             Paragraph::new(
-                "Type a query and press Enter (or wait for live results).\nUse Ctrl+u to add a Git URL or local path directly.",
+                "Type a keyword to search registries, or paste `owner/repo`, a GitHub URL, `./local-path`, or `preset:<url>` and press Enter.\nPress Esc (when empty) to return to Matrix, or Ctrl+u for the dedicated source box.",
             )
-            .style(Style::default().fg(Color::DarkGray)),
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: true }),
             results_inner,
         );
     } else {
@@ -1029,95 +1070,50 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// MCP tab (5: MCP)
+// MCP tab (5: MCP — 2-pane layout: MCP x Agents | Details)
 // ---------------------------------------------------------------------------
 
 fn render_mcp_tab(frame: &mut Frame, app: &App, area: Rect) {
     if app.preview_visible {
-        if area.width >= 110 {
+        if area.width >= 100 {
             let chunks = Layout::horizontal([
-                Constraint::Percentage(32),
-                Constraint::Percentage(44),
-                Constraint::Percentage(24),
+                Constraint::Percentage(62),
+                Constraint::Percentage(38),
             ])
             .split(area);
-            render_mcp_list(frame, app, chunks[0]);
-            render_mcp_grid(frame, app, chunks[1]);
-            render_mcp_preview(frame, app, chunks[2]);
+            render_mcp_grid(frame, app, chunks[0]);
+            render_mcp_preview(frame, app, chunks[1]);
         } else {
-            let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
+            let rows = Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
                 .split(area);
-            let top = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
-                .split(rows[0]);
-            render_mcp_list(frame, app, top[0]);
-            render_mcp_grid(frame, app, top[1]);
+            render_mcp_grid(frame, app, rows[0]);
             render_mcp_preview(frame, app, rows[1]);
         }
     } else {
-        let chunks = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
-            .split(area);
-        render_mcp_list(frame, app, chunks[0]);
-        render_mcp_grid(frame, app, chunks[1]);
+        render_mcp_grid(frame, app, area);
     }
-}
-
-fn render_mcp_list(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = app.mcp_rows();
-    let block = Block::bordered().title(format!(" MCP Servers ({}) ", rows.len()));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(
-                "No MCP servers configured.\nAdd [mcp.<id>] in skm.toml or run `skm mcp add`.",
-            )
-            .style(Style::default().fg(Color::DarkGray))
-            .wrap(Wrap { trim: true }),
-            inner,
-        );
-        return;
-    }
-    let items: Vec<ListItem> = rows
-        .iter()
-        .map(|row| {
-            let mut spans = vec![
-                Span::raw(" "),
-                Span::styled(
-                    row.mcp_id.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    format!("[{}]", row.transport.as_str()),
-                    Style::default().fg(Color::Cyan),
-                ),
-            ];
-            if !row.env_vars.is_empty() {
-                spans.push(Span::styled(
-                    format!(" ${{{}}}", row.env_vars.len()),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            if row.is_removed {
-                spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let selected = Some(app.selected_mcp.min(rows.len() - 1));
-    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, inner, &mut state);
 }
 
 fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" MCP × Agents ");
+    let rows_data = app.mcp_rows();
+    let block = Block::bordered().title(format!(" MCP × Agents ({}) ", rows_data.len()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {
         return;
     }
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    if rows_data.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No MCP servers configured.\nRun `skm mcp add <id> -- <cmd> [args...]` or `skm mcp add <id> https://...`.",
+            )
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: true }),
+            chunks[0],
+        );
+        return;
+    }
     let visible = app.visible_agents();
     if visible.is_empty() {
         frame.render_widget(
@@ -1152,19 +1148,35 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
     let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
 
-    let rows_data = app.mcp_rows();
     let table_rows: Vec<Row> = rows_data
         .iter()
         .enumerate()
         .map(|(idx, row)| {
-            let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
-                row.mcp_id.clone(),
-                Style::default().add_modifier(if row.is_removed {
-                    Modifier::CROSSED_OUT
-                } else {
-                    Modifier::empty()
-                }),
-            ))];
+            let mut name_spans = vec![
+                Span::styled(
+                    row.mcp_id.clone(),
+                    Style::default().add_modifier(if row.is_removed {
+                        Modifier::BOLD | Modifier::CROSSED_OUT
+                    } else {
+                        Modifier::BOLD
+                    }),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("[{}]", row.transport.as_str()),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ];
+            if !row.env_vars.is_empty() {
+                name_spans.push(Span::styled(
+                    format!(" ${{{}}}", row.env_vars.len()),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+            if row.is_removed {
+                name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
+            }
+            let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
             for (col_idx, agent) in visible.iter().enumerate() {
                 let base = row
                     .cells
@@ -1194,7 +1206,7 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let mut widths = vec![Constraint::Min(10)];
+    let mut widths = vec![Constraint::Min(18)];
     for w in label_widths {
         widths.push(Constraint::Length(w.max(3)));
     }
@@ -1204,7 +1216,7 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(table, chunks[0]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "● synced  ◇ staged  × remove  ⚠ conflict  — n/a  ○ off",
+            "● synced  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
             Style::default().fg(Color::DarkGray),
         ))),
         chunks[1],
@@ -1291,125 +1303,47 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// Hooks tab (6: Hooks)
+// Hooks tab (6: Hooks — 2-pane layout: Hooks x Agents | Details)
 // ---------------------------------------------------------------------------
 
 fn render_hooks_tab(frame: &mut Frame, app: &App, area: Rect) {
     if app.preview_visible {
-        if area.width >= 110 {
+        if area.width >= 100 {
             let chunks = Layout::horizontal([
-                Constraint::Percentage(34),
-                Constraint::Percentage(42),
-                Constraint::Percentage(24),
+                Constraint::Percentage(62),
+                Constraint::Percentage(38),
             ])
             .split(area);
-            render_hooks_list(frame, app, chunks[0]);
-            render_hooks_grid(frame, app, chunks[1]);
-            render_hooks_preview(frame, app, chunks[2]);
+            render_hooks_grid(frame, app, chunks[0]);
+            render_hooks_preview(frame, app, chunks[1]);
         } else {
-            let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
+            let rows = Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
                 .split(area);
-            let top = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
-                .split(rows[0]);
-            render_hooks_list(frame, app, top[0]);
-            render_hooks_grid(frame, app, top[1]);
+            render_hooks_grid(frame, app, rows[0]);
             render_hooks_preview(frame, app, rows[1]);
         }
     } else {
-        let chunks = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
-            .split(area);
-        render_hooks_list(frame, app, chunks[0]);
-        render_hooks_grid(frame, app, chunks[1]);
+        render_hooks_grid(frame, app, area);
     }
-}
-
-fn render_hooks_list(frame: &mut Frame, app: &App, area: Rect) {
-    let items_data = app.hook_items();
-    let block = Block::bordered().title(format!(" Hooks & Recipes ({}) ", items_data.len()));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if items_data.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No hooks or recipes available.")
-                .style(Style::default().fg(Color::DarkGray)),
-            inner,
-        );
-        return;
-    }
-    let items: Vec<ListItem> = items_data
-        .iter()
-        .map(|item| match item {
-            HookListItem::Configured { row, is_removed, .. } => {
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(
-                        row.hook_id.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                ];
-                match row.kind {
-                    HookKind::Recipe => {
-                        spans.push(Span::styled("[recipe]", Style::default().fg(Color::Magenta)));
-                        if !row.binary_found {
-                            spans.push(Span::styled(" !bin", Style::default().fg(Color::Red)));
-                        } else if row.recipe_installed {
-                            spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
-                        } else {
-                            spans.push(Span::styled(" ◇", Style::default().fg(Color::Yellow)));
-                        }
-                    }
-                    HookKind::Command => {
-                        let ev = row.event.map(|e| e.as_str()).unwrap_or("cmd");
-                        spans.push(Span::styled(
-                            format!("[{ev}]"),
-                            Style::default().fg(Color::Cyan),
-                        ));
-                    }
-                }
-                if *is_removed {
-                    spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
-                }
-                ListItem::new(Line::from(spans))
-            }
-            HookListItem::AvailableRecipe {
-                recipe,
-                staged_uninstall,
-            } => {
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(
-                        recipe.descriptor.id.clone(),
-                        Style::default().fg(Color::Gray),
-                    ),
-                    Span::raw(" "),
-                    Span::styled("[recipe]", Style::default().fg(Color::DarkGray)),
-                ];
-                if *staged_uninstall {
-                    spans.push(Span::styled(" × uninstall", Style::default().fg(Color::Red)));
-                } else if recipe.binary_path.is_some() {
-                    spans.push(Span::styled(" (available)", Style::default().fg(Color::Green)));
-                } else {
-                    spans.push(Span::styled(" (bin missing)", Style::default().fg(Color::DarkGray)));
-                }
-                ListItem::new(Line::from(spans))
-            }
-        })
-        .collect();
-    let selected = Some(app.selected_hook.min(items_data.len() - 1));
-    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, inner, &mut state);
 }
 
 fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Hooks × Agents ");
+    let items_data = app.hook_items();
+    let block = Block::bordered().title(format!(" Hooks & Recipes ({}) ", items_data.len()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {
         return;
     }
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    if items_data.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No hooks or recipes available.")
+                .style(Style::default().fg(Color::DarkGray)),
+            chunks[0],
+        );
+        return;
+    }
     let visible = app.visible_agents();
     if visible.is_empty() {
         frame.render_widget(
@@ -1420,7 +1354,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let mut header_cells = vec![ratatui::widgets::Cell::from("Hook")];
+    let mut header_cells = vec![ratatui::widgets::Cell::from("Hook / Recipe")];
     let mut label_widths: Vec<u16> = Vec::new();
     for (col_idx, agent) in visible.iter().enumerate() {
         let focus_mod = if col_idx == app.selected_hook_agent {
@@ -1439,20 +1373,41 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
     let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
 
-    let items_data = app.hook_items();
     let table_rows: Vec<Row> = items_data
         .iter()
         .enumerate()
         .map(|(idx, item)| match item {
             HookListItem::Configured { row, is_removed, .. } => {
-                let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
-                    row.hook_id.clone(),
-                    Style::default().add_modifier(if *is_removed {
-                        Modifier::CROSSED_OUT
-                    } else {
-                        Modifier::empty()
-                    }),
-                ))];
+                let mut name_spans = vec![
+                    Span::styled(
+                        row.hook_id.clone(),
+                        Style::default().add_modifier(if *is_removed {
+                            Modifier::BOLD | Modifier::CROSSED_OUT
+                        } else {
+                            Modifier::BOLD
+                        }),
+                    ),
+                    Span::raw(" "),
+                ];
+                match row.kind {
+                    HookKind::Recipe => {
+                        name_spans.push(Span::styled("[recipe]", Style::default().fg(Color::Magenta)));
+                        if !row.binary_found {
+                            name_spans.push(Span::styled(" !bin", Style::default().fg(Color::Red)));
+                        }
+                    }
+                    HookKind::Command => {
+                        let ev = row.event.map(|e| e.as_str()).unwrap_or("cmd");
+                        name_spans.push(Span::styled(
+                            format!("[{ev}]"),
+                            Style::default().fg(Color::Cyan),
+                        ));
+                    }
+                }
+                if *is_removed {
+                    name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
+                }
+                let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
                 for (col_idx, agent) in visible.iter().enumerate() {
                     let base = row
                         .cells
@@ -1485,10 +1440,19 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                 recipe,
                 staged_uninstall,
             } => {
-                let mut cells = vec![ratatui::widgets::Cell::from(Span::styled(
-                    recipe.descriptor.id.clone(),
-                    Style::default().fg(Color::Gray),
-                ))];
+                let mut name_spans = vec![
+                    Span::styled(recipe.descriptor.id.clone(), Style::default().fg(Color::Gray)),
+                    Span::raw(" "),
+                    Span::styled("[recipe]", Style::default().fg(Color::DarkGray)),
+                ];
+                if *staged_uninstall {
+                    name_spans.push(Span::styled(" × uninstall", Style::default().fg(Color::Red)));
+                } else if recipe.binary_path.is_some() {
+                    name_spans.push(Span::styled(" (available)", Style::default().fg(Color::Green)));
+                } else {
+                    name_spans.push(Span::styled(" (bin missing)", Style::default().fg(Color::DarkGray)));
+                }
+                let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
                 for (col_idx, _) in visible.iter().enumerate() {
                     let (sym, color) = if *staged_uninstall {
                         ("×", Color::Red)
@@ -1512,7 +1476,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let mut widths = vec![Constraint::Min(10)];
+    let mut widths = vec![Constraint::Min(20)];
     for w in label_widths {
         widths.push(Constraint::Length(w.max(3)));
     }
@@ -1522,7 +1486,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(table, chunks[0]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "● synced  ◇ staged  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
+            "● synced  ◇ pending  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
             Style::default().fg(Color::DarkGray),
         ))),
         chunks[1],
@@ -1691,17 +1655,21 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         let hints = match app.tab {
             Tab::Matrix => {
-                "j/k skill · h/l agent · Space toggle · a all · d remove · s diff · u undo · U updates · ? help · q quit"
+                if !app.update_available.is_empty() {
+                    "Space toggle · + add · d remove · u undo · U apply updates · s diff · m mode · ? help · q quit"
+                } else {
+                    "Space toggle · + add · a all · d remove · u undo · U updates · s diff · m mode · ? help · q quit"
+                }
             }
             Tab::Discover => {
-                "Type query · ↑/↓ select · Enter search/add · Ctrl+u direct source · Tab switch tab"
+                "Type query or paste owner/repo/URL · ↑/↓ select · Enter add/search · Ctrl+u source · Esc back"
             }
             Tab::Agents => {
-                "j/k select · p pin/unpin · i ignore · o open TOML · a toggle undetected · r refresh · q quit"
+                "j/k select · p pin/unpin · i ignore · o open TOML · a toggle undetected · ? help · q quit"
             }
-            Tab::Doctor => "j/k select · f repair · r re-run · q quit",
-            Tab::Mcp => "j/k server · h/l agent · Space toggle · a all · d remove · s diff · u undo · q quit",
-            Tab::Hooks => "j/k hook/recipe · h/l agent · Space toggle/enable · a all · d remove · s diff · u undo · q quit",
+            Tab::Doctor => "j/k select · f repair · r re-run · ? help · q quit",
+            Tab::Mcp => "Space toggle · a all · d remove · u undo · s diff · m mode · ? help · q quit",
+            Tab::Hooks => "Space toggle/enable · a all · d remove · u undo · s diff · m mode · ? help · q quit",
         };
         Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
     };
@@ -1731,6 +1699,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::QuitConfirm => render_quit_modal(frame, app, area),
         ModalState::DiffApply => render_diff_modal(frame, app, area),
         ModalState::SourcePicker => render_source_picker(frame, app, area),
+        ModalState::InitProject => render_init_modal(frame, app, area),
     }
 }
 
@@ -1758,26 +1727,27 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
     frame.render_widget(block, rect);
     let lines = vec![
         Line::from("h/j/k/l or arrows    Navigate skills list and agent matrix cells"),
-        Line::from("Space                Toggle focused skill for focused agent"),
-        Line::from("a                    Toggle all agents for focused skill"),
-        Line::from("d                    Stage removal of focused skill"),
-        Line::from("u / U                Undo last staged toggle / check upstream updates"),
-        Line::from("s                    Open Diff & Apply modal for staged SyncPlan"),
-        Line::from("Enter                Inspect focused skill in preview drawer"),
-        Line::from("p                    Toggle preview drawer"),
+        Line::from("Space                Toggle focused skill/MCP/hook for focused agent"),
+        Line::from("a                    Toggle all agents for focused item"),
+        Line::from("+ / n                Jump to Discover tab to add a skill"),
+        Line::from("d                    Remove focused skill/MCP/hook"),
+        Line::from("u                    Undo last edit (re-syncs in Instant mode)"),
+        Line::from("U                    Check upstream updates; press again to apply updates"),
+        Line::from("m                    Toggle Instant apply vs Staged review mode"),
+        Line::from("s                    Open Diff & Apply / Conflict Resolution modal"),
+        Line::from("Enter / p            Open or toggle preview drawer"),
         Line::from("/ / Esc              Fuzzy filter active skill list / clear filter"),
-        Line::from("g                    Toggle Global vs Project scope"),
-        Line::from("1-6 / Tab            Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks"),
+        Line::from("g                    Toggle Global vs Project scope (or init project)"),
+        Line::from("1-6 / Tab / S-Tab    Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks"),
         Line::from("r                    Re-scan filesystem & recompute SyncPlan"),
-        Line::from("?                    Toggle this help overlay"),
-        Line::from("q                    Quit (prompts if unapplied staged changes exist)"),
+        Line::from("? / q                Toggle this help overlay / quit"),
         Line::from(""),
         Line::from(Span::styled(
             "Diff & Apply modal: j/k move · a Adopt · r Replace · s Skip · Enter apply · Esc cancel",
             Style::default().fg(Color::Yellow),
         )),
         Line::from(Span::styled(
-            "Discover tab: Ctrl+u toggles direct Git URL/local path input; Enter adds focused result; `preset:<url>` adds a preset bundle",
+            "Discover tab: search registries OR paste owner/repo, GitHub URL, ./path, or preset:<url> and press Enter",
             Style::default().fg(Color::Yellow),
         )),
         Line::from(Span::styled(
@@ -1788,17 +1758,9 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
             "Doctor tab: f repair safe diagnostics · j/k move",
             Style::default().fg(Color::Yellow),
         )),
-        Line::from(Span::styled(
-            "MCP tab (5): h/j/k/l navigate · Space toggle agent · a all · d remove · s diff/apply",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(Span::styled(
-            "Hooks tab (6): Space enable recipe or toggle native hook agent · a all · d remove · s diff/apply",
-            Style::default().fg(Color::Yellow),
-        )),
         Line::from(""),
         Line::from(Span::styled(
-            "Cell glyphs: ● linked  ◐ copied  ⫘ shared-root inherited  ◇ staged add  × staged remove  ⚠ conflict  ○ off",
+            "Cell glyphs: ● linked  ◐ copied  ⫘ shared-root inherited  ◇ pending  × remove  ⚠ conflict  ○ off",
             Style::default().fg(Color::Cyan),
         )),
     ];
@@ -2130,9 +2092,40 @@ fn render_source_picker(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, chunks[0], &mut state);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "j/k move · Space toggle · Enter add selected · Esc cancel",
+            "j/k move · Space toggle · a select/deselect all · Enter add selected · Esc cancel",
             Style::default().fg(Color::Yellow),
         ))),
         chunks[1],
+    );
+}
+
+fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let rect = centered_rect(64, 24, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(" Initialize Project ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let lines = vec![
+        Line::from(format!(
+            "No skm.toml found. Initialize one in {}?",
+            app.cwd.display()
+        )),
+        Line::from(Span::styled(
+            "Existing project agent skills will be automatically adopted and synced.",
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[y / Enter] Initialize project    [n / Esc] Stay in Global",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        inner,
     );
 }

@@ -191,7 +191,10 @@ async fn dashboard_flow_refresh_stage_toggle_undo_and_apply() {
     assert!(screen.contains("Hello preview world"));
     assert!(screen.contains("Synced"));
 
-    // Space stages adding claude for the focused skill
+    // Switch from default Instant mode to Staged mode via `m`, then stage adding claude
+    assert!(app.instant_apply);
+    press(&mut app, KeyCode::Char('m'));
+    assert!(!app.instant_apply);
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
     let raw = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
@@ -594,7 +597,8 @@ agents = []
     assert!(app.should_quit);
     app.should_quit = false;
 
-    // Stage a change, then q prompts; Esc/n cancels and y confirms
+    // Switch to Staged mode via `m`, stage a change, then q prompts; Esc/n cancels and y confirms
+    press(&mut app, KeyCode::Char('m'));
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
     assert!(app.has_pending_changes());
@@ -611,19 +615,15 @@ agents = []
 }
 
 #[tokio::test]
-async fn instant_apply_toggle_deploys_immediately() {
+async fn instant_apply_toggle_deploys_immediately_and_supports_undo() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
-    std::fs::write(
-        env.paths.config_file(),
-        "schema_version = 1\n[tui]\ninstant_apply = true\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"codex\", \"cursor\", \"opencode\", \"pi\"]\n",
-    )
-    .unwrap();
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Instant");
     env.write_manifest(&demo_manifest("[]", "vendored"));
 
     let mut app = env.new_app();
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
+    assert!(app.instant_apply, "instant_apply should be enabled by default");
 
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
@@ -632,8 +632,16 @@ async fn instant_apply_toggle_deploys_immediately() {
         .unwrap()
         .contains("agents = [\"claude\"]"));
     assert!(app.plan.ops.is_empty());
-    assert!(app.undo_stack.is_empty());
+    assert!(!app.has_pending_changes());
     assert_eq!(app.modal, None);
+
+    // Undo in Instant mode restores skm.toml AND unlinks disk target immediately
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(!env.ws.join(".claude/skills/demo-skill").exists());
+    assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
+        .unwrap()
+        .contains("agents = [\"claude\"]"));
 }
 
 #[tokio::test]
@@ -651,6 +659,8 @@ async fn stage_removal_ghost_row_and_undo() {
     pump(&mut app, &mut worker).await;
     assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
 
+    // Switch to Staged mode so removal stages a ghost row before apply
+    press(&mut app, KeyCode::Char('m'));
     press(&mut app, KeyCode::Char('d'));
     pump(&mut app, &mut worker).await;
     assert!(!std::fs::read_to_string(env.ws.join("skm.toml"))
@@ -1119,6 +1129,9 @@ agents = ["claude", "opencode"]
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
+    // Switch to Staged mode so toggling stages a Config Patch for review in the Diff modal
+    press(&mut app, KeyCode::Char('m'));
+
     // Switch to Tab 5 (MCP)
     press(&mut app, KeyCode::Char('5'));
     assert_eq!(app.tab, Tab::Mcp);
@@ -1171,4 +1184,125 @@ agents = ["claude", "opencode"]
             .unwrap()
             .contains("[hooks.rtk]")
     );
+}
+
+#[tokio::test]
+async fn instant_apply_auto_opens_conflict_modal_and_in_tui_updates_apply() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "remote-skill");
+    env.write_skill("local-skill", "local-skill", "Local", "# Canonical");
+    env.write_manifest(&format!(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.local-skill]
+path = "./local-skill"
+link_mode = "snapshot"
+agents = []
+[skills.remote-skill]
+source = "{}"
+subpath = "skills/remote-skill"
+ref = "main"
+agents = ["claude"]
+"#,
+        toml_path(&bare)
+    ));
+
+    // Create unmanaged conflicting dir for local-skill
+    let unmanaged = env.ws.join(".claude/skills/local-skill");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    std::fs::write(unmanaged.join("CUSTOM.txt"), "conflict").unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Initial sync for remote-skill
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/skills/remote-skill/SKILL.md").is_file());
+
+    // Focus local-skill (row 0 alphabetically) and press Space in default Instant mode:
+    // conflict should auto-open DiffApply modal for resolution!
+    app.selected_skill = 0;
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+    press(&mut app, KeyCode::Esc);
+
+    // Push upstream v2 for remote-skill -> U checks, second U applies updates in-TUI!
+    std::fs::write(
+        work.join("skills/remote-skill/SKILL.md"),
+        "---\nname: remote-skill\ndescription: Remote v2\n---\n# Remote v2\n",
+    )
+    .unwrap();
+    git_success(&work, &["add", "."]);
+    git_success(&work, &["commit", "-m", "v2"]);
+    git_success(&work, &["push", &toml_path(&bare), "main"]);
+
+    press(&mut app, KeyCode::Char('U'));
+    pump(&mut app, &mut worker).await;
+    assert!(app.update_available.contains("remote-skill"));
+
+    press(&mut app, KeyCode::Char('U'));
+    pump(&mut app, &mut worker).await;
+    assert!(app.update_available.is_empty());
+    let deployed =
+        std::fs::read_to_string(env.ws.join(".claude/skills/remote-skill/SKILL.md")).unwrap();
+    assert!(deployed.contains("# Remote v2"), "deployed: {deployed}");
+}
+
+#[tokio::test]
+async fn unified_discover_and_project_init_modal_flow() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    // Pre-existing unmanaged project skill in .claude/skills/existing-skill
+    let existing = env.ws.join(".claude/skills/existing-skill");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(
+        existing.join("SKILL.md"),
+        "---\nname: existing-skill\ndescription: Preexisting\n---\n# Existing\n",
+    )
+    .unwrap();
+    // Another local skill to add via unified Discover search box
+    env.write_skill("extra-skill", "extra-skill", "Extra", "# Extra");
+
+    // Start without skm.toml -> Global scope, with cwd pointing to env.ws
+    let mut app = App::with_cwd(env.paths.clone(), env.ws.clone(), None, None);
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Global);
+
+    // Pressing `g` opens InitProject modal instead of a dead end
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.modal, Some(ModalState::InitProject));
+    let modal_screen = render_text(&app, 140, 35);
+    assert!(modal_screen.contains("Initialize Project"));
+
+    // Confirm with Enter -> creates skm.toml, adopts existing-skill, switches to Project scope
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Project);
+    assert!(env.ws.join("skm.toml").is_file());
+    assert!(app
+        .matrix_skill_rows()
+        .iter()
+        .any(|r| r.skill_id == "existing-skill"));
+
+    // Press `+` on Matrix to jump to Discover, paste `./extra-skill` right into the main box (no Ctrl+u!)
+    press(&mut app, KeyCode::Char('+'));
+    assert_eq!(app.tab, Tab::Discover);
+    type_text(&mut app, "./extra-skill");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    // Automatically returns to Matrix with extra-skill added and synced
+    assert_eq!(app.tab, Tab::Matrix);
+    assert!(env.ws.join(".claude/skills/extra-skill/SKILL.md").is_file());
+    assert!(app
+        .matrix_skill_rows()
+        .iter()
+        .any(|r| r.skill_id == "extra-skill"));
 }

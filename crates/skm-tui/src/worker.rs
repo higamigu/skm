@@ -9,7 +9,8 @@ use skm_core::engine::{
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{
-    derive_preset_id, AgentSelection, HookEvent, HookKind, Lockfile, McpTransport, PresetSpec,
+    derive_preset_id, AgentSelection, GitMode, HookEvent, HookKind, Lockfile, McpTransport,
+    PresetSpec,
 };
 use skm_core::registry::{RegistryEntry, RegistryManager};
 pub use skm_core::registry::RegistrySearchHit;
@@ -106,6 +107,13 @@ pub struct PresetAddOutcome {
     pub refresh: RefreshPayload,
 }
 
+#[derive(Debug, Clone)]
+pub struct InitOutcome {
+    pub workspace_root: PathBuf,
+    pub adopted: Vec<String>,
+    pub refresh: RefreshPayload,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideAction {
     Pin,
@@ -131,6 +139,15 @@ pub enum Command {
         request_id: u64,
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
+    },
+    ApplyUpdates {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+    },
+    InitProject {
+        request_id: u64,
+        dir: PathBuf,
     },
     DoctorFix {
         request_id: u64,
@@ -193,6 +210,14 @@ pub enum Event {
     UpdatesChecked {
         request_id: u64,
         result: Result<Vec<UpdateCheckItem>, String>,
+    },
+    UpdatesApplied {
+        request_id: u64,
+        result: Result<ApplyOutcome, String>,
+    },
+    ProjectInitialized {
+        request_id: u64,
+        result: Result<InitOutcome, String>,
     },
     DoctorFixed {
         request_id: u64,
@@ -351,6 +376,58 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             })
             .await;
             vec![Event::UpdatesChecked { request_id, result }]
+        }
+        Command::ApplyUpdates {
+            request_id,
+            scope,
+            workspace_root,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let opts = SyncOptions {
+                    force_fetch: true,
+                    ..Default::default()
+                };
+                let report = engine
+                    .sync(scope, workspace_root.as_deref(), &opts)
+                    .map_err(|e| e.to_string())?;
+                let refresh = build_refresh(&paths, scope, workspace_root)
+                    .map_err(|e| e.to_string())?;
+                Ok(ApplyOutcome { report, refresh })
+            })
+            .await;
+            vec![Event::UpdatesApplied { request_id, result }]
+        }
+        Command::InitProject { request_id, dir } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let adopted = engine
+                    .init_project(&dir, GitMode::LocalExclude, Some("adopt"))
+                    .map_err(|e| e.to_string())?;
+                if !adopted.is_empty() {
+                    let _ = engine
+                        .sync(
+                            LedgerScope::Project,
+                            Some(&dir),
+                            &SyncOptions {
+                                adopt: true,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                let refresh = build_refresh(&paths, LedgerScope::Project, Some(dir.clone()))
+                    .map_err(|e| e.to_string())?;
+                Ok(InitOutcome {
+                    workspace_root: dir,
+                    adopted,
+                    refresh,
+                })
+            })
+            .await;
+            vec![Event::ProjectInitialized { request_id, result }]
         }
         Command::DoctorFix {
             request_id,
@@ -536,15 +613,16 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let preset_id = derive_preset_id(&source);
+                let parsed = skm_core::git::parse_source_shorthand(&source);
+                let preset_id = derive_preset_id(&parsed.source);
                 engine
                     .add_preset(
                         scope,
                         workspace_root.as_deref(),
                         &preset_id,
                         &PresetSpec {
-                            source,
-                            ref_name: None,
+                            source: parsed.source,
+                            ref_name: parsed.ref_name,
                             path: "preset.toml".to_string(),
                         },
                         false,

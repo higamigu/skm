@@ -121,7 +121,7 @@ pub enum LinkMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuiConfig {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub instant_apply: bool,
     #[serde(default)]
     pub show_hidden_agents: bool,
@@ -132,7 +132,7 @@ pub struct TuiConfig {
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
-            instant_apply: false,
+            instant_apply: true,
             show_hidden_agents: false,
             preview_pane: true,
         }
