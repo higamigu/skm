@@ -215,6 +215,17 @@ impl DoctorReport {
             .iter()
             .any(|d| !d.fixed && matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
     }
+
+    /// Returns true if any unfixed diagnostic can be auto-repaired by `skm doctor --fix`.
+    pub fn has_fixable_issues(&self) -> bool {
+        self.diagnostics.iter().any(|d| {
+            !d.fixed
+                && matches!(
+                    d.code.as_str(),
+                    "stale_workspace" | "broken_target" | "copy_drift"
+                )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1832,6 +1843,19 @@ impl Engine {
 
         // 3. Duplicate shared-root collisions in project workspace (shared_project_dir + private dir)
         if let Some(ws) = workspace_root {
+            let global_m = Manifest::load(&self.paths.global_manifest_file())?;
+            let proj_m = Manifest::load(&ws.join("skm.toml"))?;
+            let local_m = if ws.join("skm.local.toml").is_file() {
+                Some(Manifest::load(&ws.join("skm.local.toml"))?)
+            } else {
+                None
+            };
+            let effective_link_mode = local_m
+                .as_ref()
+                .and_then(|l| l.project.link_mode)
+                .or(proj_m.project.link_mode)
+                .unwrap_or(self.config.deploy.link_mode);
+
             let agents = probe_agents(&self.paths, &self.config, Some(ws))?;
             for agent in &agents {
                 if agent.descriptor.skills.shared_root_only {
@@ -1855,13 +1879,33 @@ impl Engine {
                     let Some(sid) = e.file_name().to_str().map(str::to_string) else {
                         continue;
                     };
+                    let shared_entry = shared_root.join(&sid);
                     let dup = priv_dir.join(&sid);
                     if std::fs::symlink_metadata(&dup).is_ok() {
+                        // In isolated mode, skm intentionally projects skills into both the shared root
+                        // (for shared_root_only agents such as agy) and each agent's private dir.
+                        // Do not warn when both paths are skm-managed projections of the same skill.
+                        let managed_isolated_projection = agent
+                            .target_skills_dir(LedgerScope::Project, Some(ws), effective_link_mode)
+                            .is_some_and(|dir| dir == priv_dir)
+                            && ledger
+                                .find_by_target(&shared_entry)
+                                .zip(ledger.find_by_target(&dup))
+                                .is_some_and(|(s, d)| {
+                                    s.artifact_kind == ArtifactKind::Skill
+                                        && d.artifact_kind == ArtifactKind::Skill
+                                        && s.artifact_id == sid
+                                        && d.artifact_id == sid
+                                        && s.content_hash == d.content_hash
+                                });
+                        if managed_isolated_projection {
+                            continue;
+                        }
                         diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: "duplicate_shared_root".into(),
                             message: format!(
-                                "skill '{sid}' exists in both {shared_rel} and {} ({})",
+                                "skill '{sid}' exists in both {shared_rel} and {} ({}); remove the extra copy or switch to link_mode = \"shared_root\"",
                                 agent.descriptor.skills.project_dir,
                                 agent.id()
                             ),
@@ -1873,8 +1917,6 @@ impl Engine {
             }
 
             // 4. Global vs project skill shadowing
-            let global_m = Manifest::load(&self.paths.global_manifest_file())?;
-            let proj_m = Manifest::load(&ws.join("skm.toml"))?;
             for skill_id in proj_m.skills.keys() {
                 if global_m.skills.contains_key(skill_id) {
                     diagnostics.push(Diagnostic {
@@ -1890,11 +1932,6 @@ impl Engine {
             }
 
             // 5. Out-of-sync lockfile check (exclude skm.local.toml-only skills and disabled skills)
-            let local_m = if ws.join("skm.local.toml").is_file() {
-                Some(Manifest::load(&ws.join("skm.local.toml"))?)
-            } else {
-                None
-            };
             let lock = Lockfile::load(&ws.join("skm.lock"))?;
             for (skill_id, spec) in &proj_m.skills {
                 let disabled_in_base = spec.enabled == Some(false);
@@ -3521,6 +3558,96 @@ agents = ["claude"]
 
         let after = engine.doctor(Some(&ws), false).unwrap();
         assert!(!after.diagnostics.iter().any(|d| d.code == "copy_drift"));
+    }
+
+    #[test]
+    fn doctor_does_not_warn_duplicate_shared_root_for_managed_isolated_layout() {
+        let (tmp, paths) = test_env();
+        let mut cfg = GlobalConfig::load(&paths).unwrap();
+        cfg.agents.overrides.pinned = vec!["agy".into(), "opencode".into(), "pi".into()];
+        cfg.agents.overrides.ignored = vec!["claude".into(), "codex".into(), "cursor".into()];
+        cfg.save(&paths).unwrap();
+        let engine = Engine::open(paths).unwrap();
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "iso-skill", "# Isolated");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "local_exclude"
+link_mode = "isolated"
+[skills.iso-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["agy", "opencode", "pi"]
+"#,
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(ws.join(".agents/skills/iso-skill").exists());
+        assert!(ws.join(".opencode/skills/iso-skill").exists());
+        assert!(ws.join(".pi/skills/iso-skill").exists());
+
+        let report = engine.doctor(Some(&ws), false).unwrap();
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "duplicate_shared_root"),
+            "unexpected duplicate_shared_root diagnostics: {:?}",
+            report.diagnostics
+        );
+        assert!(!report.has_issues());
+    }
+
+    #[test]
+    fn doctor_still_warns_duplicate_shared_root_for_unmanaged_copy_and_marks_unfixable() {
+        let (tmp, paths) = test_env();
+        let mut cfg = GlobalConfig::load(&paths).unwrap();
+        cfg.agents.overrides.pinned = vec!["agy".into(), "opencode".into()];
+        cfg.agents.overrides.ignored = vec!["claude".into(), "codex".into(), "cursor".into(), "pi".into()];
+        cfg.save(&paths).unwrap();
+        let engine = Engine::open(paths).unwrap();
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "dup-skill", "# Shared");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+link_mode = "shared_root"
+[skills.dup-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["agy", "opencode"]
+"#,
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        // Manually create an unmanaged duplicate in .opencode/skills
+        write_skill(&ws.join(".opencode/skills/dup-skill"), "dup-skill", "# Manual");
+
+        let report = engine.doctor(Some(&ws), false).unwrap();
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "duplicate_shared_root"));
+        assert!(report.has_issues());
+        assert!(
+            !report.has_fixable_issues(),
+            "duplicate_shared_root is not auto-fixable, so --fix tip should not trigger"
+        );
     }
 
     #[test]

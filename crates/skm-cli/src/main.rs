@@ -1171,7 +1171,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         .unwrap_or_default();
                     println!("[{sev}] {}{tag}: {}{loc}", d.code, d.message);
                 }
-                if !fix && report.has_issues() {
+                if !fix && report.has_fixable_issues() {
                     println!(
                         "{}",
                         ansi.dim("Tip: run `skm doctor --fix` to repair safe issues automatically.")
