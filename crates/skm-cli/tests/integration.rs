@@ -949,3 +949,61 @@ ignored = ["agy", "cursor", "pi"]
     assert!(opencode_after.contains("// Keep my comment"));
     assert!(!opencode_after.contains("\"postgres\""));
 }
+
+#[test]
+fn agy_global_deploys_managed_copy_while_other_agents_symlink() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["agy", "claude"]
+ignored = ["codex", "cursor", "opencode", "pi"]
+"#,
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let (bare_repo, _) = create_multi_skill_bare_repo(tmp.path());
+    let repo_arg = toml_path(&bare_repo);
+
+    let add = env.skm(
+        tmp.path(),
+        &["add", &repo_arg, "--skill", "alpha-skill", "--global"],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let agy_target = env.home_dir.join(".gemini/config/skills/alpha-skill");
+    let claude_target = env.home_dir.join(".claude/skills/alpha-skill");
+
+    assert!(agy_target.join("SKILL.md").is_file());
+    assert!(
+        !skm_core::engine::deployer::is_link_target(&agy_target),
+        "agy target must be a real managed copy inside ~/.gemini/config/skills"
+    );
+    assert!(claude_target.join("SKILL.md").is_file());
+    assert!(
+        skm_core::engine::deployer::is_link_target(&claude_target),
+        "claude target should remain a symlink"
+    );
+
+    let status_out = env.skm(tmp.path(), &["status", "--scope", "global", "--json"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["pending_ops"], 0);
+    assert_eq!(status_json["conflicts"], 0);
+    assert_eq!(status_json["rows"][0]["cells"]["agy"], "copied");
+    assert_eq!(status_json["rows"][0]["cells"]["claude"], "linked");
+
+    let rm = env.skm(tmp.path(), &["remove", "alpha-skill", "--global"]);
+    assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
+    assert!(std::fs::symlink_metadata(&agy_target).is_err());
+    assert!(std::fs::symlink_metadata(&claude_target).is_err());
+}

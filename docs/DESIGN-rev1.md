@@ -303,7 +303,7 @@ project_dir = ".agents/skills"
 shared_project_dir = ".agents/skills"  # Shared cross-agent root when supported
 shared_root_only = true                # True when agent has no separate private project dir
 layout = "flat"                        # Leaf dir containing SKILL.md directly under target dir
-supports_symlinks = true
+supports_symlinks = false              # Antigravity denies symlink targets escaping ~/.gemini/config/
 
 # Reserved boundaries for Phase 1.5 and Phase 2
 [mcp]

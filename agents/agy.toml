@@ -18,7 +18,9 @@ project_dir = ".agents/skills"
 shared_project_dir = ".agents/skills"
 shared_root_only = true
 layout = "flat"
-supports_symlinks = true
+# Antigravity's read_file boundary rule denies symlink targets escaping
+# ~/.gemini/config/ (or workspace .agents/skills/) in both native CLI and ACP.
+supports_symlinks = false
 
 [mcp]
 global_file = "~/.gemini/config/mcp_config.json"

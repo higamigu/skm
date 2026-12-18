@@ -15,11 +15,11 @@ use crate::adapters::patcher::{
     TomlConfigPatcher,
 };
 use crate::adapters::ArtifactAdapter;
-use crate::agents::{probe_agents, ResolvedAgent};
-use crate::config::{AppPaths, GlobalConfig};
+use crate::agents::{load_descriptors, probe_agents, ResolvedAgent};
+use crate::config::{AppPaths, DeployStrategy, GlobalConfig};
 use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md};
 use crate::engine::deployer::{
-    deploy_target, is_broken_link, link_points_to, remove_existing_path_safely,
+    deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
     remove_managed_target,
 };
 use crate::engine::plan::{
@@ -1036,6 +1036,22 @@ impl Engine {
                     Some(t) => {
                         let on_disk = std::fs::symlink_metadata(&t).is_ok();
                         let led = ledger.find_by_target(&t);
+                        let bucket_supports_symlinks = agents
+                            .iter()
+                            .filter(|other| {
+                                other.state.included_in_sync()
+                                    && entry.agents.matches(other.id())
+                                    && other
+                                        .target_skills_dir(scope, workspace_root, link_mode)
+                                        .map(|d| d.join(skill_id))
+                                        .as_ref()
+                                        == Some(&t)
+                            })
+                            .all(|other| other.descriptor.skills.supports_symlinks);
+                        let expects_copy = !bucket_supports_symlinks
+                            || self.config.deploy.default_strategy == DeployStrategy::Copy
+                            || (scope == LedgerScope::Project
+                                && resolved.project.git_mode == GitMode::Vendored);
                         match (desired_for_agent, led, on_disk) {
                             (true, Some(l), true) => {
                                 if is_broken_link(&t) {
@@ -1048,9 +1064,11 @@ impl Engine {
                                     if drifted {
                                         conflicts += 1;
                                         CellStatus::Conflict
-                                    } else if expected_hash
-                                        .as_deref()
-                                        .is_some_and(|eh| eh != l.content_hash)
+                                    } else if !expects_copy
+                                        || is_link_target(&t)
+                                        || expected_hash
+                                            .as_deref()
+                                            .is_some_and(|eh| eh != l.content_hash)
                                     {
                                         pending_ops += 1;
                                         CellStatus::Missing
@@ -1064,7 +1082,7 @@ impl Engine {
                                     let wrong_link = expected_source_dir
                                         .as_deref()
                                         .is_some_and(|sd| !link_points_to(&t, sd));
-                                    if stale_hash || wrong_link {
+                                    if expects_copy || stale_hash || wrong_link {
                                         pending_ops += 1;
                                         CellStatus::Missing
                                     } else {
@@ -1545,10 +1563,15 @@ impl Engine {
             }
         }
 
+        let supports_symlinks_by_agent: HashMap<String, bool> = load_descriptors(&self.paths)?
+            .into_iter()
+            .map(|(desc, _)| (desc.id, desc.skills.supports_symlinks))
+            .collect();
+
         // 2. Broken links, drifted managed copies, invalid SKILL.md, name mismatch (Skills only)
         for entry in ledger
             .entries
-            .iter()
+            .iter_mut()
             .filter(|e| e.artifact_kind == ArtifactKind::Skill)
         {
             let meta = std::fs::symlink_metadata(&entry.target_path);
@@ -1558,17 +1581,28 @@ impl Engine {
                 if fix
                     && let Some(blob) = &entry.store_path
                         && blob.is_dir() {
+                            let supports_symlinks = entry.agent_ids.iter().all(|id| {
+                                supports_symlinks_by_agent.get(id).copied().unwrap_or(true)
+                            });
                             let strat = match entry.strategy {
-                                DeployedStrategy::Symlink => crate::config::DeployStrategy::Symlink,
-                                DeployedStrategy::Junction => {
-                                    crate::config::DeployStrategy::Junction
-                                }
-                                DeployedStrategy::Copy => crate::config::DeployStrategy::Copy,
+                                DeployedStrategy::Symlink => DeployStrategy::Symlink,
+                                DeployedStrategy::Junction => DeployStrategy::Junction,
+                                DeployedStrategy::Copy => DeployStrategy::Copy,
                                 DeployedStrategy::ConfigPatch | DeployedStrategy::Recipe => {
-                                    crate::config::DeployStrategy::Auto
+                                    DeployStrategy::Auto
                                 }
                             };
-                            if deploy_target(blob, &entry.target_path, strat, true, false).is_ok() {
+                            if let Ok(deployed) = deploy_target(
+                                blob,
+                                &entry.target_path,
+                                strat,
+                                supports_symlinks,
+                                false,
+                            ) {
+                                if entry.strategy != deployed {
+                                    entry.strategy = deployed;
+                                    ledger_dirty = true;
+                                }
                                 fixed = true;
                             }
                         }
@@ -3326,7 +3360,7 @@ agents = ["claude"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"pi\"]\n",
         )
         .unwrap();
         let engine = Engine::open(paths.clone()).unwrap();
@@ -3356,7 +3390,7 @@ agents = "all"
         assert!(target.is_dir());
         assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
 
-        // Filtered sync for codex must NOT drop agy from ledger ownership!
+        // Filtered sync for codex must NOT drop opencode from ledger ownership!
         let filtered = engine
             .sync(
                 LedgerScope::Project,
@@ -3369,7 +3403,10 @@ agents = "all"
             .unwrap();
         assert!(filtered.plan.ops.is_empty(), "unexpected ops: {:?}", filtered.plan.ops);
         let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
-        assert_eq!(ledger.find_by_target(&target).unwrap().agent_ids, vec!["agy", "codex"]);
+        assert_eq!(
+            ledger.find_by_target(&target).unwrap().agent_ids,
+            vec!["codex", "opencode"]
+        );
 
         // Switching git_mode from vendored back to local_exclude switches Copy -> Symlink/Junction
         std::fs::write(
@@ -3397,6 +3434,127 @@ agents = "all"
         let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
         assert_ne!(
             ledger.find_by_target(&target).unwrap().strategy,
+            DeployedStrategy::Copy
+        );
+    }
+
+    #[test]
+    fn agy_deploys_managed_copy_and_migrates_existing_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "agy-skill", "# Agy Body");
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "local_exclude"
+link_mode = "shared_root"
+[skills.agy-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = "all"
+"#,
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".agents/skills/agy-skill");
+        assert!(target.join("SKILL.md").is_file());
+        assert!(
+            !is_link_target(&target),
+            "agy target should be a managed copy, not a symlink"
+        );
+        let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        let entry = ledger.find_by_target(&target).unwrap();
+        assert_eq!(entry.strategy, DeployedStrategy::Copy);
+        assert_eq!(entry.agent_ids, vec!["agy", "codex"]);
+
+        // Simulate a legacy symlink deployment recorded in state.json pointing at the store blob.
+        let blob_path = entry.store_path.clone().expect("snapshot has store blob");
+        deploy_target(&blob_path, &target, DeployStrategy::Symlink, true, false).unwrap();
+        let mut legacy_ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        legacy_ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .unwrap()
+            .strategy = DeployedStrategy::Symlink;
+        legacy_ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        // Status must report pending migration for agy
+        let st = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        assert!(st.pending_ops > 0);
+        assert_eq!(st.rows[0].cells.get("agy"), Some(&CellStatus::Missing));
+
+        // Next sync must migrate the legacy symlink back to a managed copy without touching the blob.
+        let migrated = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            migrated
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::Update { supports_symlinks: false, .. })),
+            "expected Update op migrating symlink to copy, got {:?}",
+            migrated.plan.ops
+        );
+        assert!(!is_link_target(&target));
+        assert!(target.join("SKILL.md").is_file());
+        assert!(blob_path.join("SKILL.md").is_file());
+        let final_ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        assert_eq!(
+            final_ledger.find_by_target(&target).unwrap().strategy,
+            DeployedStrategy::Copy
+        );
+
+        // Subsequent sync is a clean no-op and status reports Copied with 0 pending.
+        let noop = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(noop.plan.ops.is_empty(), "unexpected ops: {:?}", noop.plan.ops);
+        let st_ok = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        assert_eq!(st_ok.pending_ops, 0);
+        assert_eq!(st_ok.rows[0].cells.get("agy"), Some(&CellStatus::Copied));
+
+        // Broken legacy symlink repaired by doctor --fix becomes a managed copy.
+        std::fs::remove_dir_all(&target).unwrap();
+        let mut broken_ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        broken_ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .unwrap()
+            .strategy = DeployedStrategy::Symlink;
+        broken_ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        let doc = engine.doctor(Some(&ws), true).unwrap();
+        assert!(doc
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "broken_target" && d.fixed));
+        assert!(!is_link_target(&target));
+        assert!(target.join("SKILL.md").is_file());
+        let repaired_ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        assert_eq!(
+            repaired_ledger.find_by_target(&target).unwrap().strategy,
             DeployedStrategy::Copy
         );
     }
