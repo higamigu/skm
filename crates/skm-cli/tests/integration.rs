@@ -1440,3 +1440,48 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let rm_both_out = String::from_utf8_lossy(&rm_both.stdout);
     assert!(rm_both_out.contains("also exists in Global scope"), "{rm_both_out}");
 }
+
+#[test]
+fn add_and_status_warn_clearly_when_zero_agents_detected() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    let skill_dir = ws.path().join("myskill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: myskill\ndescription: Test\n---\n# Test\n",
+    )
+    .unwrap();
+
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    let add_out = env.skm(ws.path(), &["add", "./myskill"]);
+    assert!(
+        add_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_stdout = String::from_utf8_lossy(&add_out.stdout);
+    assert!(!add_stdout.contains("Already in sync."), "{add_stdout}");
+    assert!(add_stdout.contains("no supported agents detected"), "{add_stdout}");
+    assert!(add_stdout.contains("nothing was deployed"), "{add_stdout}");
+    assert!(add_stdout.contains("Claude Code (claude)"), "{add_stdout}");
+    assert!(add_stdout.contains("skm agents --pin"), "{add_stdout}");
+
+    let status_out = env.skm(ws.path(), &["status"]);
+    assert!(status_out.status.success());
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_stdout.contains("myskill"), "{status_stdout}");
+    assert!(
+        status_stdout.contains("no supported agents detected"),
+        "{status_stdout}"
+    );
+    assert!(status_stdout.contains("not deployed"), "{status_stdout}");
+}

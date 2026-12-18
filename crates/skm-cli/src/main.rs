@@ -1775,9 +1775,68 @@ fn cmd_status(
 
         if report.rows.is_empty() && report.mcp_rows.is_empty() && report.hook_rows.is_empty() {
             println!("  (no skills, MCP servers, or hooks configured)");
+            if visible_agents.is_empty() {
+                println!(
+                    "  {}",
+                    ansi.yellow("No supported agents detected yet (run `skm agents --all` to view or pin agents).")
+                );
+            }
             println!(
                 "  {}\n",
                 ansi.dim("Tip: run `skm add <owner/repo>` or `skm` to open the dashboard.")
+            );
+            continue;
+        }
+
+        if visible_agents.is_empty() {
+            if !report.rows.is_empty() {
+                println!(
+                    "  Skills configured: {}",
+                    report
+                        .rows
+                        .iter()
+                        .map(|r| r.skill_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !report.mcp_rows.is_empty() {
+                println!(
+                    "  MCP servers configured: {}",
+                    report
+                        .mcp_rows
+                        .iter()
+                        .map(|r| r.mcp_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !report.hook_rows.is_empty() {
+                println!(
+                    "  Hooks configured: {}",
+                    report
+                        .hook_rows
+                        .iter()
+                        .map(|r| r.hook_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            let supported: Vec<String> = report
+                .agents
+                .iter()
+                .map(|a| format!("{} ({})", a.descriptor.name, a.id()))
+                .collect();
+            println!(
+                "  {}",
+                ansi.yellow("Warning: no supported agents detected — configured items are saved in the manifest but not deployed.")
+            );
+            if !supported.is_empty() {
+                println!("  Supported agents: {}", supported.join(", "));
+            }
+            println!(
+                "  {}\n",
+                ansi.dim("Install a supported agent, or pin one with `skm agents --pin <id>` (run `skm agents --all` to inspect).")
             );
             continue;
         }
@@ -1922,8 +1981,14 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
     let ansi = Ansi::stdout();
     let tag = if report.dry_run { " [dry-run]" } else { "" };
     println!("{}", ansi.bold(&format!("Sync ({:?}){tag}:", report.scope)));
+    let no_agents_warning =
+        report.active_agents.is_empty() && report.configured_artifacts > 0;
     if report.plan.ops.is_empty() {
-        println!("  {}", ansi.green("Already in sync."));
+        if no_agents_warning {
+            print_no_agents_sync_warning(&ansi, &report.available_agents);
+        } else {
+            println!("  {}", ansi.green("Already in sync."));
+        }
         return;
     }
     for op in &report.plan.ops {
@@ -2041,6 +2106,24 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
             )
         );
     }
+    if no_agents_warning {
+        print_no_agents_sync_warning(&ansi, &report.available_agents);
+    }
+}
+
+fn print_no_agents_sync_warning(ansi: &Ansi, available_agents: &[String]) {
+    println!(
+        "  {}",
+        ansi.yellow("Warning: no supported agents detected — nothing was deployed.")
+    );
+    println!("  Saved to the manifest, but no agent folders were updated.");
+    if !available_agents.is_empty() {
+        println!("  Supported agents: {}", available_agents.join(", "));
+    }
+    println!(
+        "  {}",
+        ansi.dim("Install a supported agent, or pin one with `skm agents --pin <id>` (see `skm agents --all`).")
+    );
 }
 
 /// Warns when a local skill path outside the project is written to the committed skm.toml,
