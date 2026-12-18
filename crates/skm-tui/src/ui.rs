@@ -531,6 +531,16 @@ fn glyph_style(glyph: CellGlyph) -> Style {
     }
 }
 
+fn format_readable_source(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("github:") {
+        format!("https://github.com/{}", rest.trim_start_matches('/'))
+    } else if let Some(rest) = raw.strip_prefix("gitlab:") {
+        format!("https://gitlab.com/{}", rest.trim_start_matches('/'))
+    } else {
+        raw.to_string()
+    }
+}
+
 fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(" Preview (p) ");
     let inner = block.inner(area);
@@ -542,46 +552,67 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     };
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled(
-            row.skill_id.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(format!("[{}]", row.badge), badge_style(&row.badge)),
-        if row.is_removed {
-            Span::styled(" (staged removal)", Style::default().fg(Color::Red))
-        } else {
-            Span::raw("")
-        },
-    ]));
-
     let detail = app.details.get(&row.skill_id);
-    if let Some(preset) = &row.from_preset {
-        lines.push(Line::from(format!("origin: preset:{preset}")));
+    let mut lines: Vec<Line> = Vec::new();
+
+    // 1. Lead with human-facing name
+    let display_name = detail
+        .and_then(|d| d.frontmatter_name.as_deref())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(&row.skill_id);
+    let mut title_spans = vec![Span::styled(
+        display_name.to_string(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if display_name != row.skill_id {
+        title_spans.push(Span::styled(
+            format!(" ({})", row.skill_id),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if row.is_removed {
+        title_spans.push(Span::styled(
+            " (staged removal)",
+            Style::default().fg(Color::Red),
+        ));
+    }
+    lines.push(Line::from(title_spans));
+
+    // 2. Description immediately under the title
+    if let Some(d) = detail {
+        if let Some(err) = &d.parse_error {
+            lines.push(Line::from(Span::styled(
+                format!("frontmatter error: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        } else if let Some(desc) = &d.frontmatter_description
+            && !desc.trim().is_empty()
+        {
+            lines.push(Line::from(desc.clone()));
+        }
+    }
+
+    // 3. Plain-language origin + readable source
+    let origin_label = if let Some(preset) = &row.from_preset {
+        Some((format!("from preset: {preset}"), Color::Magenta))
+    } else if let Some(reg) = detail.and_then(|d| d.registry_id.as_deref()) {
+        Some((format!("from registry: {reg}"), Color::Cyan))
+    } else if row.badge == "reg" {
+        Some(("from registry".to_string(), Color::Cyan))
+    } else if row.badge == "local" {
+        Some(("local skill".to_string(), Color::Green))
+    } else {
+        Some(("from git".to_string(), Color::Blue))
+    };
+    if let Some((label, color)) = origin_label {
+        lines.push(Line::from(Span::styled(label, Style::default().fg(color))));
     }
     if let Some(d) = detail {
         if let Some(origin) = &d.source_hint {
+            let readable = format_readable_source(origin);
             lines.push(Line::from(Span::styled(
-                format!("source: {origin}"),
+                format!("source: {readable}"),
                 Style::default().fg(Color::Gray),
-            )));
-        }
-        if let Some(store) = &d.store_path {
-            lines.push(Line::from(Span::styled(
-                format!("store: {}", store.display()),
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else if row.badge == "local" {
-            lines.push(Line::from(Span::styled(
-                "store: (local direct — not snapshotted)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "store: (not materialized yet)",
-                Style::default().fg(Color::DarkGray),
             )));
         }
         if d.is_local_override {
@@ -591,17 +622,8 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
             )));
         }
     }
-    match &row.locked_commit {
-        Some(commit) => lines.push(Line::from(vec![
-            Span::styled("lock: ", Style::default().fg(Color::Gray)),
-            Span::raw(commit.clone()),
-        ])),
-        None => lines.push(Line::from(Span::styled(
-            "lock: (unlocked)",
-            Style::default().fg(Color::Yellow),
-        ))),
-    }
 
+    // 4. Active cell conflict (keep visible near top when relevant)
     if let Some(agent_id) = app.selected_agent_id()
         && let Some((reason, target)) = app.cell_conflict(&row.skill_id, &agent_id)
     {
@@ -632,6 +654,7 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
 
+    // 5. SKILL.md body
     lines.push(Line::from(Span::styled(
         "── SKILL.md ──",
         Style::default().fg(Color::DarkGray),
@@ -642,47 +665,66 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::DarkGray),
         ))),
         Some(d) => {
-            if let Some(err) = &d.parse_error {
-                lines.push(Line::from(Span::styled(
-                    format!("frontmatter error: {err}"),
-                    Style::default().fg(Color::Red),
-                )));
-            } else if let Some(name) = &d.frontmatter_name {
-                lines.push(Line::from(vec![
-                    Span::styled("name: ", Style::default().fg(Color::Gray)),
-                    Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-                ]));
-                if let Some(desc) = &d.frontmatter_description {
-                    lines.push(Line::from(vec![
-                        Span::styled("description: ", Style::default().fg(Color::Gray)),
-                        Span::raw(desc.clone()),
-                    ]));
-                }
-                lines.push(Line::from(""));
-                if let Some(body) = &d.body {
-                    for line in body.lines() {
-                        if line.starts_with('#') {
-                            lines.push(Line::from(Span::styled(
-                                line.to_string(),
-                                Style::default().add_modifier(Modifier::BOLD),
-                            )));
-                        } else if line.starts_with("```") {
-                            lines.push(Line::from(Span::styled(
-                                line.to_string(),
-                                Style::default().fg(Color::DarkGray),
-                            )));
-                        } else {
-                            lines.push(Line::from(line.to_string()));
-                        }
+            if let Some(body) = &d.body
+                && !body.trim().is_empty()
+            {
+                for line in body.lines() {
+                    if line.starts_with('#') {
+                        lines.push(Line::from(Span::styled(
+                            line.to_string(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        )));
+                    } else if line.starts_with("```") {
+                        lines.push(Line::from(Span::styled(
+                            line.to_string(),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    } else {
+                        lines.push(Line::from(line.to_string()));
                     }
                 }
-            } else if d.skill_md_raw.is_none() {
+            } else if d.parse_error.is_none() && d.skill_md_raw.is_none() {
                 lines.push(Line::from(Span::styled(
                     "(SKILL.md not materialized yet — apply sync to fetch)",
                     Style::default().fg(Color::DarkGray),
                 )));
             }
         }
+    }
+
+    // 6. Internal store & lock details moved to the bottom
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "── Details ──",
+        Style::default().fg(Color::DarkGray),
+    )));
+    if let Some(d) = detail {
+        if let Some(store) = &d.store_path {
+            lines.push(Line::from(Span::styled(
+                format!("store: {}", store.display()),
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else if row.badge == "local" {
+            lines.push(Line::from(Span::styled(
+                "store: (local direct — not snapshotted)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "store: (not materialized yet)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    match &row.locked_commit {
+        Some(commit) => lines.push(Line::from(vec![
+            Span::styled("lock: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(commit.clone(), Style::default().fg(Color::DarkGray)),
+        ])),
+        None => lines.push(Line::from(Span::styled(
+            "lock: (unlocked)",
+            Style::default().fg(Color::DarkGray),
+        ))),
     }
 
     let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
