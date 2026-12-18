@@ -27,6 +27,10 @@ impl Ansi {
         Self(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
     }
 
+    fn stderr() -> Self {
+        Self(std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+
     fn paint(&self, code: &str, text: &str) -> String {
         if self.0 {
             format!("\x1b[{code}m{text}\x1b[0m")
@@ -166,6 +170,22 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
+    }
+}
+
+fn is_local_path_outside_workspace(ws: &Path, raw_source: &str) -> bool {
+    let expanded = skm_core::config::expand_path(raw_source);
+    let resolved = if expanded.is_absolute() {
+        expanded
+    } else {
+        ws.join(expanded)
+    };
+    if !resolved.is_dir() || resolved.join("HEAD").is_file() {
+        return false;
+    }
+    match (ws.canonicalize(), resolved.canonicalize()) {
+        (Ok(c_ws), Ok(c_dir)) => !c_dir.starts_with(&c_ws),
+        _ => !resolved.starts_with(ws),
     }
 }
 
@@ -862,6 +882,18 @@ async fn run(cli: Cli) -> Result<i32> {
                         added.len(),
                         added.join(", ")
                     );
+                    if scope == LedgerScope::Project
+                        && !local
+                        && let Some(ws_root) = ws
+                        && is_local_path_outside_workspace(ws_root, &source)
+                    {
+                        eprintln!(
+                            "{}",
+                            Ansi::stderr().yellow(&format!(
+                                "Warning: local path '{source}' is outside this project and may not work on other machines. Use `--local` (writes to gitignored skm.local.toml) or move the skill inside the project."
+                            ))
+                        );
+                    }
                 } else {
                     let added = engine.add_source(
                         scope,
@@ -881,6 +913,18 @@ async fn run(cli: Cli) -> Result<i32> {
                         added.len(),
                         added.join(", ")
                     );
+                    if scope == LedgerScope::Project
+                        && !local
+                        && let Some(ws_root) = ws
+                        && is_local_path_outside_workspace(ws_root, &source)
+                    {
+                        eprintln!(
+                            "{}",
+                            Ansi::stderr().yellow(&format!(
+                                "Warning: local path '{source}' is outside this project and may not work on other machines. Use `--local` (writes to gitignored skm.local.toml) or move the skill inside the project."
+                            ))
+                        );
+                    }
                 }
             }
 

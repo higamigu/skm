@@ -2444,11 +2444,13 @@ impl Engine {
             let mut ids = Vec::new();
             for sk in selected {
                 validate_skill_id(&sk.name)?;
-                let path_str = if sk.rel_subpath == "." {
-                    source.to_string()
-                } else {
-                    format!("{}/{}", source.trim_end_matches('/'), sk.rel_subpath)
-                };
+                let path_str = format_manifest_local_path(
+                    scope,
+                    workspace_root,
+                    source,
+                    &candidate_local,
+                    &sk.rel_subpath,
+                );
                 upsert_skill_in_manifest(
                     &target_manifest,
                     &sk.name,
@@ -2613,15 +2615,13 @@ impl Engine {
         for candidate in candidates {
             validate_skill_id(&candidate.name)?;
             let spec = if is_local_dir {
-                let path_str = if candidate.rel_subpath == "." {
-                    source.to_string()
-                } else {
-                    format!(
-                        "{}/{}",
-                        source.trim_end_matches('/'),
-                        candidate.rel_subpath
-                    )
-                };
+                let path_str = format_manifest_local_path(
+                    scope,
+                    workspace_root,
+                    source,
+                    &candidate_local,
+                    &candidate.rel_subpath,
+                );
                 SkillSpec {
                     path: Some(path_str),
                     link_mode: Some(LocalLinkMode::Direct),
@@ -3158,6 +3158,42 @@ fn select_discovered<'a>(
         discovered.len(),
         names.join(", ")
     )))
+}
+
+fn format_manifest_local_path(
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    raw_source: &str,
+    candidate_local: &Path,
+    rel_subpath: &str,
+) -> String {
+    if scope == LedgerScope::Project
+        && let Some(ws) = workspace_root
+    {
+        let full_dir = if rel_subpath == "." {
+            candidate_local.to_path_buf()
+        } else {
+            candidate_local.join(rel_subpath)
+        };
+        let stripped = match (ws.canonicalize(), full_dir.canonicalize()) {
+            (Ok(c_ws), Ok(c_dir)) => c_dir.strip_prefix(&c_ws).ok().map(Path::to_path_buf),
+            _ => full_dir.strip_prefix(ws).ok().map(Path::to_path_buf),
+        };
+        if let Some(rel) = stripped {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            let trimmed = norm.trim_matches('/');
+            return if trimmed.is_empty() {
+                ".".to_string()
+            } else {
+                format!("./{trimmed}")
+            };
+        }
+    }
+    if rel_subpath == "." {
+        raw_source.to_string()
+    } else {
+        format!("{}/{}", raw_source.trim_end_matches('/'), rel_subpath)
+    }
 }
 
 fn resolve_local_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -3914,6 +3950,59 @@ agents = ["claude", "claud"]
         assert!(msg.contains("cursro"), "{msg}");
         assert!(msg.contains("agents.overrides.pinned"), "{msg}");
         assert!(msg.contains("did you mean 'cursor'"), "{msg}");
+    }
+
+    #[test]
+    fn add_source_relativizes_in_project_absolute_local_paths() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        engine
+            .init_project(&ws, GitMode::LocalExclude, None)
+            .unwrap();
+
+        let local_skill = ws.join("skills/localskill");
+        write_skill(&local_skill, "localskill", "# Local");
+        let abs_arg = local_skill.to_string_lossy().to_string();
+
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: &abs_arg,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest.skills["localskill"].path.as_deref(),
+            Some("./skills/localskill")
+        );
+
+        // Also verify add_source_candidates relativizes absolute paths inside the project
+        let multi = ws.join("pack");
+        write_skill(&multi.join("sub-skill"), "sub-skill", "# Sub");
+        let multi_abs = multi.to_string_lossy().to_string();
+        let candidates = engine.discover_source(&ws, &multi_abs, None).unwrap();
+        engine
+            .add_source_candidates(
+                LedgerScope::Project,
+                Some(&ws),
+                &multi_abs,
+                None,
+                &candidates,
+                false,
+            )
+            .unwrap();
+        let manifest2 = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest2.skills["sub-skill"].path.as_deref(),
+            Some("./pack/sub-skill")
+        );
     }
 
     #[test]
