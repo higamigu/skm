@@ -63,6 +63,29 @@ pub struct SyncOptions {
     pub trust_recipes: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncProgress {
+    ResolvingPreset {
+        preset_id: String,
+        source: String,
+    },
+    FetchingRepo {
+        source: String,
+    },
+    PrefetchingBlobs {
+        source: String,
+        count: usize,
+    },
+    MaterializingSkill {
+        index: usize,
+        total: usize,
+        skill_id: String,
+    },
+    ApplyingOps {
+        total: usize,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncExecutionReport {
     pub scope: LedgerScope,
@@ -281,7 +304,13 @@ impl Engine {
         workspace_root: Option<&Path>,
         force_fetch_presets: bool,
     ) -> Result<(ResolvedManifest, Lockfile, bool)> {
-        self.load_and_resolve_manifest_filtered(scope, workspace_root, force_fetch_presets, None)
+        self.load_and_resolve_manifest_filtered(
+            scope,
+            workspace_root,
+            force_fetch_presets,
+            None,
+            &mut |_| {},
+        )
     }
 
     pub(crate) fn load_and_resolve_manifest_filtered(
@@ -290,6 +319,7 @@ impl Engine {
         workspace_root: Option<&Path>,
         force_fetch_presets: bool,
         update_filter: Option<&str>,
+        on_progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<(ResolvedManifest, Lockfile, bool)> {
         let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
         let base = Manifest::load(&base_path)?;
@@ -322,6 +352,18 @@ impl Engine {
                 })
             };
             let pinned_sha = matching_lock.map(|p| p.resolved_commit.clone());
+
+            let needs_network = force_this_preset
+                || pinned_sha
+                    .as_deref()
+                    .map(|sha| !self.git.has_commit(&canonical_source, sha))
+                    .unwrap_or(true);
+            if needs_network {
+                on_progress(SyncProgress::ResolvingPreset {
+                    preset_id: preset_id.clone(),
+                    source: canonical_source.clone(),
+                });
+            }
 
             let checkout = self.git.ensure_commit(
                 &preset_spec.source,
@@ -398,6 +440,7 @@ impl Engine {
             force_fetch,
             None,
             false,
+            &mut |_| {},
         )
     }
 
@@ -411,13 +454,24 @@ impl Engine {
         force_fetch: bool,
         update_filter: Option<&str>,
         dry_run: bool,
+        on_progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<(HashMap<String, MaterializedSkill>, bool)> {
+        struct PendingGitSkill<'a> {
+            skill_id: String,
+            entry: &'a crate::manifest::ResolvedSkillEntry,
+            source: &'a str,
+            canonical_source: String,
+            existing_lock: Option<LockedSkill>,
+            force_this_skill: bool,
+        }
+
         let mut materialized = HashMap::new();
         let mut lock_dirty = false;
         let mut checkout_cache: HashMap<
             (String, Option<String>, Option<String>),
             crate::git::GitCheckoutResult,
         > = HashMap::new();
+        let mut pending_git: Vec<PendingGitSkill<'_>> = Vec::new();
         let base_dir = match scope {
             LedgerScope::Project => workspace_root
                 .map(Path::to_path_buf)
@@ -548,87 +602,152 @@ impl Engine {
                 }
             }
 
-            let pinned_commit = existing_lock
-                .as_ref()
-                .and_then(|l| l.resolved_commit.as_deref());
-            let cache_key = (
+            pending_git.push(PendingGitSkill {
+                skill_id: skill_id.clone(),
+                entry,
+                source,
                 canonical_source,
-                entry.spec.ref_name.clone(),
-                pinned_commit.map(str::to_string),
-            );
-            let checkout = if let Some(cached) = checkout_cache.get(&cache_key) {
-                cached.clone()
-            } else {
-                let fetched = self.git.ensure_commit(
-                    source,
-                    entry.spec.ref_name.as_deref(),
-                    pinned_commit,
-                    force_this_skill,
-                )?;
-                checkout_cache.insert(cache_key, fetched.clone());
-                fetched
-            };
+                existing_lock,
+                force_this_skill,
+            });
+        }
 
-            let tmp_export = tempfile::TempDir::new()?;
-            self.git.export_tree(
-                &checkout.canonical_url,
-                &checkout.resolved_commit,
-                entry.spec.subpath.as_deref(),
-                tmp_export.path(),
-            )?;
-
-            let skill_md_path = tmp_export.path().join("SKILL.md");
-            let parsed = parse_skill_md(&skill_md_path)?;
-            let (content_hash, blob_path) = if dry_run {
-                validate_leaf_tree_no_escape(tmp_export.path())?;
-                let hash = hash_directory(tmp_export.path())?;
-                let bp = self.store.blob_path_for_hash(&hash);
-                (hash, bp)
-            } else {
-                let blob = self.store.ingest_directory(tmp_export.path())?;
-                (blob.content_hash, blob.blob_path)
-            };
-
-            // Verify integrity against lockfile when pinned
-            if let Some(locked) = &existing_lock
-                && locked.content_hash != content_hash
-            {
-                return Err(SkmError::IntegrityMismatch {
-                    skill_id: skill_id.clone(),
-                    expected: locked.content_hash.clone(),
-                    actual: content_hash,
-                });
+        if !pending_git.is_empty() {
+            // Phase 2a: ensure commits once per unique (repo, ref, pinned_commit)
+            let mut resolved_git = Vec::with_capacity(pending_git.len());
+            for item in pending_git {
+                let pinned_commit = item
+                    .existing_lock
+                    .as_ref()
+                    .and_then(|l| l.resolved_commit.as_deref());
+                let cache_key = (
+                    item.canonical_source.clone(),
+                    item.entry.spec.ref_name.clone(),
+                    pinned_commit.map(str::to_string),
+                );
+                let checkout = if let Some(cached) = checkout_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let needs_network = item.force_this_skill
+                        || pinned_commit
+                            .map(|sha| !self.git.has_commit(&item.canonical_source, sha))
+                            .unwrap_or(true);
+                    if needs_network {
+                        on_progress(SyncProgress::FetchingRepo {
+                            source: item.canonical_source.clone(),
+                        });
+                    }
+                    let fetched = self.git.ensure_commit(
+                        item.source,
+                        item.entry.spec.ref_name.as_deref(),
+                        pinned_commit,
+                        item.force_this_skill,
+                    )?;
+                    checkout_cache.insert(cache_key, fetched.clone());
+                    fetched
+                };
+                resolved_git.push((item, checkout));
             }
 
-            if !entry.is_local_override {
-                let new_locked = LockedSkill {
-                    id: skill_id.clone(),
-                    source_kind: LockedSourceKind::Git,
-                    source: checkout.canonical_url,
-                    subpath: entry.spec.subpath.clone(),
-                    ref_name: entry.spec.ref_name.clone(),
-                    resolved_commit: Some(checkout.resolved_commit),
-                    content_hash: content_hash.clone(),
-                    skill_name: parsed.frontmatter.name.clone(),
-                    from_preset: entry.from_preset.clone(),
-                };
-                if lockfile.find_skill(skill_id) != Some(&new_locked) {
-                    lockfile.upsert_skill(new_locked);
-                    lock_dirty = true;
+            // Phase 2b: batch-prefetch missing promisor blobs across all skills sharing a repo+commit
+            let mut prefetch_groups: BTreeMap<(String, String), Vec<Option<&str>>> = BTreeMap::new();
+            for (item, checkout) in &resolved_git {
+                let subpaths = prefetch_groups
+                    .entry((
+                        checkout.canonical_url.clone(),
+                        checkout.resolved_commit.clone(),
+                    ))
+                    .or_default();
+                let sp = item.entry.spec.subpath.as_deref();
+                if !subpaths.contains(&sp) {
+                    subpaths.push(sp);
+                }
+            }
+            for ((canonical_url, resolved_commit), subpaths) in prefetch_groups {
+                if let Ok(missing) = self.git.missing_objects_for_trees(
+                    &canonical_url,
+                    &resolved_commit,
+                    &subpaths,
+                ) && !missing.is_empty()
+                {
+                    on_progress(SyncProgress::PrefetchingBlobs {
+                        source: canonical_url.clone(),
+                        count: missing.len(),
+                    });
+                    let _ = self.git.fetch_object_ids(&canonical_url, &missing);
                 }
             }
 
-            materialized.insert(
-                skill_id.clone(),
-                MaterializedSkill {
-                    id: skill_id.clone(),
-                    skill_name: parsed.frontmatter.name,
-                    source_dir: blob_path.clone(),
-                    store_blob_path: Some(blob_path),
-                    content_hash,
-                    is_local_direct: false,
-                },
-            );
+            // Phase 2c: export trees (now local-only), ingest into store, and verify integrity
+            let total_git = resolved_git.len();
+            for (idx, (item, checkout)) in resolved_git.into_iter().enumerate() {
+                on_progress(SyncProgress::MaterializingSkill {
+                    index: idx + 1,
+                    total: total_git,
+                    skill_id: item.skill_id.clone(),
+                });
+
+                let tmp_export = tempfile::TempDir::new()?;
+                self.git.export_tree(
+                    &checkout.canonical_url,
+                    &checkout.resolved_commit,
+                    item.entry.spec.subpath.as_deref(),
+                    tmp_export.path(),
+                )?;
+
+                let skill_md_path = tmp_export.path().join("SKILL.md");
+                let parsed = parse_skill_md(&skill_md_path)?;
+                let (content_hash, blob_path) = if dry_run {
+                    validate_leaf_tree_no_escape(tmp_export.path())?;
+                    let hash = hash_directory(tmp_export.path())?;
+                    let bp = self.store.blob_path_for_hash(&hash);
+                    (hash, bp)
+                } else {
+                    let blob = self.store.ingest_directory(tmp_export.path())?;
+                    (blob.content_hash, blob.blob_path)
+                };
+
+                // Verify integrity against lockfile when pinned
+                if let Some(locked) = &item.existing_lock
+                    && locked.content_hash != content_hash
+                {
+                    return Err(SkmError::IntegrityMismatch {
+                        skill_id: item.skill_id,
+                        expected: locked.content_hash.clone(),
+                        actual: content_hash,
+                    });
+                }
+
+                if !item.entry.is_local_override {
+                    let new_locked = LockedSkill {
+                        id: item.skill_id.clone(),
+                        source_kind: LockedSourceKind::Git,
+                        source: checkout.canonical_url,
+                        subpath: item.entry.spec.subpath.clone(),
+                        ref_name: item.entry.spec.ref_name.clone(),
+                        resolved_commit: Some(checkout.resolved_commit),
+                        content_hash: content_hash.clone(),
+                        skill_name: parsed.frontmatter.name.clone(),
+                        from_preset: item.entry.from_preset.clone(),
+                    };
+                    if lockfile.find_skill(&item.skill_id) != Some(&new_locked) {
+                        lockfile.upsert_skill(new_locked);
+                        lock_dirty = true;
+                    }
+                }
+
+                materialized.insert(
+                    item.skill_id.clone(),
+                    MaterializedSkill {
+                        id: item.skill_id,
+                        skill_name: parsed.frontmatter.name,
+                        source_dir: blob_path.clone(),
+                        store_blob_path: Some(blob_path),
+                        content_hash,
+                        is_local_direct: false,
+                    },
+                );
+            }
         }
 
         // Prune lockfile entries removed from manifest (excluding local overrides)
@@ -650,6 +769,20 @@ impl Engine {
         workspace_root: Option<&Path>,
         opts: &SyncOptions,
     ) -> Result<SyncExecutionReport> {
+        self.sync_with_progress(scope, workspace_root, opts, |_| {})
+    }
+
+    /// Runs the full Plan -> Apply pipeline for a scope, reporting progress updates.
+    pub fn sync_with_progress<F>(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        opts: &SyncOptions,
+        mut on_progress: F,
+    ) -> Result<SyncExecutionReport>
+    where
+        F: FnMut(SyncProgress),
+    {
         let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
         if let Some(filter) = &opts.agent_filter {
             for req in filter {
@@ -665,6 +798,7 @@ impl Engine {
                 workspace_root,
                 opts.force_fetch,
                 opts.update_filter.as_deref(),
+                &mut on_progress,
             )?;
         if let Some(target_id) = opts.update_filter.as_deref() {
             let preset_id = target_id.strip_prefix("preset:").unwrap_or(target_id);
@@ -682,6 +816,7 @@ impl Engine {
             opts.force_fetch,
             opts.update_filter.as_deref(),
             opts.dry_run,
+            &mut on_progress,
         )?;
         let lock_dirty = preset_lock_dirty || skill_lock_dirty;
 
@@ -763,6 +898,16 @@ impl Engine {
                 applied_ops: 0,
                 skipped_conflicts,
                 lockfile_updated: false,
+            });
+        }
+
+        let actionable_ops = ops
+            .iter()
+            .filter(|op| !matches!(op, SyncOp::SkipConflict { .. } | SyncOp::Notice { .. }))
+            .count();
+        if actionable_ops > 0 {
+            on_progress(SyncProgress::ApplyingOps {
+                total: actionable_ops,
             });
         }
 
@@ -4375,5 +4520,141 @@ status_cmd = ["{tool_str}", "status"]
             )
             .unwrap();
         assert_eq!(adopted.skipped_conflicts, 0);
+    }
+
+    #[test]
+    fn sync_batches_promisor_prefetch_across_multi_skill_repo_and_emits_progress() {
+        let (tmp, paths) = test_env();
+        let work = tmp.path().join("upstream-work");
+        let remote = tmp.path().join("upstream.git");
+        for skill in ["alpha", "beta", "gamma"] {
+            let dir = work.join(format!("skills/{skill}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {skill}\n---\n# {skill}\n"),
+            )
+            .unwrap();
+            for i in 1..=4 {
+                std::fs::write(dir.join(format!("part_{i}.txt")), format!("{skill}-{i}\n")).unwrap();
+            }
+        }
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["config", "user.email", "test@example.com"], Some(&work), &[])
+            .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                remote.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(
+            &[
+                "--git-dir",
+                remote.to_string_lossy().as_ref(),
+                "config",
+                "uploadpack.allowFilter",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(
+            &[
+                "--git-dir",
+                remote.to_string_lossy().as_ref(),
+                "config",
+                "uploadpack.allowAnySHA1InWant",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let file_url = format!("file://{}", remote.to_string_lossy().replace('\\', "/"));
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                r#"schema_version = 1
+[project]
+git_mode = "vendored"
+
+[skills.alpha]
+source = "{file_url}"
+subpath = "skills/alpha"
+agents = ["claude"]
+
+[skills.beta]
+source = "{file_url}"
+subpath = "skills/beta"
+agents = ["claude"]
+
+[skills.gamma]
+source = "{file_url}"
+subpath = "skills/gamma"
+agents = ["claude"]
+"#
+            ),
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+        let mut events = Vec::new();
+        let report = engine
+            .sync_with_progress(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions::default(),
+                |ev| events.push(ev),
+            )
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 0);
+        for skill in ["alpha", "beta", "gamma"] {
+            assert!(ws.join(format!(".claude/skills/{skill}/SKILL.md")).is_file());
+            assert!(ws.join(format!(".claude/skills/{skill}/part_4.txt")).is_file());
+        }
+
+        // All 15 blobs across all 3 skills should have been fetched in ONE single batch pack
+        // on top of the 1 initial blobless fetch pack.
+        let bare_dir = engine.git.cache_repo_path(&file_url);
+        let pack_count = std::fs::read_dir(bare_dir.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pack"))
+            .count();
+        assert!(
+            pack_count <= 2,
+            "expected at most 2 packs across all 3 skills, got {pack_count}"
+        );
+
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SyncProgress::FetchingRepo { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SyncProgress::PrefetchingBlobs { count: 15, .. }
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SyncProgress::MaterializingSkill { total: 3, .. }))
+                .count(),
+            3
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3)));
     }
 }
