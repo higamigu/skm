@@ -1835,9 +1835,11 @@ fn cmd_status(
                 println!("  Supported agents: {}", supported.join(", "));
             }
             println!(
-                "  {}\n",
+                "  {}",
                 ansi.dim("Install a supported agent, or pin one with `skm agents --pin <id>` (run `skm agents --all` to inspect).")
             );
+            print_status_summary(report, &ansi);
+            println!();
             continue;
         }
 
@@ -1871,21 +1873,31 @@ fn cmd_status(
         if !report.hook_rows.is_empty() {
             print_hooks_section(report);
         }
-        println!(
-            "Summary: {} pending, {} conflict(s)",
-            report.pending_ops, report.conflicts
-        );
-        if report.conflicts > 0 {
+        print_status_summary(report, &ansi);
+        if !visible_agents.iter().any(|a| a.state.included_in_sync()) {
             println!(
                 "{}",
-                ansi.dim("Tip: run `skm sync --adopt`, `skm sync --force`, or `skm` to resolve conflicts.")
+                ansi.yellow("Note: the agents shown are only visible in this project (not installed or pinned), so `skm sync` will not deploy to them. Pin one with `skm agents --pin <id>`.")
             );
-        } else if report.pending_ops > 0 {
-            println!("{}", ansi.dim("Tip: run `skm sync` to apply pending changes."));
         }
         println!();
     }
     Ok(0)
+}
+
+fn print_status_summary(report: &skm_core::engine::StatusReport, ansi: &Ansi) {
+    println!(
+        "Summary: {} pending, {} conflict(s)",
+        report.pending_ops, report.conflicts
+    );
+    if report.conflicts > 0 {
+        println!(
+            "{}",
+            ansi.dim("Tip: run `skm sync --adopt`, `skm sync --force`, or `skm` to resolve conflicts.")
+        );
+    } else if report.pending_ops > 0 {
+        println!("{}", ansi.dim("Tip: run `skm sync` to apply pending changes."));
+    }
 }
 
 fn print_mcp_section(report: &skm_core::engine::StatusReport) {
@@ -1985,7 +1997,7 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
         report.active_agents.is_empty() && report.configured_artifacts > 0;
     if report.plan.ops.is_empty() {
         if no_agents_warning {
-            print_no_agents_sync_warning(&ansi, &report.available_agents);
+            print_no_agents_sync_warning(&ansi, report);
         } else {
             println!("  {}", ansi.green("Already in sync."));
         }
@@ -2107,23 +2119,49 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
         );
     }
     if no_agents_warning {
-        print_no_agents_sync_warning(&ansi, &report.available_agents);
+        print_no_agents_sync_warning(&ansi, report);
     }
 }
 
-fn print_no_agents_sync_warning(ansi: &Ansi, available_agents: &[String]) {
+fn print_no_agents_sync_warning(ansi: &Ansi, report: &skm_core::engine::SyncExecutionReport) {
+    let pin_tip = "Install a supported agent, or pin one with `skm agents --pin <id>` (see `skm agents --all`).";
+    if !report.detected_agents.is_empty() {
+        // Agents are active, but the `--agent` filter excluded every one of them.
+        println!(
+            "  {}",
+            ansi.yellow("Warning: none of the selected agents are installed or pinned — nothing was deployed.")
+        );
+        println!("  Active agents: {}", report.detected_agents.join(", "));
+        println!(
+            "  {}",
+            ansi.dim("Drop `--agent` to sync every active agent, or pin the selected one with `skm agents --pin <id>`.")
+        );
+        return;
+    }
+    if !report.project_visible_agents.is_empty() {
+        println!(
+            "  {}",
+            ansi.yellow("Warning: no installed or pinned agents — nothing was deployed.")
+        );
+        println!(
+            "  Visible in this project only: {}",
+            report.project_visible_agents.join(", ")
+        );
+        println!(
+            "  {}",
+            ansi.dim("Pin one with `skm agents --pin <id>` to deploy to it.")
+        );
+        return;
+    }
     println!(
         "  {}",
         ansi.yellow("Warning: no supported agents detected — nothing was deployed.")
     );
-    println!("  Saved to the manifest, but no agent folders were updated.");
-    if !available_agents.is_empty() {
-        println!("  Supported agents: {}", available_agents.join(", "));
+    println!("  Items are configured in the manifest, but no agent folders were updated.");
+    if !report.available_agents.is_empty() {
+        println!("  Supported agents: {}", report.available_agents.join(", "));
     }
-    println!(
-        "  {}",
-        ansi.dim("Install a supported agent, or pin one with `skm agents --pin <id>` (see `skm agents --all`).")
-    );
+    println!("  {}", ansi.dim(pin_tip));
 }
 
 /// Warns when a local skill path outside the project is written to the committed skm.toml,
@@ -2265,11 +2303,22 @@ fn enrich_global_scope_miss(
             | (SkmError::UnknownMcp(_), ArtifactKind::Mcp)
             | (SkmError::UnknownHook(_), ArtifactKind::Hook)
     );
-    if !is_matching_unknown || !engine.other_scope_contains(kind, id, scope, workspace_root) {
+    if !is_matching_unknown {
         return err;
     }
+    // Only a genuine Global-scope miss gets the hint: if the ID is declared in Global, the
+    // error came from something else (e.g. an upstream skill that disappeared) and must surface as-is.
+    if engine
+        .scope_manifest_location(kind, id, LedgerScope::Global, None)
+        .is_some()
+    {
+        return err;
+    }
+    let Some(hint) = engine.cross_scope_command(kind, id, scope, workspace_root, cmd) else {
+        return err;
+    };
     let detail =
-        format!("'{id}' (not in Global scope, but found in this project — run: {cmd} {id})");
+        format!("'{id}' (not in Global scope, but found in this project — run: {hint})");
     match kind {
         ArtifactKind::Skill => SkmError::UnknownSkill(detail),
         ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
@@ -2285,16 +2334,16 @@ fn print_other_scope_shadow_note(
     workspace_root: Option<&Path>,
     cmd: &str,
 ) {
-    if !engine.other_scope_contains(kind, id, scope, workspace_root) {
+    let Some(hint) = engine.cross_scope_command(kind, id, scope, workspace_root, cmd) else {
         return;
-    }
+    };
     let ansi = Ansi::stdout();
     let msg = match scope {
         LedgerScope::Project => format!(
-            "Note: '{id}' also exists in Global scope (unchanged; run `{cmd} -g {id}` to remove it there too)."
+            "Note: '{id}' also exists in Global scope (unchanged; run `{hint}` to remove it there too)."
         ),
         LedgerScope::Global => format!(
-            "Note: '{id}' also exists in this project (unchanged; run `{cmd} {id}` to remove it there too)."
+            "Note: '{id}' also exists in this project (unchanged; run `{hint}` to remove it there too)."
         ),
     };
     println!("{}", ansi.dim(&msg));
@@ -2339,6 +2388,55 @@ fn validate_known_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn engine_with_skill_in_scopes(in_global: bool) -> (tempfile::TempDir, Engine, std::path::PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_file(), "schema_version = 1\n").unwrap();
+        let manifest = "schema_version = 1\n[skills.foo]\npath = \"./foo\"\n";
+        if in_global {
+            std::fs::write(paths.global_manifest_file(), manifest).unwrap();
+        }
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), manifest).unwrap();
+        (tmp, Engine::open(paths).unwrap(), ws)
+    }
+
+    #[test]
+    fn enrich_global_scope_miss_hints_only_when_id_is_missing_from_global() {
+        let (_tmp, engine, ws) = engine_with_skill_in_scopes(false);
+        let err = enrich_global_scope_miss(
+            &engine,
+            SkmError::UnknownSkill("foo".into()),
+            ArtifactKind::Skill,
+            "foo",
+            LedgerScope::Global,
+            Some(&ws),
+            "skm update",
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("found in this project — run: skm update foo"), "{msg}");
+
+        // Declared in both scopes: a Global failure (e.g. upstream skill vanished) must surface as-is.
+        let (_tmp, engine, ws) = engine_with_skill_in_scopes(true);
+        let err = enrich_global_scope_miss(
+            &engine,
+            SkmError::UnknownSkill("foo".into()),
+            ArtifactKind::Skill,
+            "foo",
+            LedgerScope::Global,
+            Some(&ws),
+            "skm update",
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("found in this project"), "{msg}");
+    }
 
     #[test]
     fn shorten_source_strips_scheme_and_dot_git() {

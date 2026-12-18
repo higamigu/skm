@@ -266,8 +266,12 @@ pub fn suggest_closest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a st
         .iter()
         .copied()
         .filter_map(|cand| {
+            if cand == trimmed {
+                return None;
+            }
+            // IDs match case-sensitively, so a case-only difference (distance 0) is still a typo worth suggesting.
             let d = levenshtein_ci(trimmed, cand);
-            (d > 0 && d <= max_dist).then_some((d, cand))
+            (d <= max_dist).then_some((d, cand))
         })
         .min_by_key(|(d, cand)| (*d, *cand))
         .map(|(_, cand)| cand)
@@ -507,6 +511,8 @@ mod tests {
         assert_eq!(suggest_closest("claud", &agents), Some("claude"));
         assert_eq!(suggest_closest("opnecode", &agents), Some("opencode"));
         assert_eq!(suggest_closest("bogus-agent", &agents), None);
+        assert_eq!(suggest_closest("Claude", &agents), Some("claude"));
+        assert_eq!(suggest_closest("claude", &agents), None);
         assert_eq!(
             suggest_closest("static_gti", ACCEPTED_REGISTRY_PROVIDERS),
             Some("static_git")

@@ -1404,7 +1404,18 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
             .success()
     );
 
+    assert!(
+        env.skm(ws.path(), &["mcp", "add", "glocal", "-g", "--local", "--no-sync", "--", "npx", "srv"])
+            .status
+            .success()
+    );
+
     // Project -> Global hints
+    let mcp_local = env.skm(ws.path(), &["mcp", "remove", "glocal", "--no-sync"]);
+    assert_eq!(mcp_local.status.code(), Some(3));
+    let mcp_local_err = String::from_utf8_lossy(&mcp_local.stderr);
+    assert!(mcp_local_err.contains("skm mcp remove -g glocal --local"), "{mcp_local_err}");
+
     let rm_proj = env.skm(ws.path(), &["remove", "global-only"]);
     assert_eq!(rm_proj.status.code(), Some(3));
     let rm_proj_err = String::from_utf8_lossy(&rm_proj.stderr);
@@ -1484,4 +1495,39 @@ ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
         "{status_stdout}"
     );
     assert!(status_stdout.contains("not deployed"), "{status_stdout}");
+    assert!(status_stdout.contains("Summary:"), "{status_stdout}");
+
+    let sync_out = env.skm(ws.path(), &["sync"]);
+    let sync_stdout = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(sync_stdout.contains("no supported agents detected"), "{sync_stdout}");
+    assert!(!sync_stdout.contains("Saved to the manifest"), "{sync_stdout}");
+}
+
+#[test]
+fn sync_with_agent_filter_excluding_active_agents_names_them() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    let skill_dir = ws.path().join("myskill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: myskill\ndescription: Test\n---\n# Test\n",
+    )
+    .unwrap();
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+    assert!(env.skm(ws.path(), &["add", "./myskill", "--no-sync"]).status.success());
+
+    let out = env.skm(ws.path(), &["sync", "--agent", "cursor"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("no supported agents detected"), "{stdout}");
+    assert!(stdout.contains("none of the selected agents"), "{stdout}");
+    assert!(stdout.contains("Active agents: claude"), "{stdout}");
 }

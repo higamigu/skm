@@ -35,13 +35,27 @@ pub fn parse_skill_md(path: &Path) -> Result<ParsedSkillMd> {
     parse_skill_md_str(&raw, path)
 }
 
+/// Turns a folder name into a lowercase, hyphenated skill name, e.g. `My Skill` -> `my-skill`.
+fn slugify_skill_name(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if matches!(c, '-' | '_' | ' ' | '.') && !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
 fn example_skill_header(source_path: &Path) -> String {
     let example_name = source_path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.starts_with('.'))
-        .unwrap_or("my-skill");
+        .map(slugify_skill_name)
+        .filter(|n| !n.is_empty() && crate::store::validate_skill_id(n).is_ok())
+        .unwrap_or_else(|| "my-skill".to_string());
     format!(
         "  ---\n  name: {example_name}\n  description: What this skill does\n  ---"
     )
@@ -402,5 +416,14 @@ mod tests {
         assert!(!err.contains("manifest error"), "{err}");
         assert!(err.contains("needs a header at the top"), "{err}");
         assert!(err.contains("name: badskill"), "{err}");
+    }
+
+    #[test]
+    fn example_skill_header_slugifies_folder_names() {
+        let header = |dir: &str| example_skill_header(&Path::new(dir).join("SKILL.md"));
+        assert!(header("My Skill").contains("name: my-skill"));
+        assert!(header("Data_Viz  Tool").contains("name: data-viz-tool"));
+        assert!(header("CON").contains("name: my-skill"));
+        assert!(header("???").contains("name: my-skill"));
     }
 }

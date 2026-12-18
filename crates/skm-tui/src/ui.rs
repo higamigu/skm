@@ -273,6 +273,12 @@ fn render_no_agents_state(frame: &mut Frame, app: &App, area: Rect) {
         "Install a supported agent and press 'r' to re-scan, or open Agents (3) and press 'a' then 'p' to pin one.",
         Style::default().fg(Color::DarkGray),
     )));
+    if app.workspace_root.is_none() {
+        lines.push(Line::from(Span::styled(
+            "Or run `skm` inside a project: agents with a folder there (e.g. .claude/) are shown too.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     frame.render_widget(
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
         area,
