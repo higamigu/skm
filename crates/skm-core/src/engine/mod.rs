@@ -270,6 +270,29 @@ pub struct AddSourceOptions<'a> {
     pub replace: bool,
 }
 
+/// Skill entries an add operation would write, resolved (and for Git sources fetched)
+/// once, so a caller can ask before replacing conflicting IDs and then write exactly
+/// what was reviewed with [`Engine::apply_skill_add_plan`].
+#[derive(Debug, Clone)]
+pub struct SkillAddPlan {
+    target_manifest: PathBuf,
+    sibling_manifest: PathBuf,
+    base_dir: PathBuf,
+    entries: Vec<(String, SkillSpec)>,
+}
+
+impl SkillAddPlan {
+    /// IDs of the skills this plan writes, in order.
+    pub fn skill_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(id, _)| id.as_str())
+    }
+
+    /// The manifest file this plan writes to.
+    pub fn target_manifest(&self) -> &Path {
+        &self.target_manifest
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSkillCandidate {
     pub name: String,
@@ -2483,6 +2506,18 @@ impl Engine {
         workspace_root: Option<&Path>,
         opts: &AddSourceOptions<'_>,
     ) -> Result<Vec<String>> {
+        let plan = self.plan_add_source(scope, workspace_root, opts)?;
+        self.apply_skill_add_plan(&plan, opts.replace)
+    }
+
+    /// Discovers skills inside a Git or local source and returns the manifest entries
+    /// [`Engine::add_source`] would write, without writing them. `opts.replace` is ignored.
+    pub fn plan_add_source(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        opts: &AddSourceOptions<'_>,
+    ) -> Result<SkillAddPlan> {
         let source = opts.source;
         let skill_filter = opts.skill_filter;
         let all_skills = opts.all_skills;
@@ -2545,16 +2580,12 @@ impl Engine {
                     },
                 ));
             }
-            check_skill_source_conflicts(
-                &target_manifest,
-                &sibling_manifest,
-                &base_dir,
-                &planned,
-                opts.replace,
-            )?;
-            crate::manifest::upsert_skills_in_manifest(&target_manifest, &planned)?;
-            let ids = planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-            return Ok(ids);
+            return Ok(SkillAddPlan {
+                target_manifest,
+                sibling_manifest,
+                base_dir,
+                entries: planned,
+            });
         }
 
         // Git source: parse shorthands & web URLs, then fetch commit tree and inspect SKILL.md blobs
@@ -2612,16 +2643,12 @@ impl Engine {
                 },
             ));
         }
-        check_skill_source_conflicts(
-            &target_manifest,
-            &sibling_manifest,
-            &base_dir,
-            &planned,
-            opts.replace,
-        )?;
-        crate::manifest::upsert_skills_in_manifest(&target_manifest, &planned)?;
-        let ids = planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        Ok(ids)
+        Ok(SkillAddPlan {
+            target_manifest,
+            sibling_manifest,
+            base_dir,
+            entries: planned,
+        })
     }
 
     /// Discovers skill candidates from a local path or Git source without mutating the manifest.
@@ -2685,6 +2712,27 @@ impl Engine {
         local_override_file: bool,
         replace: bool,
     ) -> Result<Vec<String>> {
+        let plan = self.plan_add_source_candidates(
+            scope,
+            workspace_root,
+            source,
+            ref_name,
+            candidates,
+            local_override_file,
+        )?;
+        self.apply_skill_add_plan(&plan, replace)
+    }
+
+    /// Returns the manifest entries [`Engine::add_source_candidates`] would write.
+    pub fn plan_add_source_candidates(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        source: &str,
+        ref_name: Option<&str>,
+        candidates: &[SourceSkillCandidate],
+        local_override_file: bool,
+    ) -> Result<SkillAddPlan> {
         if candidates.is_empty() {
             return Err(SkmError::InvalidArgument(
                 "no skills selected to add".into(),
@@ -2748,16 +2796,12 @@ impl Engine {
             };
             planned.push((candidate.name.clone(), spec));
         }
-        check_skill_source_conflicts(
-            &target_manifest,
-            &sibling_manifest,
-            &base_dir,
-            &planned,
-            replace,
-        )?;
-        crate::manifest::upsert_skills_in_manifest(&target_manifest, &planned)?;
-        let ids = planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        Ok(ids)
+        Ok(SkillAddPlan {
+            target_manifest,
+            sibling_manifest,
+            base_dir,
+            entries: planned,
+        })
     }
 
     /// Registers a registry catalog entry in the manifest (recording its registry origin).
@@ -2770,6 +2814,26 @@ impl Engine {
         local_override_file: bool,
         replace: bool,
     ) -> Result<String> {
+        let plan = self.plan_add_registry_skill(
+            scope,
+            workspace_root,
+            provider_id,
+            entry,
+            local_override_file,
+        )?;
+        let mut ids = self.apply_skill_add_plan(&plan, replace)?;
+        Ok(ids.remove(0))
+    }
+
+    /// Returns the manifest entry [`Engine::add_registry_skill`] would write.
+    pub fn plan_add_registry_skill(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        provider_id: &str,
+        entry: &crate::registry::RegistryEntry,
+        local_override_file: bool,
+    ) -> Result<SkillAddPlan> {
         let skill_id = entry.id.rsplit('/').next().unwrap_or(&entry.id);
         validate_skill_id(skill_id)?;
         if entry.source.trim().is_empty() {
@@ -2802,15 +2866,27 @@ impl Engine {
             registry: Some(provider_id.to_string()),
             ..Default::default()
         };
+        Ok(SkillAddPlan {
+            target_manifest,
+            sibling_manifest,
+            base_dir,
+            entries: vec![(skill_id.to_string(), spec)],
+        })
+    }
+
+    /// Writes a planned skill add. Unless `replace` is set, fails with
+    /// [`SkmError::SkillIdConflict`] (writing nothing) when a planned ID already exists
+    /// from a different origin in either manifest file of the scope.
+    pub fn apply_skill_add_plan(&self, plan: &SkillAddPlan, replace: bool) -> Result<Vec<String>> {
         check_skill_source_conflicts(
-            &target_manifest,
-            &sibling_manifest,
-            &base_dir,
-            &[(skill_id.to_string(), spec.clone())],
+            &plan.target_manifest,
+            &plan.sibling_manifest,
+            &plan.base_dir,
+            &plan.entries,
             replace,
         )?;
-        upsert_skill_in_manifest(&target_manifest, skill_id, &spec)?;
-        Ok(skill_id.to_string())
+        crate::manifest::upsert_skills_in_manifest(&plan.target_manifest, &plan.entries)?;
+        Ok(plan.skill_ids().map(str::to_string).collect())
     }
 
     fn resolve_registry_subpath(
@@ -4852,6 +4928,53 @@ agents = ["claude", "claud"]
             )
             .unwrap_err();
         assert!(matches!(err, SkmError::SkillIdConflict { .. }), "{err}");
+    }
+
+    #[test]
+    fn skill_add_plan_writes_only_the_reviewed_entries_on_replace() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        engine
+            .init_project(&ws, GitMode::LocalExclude, None)
+            .unwrap();
+        write_skill(&ws.join("pack-a/dup"), "dup", "# From A");
+        write_skill(&ws.join("pack-b/dup"), "dup", "# From B");
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-a/dup",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let plan = engine
+            .plan_add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-b",
+                    all_skills: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.skill_ids().collect::<Vec<_>>(), vec!["dup"]);
+        let err = engine.apply_skill_add_plan(&plan, false).unwrap_err();
+        assert!(matches!(err, SkmError::SkillIdConflict { .. }), "{err}");
+
+        // The source changes while the user is answering the prompt
+        write_skill(&ws.join("pack-b/late"), "late", "# Late");
+
+        let ids = engine.apply_skill_add_plan(&plan, true).unwrap();
+        assert_eq!(ids, vec!["dup".to_string()]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(manifest.skills["dup"].path.as_deref(), Some("./pack-b/dup"));
+        assert!(!manifest.skills.contains_key("late"));
     }
 
     #[test]
