@@ -509,6 +509,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         &AddSourceOptions {
                             source: &source,
                             skill_filter: skill.as_deref(),
+                            skill_filters: &[],
                             all_skills: all,
                             ref_name: ref_name.as_deref(),
                             local_override_file: local,

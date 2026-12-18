@@ -213,6 +213,8 @@ pub struct UpdateCheckItem {
 pub struct AddSourceOptions<'a> {
     pub source: &'a str,
     pub skill_filter: Option<&'a str>,
+    #[serde(skip)]
+    pub skill_filters: &'a [String],
     pub all_skills: bool,
     pub ref_name: Option<&'a str>,
     pub local_override_file: bool,
@@ -2210,7 +2212,13 @@ impl Engine {
                     candidate_local.display()
                 )));
             }
-            let selected = select_discovered(&discovered, skill_filter, all_skills)?;
+            let selected = select_discovered(
+                &discovered,
+                skill_filter,
+                opts.skill_filters,
+                all_skills,
+                source,
+            )?;
             let mut ids = Vec::new();
             for sk in selected {
                 validate_skill_id(&sk.name)?;
@@ -2234,20 +2242,42 @@ impl Engine {
             return Ok(ids);
         }
 
-        // Git source: fetch commit tree and inspect SKILL.md blobs without a full checkout
-        let checkout = self.git.ensure_commit(source, ref_name, None, true)?;
-        let discovered = discover_skills_git(
+        // Git source: parse shorthands & web URLs, then fetch commit tree and inspect SKILL.md blobs
+        let parsed = crate::git::parse_source_shorthand(source);
+        let effective_source = parsed.source.as_str();
+        let effective_ref = ref_name.or(parsed.ref_name.as_deref());
+        let checkout = self
+            .git
+            .ensure_commit(effective_source, effective_ref, None, true)?;
+        let mut discovered = discover_skills_git(
             &self.git,
             &checkout.canonical_url,
             &checkout.resolved_commit,
         )?;
+        if let Some(url_subpath) = parsed.subpath.as_deref() {
+            let prefix = format!("{url_subpath}/");
+            let narrowed: Vec<_> = discovered
+                .iter()
+                .filter(|d| d.rel_subpath == url_subpath || d.rel_subpath.starts_with(&prefix))
+                .cloned()
+                .collect();
+            if !narrowed.is_empty() {
+                discovered = narrowed;
+            }
+        }
         if discovered.is_empty() {
             return Err(SkmError::InvalidArgument(format!(
-                "no SKILL.md found in repository {source}"
+                "no SKILL.md found in repository {effective_source}"
             )));
         }
 
-        let selected = select_discovered(&discovered, skill_filter, all_skills)?;
+        let selected = select_discovered(
+            &discovered,
+            skill_filter,
+            opts.skill_filters,
+            all_skills,
+            effective_source,
+        )?;
         let mut ids = Vec::new();
         for sk in selected {
             validate_skill_id(&sk.name)?;
@@ -2260,9 +2290,9 @@ impl Engine {
                 &target_manifest,
                 &sk.name,
                 &SkillSpec {
-                    source: Some(source.to_string()),
+                    source: Some(effective_source.to_string()),
                     subpath,
-                    ref_name: ref_name.map(str::to_string),
+                    ref_name: effective_ref.map(str::to_string),
                     agents: Some(AgentSelection::All),
                     ..Default::default()
                 },
@@ -2284,12 +2314,29 @@ impl Engine {
         let discovered = if is_local_dir {
             discover_skills(&candidate_local)?
         } else {
-            let checkout = self.git.ensure_commit(source, ref_name, None, true)?;
-            discover_skills_git(
+            let parsed = crate::git::parse_source_shorthand(source);
+            let effective_source = parsed.source.as_str();
+            let effective_ref = ref_name.or(parsed.ref_name.as_deref());
+            let checkout = self
+                .git
+                .ensure_commit(effective_source, effective_ref, None, true)?;
+            let mut all = discover_skills_git(
                 &self.git,
                 &checkout.canonical_url,
                 &checkout.resolved_commit,
-            )?
+            )?;
+            if let Some(url_subpath) = parsed.subpath.as_deref() {
+                let prefix = format!("{url_subpath}/");
+                let narrowed: Vec<_> = all
+                    .iter()
+                    .filter(|d| d.rel_subpath == url_subpath || d.rel_subpath.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                if !narrowed.is_empty() {
+                    all = narrowed;
+                }
+            }
+            all
         };
         Ok(discovered
             .into_iter()
@@ -2330,6 +2377,16 @@ impl Engine {
         };
         let candidate_local = resolve_local_path(&base_dir, source);
         let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        let parsed = if is_local_dir {
+            None
+        } else {
+            Some(crate::git::parse_source_shorthand(source))
+        };
+        let effective_source = parsed
+            .as_ref()
+            .map(|p| p.source.as_str())
+            .unwrap_or(source);
+        let effective_ref = ref_name.or_else(|| parsed.as_ref().and_then(|p| p.ref_name.as_deref()));
         let mut ids = Vec::new();
         for candidate in candidates {
             validate_skill_id(&candidate.name)?;
@@ -2356,9 +2413,9 @@ impl Engine {
                     Some(candidate.rel_subpath.clone())
                 };
                 SkillSpec {
-                    source: Some(source.to_string()),
+                    source: Some(effective_source.to_string()),
                     subpath,
-                    ref_name: ref_name.map(str::to_string),
+                    ref_name: effective_ref.map(str::to_string),
                     agents: Some(AgentSelection::All),
                     ..Default::default()
                 }
@@ -2816,21 +2873,42 @@ fn chain_overlapping_patch_diffs(ops: &mut [SyncOp]) -> Result<()> {
 fn select_discovered<'a>(
     discovered: &'a [crate::discovery::DiscoveredSkill],
     skill_filter: Option<&str>,
+    skill_filters: &[String],
     all_skills: bool,
+    source_label: &str,
 ) -> Result<Vec<&'a crate::discovery::DiscoveredSkill>> {
-    if let Some(name) = skill_filter {
-        let found = discovered
-            .iter()
-            .find(|d| d.name == name || d.rel_subpath == name)
-            .ok_or_else(|| SkmError::UnknownSkill(name.to_string()))?;
-        return Ok(vec![found]);
+    let mut filters: Vec<&str> = Vec::new();
+    if let Some(f) = skill_filter {
+        filters.push(f);
+    }
+    for f in skill_filters {
+        if !filters.contains(&f.as_str()) {
+            filters.push(f.as_str());
+        }
+    }
+    if !filters.is_empty() {
+        let mut out = Vec::new();
+        for name in filters {
+            let found = discovered
+                .iter()
+                .find(|d| d.name == name || d.rel_subpath == name)
+                .ok_or_else(|| SkmError::UnknownSkill(name.to_string()))?;
+            if !out
+                .iter()
+                .any(|existing: &&crate::discovery::DiscoveredSkill| existing.name == found.name)
+            {
+                out.push(found);
+            }
+        }
+        return Ok(out);
     }
     if discovered.len() == 1 || all_skills {
         return Ok(discovered.iter().collect());
     }
     let names: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
+    let example = names.first().copied().unwrap_or("<name>");
     Err(SkmError::InvalidArgument(format!(
-        "multi-skill source contains {} skills ({}); pass --skill <name> or --all",
+        "source contains {} skills ({}); run `skm add {source_label} --skill {example}` or `--all`",
         discovered.len(),
         names.join(", ")
     )))
