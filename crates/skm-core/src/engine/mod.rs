@@ -3368,11 +3368,20 @@ fn skill_spec_same_origin(base_dir: &Path, existing: &SkillSpec, incoming: &Skil
         &incoming.source,
     ) {
         (Some(old_p), None, Some(new_p), None) => {
-            let old_res =
-                crate::config::normalize_lexical_path(&resolve_local_path(base_dir, old_p));
-            let new_res =
-                crate::config::normalize_lexical_path(&resolve_local_path(base_dir, new_p));
-            old_res == new_res
+            let old_abs = resolve_local_path(base_dir, old_p);
+            let new_abs = resolve_local_path(base_dir, new_p);
+            if crate::config::normalize_lexical_path(&old_abs)
+                == crate::config::normalize_lexical_path(&new_abs)
+            {
+                return true;
+            }
+            // Different spellings of the same directory (an in-project symlink vs. its
+            // target, as recorded by older skm versions, or any other alias) are the
+            // same origin.
+            match (old_abs.canonicalize(), new_abs.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
         }
         (None, Some(old_s), None, Some(new_s)) => {
             GitClient::normalize_source_url(old_s) == GitClient::normalize_source_url(new_s)
@@ -4692,6 +4701,46 @@ agents = ["claude", "claud"]
             manifest2.skills["sub-skill"].path.as_deref(),
             Some("./pack/sub-skill")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_treats_symlink_and_its_target_as_same_local_origin() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        engine
+            .init_project(&ws, GitMode::LocalExclude, None)
+            .unwrap();
+        write_skill(&ws.join("vendor/foo"), "foo", "# Foo");
+        std::fs::create_dir_all(ws.join("skills")).unwrap();
+        std::os::unix::fs::symlink(ws.join("vendor/foo"), ws.join("skills/foo")).unwrap();
+
+        // Older skm recorded the canonical target of an in-project symlink
+        crate::manifest::upsert_skill_in_manifest(
+            &ws.join("skm.toml"),
+            "foo",
+            &SkillSpec {
+                path: Some("./vendor/foo".into()),
+                link_mode: Some(LocalLinkMode::Direct),
+                agents: Some(AgentSelection::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Re-adding through the symlink is the same directory, not a conflict
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./skills/foo",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
     }
 
     #[test]
