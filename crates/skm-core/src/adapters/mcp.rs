@@ -176,10 +176,13 @@ fn detect_secret_literal(key: &str, value: &str) -> Option<String> {
 
     // 2. Check Authorization Bearer / Basic literal without env indirection
     let lower_val = trimmed.to_ascii_lowercase();
-    if (lower_val.starts_with("bearer ") || lower_val.starts_with("basic "))
-        && extract_env_var_refs(trimmed).is_empty()
-    {
-        return Some("authorization header contains a raw credential literal".into());
+    if extract_env_var_refs(trimmed).is_empty() {
+        if lower_val.starts_with("bearer ") {
+            return Some("authorization header contains a raw Bearer credential literal".into());
+        }
+        if lower_val.starts_with("basic ") {
+            return Some("authorization header contains a raw Basic credential literal".into());
+        }
     }
 
     // 3. Check known high-confidence token prefixes. Match each prefix only at the start of

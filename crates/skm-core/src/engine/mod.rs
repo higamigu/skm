@@ -2051,7 +2051,9 @@ impl Engine {
                     diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Error,
                         code: "mcp_secret_literal".into(),
-                        message: err.to_string(),
+                        // The full error carries multi-line CLI flag guidance meant for
+                        // `skm mcp add`; doctor only needs the one-line finding.
+                        message: err.to_string().lines().next().unwrap_or_default().to_string(),
                         path: Some(mpath.clone()),
                         fixed: false,
                     });
@@ -3166,7 +3168,16 @@ fn format_skill_choice_line(skill: &crate::discovery::DiscoveredSkill) -> String
     match skill
         .description
         .as_deref()
-        .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|d| {
+            // Descriptions come from third-party SKILL.md files; drop control characters so
+            // they cannot inject terminal escape sequences into the error output.
+            d.chars()
+                .filter(|ch| !ch.is_control() || ch.is_whitespace())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .filter(|d| !d.is_empty())
     {
         Some(desc) => {

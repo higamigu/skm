@@ -109,7 +109,9 @@ fn format_secret_literal_error(artifact_id: &str, field: &str, reason: &str) -> 
         (format!("-e '{var}=${{{var}}}'"), var.to_string())
     } else if let Some(header) = field.strip_prefix("headers.") {
         let var = suggest_env_var_name(header);
-        let example = if header.eq_ignore_ascii_case("authorization") {
+        let example = if reason.contains(" Basic ") {
+            format!("-H '{header}=Basic ${{{var}}}'")
+        } else if header.eq_ignore_ascii_case("authorization") || reason.contains(" Bearer ") {
             format!("-H '{header}=Bearer ${{{var}}}'")
         } else {
             format!("-H '{header}=${{{var}}}'")
@@ -124,16 +126,15 @@ fn format_secret_literal_error(artifact_id: &str, field: &str, reason: &str) -> 
         ("${ENV_VAR}".to_string(), "ENV_VAR".to_string())
     };
 
+    // Indents are written after an escape on purpose: a trailing `\` in a string literal
+    // also strips the next line's leading whitespace, which would flatten the hint block.
     format!(
         "secret literal detected in '{artifact_id}' ({field}): {reason}. Don't store raw secrets in skm.toml.\n\
-         \n\
-           Use an environment variable reference instead (single-quoted so your shell doesn't expand it):\n\
-             {usage_hint}\n\
-         \n\
-           Then set the real value where your agent can read it (e.g. in ~/.zshrc or ~/.bashrc) and restart your agent:\n\
-             export {env_var}=<your-secret>\n\
-         \n\
-           Run `skm doctor` to verify the variable is set in your environment."
+         \n  Use an environment variable reference instead (single-quoted so your shell doesn't expand it):\n\
+         \x20   {usage_hint}\n\
+         \n  Then set the real value where your agent can read it (e.g. in ~/.zshrc or ~/.bashrc) and restart your agent:\n\
+         \x20   export {env_var}=<your-secret>\n\
+         \n  Run `skm doctor` to verify the variable is set in your environment."
     )
 }
 
@@ -153,6 +154,12 @@ mod tests {
         assert!(env_err.contains("-e 'GITHUB_TOKEN=${GITHUB_TOKEN}'"), "{env_err}");
         assert!(env_err.contains("export GITHUB_TOKEN=<your-secret>"), "{env_err}");
         assert!(env_err.contains("skm doctor"), "{env_err}");
+        assert!(
+            env_err.contains("\n  Use an environment variable reference")
+                && env_err.contains("\n    -e 'GITHUB_TOKEN=${GITHUB_TOKEN}'")
+                && env_err.contains("\n    export GITHUB_TOKEN=<your-secret>"),
+            "hint block should be indented: {env_err}"
+        );
 
         let hdr_err = SkmError::SecretLiteral {
             artifact_id: "api".into(),
@@ -162,6 +169,17 @@ mod tests {
         .to_string();
         assert!(hdr_err.contains("-H 'Authorization=Bearer ${API_TOKEN}'"), "{hdr_err}");
         assert!(hdr_err.contains("export API_TOKEN=<your-secret>"), "{hdr_err}");
+
+        let basic_err = SkmError::SecretLiteral {
+            artifact_id: "api".into(),
+            field: "headers.Authorization".into(),
+            reason: "authorization header contains a raw Basic credential literal".into(),
+        }
+        .to_string();
+        assert!(
+            basic_err.contains("-H 'Authorization=Basic ${API_TOKEN}'"),
+            "{basic_err}"
+        );
 
         let url_err = SkmError::SecretLiteral {
             artifact_id: "db".into(),
