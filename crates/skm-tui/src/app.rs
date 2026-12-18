@@ -652,7 +652,9 @@ impl App {
         self.scope = payload.scope;
         self.status = Some(payload.status);
         self.all_agents = payload.all_agents;
+        let previously_selected = self.plan.ops.get(self.diff_modal.selected_op).cloned();
         self.plan = payload.plan;
+        self.reconcile_diff_modal(previously_selected.as_ref());
         self.plan_error = payload.plan_error;
         self.detail_error = payload.detail_error;
         self.mcp_details = payload.mcp_details;
@@ -1850,14 +1852,55 @@ impl App {
     // Modal / navigation
     // ---------------------------------------------------------------------
 
-    pub fn open_diff_modal(&mut self) {
+    /// Plan op indices change on every refresh. Keep the Diff & Apply modal pointing at the
+    /// same op where it still exists, and drop choices for conflicts that are gone.
+    fn reconcile_diff_modal(&mut self, previously_selected: Option<&SyncOp>) {
+        let conflict_targets: BTreeSet<&PathBuf> = self
+            .plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                SyncOp::SkipConflict { target, .. } => Some(target),
+                _ => None,
+            })
+            .collect();
+        self.diff_modal
+            .resolutions
+            .retain(|target, _| conflict_targets.contains(target));
+
+        let same_op = previously_selected.and_then(|prev| {
+            self.plan.ops.iter().position(|op| match (prev, op) {
+                (
+                    SyncOp::SkipConflict {
+                        artifact_id: a,
+                        target: t,
+                        ..
+                    },
+                    SyncOp::SkipConflict {
+                        artifact_id: b,
+                        target: u,
+                        ..
+                    },
+                ) => a == b && t == u,
+                // SyncOp has no PartialEq; its Debug form is a faithful identity for this.
+                _ => format!("{op:?}") == format!("{prev:?}"),
+            })
+        });
+        self.diff_modal.selected_op = same_op.unwrap_or_else(|| self.default_diff_selection());
+    }
+
+    fn default_diff_selection(&self) -> usize {
         let ordered = ordered_plan_ops(&self.plan);
-        let selected_op = ordered
+        ordered
             .iter()
             .copied()
             .find(|idx| matches!(self.plan.ops.get(*idx), Some(SyncOp::SkipConflict { .. })))
             .or_else(|| ordered.first().copied())
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    pub fn open_diff_modal(&mut self) {
+        let selected_op = self.default_diff_selection();
         self.diff_modal = DiffModal {
             selected_op,
             resolutions: BTreeMap::new(),
@@ -2143,6 +2186,15 @@ impl App {
     }
 
     fn handle_diff_modal_key(&mut self, key: KeyEvent) {
+        // Ctrl+R re-scans without closing the modal, keeping the choices made so far.
+        // Checked first: plain `r` below is Replace.
+        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if !self.refreshing {
+                self.request_refresh();
+                self.toast_info("Re-scanning…");
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.diff_modal.resolutions.clear();
@@ -2185,7 +2237,7 @@ impl App {
             Some(SyncOp::SkipConflict { target, reason, .. }) => {
                 if !conflict_is_resolvable(reason) && resolution != ConflictResolution::Skip {
                     self.toast_info(
-                        "This conflict cannot be resolved with Adopt/Replace — fix the underlying issue, then press Esc and r to re-scan",
+                        "This conflict cannot be resolved with Adopt/Replace — fix the underlying issue, then press Ctrl+R to re-scan",
                     );
                     return;
                 }
