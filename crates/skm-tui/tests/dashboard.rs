@@ -1306,3 +1306,39 @@ async fn unified_discover_and_project_init_modal_flow() {
         .iter()
         .any(|r| r.skill_id == "extra-skill"));
 }
+
+#[tokio::test]
+async fn discover_tab_switches_with_digits_when_empty_and_alt_digits_anytime() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Empty Discover search input: pressing 3 switches to Agents without typing into query
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.tab, Tab::Discover);
+    let discover_screen = render_text(&app, 140, 35);
+    assert!(
+        discover_screen.contains("Tab/Alt+1-6"),
+        "Discover footer should advertise Tab/Alt+1-6 tab switching:\n{discover_screen}"
+    );
+    press(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.tab, Tab::Agents);
+    assert!(app.discover.query.is_empty());
+
+    // Non-empty Discover query: typing a digit stays in query (e.g. web3), while Alt+3 switches tabs
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.tab, Tab::Discover);
+    type_text(&mut app, "web3");
+    assert_eq!(app.tab, Tab::Discover);
+    assert_eq!(app.discover.query, "web3");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+    assert_eq!(app.tab, Tab::Agents);
+    assert_eq!(app.discover.query, "web3");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT));
+    assert_eq!(app.tab, Tab::Hooks);
+}

@@ -1923,6 +1923,16 @@ impl App {
             self.handle_modal_key(key);
             return;
         }
+        // Alt+1..6 switches tabs globally, even while a text input has focus.
+        if alt
+            && !ctrl
+            && let KeyCode::Char(c) = key.code
+            && let Some(tab) = tab_for_digit(c)
+        {
+            self.filter_editing = false;
+            self.set_tab(tab);
+            return;
+        }
         if self.tab == Tab::Matrix && self.filter_editing {
             match key.code {
                 KeyCode::Enter => {
@@ -1973,31 +1983,11 @@ impl App {
             && !alt
             && let KeyCode::Char(c) = key.code
         {
+            if let Some(tab) = tab_for_digit(c) {
+                self.set_tab(tab);
+                return;
+            }
             match c {
-                '1' => {
-                    self.set_tab(Tab::Matrix);
-                    return;
-                }
-                '2' => {
-                    self.set_tab(Tab::Discover);
-                    return;
-                }
-                '3' => {
-                    self.set_tab(Tab::Agents);
-                    return;
-                }
-                '4' => {
-                    self.set_tab(Tab::Doctor);
-                    return;
-                }
-                '5' => {
-                    self.set_tab(Tab::Mcp);
-                    return;
-                }
-                '6' => {
-                    self.set_tab(Tab::Hooks);
-                    return;
-                }
                 '?' => {
                     self.modal = Some(ModalState::Help);
                     return;
@@ -2306,11 +2296,23 @@ impl App {
             },
             KeyCode::Char(c) if !ctrl && !alt => match self.discover.focus {
                 DiscoverFocus::Search => {
+                    if self.discover.query.is_empty()
+                        && let Some(tab) = tab_for_digit(c)
+                    {
+                        self.set_tab(tab);
+                        return;
+                    }
                     self.discover.query.push(c);
                     self.discover.last_edit = Some(Instant::now());
                     self.discover.search_error = None;
                 }
                 DiscoverFocus::Source => {
+                    if self.discover.source_input.is_empty()
+                        && let Some(tab) = tab_for_digit(c)
+                    {
+                        self.set_tab(tab);
+                        return;
+                    }
                     self.discover.source_input.push(c);
                     self.discover.source_error = None;
                 }
@@ -2850,7 +2852,19 @@ pub fn plan_groups(plan: &SyncPlan) -> Vec<(&'static str, Vec<usize>)> {
     groups
 }
 
-pub fn ordered_plan_ops(plan: &SyncPlan) -> Vec<usize> {
+pub fn tab_for_digit(c: char) -> Option<Tab> {
+    match c {
+        '1' => Some(Tab::Matrix),
+        '2' => Some(Tab::Discover),
+        '3' => Some(Tab::Agents),
+        '4' => Some(Tab::Doctor),
+        '5' => Some(Tab::Mcp),
+        '6' => Some(Tab::Hooks),
+        _ => None,
+    }
+}
+
+fn ordered_plan_ops(plan: &SyncPlan) -> Vec<usize> {
     plan_groups(plan)
         .into_iter()
         .flat_map(|(_, items)| items)

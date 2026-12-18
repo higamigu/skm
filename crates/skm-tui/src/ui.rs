@@ -1662,7 +1662,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
             Tab::Discover => {
-                "Type query or paste owner/repo/URL · ↑/↓ select · Enter add/search · Ctrl+u source · Esc back"
+                "Type query/URL · ↑/↓ select · Enter add · Ctrl+u source · Tab/Alt+1-6 tabs · Esc back"
             }
             Tab::Agents => {
                 "j/k select · p pin/unpin · i ignore · o open TOML · a toggle undetected · ? help · q quit"
@@ -1738,7 +1738,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from("Enter / p            Open or toggle preview drawer"),
         Line::from("/ / Esc              Fuzzy filter active skill list / clear filter"),
         Line::from("g                    Toggle Global vs Project scope (or init project)"),
-        Line::from("1-6 / Tab / S-Tab    Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks"),
+        Line::from("1-6 / Alt+1-6 / Tab  Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks"),
         Line::from("r                    Re-scan filesystem & recompute SyncPlan"),
         Line::from("? / q                Toggle this help overlay / quit"),
         Line::from(""),
