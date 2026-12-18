@@ -219,6 +219,7 @@ impl Diagnostic {
     /// Human-readable title for CLI/TUI display so raw snake_case codes stay secondary.
     pub fn plain_title(&self) -> &str {
         match self.code.as_str() {
+            "git_missing" => "Git is not installed or not on PATH",
             "stale_workspace" => "Removed project still tracked",
             "broken_target" => "Missing or broken skill link",
             "copy_drift" => "Managed skill copy was edited",
@@ -249,6 +250,7 @@ impl Diagnostic {
             return Some("Already repaired.");
         }
         match self.code.as_str() {
+            "git_missing" => Some(crate::git::git_install_guidance()),
             "stale_workspace" => {
                 Some("Run `skm doctor --fix` or `skm gc` to clean up stale entries.")
             }
@@ -1890,6 +1892,20 @@ impl Engine {
         let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
         let mut diagnostics = Vec::new();
         let mut ledger_dirty = false;
+
+        // 0. System `git` prerequisite (required for remote skills, presets, and Git registries)
+        if which::which("git").is_err() {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "git_missing".into(),
+                message: format!(
+                    "system `git` binary was not found on PATH; remote skills, presets, and Git-backed registries require Git. {}",
+                    crate::git::git_install_guidance()
+                ),
+                path: None,
+                fixed: false,
+            });
+        }
 
         // 1. Stale workspaces in state.json
         let stale: Vec<LedgerEntry> = ledger
