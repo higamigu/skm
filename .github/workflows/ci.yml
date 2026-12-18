@@ -13,27 +13,7 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-      - name: Test installer fallback
-        if: runner.os == 'Linux'
-        run: python3 tests/install_fallback_test.py
-      - name: Test release script
-        if: runner.os == 'Linux'
-        run: python3 tests/release_script_test.py
-
-  clippy:
-    name: Clippy (${{ matrix.os }})
+    name: Test & Clippy (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -47,3 +27,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Test installer fallback
+        if: runner.os == 'Linux'
+        run: python3 tests/install_fallback_test.py
+      - name: Test release script
+        if: runner.os == 'Linux'
+        run: python3 tests/release_script_test.py
