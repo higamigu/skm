@@ -93,10 +93,10 @@ impl AppPaths {
 fn default_config_dir(proj: &ProjectDirs) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("skm");
-            }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("skm");
         }
     }
     proj.config_dir().to_path_buf()
