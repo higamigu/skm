@@ -3322,10 +3322,7 @@ fn format_manifest_local_path(
         } else {
             candidate_local.join(rel_subpath)
         };
-        let stripped = match (ws.canonicalize(), full_dir.canonicalize()) {
-            (Ok(c_ws), Ok(c_dir)) => c_dir.strip_prefix(&c_ws).ok().map(Path::to_path_buf),
-            _ => full_dir.strip_prefix(ws).ok().map(Path::to_path_buf),
-        };
+        let stripped = crate::config::strip_workspace_prefix(ws, &full_dir);
         if let Some(rel) = stripped {
             let norm = rel.to_string_lossy().replace('\\', "/");
             let trimmed = norm.trim_matches('/');

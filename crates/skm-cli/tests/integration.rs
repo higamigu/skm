@@ -1570,6 +1570,75 @@ fn add_relativizes_in_project_absolute_path_and_warns_for_external_path() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn add_preserves_in_project_symlink_paths_instead_of_targets() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    // 1. Symlink inside the project pointing to another folder inside the project
+    let vendor_foo = ws.path().join("vendor/foo");
+    std::fs::create_dir_all(&vendor_foo).unwrap();
+    std::fs::write(
+        vendor_foo.join("SKILL.md"),
+        "---\nname: foo\ndescription: Vendored skill\n---\n# Foo\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.path().join("skills")).unwrap();
+    let link_in = ws.path().join("skills/foo");
+    std::os::unix::fs::symlink(&vendor_foo, &link_in).unwrap();
+
+    let abs_link_in = link_in.to_string_lossy().to_string();
+    let out_in = env.skm(ws.path(), &["add", &abs_link_in, "--no-sync"]);
+    assert!(
+        out_in.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_in.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_in.stderr).contains("outside this project"),
+        "unexpected warning: {}",
+        String::from_utf8_lossy(&out_in.stderr)
+    );
+
+    // 2. Symlink inside the project pointing outside the project
+    let ext_shared = outside.path().join("shared");
+    std::fs::create_dir_all(&ext_shared).unwrap();
+    std::fs::write(
+        ext_shared.join("SKILL.md"),
+        "---\nname: shared\ndescription: Shared external skill\n---\n# Shared\n",
+    )
+    .unwrap();
+    let link_out = ws.path().join("skills/shared");
+    std::os::unix::fs::symlink(&ext_shared, &link_out).unwrap();
+
+    let abs_link_out = link_out.to_string_lossy().to_string();
+    let out_ext = env.skm(ws.path(), &["add", &abs_link_out, "--no-sync"]);
+    assert!(
+        out_ext.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_ext.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_ext.stderr).contains("outside this project"),
+        "in-project symlink should not trigger external-path warning: {}",
+        String::from_utf8_lossy(&out_ext.stderr)
+    );
+
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(
+        manifest.contains("path = \"./skills/foo\""),
+        "expected ./skills/foo, not symlink target:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("path = \"./skills/shared\""),
+        "expected ./skills/shared, not absolute fallback:\n{manifest}"
+    );
+}
+
 #[test]
 fn add_multi_skill_non_tty_lists_skills_one_per_line_with_descriptions() {
     let env = TestEnv::new();

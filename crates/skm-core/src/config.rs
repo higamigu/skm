@@ -455,6 +455,57 @@ pub fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
+/// Normalizes `.` and `..` components lexically without accessing the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Returns `path` relative to `workspace_root` when `path` lies inside the workspace.
+///
+/// Prefers lexical normalization (resolving `.` and `..` without following symlinks)
+/// so symlinks inside the workspace retain the path the user provided. Falls back to
+/// matching a canonicalized ancestor of `path` against the canonicalized workspace
+/// root (for example when the workspace itself is reached via a symlink such as
+/// macOS `/tmp` -> `/private/tmp`), still without following symlinks inside the
+/// workspace.
+pub fn strip_workspace_prefix(workspace_root: &Path, path: &Path) -> Option<PathBuf> {
+    let norm_ws = normalize_lexical(workspace_root);
+    let norm_path = normalize_lexical(path);
+    if let Ok(rel) = norm_path.strip_prefix(&norm_ws) {
+        return Some(rel.to_path_buf());
+    }
+
+    let canon_ws = workspace_root.canonicalize().ok()?;
+    let mut ancestors: Vec<&Path> = norm_path.ancestors().collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        if let Ok(canon_anc) = ancestor.canonicalize()
+            && canon_anc == canon_ws
+            && let Ok(rel) = norm_path.strip_prefix(ancestor)
+        {
+            return Some(rel.to_path_buf());
+        }
+    }
+    None
+}
+
 /// Walks upward from `start` looking for a directory containing `skm.toml`.
 pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
@@ -633,5 +684,50 @@ enabled = true
         let joined =
             std::env::join_paths([Path::new(""), Path::new("relative/dir"), &repo]).unwrap();
         assert_eq!(parse_git_ceiling_directories(&joined), vec![repo]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_workspace_prefix_preserves_in_project_symlinks_and_handles_symlinked_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_ws = tmp.path().join("real-proj");
+        let vendor = real_ws.join("vendor/foo");
+        let outside = tmp.path().join("outside/shared");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::create_dir_all(real_ws.join("skills")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let link_in = real_ws.join("skills/foo");
+        let link_out = real_ws.join("skills/shared");
+        std::os::unix::fs::symlink(&vendor, &link_in).unwrap();
+        std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+
+        // In-project symlink pointing inside stays at its symlink path
+        assert_eq!(
+            strip_workspace_prefix(&real_ws, &link_in),
+            Some(PathBuf::from("skills/foo"))
+        );
+        // In-project symlink pointing outside stays at its symlink path
+        assert_eq!(
+            strip_workspace_prefix(&real_ws, &link_out),
+            Some(PathBuf::from("skills/shared"))
+        );
+        // Lexical `..` escaping workspace is outside
+        assert_eq!(
+            strip_workspace_prefix(&real_ws, &real_ws.join("skills/../../outside/shared")),
+            None
+        );
+
+        // Workspace reached through a symlink (like macOS /tmp -> /private/tmp)
+        let ws_alias = tmp.path().join("proj-alias");
+        std::os::unix::fs::symlink(&real_ws, &ws_alias).unwrap();
+        assert_eq!(
+            strip_workspace_prefix(&real_ws, &ws_alias.join("skills/shared")),
+            Some(PathBuf::from("skills/shared"))
+        );
+        assert_eq!(
+            strip_workspace_prefix(&ws_alias, &real_ws.join("skills/foo")),
+            Some(PathBuf::from("skills/foo"))
+        );
     }
 }
