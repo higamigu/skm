@@ -1308,3 +1308,56 @@ fn add_multi_skill_non_tty_lists_skills_one_per_line_with_descriptions() {
     assert!(stderr.contains("--skill <name> [--skill <name2>]"), "{stderr}");
     assert!(stderr.contains("--all"), "{stderr}");
 }
+
+#[test]
+fn friendly_errors_for_missing_local_path_bad_frontmatter_and_typo_ids() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    // 1. Missing local path does not fall through to git
+    let missing = env.skm(ws.path(), &["add", "./nope", "--no-sync"]);
+    assert_eq!(missing.status.code(), Some(3));
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing_err.contains("folder './nope' not found"), "{missing_err}");
+    assert!(!missing_err.contains("git command failed"), "{missing_err}");
+
+    // 2. SKILL.md without frontmatter shows a copy-pasteable header example (no "manifest error")
+    let bad_dir = ws.path().join("badskill");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(bad_dir.join("SKILL.md"), "# No header here\n").unwrap();
+    let bad = env.skm(ws.path(), &["add", "./badskill", "--no-sync"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(!bad_err.contains("manifest error"), "{bad_err}");
+    assert!(bad_err.contains("needs a header at the top"), "{bad_err}");
+    assert!(bad_err.contains("name: badskill"), "{bad_err}");
+
+    // 3. Typo'd skill/agent IDs get "did you mean" suggestions
+    let good_dir = ws.path().join("my-skill");
+    std::fs::create_dir_all(&good_dir).unwrap();
+    std::fs::write(
+        good_dir.join("SKILL.md"),
+        "---\nname: my-skill\ndescription: Good\n---\n# Good\n",
+    )
+    .unwrap();
+    assert!(env.skm(ws.path(), &["add", "./my-skill", "--no-sync"]).status.success());
+
+    let typo_rm = env.skm(ws.path(), &["remove", "my-skil"]);
+    assert_eq!(typo_rm.status.code(), Some(3));
+    let typo_rm_err = String::from_utf8_lossy(&typo_rm.stderr);
+    assert!(typo_rm_err.contains("did you mean 'my-skill'"), "{typo_rm_err}");
+
+    let typo_agent = env.skm(ws.path(), &["agents", "--pin", "claud"]);
+    assert_eq!(typo_agent.status.code(), Some(3));
+    let typo_agent_err = String::from_utf8_lossy(&typo_agent.stderr);
+    assert!(typo_agent_err.contains("did you mean 'claude'"), "{typo_agent_err}");
+}

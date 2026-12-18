@@ -2098,7 +2098,16 @@ fn validate_known_agent(
     if agents.iter().any(|a| a.id() == agent_id) {
         Ok(())
     } else {
-        Err(SkmError::UnknownAgent(agent_id.to_string()))
+        let mut valid: Vec<&str> = agents.iter().map(|a| a.id()).collect();
+        valid.sort_unstable();
+        valid.dedup();
+        let hint = skm_core::config::suggest_closest(agent_id, &valid)
+            .map(|s| format!(" (did you mean '{s}'?)"))
+            .unwrap_or_default();
+        Err(SkmError::UnknownAgent(format!(
+            "'{agent_id}'; valid agents: {}{hint}",
+            valid.join(", ")
+        )))
     }
 }
 
