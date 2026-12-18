@@ -1190,3 +1190,57 @@ fn init_writes_commented_manifest_notes_non_git_and_lists_agents() {
     assert!(manifest.contains("# How deployed skill folders are handled in Git:"));
     assert!(manifest.contains("# Where project skills are deployed:"));
 }
+
+#[test]
+fn add_relativizes_in_project_absolute_path_and_warns_for_external_path() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    // 1. Absolute path inside the project is stored as portable ./skills/inside
+    let inside_dir = ws.path().join("skills/inside");
+    std::fs::create_dir_all(&inside_dir).unwrap();
+    std::fs::write(
+        inside_dir.join("SKILL.md"),
+        "---\nname: inside\ndescription: In-project skill\n---\n# Inside\n",
+    )
+    .unwrap();
+    let abs_inside = inside_dir.to_string_lossy().to_string();
+    let out_in = env.skm(ws.path(), &["add", &abs_inside, "--no-sync"]);
+    assert!(
+        out_in.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_in.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_in.stderr).contains("outside this project"),
+        "unexpected warning for in-project skill"
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("path = \"./skills/inside\""), "{manifest}");
+
+    // 2. External absolute path in committed skm.toml emits a portability warning
+    let ext_dir = outside.path().join("ext-skill");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("SKILL.md"),
+        "---\nname: ext-skill\ndescription: External\n---\n# Ext\n",
+    )
+    .unwrap();
+    let abs_ext = ext_dir.to_string_lossy().to_string();
+    let out_ext = env.skm(ws.path(), &["add", &abs_ext, "--no-sync"]);
+    assert!(out_ext.status.success());
+    let stderr_ext = String::from_utf8_lossy(&out_ext.stderr);
+    assert!(stderr_ext.contains("outside this project"), "{stderr_ext}");
+    assert!(stderr_ext.contains("--local"), "{stderr_ext}");
+
+    // 3. External absolute path with --local does not warn
+    let out_local = env.skm(ws.path(), &["add", &abs_ext, "--local", "--no-sync"]);
+    assert!(out_local.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_local.stderr).contains("outside this project"),
+        "should not warn when --local is used"
+    );
+}
