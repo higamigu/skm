@@ -477,17 +477,68 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Normalizes `path` like [`normalize_lexical_path`], except that a `..` which would
+/// cancel a symlink (or a component below one) is resolved the way the filesystem
+/// resolves it.
+///
+/// The OS follows `link/..` to the parent of the link's *target*, not the directory
+/// holding the link, so lexically cancelling it would name a different directory.
+/// When any `..` is preceded by a symlink, the prefix up to the last `..` is
+/// canonicalized and the trailing components are appended unchanged, so a symlink
+/// after the last `..` keeps the path the user wrote.
+pub fn normalize_path_following_parent_symlinks(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let Some(last_parent) = comps
+        .iter()
+        .rposition(|c| matches!(c, Component::ParentDir))
+    else {
+        return normalize_lexical_path(path);
+    };
+    let head: PathBuf = comps[..=last_parent].iter().collect();
+    if !has_symlink_before_parent_dir(&head) {
+        return normalize_lexical_path(path);
+    }
+    match head.canonicalize() {
+        Ok(canon_head) => {
+            let tail: PathBuf = comps[last_parent + 1..].iter().collect();
+            normalize_lexical_path(&canon_head.join(tail))
+        }
+        Err(_) => normalize_lexical_path(path),
+    }
+}
+
+fn has_symlink_before_parent_dir(head: &Path) -> bool {
+    use std::path::Component;
+    let mut acc = PathBuf::new();
+    let mut saw_symlink = false;
+    for comp in head.components() {
+        acc.push(comp.as_os_str());
+        match comp {
+            Component::ParentDir if saw_symlink => return true,
+            Component::Normal(_)
+                if std::fs::symlink_metadata(&acc).is_ok_and(|m| m.file_type().is_symlink()) =>
+            {
+                saw_symlink = true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Returns `path` relative to `workspace_root` when `path` lies inside the workspace.
 ///
 /// Prefers lexical normalization (resolving `.` and `..` without following symlinks)
-/// so symlinks inside the workspace retain the path the user provided. Falls back to
-/// matching a canonicalized ancestor of `path` against the canonicalized workspace
-/// root (for example when the workspace itself is reached via a symlink such as
-/// macOS `/tmp` -> `/private/tmp`), still without following symlinks inside the
-/// workspace.
+/// so symlinks inside the workspace retain the path the user provided. A `..` that
+/// follows a symlink is resolved through the filesystem instead (see
+/// [`normalize_path_following_parent_symlinks`]). Falls back to matching a
+/// canonicalized ancestor of `path` against the canonicalized workspace root (for
+/// example when the workspace itself is reached via a symlink such as macOS
+/// `/tmp` -> `/private/tmp`), still without following symlinks inside the workspace.
 pub fn strip_workspace_prefix(workspace_root: &Path, path: &Path) -> Option<PathBuf> {
     let norm_ws = normalize_lexical_path(workspace_root);
-    let norm_path = normalize_lexical_path(path);
+    let norm_path = normalize_path_following_parent_symlinks(path);
     if let Ok(rel) = norm_path.strip_prefix(&norm_ws) {
         return Some(rel.to_path_buf());
     }
@@ -728,6 +779,37 @@ enabled = true
         assert_eq!(
             strip_workspace_prefix(&ws_alias, &real_ws.join("skills/foo")),
             Some(PathBuf::from("skills/foo"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_workspace_prefix_resolves_parent_dir_after_symlink_physically() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let pack = tmp.path().join("outside/pack");
+        let other_outside = tmp.path().join("outside/other");
+        std::fs::create_dir_all(ws.join("skills/other")).unwrap();
+        std::fs::create_dir_all(ws.join("vendor/foo")).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&other_outside).unwrap();
+        std::os::unix::fs::symlink(&pack, ws.join("skills/link")).unwrap();
+        std::os::unix::fs::symlink(ws.join("vendor/foo"), ws.join("skills/foo")).unwrap();
+
+        // `link/..` is the target's parent (outside/), not `skills/`
+        assert_eq!(
+            strip_workspace_prefix(&ws, &ws.join("skills/link/../other")),
+            None
+        );
+        // `..` before the symlink stays lexical; a symlink after the last `..` is kept
+        assert_eq!(
+            strip_workspace_prefix(&ws, &ws.join("skills/other/../foo")),
+            Some(PathBuf::from("skills/foo"))
+        );
+        // `..` after a symlink that points inside the workspace resolves to the real dir
+        assert_eq!(
+            strip_workspace_prefix(&ws, &ws.join("skills/foo/..")),
+            Some(PathBuf::from("vendor"))
         );
     }
 }
