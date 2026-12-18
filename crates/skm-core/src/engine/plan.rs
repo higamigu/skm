@@ -2,7 +2,7 @@ use crate::adapters::patcher::ConfigFormat;
 use crate::adapters::{ArtifactAdapter, FileDiff, PatchOp};
 use crate::agents::ResolvedAgent;
 use crate::config::{DeployStrategy, LinkMode};
-use crate::engine::deployer::{is_broken_link, link_points_to};
+use crate::engine::deployer::{is_broken_link, is_link_target, link_points_to};
 use crate::error::Result;
 use crate::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
 use crate::manifest::{GitMode, ResolvedManifest};
@@ -385,7 +385,7 @@ impl ArtifactAdapter for SkillAdapter {
                         || !bucket.supports_symlinks
                         || ctx.deploy_strategy == DeployStrategy::Copy;
                     let needs_strategy_switch = if effective_wants_copy {
-                        existing.strategy != DeployedStrategy::Copy
+                        existing.strategy != DeployedStrategy::Copy || is_link_target(target_path)
                     } else {
                         match ctx.deploy_strategy {
                             DeployStrategy::Symlink => {

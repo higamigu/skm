@@ -263,6 +263,18 @@ pub fn link_points_to(target_path: &Path, expected_dest: &Path) -> bool {
     }
 }
 
+/// Returns true if `target_path` is a symlink or (on Windows) a directory junction.
+pub fn is_link_target(target_path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(target_path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    if junction::exists(target_path).unwrap_or(false) {
+        return true;
+    }
+    meta.file_type().is_symlink()
+}
+
 /// Returns true if `target_path` is a broken symlink / missing link target.
 pub fn is_broken_link(target_path: &Path) -> bool {
     let meta = match std::fs::symlink_metadata(target_path) {

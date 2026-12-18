@@ -479,6 +479,7 @@ mod tests {
 
         let agy = descs.iter().find(|(d, _)| d.id == "agy").unwrap();
         assert!(agy.0.skills.shared_root_only);
+        assert!(!agy.0.skills.supports_symlinks);
         assert_eq!(
             agy.0.skills.shared_project_dir.as_deref(),
             Some(".agents/skills")
