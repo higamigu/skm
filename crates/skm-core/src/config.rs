@@ -456,7 +456,7 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// Normalizes `.` and `..` components lexically without accessing the filesystem.
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -486,8 +486,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// macOS `/tmp` -> `/private/tmp`), still without following symlinks inside the
 /// workspace.
 pub fn strip_workspace_prefix(workspace_root: &Path, path: &Path) -> Option<PathBuf> {
-    let norm_ws = normalize_lexical(workspace_root);
-    let norm_path = normalize_lexical(path);
+    let norm_ws = normalize_lexical_path(workspace_root);
+    let norm_path = normalize_lexical_path(path);
     if let Ok(rel) = norm_path.strip_prefix(&norm_ws) {
         return Some(rel.to_path_buf());
     }

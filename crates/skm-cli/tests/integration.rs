@@ -1640,6 +1640,89 @@ fn add_preserves_in_project_symlink_paths_instead_of_targets() {
 }
 
 #[test]
+fn add_refuses_silently_replacing_existing_skill_from_different_source_unless_replace_flag() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+
+    let skill_a = outside.path().join("skilla");
+    let skill_b = outside.path().join("skillb");
+    std::fs::create_dir_all(&skill_a).unwrap();
+    std::fs::create_dir_all(&skill_b).unwrap();
+    std::fs::write(
+        skill_a.join("SKILL.md"),
+        "---\nname: dup\ndescription: From A\n---\nA\n",
+    )
+    .unwrap();
+    std::fs::write(
+        skill_b.join("SKILL.md"),
+        "---\nname: dup\ndescription: From B\n---\nB\n",
+    )
+    .unwrap();
+
+    let a_str = skill_a.to_string_lossy().to_string();
+    let b_str = skill_b.to_string_lossy().to_string();
+
+    // 1. Initial add succeeds
+    let out1 = env.skm(ws.path(), &["add", &a_str, "--no-sync"]);
+    assert!(
+        out1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Re-adding the exact same source stays idempotent without --replace
+    let out_same = env.skm(ws.path(), &["add", &a_str, "--no-sync"]);
+    assert!(
+        out_same.status.success(),
+        "re-adding same source should remain idempotent: {}",
+        String::from_utf8_lossy(&out_same.stderr)
+    );
+
+    // 3. Re-adding same skill ID from a different source fails non-interactively
+    let out_diff = env.skm(ws.path(), &["add", &b_str, "--no-sync"]);
+    assert_eq!(
+        out_diff.status.code(),
+        Some(2),
+        "expected conflict exit code 2, got {:?}\nstdout: {}\nstderr: {}",
+        out_diff.status.code(),
+        String::from_utf8_lossy(&out_diff.stdout),
+        String::from_utf8_lossy(&out_diff.stderr)
+    );
+    let stderr_diff = String::from_utf8_lossy(&out_diff.stderr);
+    assert!(stderr_diff.contains("dup"), "{stderr_diff}");
+    assert!(stderr_diff.contains(&a_str), "{stderr_diff}");
+    assert!(stderr_diff.contains(&b_str), "{stderr_diff}");
+    assert!(stderr_diff.contains("--replace"), "{stderr_diff}");
+
+    // Manifest must still point to skill A
+    let manifest_after_reject = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(
+        manifest_after_reject.contains(&toml_path(&skill_a)),
+        "{manifest_after_reject}"
+    );
+    assert!(
+        !manifest_after_reject.contains(&toml_path(&skill_b)),
+        "{manifest_after_reject}"
+    );
+
+    // 4. Passing --replace explicitly overwrites the entry with skill B
+    let out_replace = env.skm(ws.path(), &["add", &b_str, "--replace", "--no-sync"]);
+    assert!(
+        out_replace.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_replace.stderr)
+    );
+    let manifest_after_replace = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(
+        manifest_after_replace.contains(&toml_path(&skill_b)),
+        "{manifest_after_replace}"
+    );
+}
+
+#[test]
 fn add_multi_skill_non_tty_lists_skills_one_per_line_with_descriptions() {
     let env = TestEnv::new();
     let ws = TempDir::new().unwrap();

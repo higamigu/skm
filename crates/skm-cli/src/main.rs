@@ -478,6 +478,9 @@ enum Commands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
+        /// Replace an existing skill entry if the same ID is already defined from a different source
+        #[arg(long)]
+        replace: bool,
     },
     /// Remove a skill from the manifest and unlink managed targets
     #[command(visible_alias = "rm")]
@@ -800,11 +803,13 @@ async fn run(cli: Cli) -> Result<i32> {
             global,
             local,
             no_sync,
+            replace,
         }) => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
             let ansi = Ansi::stdout();
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
             if preset {
                 let parsed = skm_core::git::parse_source_shorthand(&source);
@@ -851,19 +856,24 @@ async fn run(cli: Cli) -> Result<i32> {
                     if let Some(override_ref) = &ref_name {
                         resolved.entry.default_ref = Some(override_ref.clone());
                     }
-                    let added = engine.add_registry_skill(
-                        scope,
-                        ws,
-                        &resolved.provider_id,
-                        &resolved.entry,
-                        local,
-                    )?;
+                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                        engine.add_registry_skill(
+                            scope,
+                            ws,
+                            &resolved.provider_id,
+                            &resolved.entry,
+                            local,
+                            allow_rep,
+                        )
+                    })? {
+                        Some(id) => id,
+                        None => {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                    };
                     println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
-                } else if skills.is_empty()
-                    && !all
-                    && std::io::stdin().is_terminal()
-                    && std::io::stderr().is_terminal()
-                {
+                } else if skills.is_empty() && !all && interactive {
                     let base_dir = match scope {
                         LedgerScope::Project => {
                             ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
@@ -888,14 +898,23 @@ async fn run(cli: Cli) -> Result<i32> {
                             }
                         }
                     };
-                    let added = engine.add_source_candidates(
-                        scope,
-                        ws,
-                        &source,
-                        ref_name.as_deref(),
-                        &chosen,
-                        local,
-                    )?;
+                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                        engine.add_source_candidates(
+                            scope,
+                            ws,
+                            &source,
+                            ref_name.as_deref(),
+                            &chosen,
+                            local,
+                            allow_rep,
+                        )
+                    })? {
+                        Some(ids) => ids,
+                        None => {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                    };
                     println!(
                         "{} {} skill(s) to {scope_label}: {}",
                         ansi.green("Added"),
@@ -904,18 +923,27 @@ async fn run(cli: Cli) -> Result<i32> {
                     );
                     warn_if_external_local_source(scope, local, ws, &source);
                 } else {
-                    let added = engine.add_source(
-                        scope,
-                        ws,
-                        &AddSourceOptions {
-                            source: &source,
-                            skill_filter: None,
-                            skill_filters: &skills,
-                            all_skills: all,
-                            ref_name: ref_name.as_deref(),
-                            local_override_file: local,
-                        },
-                    )?;
+                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                        engine.add_source(
+                            scope,
+                            ws,
+                            &AddSourceOptions {
+                                source: &source,
+                                skill_filter: None,
+                                skill_filters: &skills,
+                                all_skills: all,
+                                ref_name: ref_name.as_deref(),
+                                local_override_file: local,
+                                replace: allow_rep,
+                            },
+                        )
+                    })? {
+                        Some(ids) => ids,
+                        None => {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                    };
                     println!(
                         "{} {} skill(s) to {scope_label}: {}",
                         ansi.green("Added"),
@@ -2188,6 +2216,54 @@ fn warn_if_external_local_source(scope: LedgerScope, local: bool, ws: Option<&Pa
             ))
         );
     }
+}
+
+fn run_with_replace_confirm<T, F>(interactive: bool, replace: bool, mut op: F) -> Result<Option<T>>
+where
+    F: FnMut(bool) -> Result<T>,
+{
+    match op(replace) {
+        Ok(val) => Ok(Some(val)),
+        Err(SkmError::SkillIdConflict { conflicts }) if interactive && !replace => {
+            if confirm_skill_replacement(&conflicts)? {
+                Ok(Some(op(true)?))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn confirm_skill_replacement(conflicts: &[skm_core::error::SkillSourceConflict]) -> Result<bool> {
+    let mut err = std::io::stderr();
+    if conflicts.len() == 1 {
+        let c = &conflicts[0];
+        writeln!(
+            err,
+            "Skill '{}' already exists from a different source:\n  current: {}\n  new:     {}",
+            c.skill_id, c.existing_source, c.new_source
+        )?;
+    } else {
+        writeln!(
+            err,
+            "{} skill(s) already exist from different sources:",
+            conflicts.len()
+        )?;
+        for c in conflicts {
+            writeln!(
+                err,
+                "  - '{}':\n      current: {}\n      new:     {}",
+                c.skill_id, c.existing_source, c.new_source
+            )?;
+        }
+    }
+    write!(err, "Replace existing entry? [y/N]: ")?;
+    err.flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
+    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
 }
 
 fn prompt_select_skills(
