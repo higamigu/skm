@@ -1,6 +1,6 @@
 use crate::app::{
     App, CellGlyph, DiscoverFocus, HookCellGlyph, HookListItem, McpCellGlyph, ModalState, Tab,
-    plan_groups,
+    conflict_is_resolvable, conflict_reason_plain, plan_groups,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -2062,7 +2062,7 @@ fn render_quit_modal(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
-    let rect = centered_rect(84, 78, area);
+    let rect = centered_rect(88, 84, area);
     frame.render_widget(Clear, rect);
     let (_, _, _, conflicts) = app.staged_counts();
     let title = format!(
@@ -2075,7 +2075,31 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
     if inner.height < 2 {
         return;
     }
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+
+    let selected_conflict = match app.plan.ops.get(app.diff_modal.selected_op) {
+        Some(SyncOp::SkipConflict {
+            artifact_id,
+            agent_ids,
+            target,
+            reason,
+        }) => Some((artifact_id, agent_ids, target, reason)),
+        _ => None,
+    };
+
+    let (list_area, guidance_area, footer_area) =
+        if selected_conflict.is_some() && inner.height >= 10 {
+            let guidance_height = if inner.height >= 16 { 9 } else { 6 };
+            let chunks = Layout::vertical([
+                Constraint::Min(3),
+                Constraint::Length(guidance_height),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+            (chunks[0], Some(chunks[1]), chunks[2])
+        } else {
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+            (chunks[0], None, chunks[1])
+        };
 
     let mut lines: Vec<Line> = Vec::new();
     if app.plan.ops.is_empty() {
@@ -2147,30 +2171,38 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                         target,
                         reason,
                     } => {
-                        let resolution = app.resolution_for(target);
+                        let plain = conflict_reason_plain(reason);
                         spans.push(Span::styled(
                             format!(
-                                "  ! conflict {artifact_id} [{}] -> {} ({reason:?}) ",
+                                "  ! conflict {artifact_id} [{}] -> {} — {plain} ",
                                 agent_ids.join(","),
                                 target.display()
                             ),
                             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                         ));
-                        for (res, label) in [
-                            (ConflictResolution::Adopt, "[A]dopt"),
-                            (ConflictResolution::Replace, "[R]eplace"),
-                            (ConflictResolution::Skip, "[S]kip"),
-                        ] {
-                            let style = if resolution == res {
-                                Style::default()
-                                    .fg(Color::Black)
-                                    .bg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default().fg(Color::Gray)
-                            };
-                            spans.push(Span::styled(label.to_string(), style));
-                            spans.push(Span::raw(" "));
+                        if conflict_is_resolvable(reason) {
+                            let resolution = app.resolution_for(target);
+                            for (res, label) in [
+                                (ConflictResolution::Adopt, "[A]dopt"),
+                                (ConflictResolution::Replace, "[R]eplace"),
+                                (ConflictResolution::Skip, "[S]kip"),
+                            ] {
+                                let style = if resolution == res {
+                                    Style::default()
+                                        .fg(Color::Black)
+                                        .bg(Color::Yellow)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(Color::Gray)
+                                };
+                                spans.push(Span::styled(label.to_string(), style));
+                                spans.push(Span::raw(" "));
+                            }
+                        } else {
+                            spans.push(Span::styled(
+                                "[Skipped — manual fix required]",
+                                Style::default().fg(Color::Yellow),
+                            ));
                         }
                         None
                     }
@@ -2268,7 +2300,7 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    let visible_height = chunks[0].height as usize;
+    let visible_height = list_area.height as usize;
     let mut selected_line_idx = 0usize;
     if let Some(pos) = app
         .plan
@@ -2299,14 +2331,147 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Text::from(lines))
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        chunks[0],
+        list_area,
     );
+
+    if let (Some(g_area), Some((artifact_id, agent_ids, target, reason))) =
+        (guidance_area, selected_conflict)
+    {
+        render_conflict_guidance(
+            frame,
+            g_area,
+            artifact_id,
+            agent_ids,
+            target,
+            reason,
+            app.resolution_for(target),
+        );
+    }
+
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "j/k move · a Adopt · r Replace · s Skip · Enter apply · Esc cancel",
             Style::default().fg(Color::Yellow),
         ))),
-        chunks[1],
+        footer_area,
+    );
+}
+
+fn render_conflict_guidance(
+    frame: &mut Frame,
+    area: Rect,
+    artifact_id: &str,
+    agent_ids: &[String],
+    target: &std::path::Path,
+    reason: &skm_core::engine::plan::ConflictReason,
+    resolution: ConflictResolution,
+) {
+    use skm_core::engine::plan::ConflictReason;
+
+    let block = Block::bordered()
+        .title(" Conflict details & consequences ")
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let agents = agent_ids.join(", ");
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Item: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                artifact_id.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  [{agents}]  ->  "),
+                Style::default().fg(Color::Gray),
+            ),
+            Span::raw(target.display().to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled("Why:  ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                conflict_reason_plain(reason),
+                Style::default().fg(Color::Red),
+            ),
+        ]),
+    ];
+
+    if conflict_is_resolvable(reason) {
+        let is_config = matches!(
+            reason,
+            ConflictReason::UnmanagedConfigKey { .. } | ConflictReason::ConfigKeyDrift { .. }
+        );
+        let adopt_desc = if is_config {
+            "Take ownership in skm and overwrite this config entry with skm's definition; managed on future syncs."
+        } else if matches!(reason, ConflictReason::LocalEditsDetected) {
+            "Overwrite local edits with skm's version (or remove if unstaged) and keep managing this target."
+        } else {
+            "Take ownership in skm by replacing the existing path with skm's version; managed on future syncs."
+        };
+        let replace_desc = if is_config {
+            "Overwrite this config entry with skm's definition and track it in skm going forward."
+        } else {
+            "Overwrite the existing files at this target with skm's version and manage going forward."
+        };
+        let skip_desc = if is_config {
+            "Leave your existing config entry untouched and skip syncing this item (safe default)."
+        } else {
+            "Leave your existing files untouched on disk and skip syncing this target (safe default)."
+        };
+
+        for (choice, tag, desc) in [
+            (ConflictResolution::Adopt, "[A]dopt  ", adopt_desc),
+            (ConflictResolution::Replace, "[R]eplace", replace_desc),
+            (ConflictResolution::Skip, "[S]kip   ", skip_desc),
+        ] {
+            let active = resolution == choice;
+            let marker = if active { "▶ " } else { "  " };
+            let tag_style = if active {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{marker}{tag} "), tag_style),
+                Span::raw(desc),
+            ]));
+        }
+
+        lines.push(Line::from(Span::styled(
+            "Warning: Adopt and Replace overwrite existing content with no automatic backup — copy or git-commit files first to keep them.",
+            Style::default().fg(Color::Yellow),
+        )));
+    } else {
+        let guidance = match reason {
+            ConflictReason::MissingRecipeBinary { binary } => format!(
+                "Action: Install '{binary}' on your PATH, then press r to re-scan. (Skipped until resolved.)"
+            ),
+            ConflictReason::RecipeVersionTooLow {
+                binary, required, ..
+            } => format!(
+                "Action: Upgrade '{binary}' to {required} or newer, then press r to re-scan. (Skipped until resolved.)"
+            ),
+            ConflictReason::InvalidMcpServer { .. } => {
+                "Action: Fix the invalid MCP server entry in skm.toml, then press r to re-scan."
+                    .to_string()
+            }
+            ConflictReason::UntrustedRecipeCommand { hint, .. } => {
+                format!("Skipped for safety. {hint}")
+            }
+            _ => "Skipped — fix the underlying issue and press r to re-scan.".to_string(),
+        };
+        lines.push(Line::from(Span::styled(
+            guidance,
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
     );
 }
 
