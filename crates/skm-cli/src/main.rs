@@ -728,21 +728,38 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 Some(_) => {}
             }
-            let active_agents: Vec<String> = probe_agents(&engine.paths, &engine.config, Some(&cwd))?
-                .into_iter()
-                .filter(|a| a.state.included_in_sync())
-                .map(|a| a.descriptor.name)
-                .collect();
-            if active_agents.is_empty() {
-                println!(
-                    "{}",
-                    ansi.dim("No supported agents detected yet (run `skm agents --all` to view or pin agents).")
-                );
-            } else {
-                println!(
-                    "Skills added here will sync to: {}",
-                    active_agents.join(", ")
-                );
+            // skm.toml is already written at this point, so a failed agent probe must not turn
+            // a successful init into a non-zero exit; warn and skip the summary instead.
+            let active_agents: Option<Vec<String>> =
+                match probe_agents(&engine.paths, &engine.config, Some(&cwd)) {
+                    Ok(probed) => Some(
+                        probed
+                            .into_iter()
+                            .filter(|a| a.state.included_in_sync())
+                            .map(|a| a.descriptor.name)
+                            .collect(),
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "{}",
+                            Ansi::stderr().yellow(&format!(
+                                "Warning: could not detect agents ({err}); run `skm agents --all` to check."
+                            ))
+                        );
+                        None
+                    }
+                };
+            match active_agents {
+                Some(agents) if agents.is_empty() => {
+                    println!(
+                        "{}",
+                        ansi.dim("No supported agents detected yet (run `skm agents --all` to view or pin agents).")
+                    );
+                }
+                Some(agents) => {
+                    println!("Skills added here will sync to: {}", agents.join(", "));
+                }
+                None => {}
             }
             if !added.is_empty() {
                 println!(
@@ -886,18 +903,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         added.len(),
                         added.join(", ")
                     );
-                    if scope == LedgerScope::Project
-                        && !local
-                        && let Some(ws_root) = ws
-                        && is_local_path_outside_workspace(ws_root, &source)
-                    {
-                        eprintln!(
-                            "{}",
-                            Ansi::stderr().yellow(&format!(
-                                "Warning: local path '{source}' is outside this project and may not work on other machines. Use `--local` (writes to gitignored skm.local.toml) or move the skill inside the project."
-                            ))
-                        );
-                    }
+                    warn_if_external_local_source(scope, local, ws, &source);
                 } else {
                     let added = engine.add_source(
                         scope,
@@ -917,18 +923,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         added.len(),
                         added.join(", ")
                     );
-                    if scope == LedgerScope::Project
-                        && !local
-                        && let Some(ws_root) = ws
-                        && is_local_path_outside_workspace(ws_root, &source)
-                    {
-                        eprintln!(
-                            "{}",
-                            Ansi::stderr().yellow(&format!(
-                                "Warning: local path '{source}' is outside this project and may not work on other machines. Use `--local` (writes to gitignored skm.local.toml) or move the skill inside the project."
-                            ))
-                        );
-                    }
+                    warn_if_external_local_source(scope, local, ws, &source);
                 }
             }
 
@@ -1959,6 +1954,28 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
     }
 }
 
+/// Warns when a local skill path outside the project is written to the committed skm.toml,
+/// since that path will not resolve on other machines.
+fn warn_if_external_local_source(
+    scope: LedgerScope,
+    local: bool,
+    ws: Option<&Path>,
+    source: &str,
+) {
+    if scope == LedgerScope::Project
+        && !local
+        && let Some(ws_root) = ws
+        && is_local_path_outside_workspace(ws_root, source)
+    {
+        eprintln!(
+            "{}",
+            Ansi::stderr().yellow(&format!(
+                "Warning: local path '{source}' is outside this project and may not work on other machines. Use `--local` (writes to gitignored skm.local.toml) or move the skill inside the project."
+            ))
+        );
+    }
+}
+
 fn prompt_select_skills(
     source: &str,
     candidates: &[skm_core::engine::SourceSkillCandidate],
@@ -1969,7 +1986,8 @@ fn prompt_select_skills(
         let desc = c
             .description
             .as_deref()
-            .filter(|d| !d.is_empty())
+            .map(|d| d.chars().filter(|ch| !ch.is_control()).collect::<String>())
+            .filter(|d| !d.trim().is_empty())
             .map(|d| format!(" — {d}"))
             .unwrap_or_default();
         writeln!(err, "  {:>2}. {}{}", idx + 1, c.name, desc)?;
