@@ -334,7 +334,7 @@ recipes/        # embedded built-in external hook recipes (e.g. rtk.toml)
 docs/           # DESIGN.md and DESIGN-rev1.md architecture specifications
 ```
 
-CI runs the workspace test suite on Ubuntu, macOS, and Windows plus clippy with warnings denied ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+CI runs the workspace test suite plus clippy with warnings denied ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Ubuntu and Windows run on every push and pull request. Because GitHub's macOS runners often have long queues, macOS runs on pushes to `main`, on manual runs (`gh workflow run ci.yml --ref <branch>`), and on pull requests labelled `ci:macos`.
 
 Architecture details are documented in [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md).
 
