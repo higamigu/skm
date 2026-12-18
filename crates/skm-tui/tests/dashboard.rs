@@ -1558,3 +1558,39 @@ agents = ["claude"]
         "expected description -> body -> store -> lock order:\n{screen}"
     );
 }
+
+#[tokio::test]
+async fn conflict_modal_explains_reason_and_consequences_in_plain_language() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Canonical Body");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let unmanaged = env.ws.join(".claude/skills/demo-skill");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    std::fs::write(unmanaged.join("CUSTOM.txt"), "precious user note").unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.modal, Some(ModalState::DiffApply));
+
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        !screen.contains("UnmanagedExisting"),
+        "raw enum debug name should not appear:\n{screen}"
+    );
+    assert!(
+        screen.contains("existing files at this path are not managed by skm"),
+        "plain-language reason missing:\n{screen}"
+    );
+    assert!(
+        screen.contains("Conflict details & consequences"),
+        "conflict guidance panel missing:\n{screen}"
+    );
+    assert!(screen.contains("demo-skill"), "{screen}");
+    assert!(screen.contains("claude"), "{screen}");
+    assert!(screen.contains("no automatic backup"), "{screen}");
+    assert!(screen.contains("safe default"), "{screen}");
+}

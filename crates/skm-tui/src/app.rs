@@ -5,7 +5,7 @@ use crate::worker::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use skm_core::agents::{AgentState, ResolvedAgent};
 use skm_core::config::{AppPaths, GlobalConfig, atomic_write};
-use skm_core::engine::plan::{RecipeAction, SyncOp, SyncPlan};
+use skm_core::engine::plan::{ConflictReason, RecipeAction, SyncOp, SyncPlan};
 use skm_core::engine::{
     CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, McpCellStatus,
 };
@@ -1221,7 +1221,7 @@ impl App {
                 && artifact_id == skill_id
                 && agent_ids.iter().any(|a| a == agent_id)
             {
-                return Some((format!("{reason:?}"), target.clone()));
+                return Some((conflict_reason_plain(reason), target.clone()));
             }
         }
         None
@@ -2182,7 +2182,13 @@ impl App {
     fn set_conflict_resolution(&mut self, resolution: ConflictResolution) {
         let selected_op = self.diff_modal.selected_op;
         match self.plan.ops.get(selected_op) {
-            Some(SyncOp::SkipConflict { target, .. }) => {
+            Some(SyncOp::SkipConflict { target, reason, .. }) => {
+                if !conflict_is_resolvable(reason) && resolution != ConflictResolution::Skip {
+                    self.toast_info(
+                        "This conflict cannot be resolved with Adopt/Replace — fix the underlying issue and press r to re-scan",
+                    );
+                    return;
+                }
                 let target = target.clone();
                 self.diff_modal.resolutions.insert(target, resolution);
             }
@@ -2908,6 +2914,51 @@ pub fn tab_for_digit(c: char) -> Option<Tab> {
         '5' => Some(Tab::Mcp),
         '6' => Some(Tab::Hooks),
         _ => None,
+    }
+}
+
+pub(crate) fn conflict_is_resolvable(reason: &ConflictReason) -> bool {
+    matches!(
+        reason,
+        ConflictReason::UnmanagedExisting
+            | ConflictReason::LocalEditsDetected
+            | ConflictReason::BrokenLink
+            | ConflictReason::UnmanagedConfigKey { .. }
+            | ConflictReason::ConfigKeyDrift { .. }
+    )
+}
+
+pub(crate) fn conflict_reason_plain(reason: &ConflictReason) -> String {
+    match reason {
+        ConflictReason::UnmanagedExisting => {
+            "existing files at this path are not managed by skm".to_string()
+        }
+        ConflictReason::LocalEditsDetected => {
+            "copied target has local edits since the last skm sync".to_string()
+        }
+        ConflictReason::BrokenLink => "broken symlink at this target path".to_string(),
+        ConflictReason::UnmanagedConfigKey { key } => {
+            format!("config entry '{key}' already exists and is not managed by skm")
+        }
+        ConflictReason::ConfigKeyDrift { key } => {
+            format!("managed config entry '{key}' was edited outside skm")
+        }
+        ConflictReason::MissingRecipeBinary { binary } => {
+            format!("required command '{binary}' was not found on PATH")
+        }
+        ConflictReason::RecipeVersionTooLow {
+            binary,
+            found,
+            required,
+        } => {
+            format!("'{binary}' version {found} is older than required {required}")
+        }
+        ConflictReason::InvalidMcpServer { message } => {
+            format!("invalid MCP server config: {message}")
+        }
+        ConflictReason::UntrustedRecipeCommand { source, .. } => {
+            format!("untrusted recipe command from {source}")
+        }
     }
 }
 
