@@ -1007,3 +1007,115 @@ ignored = ["codex", "cursor", "opencode", "pi"]
     assert!(std::fs::symlink_metadata(&agy_target).is_err());
     assert!(std::fs::symlink_metadata(&claude_target).is_err());
 }
+
+#[test]
+fn cli_ux_shortcuts_auto_adopt_init_multi_skill_and_mcp_hook_shorthands() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+
+    let repos_dir = TempDir::new().unwrap();
+    let (bare, _upstream) = create_multi_skill_bare_repo(repos_dir.path());
+    let bare_arg = toml_path(&bare);
+
+    // 1. `skm init` auto-adopts existing project skills and syncs in one command
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let preexisting = ws.path().join(".claude/skills/preexisting");
+    std::fs::create_dir_all(&preexisting).unwrap();
+    std::fs::write(
+        preexisting.join("SKILL.md"),
+        "---\nname: preexisting\ndescription: Already there\n---\n# Preexisting\n",
+    )
+    .unwrap();
+
+    let init_out = env.skm(ws.path(), &["init"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&init_out.stdout).contains("Adopted 1 existing skill"),
+        "stdout: {}",
+        String::from_utf8_lossy(&init_out.stdout)
+    );
+    let manifest_raw = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest_raw.contains("[skills.preexisting]"));
+
+    // 2. `skm i` alias with repeatable `-s` adds multiple skills in one command
+    let add_out = env.skm(
+        ws.path(),
+        &[
+            "i",
+            &bare_arg,
+            "-s",
+            "alpha-skill",
+            "-s",
+            "beta-skill",
+            "--ref",
+            "main",
+        ],
+    );
+    assert!(
+        add_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    assert!(ws.path().join(".claude/skills/alpha-skill/SKILL.md").is_file());
+    assert!(ws.path().join(".claude/skills/beta-skill/SKILL.md").is_file());
+
+    // 3. `skm ls` alias works
+    let ls_out = env.skm(ws.path(), &["ls"]);
+    assert!(ls_out.status.success());
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_stdout.contains("alpha-skill"));
+    assert!(ls_stdout.contains("beta-skill"));
+
+    // 4. `skm mcp add` shorthand with `-- <cmd> [args...]` and auto-inferred URL transport
+    let mcp_stdio = env.skm(
+        ws.path(),
+        &["mcp", "add", "pg", "--", "npx", "-y", "@pkg/server"],
+    );
+    assert!(
+        mcp_stdio.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mcp_stdio.stderr)
+    );
+    let mcp_http = env.skm(
+        ws.path(),
+        &["mcp", "add", "remote", "https://mcp.example.com/v1"],
+    );
+    assert!(
+        mcp_http.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mcp_http.stderr)
+    );
+    let manifest_after = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest_after.contains("command = \"npx\""), "{manifest_after}");
+    assert!(manifest_after.contains("transport = \"http\""), "{manifest_after}");
+    assert!(
+        manifest_after.contains("url = \"https://mcp.example.com/v1\""),
+        "{manifest_after}"
+    );
+
+    // 5. `skm hooks add` with `-- <cmd>` and `skm hooks disable` alias
+    let hook_out = env.skm(
+        ws.path(),
+        &["hooks", "add", "guard", "-e", "pre-tool-use", "--", "./scripts/guard.sh"],
+    );
+    assert!(
+        hook_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+    assert!(env.skm(ws.path(), &["hooks", "disable", "guard"]).status.success());
+    assert!(env.skm(ws.path(), &["rm", "beta-skill"]).status.success());
+    assert!(!ws.path().join(".claude/skills/beta-skill").exists());
+}
