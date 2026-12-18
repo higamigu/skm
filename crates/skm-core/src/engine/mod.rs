@@ -1,48 +1,47 @@
 pub mod deployer;
 pub mod plan;
 
+use crate::adapters::ArtifactAdapter;
 use crate::adapters::hooks::{
-    recipe_content_hash, recipe_managed_key, recipe_target_path, render_native_hook,
-    resolve_recipe_for_hook, untrusted_recipe_source, HookAdapter,
-    StoredArrayHookMetadata,
+    HookAdapter, StoredArrayHookMetadata, recipe_content_hash, recipe_managed_key,
+    recipe_target_path, render_native_hook, resolve_recipe_for_hook, untrusted_recipe_source,
 };
 use crate::adapters::mcp::{
-    collect_mcp_env_refs, hash_json_value, render_mcp_entry, validate_mcp_secrets,
-    validate_mcp_spec, McpAdapter,
+    McpAdapter, collect_mcp_env_refs, hash_json_value, render_mcp_entry, validate_mcp_secrets,
+    validate_mcp_spec,
 };
 use crate::adapters::patcher::{
-    encode_key_path, patcher_for_format, read_config_key, ConfigFormat, JsoncConfigPatcher,
-    TomlConfigPatcher,
+    ConfigFormat, JsoncConfigPatcher, TomlConfigPatcher, encode_key_path, patcher_for_format,
+    read_config_key,
 };
-use crate::adapters::ArtifactAdapter;
-use crate::agents::{load_descriptors, probe_agents, AgentState, ResolvedAgent};
+use crate::agents::{AgentState, ResolvedAgent, load_descriptors, probe_agents};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig};
 use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md};
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
     remove_managed_target,
 };
+pub use crate::engine::plan::{ConflictReason, ConflictResolution};
 use crate::engine::plan::{
     MaterializedSkill, PlanContext, RecipeAction, SkillAdapter, SyncOp, SyncPlan,
 };
-pub use crate::engine::plan::{ConflictReason, ConflictResolution};
 use crate::error::{Result, SkmError};
 use crate::git::{
-    fenced_exclude_needs_update, resolve_git_exclude_file, workspace_fence_key,
-    write_fenced_exclude_block, GitClient,
+    GitClient, fenced_exclude_needs_update, resolve_git_exclude_file, workspace_fence_key,
+    write_fenced_exclude_block,
 };
 use crate::ledger::{
     ArtifactKind, DeployedStrategy, LedgerEntry, LedgerScope, OwnershipLedger, StateLock,
 };
 use crate::manifest::{
-    init_manifest_file, merged_preset_specs, remove_hook_from_manifest, remove_mcp_from_manifest,
-    resolve_manifest, upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_skill_in_manifest,
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, LockedPreset,
     LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
-    PresetSpec, ResolvedManifest, SkillSpec,
+    PresetSpec, ResolvedManifest, SkillSpec, init_manifest_file, merged_preset_specs,
+    remove_hook_from_manifest, remove_mcp_from_manifest, resolve_manifest, upsert_hook_in_manifest,
+    upsert_mcp_in_manifest, upsert_skill_in_manifest,
 };
-use crate::recipes::{check_recipe_health, probe_recipes, run_recipe_command, ResolvedRecipe};
-use crate::store::{hash_directory, validate_leaf_tree_no_escape, validate_skill_id, ContentStore};
+use crate::recipes::{ResolvedRecipe, check_recipe_health, probe_recipes, run_recipe_command};
+use crate::store::{ContentStore, hash_directory, validate_leaf_tree_no_escape, validate_skill_id};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -223,9 +222,13 @@ pub struct DoctorReport {
 
 impl DoctorReport {
     pub fn has_issues(&self) -> bool {
-        self.diagnostics
-            .iter()
-            .any(|d| !d.fixed && matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
+        self.diagnostics.iter().any(|d| {
+            !d.fixed
+                && matches!(
+                    d.severity,
+                    DiagnosticSeverity::Error | DiagnosticSeverity::Warning
+                )
+        })
     }
 
     /// Returns true if any unfixed diagnostic can be auto-repaired by `skm doctor --fix`.
@@ -360,9 +363,7 @@ impl Engine {
             let force_this_preset = force_fetch_presets
                 && match update_filter {
                     None => true,
-                    Some(filter) => {
-                        filter == preset_id || filter == format!("preset:{preset_id}")
-                    }
+                    Some(filter) => filter == preset_id || filter == format!("preset:{preset_id}"),
                 };
             let canonical_source = GitClient::normalize_source_url(&preset_spec.source);
             let matching_lock = if force_this_preset {
@@ -412,12 +413,11 @@ impl Engine {
                 });
             }
 
-            let parsed: PresetManifest = toml::from_str(&raw_preset).map_err(|e| {
-                SkmError::Manifest {
+            let parsed: PresetManifest =
+                toml::from_str(&raw_preset).map_err(|e| SkmError::Manifest {
                     path: PathBuf::from(format!("preset:{preset_id}:{}", preset_spec.path)),
                     message: e.to_string(),
-                }
-            })?;
+                })?;
 
             let new_locked = LockedPreset {
                 id: preset_id.clone(),
@@ -436,7 +436,9 @@ impl Engine {
 
         // Prune locked presets that were removed from the manifest.
         let preset_count = lockfile.presets.len();
-        lockfile.presets.retain(|p| merged_presets.contains_key(&p.id));
+        lockfile
+            .presets
+            .retain(|p| merged_presets.contains_key(&p.id));
         if lockfile.presets.len() != preset_count {
             lock_dirty = true;
         }
@@ -586,8 +588,7 @@ impl Engine {
                     None => true,
                     Some(filter) => {
                         let preset_filter = filter.strip_prefix("preset:").unwrap_or(filter);
-                        skill_id == filter
-                            || entry.from_preset.as_deref() == Some(preset_filter)
+                        skill_id == filter || entry.from_preset.as_deref() == Some(preset_filter)
                     }
                 };
 
@@ -609,7 +610,10 @@ impl Engine {
             // Fast offline path: if locked (with matching source/subpath/ref) and blob already exists with matching hash, skip git!
             if let Some(locked) = &existing_lock {
                 let candidate_blob = self.store.blob_path_for_hash(&locked.content_hash);
-                if self.store.verify_blob(&candidate_blob, &locked.content_hash)? {
+                if self
+                    .store
+                    .verify_blob(&candidate_blob, &locked.content_hash)?
+                {
                     materialized.insert(
                         skill_id.clone(),
                         MaterializedSkill {
@@ -673,7 +677,8 @@ impl Engine {
             }
 
             // Phase 2b: batch-prefetch missing promisor blobs across all skills sharing a repo+commit
-            let mut prefetch_groups: BTreeMap<(String, String), Vec<Option<&str>>> = BTreeMap::new();
+            let mut prefetch_groups: BTreeMap<(String, String), Vec<Option<&str>>> =
+                BTreeMap::new();
             for (item, checkout) in &resolved_git {
                 let subpaths = prefetch_groups
                     .entry((
@@ -687,11 +692,10 @@ impl Engine {
                 }
             }
             for ((canonical_url, resolved_commit), subpaths) in prefetch_groups {
-                if let Ok(missing) = self.git.missing_objects_for_trees(
-                    &canonical_url,
-                    &resolved_commit,
-                    &subpaths,
-                ) && !missing.is_empty()
+                if let Ok(missing) =
+                    self.git
+                        .missing_objects_for_trees(&canonical_url, &resolved_commit, &subpaths)
+                    && !missing.is_empty()
                 {
                     on_progress(SyncProgress::PrefetchingBlobs {
                         source: canonical_url.clone(),
@@ -817,21 +821,21 @@ impl Engine {
         }
 
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let (resolved, mut lockfile, preset_lock_dirty) = self
-            .load_and_resolve_manifest_filtered(
-                scope,
-                workspace_root,
-                opts.force_fetch,
-                opts.update_filter.as_deref(),
-                &mut on_progress,
-            )?;
+        let (resolved, mut lockfile, preset_lock_dirty) = self.load_and_resolve_manifest_filtered(
+            scope,
+            workspace_root,
+            opts.force_fetch,
+            opts.update_filter.as_deref(),
+            &mut on_progress,
+        )?;
         validate_scope_agent_selections(&base_path, &local_path, &resolved, &agents)?;
         if let Some(target_id) = opts.update_filter.as_deref() {
             let preset_id = target_id.strip_prefix("preset:").unwrap_or(target_id);
             let known_skill = resolved.skills.contains_key(target_id);
             let known_preset = resolved.presets.contains_key(preset_id);
             if !known_skill && !known_preset {
-                let mut candidates: Vec<&str> = resolved.skills.keys().map(String::as_str).collect();
+                let mut candidates: Vec<&str> =
+                    resolved.skills.keys().map(String::as_str).collect();
                 candidates.extend(resolved.presets.keys().map(String::as_str));
                 return Err(self.unknown_artifact_error(
                     ArtifactKind::Skill,
@@ -900,17 +904,18 @@ impl Engine {
         // Compute project Git exclude op only when the fenced block would actually change
         if scope == LedgerScope::Project
             && let Some(ws) = workspace_root
-                && let Some(exclude_file) = resolve_git_exclude_file(ws, git_mode)? {
-                    let entries = compute_desired_exclude_entries(ws, &ledger, &ops);
-                    let workspace_key = workspace_fence_key(ws);
-                    if fenced_exclude_needs_update(&exclude_file, &workspace_key, &entries)? {
-                        ops.push(SyncOp::UpdateGitExclude {
-                            exclude_file,
-                            workspace_key,
-                            entries,
-                        });
-                    }
-                }
+            && let Some(exclude_file) = resolve_git_exclude_file(ws, git_mode)?
+        {
+            let entries = compute_desired_exclude_entries(ws, &ledger, &ops);
+            let workspace_key = workspace_fence_key(ws);
+            if fenced_exclude_needs_update(&exclude_file, &workspace_key, &entries)? {
+                ops.push(SyncOp::UpdateGitExclude {
+                    exclude_file,
+                    workspace_key,
+                    entries,
+                });
+            }
+        }
 
         let plan = SyncPlan {
             scope: Some(scope),
@@ -938,7 +943,8 @@ impl Engine {
             .iter()
             .map(|a| format!("{} ({})", a.descriptor.name, a.id()))
             .collect();
-        let configured_artifacts = resolved.skills.len() + resolved.mcp.len() + resolved.hooks.len();
+        let configured_artifacts =
+            resolved.skills.len() + resolved.mcp.len() + resolved.hooks.len();
         let detected_agents: Vec<String> = agents
             .iter()
             .filter(|a| a.state.included_in_sync())
@@ -1186,14 +1192,13 @@ impl Engine {
         let mut expanded_presets = BTreeMap::new();
         for (preset_id, preset_spec) in merged_preset_specs(&base, local.as_ref()) {
             if let Some(locked) = lockfile.find_preset(&preset_id)
-                && let Ok(raw) = self.git.show_file(
-                    &locked.source,
-                    &locked.resolved_commit,
-                    &preset_spec.path,
-                )
-                    && let Ok(parsed) = toml::from_str::<PresetManifest>(&raw) {
-                        expanded_presets.insert(preset_id.clone(), parsed);
-                    }
+                && let Ok(raw) =
+                    self.git
+                        .show_file(&locked.source, &locked.resolved_commit, &preset_spec.path)
+                && let Ok(parsed) = toml::from_str::<PresetManifest>(&raw)
+            {
+                expanded_presets.insert(preset_id.clone(), parsed);
+            }
         }
         let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
         validate_resolved_agents(&resolved, &base_path, &agents)?;
@@ -1250,9 +1255,7 @@ impl Engine {
                 let target = agent
                     .target_skills_dir(scope, workspace_root, link_mode)
                     .map(|d| d.join(skill_id));
-                if desired_for_agent
-                    && let Some(t) = &target
-                {
+                if desired_for_agent && let Some(t) = &target {
                     desired_targets.insert(t.clone());
                 }
 
@@ -1490,7 +1493,8 @@ impl Engine {
                     let target = recipe_target_path(scope, workspace_root, hook_id);
                     let mkey = recipe_managed_key(hook_id);
                     desired_hook_keys.insert((target.clone(), mkey.clone()));
-                    let resolved_recipe = resolve_recipe_for_hook(hook_id, &entry.spec, &recipes).ok();
+                    let resolved_recipe =
+                        resolve_recipe_for_hook(hook_id, &entry.spec, &recipes).ok();
                     let recipe_id = resolved_recipe
                         .as_ref()
                         .map(|(d, _)| d.id.clone())
@@ -1500,9 +1504,7 @@ impl Engine {
                         .as_ref()
                         .map(|(d, _)| d.binary.clone())
                         .or_else(|| entry.spec.binary.clone());
-                    let binary_found = resolved_recipe
-                        .as_ref()
-                        .is_some_and(|(_, bp)| bp.is_some());
+                    let binary_found = resolved_recipe.as_ref().is_some_and(|(_, bp)| bp.is_some());
                     let led = ledger.find_by_target_and_key(&target, &mkey);
                     let recipe_installed = led.is_some();
                     // Up to date only if the ledger hash matches what sync would install now.
@@ -1512,8 +1514,8 @@ impl Engine {
                         }
                         _ => false,
                     };
-                    let untrusted = !recipe_current
-                        && untrusted_recipe_source(entry, scope, false).is_some();
+                    let untrusted =
+                        !recipe_current && untrusted_recipe_source(entry, scope, false).is_some();
                     let recipe_conflict = !binary_found || untrusted;
                     if recipe_conflict {
                         conflicts += 1;
@@ -1591,9 +1593,10 @@ impl Engine {
                             }
                             Some(l) => {
                                 if is_toml {
-                                    let disk = read_config_key(&target_file, ConfigFormat::Toml, &mkey)
-                                        .ok()
-                                        .flatten();
+                                    let disk =
+                                        read_config_key(&target_file, ConfigFormat::Toml, &mkey)
+                                            .ok()
+                                            .flatten();
                                     match disk {
                                         Some(dv) if hash_json_value(&dv) == l.content_hash => {
                                             HookCellStatus::Synced
@@ -1612,7 +1615,8 @@ impl Engine {
                                         .managed_value_json
                                         .as_deref()
                                         .and_then(|raw| {
-                                            serde_json::from_str::<StoredArrayHookMetadata>(raw).ok()
+                                            serde_json::from_str::<StoredArrayHookMetadata>(raw)
+                                                .ok()
                                         })
                                         .is_some_and(|meta| {
                                             let target_item: Option<serde_json::Value> =
@@ -1690,13 +1694,15 @@ impl Engine {
         workspace_root: Option<&Path>,
         skill_filter: Option<&str>,
     ) -> Result<Vec<UpdateCheckItem>> {
-        let (resolved, lockfile, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        let (resolved, lockfile, _) =
+            self.load_and_resolve_manifest(scope, workspace_root, false)?;
         if let Some(id) = skill_filter {
             let preset_id = id.strip_prefix("preset:").unwrap_or(id);
             let known_skill = resolved.skills.contains_key(id);
             let known_preset = resolved.presets.contains_key(preset_id);
             if !known_skill && !known_preset {
-                let mut candidates: Vec<&str> = resolved.skills.keys().map(String::as_str).collect();
+                let mut candidates: Vec<&str> =
+                    resolved.skills.keys().map(String::as_str).collect();
                 candidates.extend(resolved.presets.keys().map(String::as_str));
                 return Err(self.unknown_artifact_error(
                     ArtifactKind::Skill,
@@ -1712,18 +1718,16 @@ impl Engine {
         let mut items = Vec::new();
         for (skill_id, entry) in &resolved.skills {
             if let Some(filter) = skill_filter
-                && skill_id != filter {
-                    continue;
-                }
+                && skill_id != filter
+            {
+                continue;
+            }
             let Some(source) = entry.spec.source.as_deref() else {
                 continue;
             };
-            let latest = self.git.ensure_commit(
-                source,
-                entry.spec.ref_name.as_deref(),
-                None,
-                true,
-            )?;
+            let latest =
+                self.git
+                    .ensure_commit(source, entry.spec.ref_name.as_deref(), None, true)?;
             let current = lockfile
                 .find_skill(skill_id)
                 .and_then(|l| l.resolved_commit.clone());
@@ -1742,12 +1746,9 @@ impl Engine {
                     continue;
                 }
             }
-            let latest = self.git.ensure_commit(
-                &spec.source,
-                spec.ref_name.as_deref(),
-                None,
-                true,
-            )?;
+            let latest =
+                self.git
+                    .ensure_commit(&spec.source, spec.ref_name.as_deref(), None, true)?;
             let current = lockfile
                 .find_preset(preset_id)
                 .map(|p| p.resolved_commit.clone());
@@ -1819,32 +1820,30 @@ impl Engine {
                 let mut fixed = false;
                 if fix
                     && let Some(blob) = &entry.store_path
-                        && blob.is_dir() {
-                            let supports_symlinks = entry.agent_ids.iter().all(|id| {
-                                supports_symlinks_by_agent.get(id).copied().unwrap_or(true)
-                            });
-                            let strat = match entry.strategy {
-                                DeployedStrategy::Symlink => DeployStrategy::Symlink,
-                                DeployedStrategy::Junction => DeployStrategy::Junction,
-                                DeployedStrategy::Copy => DeployStrategy::Copy,
-                                DeployedStrategy::ConfigPatch | DeployedStrategy::Recipe => {
-                                    DeployStrategy::Auto
-                                }
-                            };
-                            if let Ok(deployed) = deploy_target(
-                                blob,
-                                &entry.target_path,
-                                strat,
-                                supports_symlinks,
-                                false,
-                            ) {
-                                if entry.strategy != deployed {
-                                    entry.strategy = deployed;
-                                    ledger_dirty = true;
-                                }
-                                fixed = true;
-                            }
+                    && blob.is_dir()
+                {
+                    let supports_symlinks = entry
+                        .agent_ids
+                        .iter()
+                        .all(|id| supports_symlinks_by_agent.get(id).copied().unwrap_or(true));
+                    let strat = match entry.strategy {
+                        DeployedStrategy::Symlink => DeployStrategy::Symlink,
+                        DeployedStrategy::Junction => DeployStrategy::Junction,
+                        DeployedStrategy::Copy => DeployStrategy::Copy,
+                        DeployedStrategy::ConfigPatch | DeployedStrategy::Recipe => {
+                            DeployStrategy::Auto
                         }
+                    };
+                    if let Ok(deployed) =
+                        deploy_target(blob, &entry.target_path, strat, supports_symlinks, false)
+                    {
+                        if entry.strategy != deployed {
+                            entry.strategy = deployed;
+                            ledger_dirty = true;
+                        }
+                        fixed = true;
+                    }
+                }
                 diagnostics.push(Diagnostic {
                     severity: DiagnosticSeverity::Error,
                     code: "broken_target".into(),
@@ -1860,23 +1859,24 @@ impl Engine {
 
             if entry.strategy == DeployedStrategy::Copy
                 && let Ok(actual) = hash_directory(&entry.target_path)
-                    && actual != entry.content_hash {
-                        let mut fixed = false;
-                        if fix
-                            && let Some(blob) = &entry.store_path
-                                && blob.is_dir()
-                                && deploy_target(
-                                    blob,
-                                    &entry.target_path,
-                                    crate::config::DeployStrategy::Copy,
-                                    true,
-                                    true,
-                                )
-                                .is_ok()
-                                {
-                                    fixed = true;
-                                }
-                        diagnostics.push(Diagnostic {
+                && actual != entry.content_hash
+            {
+                let mut fixed = false;
+                if fix
+                    && let Some(blob) = &entry.store_path
+                    && blob.is_dir()
+                    && deploy_target(
+                        blob,
+                        &entry.target_path,
+                        crate::config::DeployStrategy::Copy,
+                        true,
+                        true,
+                    )
+                    .is_ok()
+                {
+                    fixed = true;
+                }
+                diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: "copy_drift".into(),
                             message: format!(
@@ -1886,7 +1886,7 @@ impl Engine {
                             path: Some(entry.target_path.clone()),
                             fixed,
                         });
-                    }
+            }
 
             let skill_md = entry.target_path.join("SKILL.md");
             match parse_skill_md(&skill_md) {
@@ -2052,10 +2052,19 @@ impl Engine {
         // Check config.toml agent overrides for unknown agent IDs
         let cfg_path = self.paths.config_file();
         for (field, list) in [
-            ("agents.overrides.pinned", &self.config.agents.overrides.pinned),
-            ("agents.overrides.ignored", &self.config.agents.overrides.ignored),
+            (
+                "agents.overrides.pinned",
+                &self.config.agents.overrides.pinned,
+            ),
+            (
+                "agents.overrides.ignored",
+                &self.config.agents.overrides.ignored,
+            ),
         ] {
-            for bad in list.iter().filter(|id| !all_agents.iter().any(|a| a.id() == id.as_str())) {
+            for bad in list
+                .iter()
+                .filter(|id| !all_agents.iter().any(|a| a.id() == id.as_str()))
+            {
                 let err = unknown_agent_error(
                     bad,
                     &format!("{} ({field})", cfg_path.display()),
@@ -2119,7 +2128,12 @@ impl Engine {
                         code: "mcp_secret_literal".into(),
                         // The full error carries multi-line CLI flag guidance meant for
                         // `skm mcp add`; doctor only needs the one-line finding.
-                        message: err.to_string().lines().next().unwrap_or_default().to_string(),
+                        message: err
+                            .to_string()
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
                         path: Some(mpath.clone()),
                         fixed: false,
                     });
@@ -2253,11 +2267,7 @@ impl Engine {
                 Some("toml") => ConfigFormat::Toml,
                 Some("jsonc") => ConfigFormat::Jsonc,
                 _ => {
-                    if entry
-                        .agent_ids
-                        .iter()
-                        .any(|id| id == "opencode")
-                    {
+                    if entry.agent_ids.iter().any(|id| id == "opencode") {
                         ConfigFormat::Jsonc
                     } else {
                         ConfigFormat::Json
@@ -2401,7 +2411,8 @@ impl Engine {
         let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
 
         for agent in &agents {
-            let mut candidate_dirs = vec![workspace_root.join(&agent.descriptor.skills.project_dir)];
+            let mut candidate_dirs =
+                vec![workspace_root.join(&agent.descriptor.skills.project_dir)];
             if let Some(shared) = &agent.descriptor.skills.shared_project_dir {
                 candidate_dirs.push(workspace_root.join(shared));
             }
@@ -2684,11 +2695,9 @@ impl Engine {
         } else {
             Some(crate::git::parse_source_shorthand(source))
         };
-        let effective_source = parsed
-            .as_ref()
-            .map(|p| p.source.as_str())
-            .unwrap_or(source);
-        let effective_ref = ref_name.or_else(|| parsed.as_ref().and_then(|p| p.ref_name.as_deref()));
+        let effective_source = parsed.as_ref().map(|p| p.source.as_str()).unwrap_or(source);
+        let effective_ref =
+            ref_name.or_else(|| parsed.as_ref().and_then(|p| p.ref_name.as_deref()));
         let mut ids = Vec::new();
         for candidate in candidates {
             validate_skill_id(&candidate.name)?;
@@ -2781,7 +2790,8 @@ impl Engine {
         base_dir: &Path,
         entry: &crate::registry::RegistryEntry,
     ) -> Result<Option<String>> {
-        let candidates = self.discover_source(base_dir, &entry.source, entry.default_ref.as_deref())?;
+        let candidates =
+            self.discover_source(base_dir, &entry.source, entry.default_ref.as_deref())?;
         let leaf_id = entry.id.rsplit('/').next().unwrap_or(&entry.id).trim();
         let entry_name = entry.name.trim();
         let match_rank = |candidate: &SourceSkillCandidate| -> Option<(u8, bool, usize)> {
@@ -2916,11 +2926,9 @@ impl Engine {
         let mut expanded_presets = BTreeMap::new();
         for (preset_id, preset_spec) in merged_preset_specs(&base_m, local_m.as_ref()) {
             if let Some(locked) = lockfile_before.find_preset(&preset_id)
-                && let Ok(raw) = self.git.show_file(
-                    &locked.source,
-                    &locked.resolved_commit,
-                    &preset_spec.path,
-                )
+                && let Ok(raw) =
+                    self.git
+                        .show_file(&locked.source, &locked.resolved_commit, &preset_spec.path)
                 && let Ok(parsed) = toml::from_str::<PresetManifest>(&raw)
             {
                 expanded_presets.insert(preset_id, parsed);
@@ -3022,15 +3030,10 @@ impl Engine {
             && let Some(ws) = workspace_root
         {
             let manifest = Manifest::load(&base_path)?;
-            if let Some(exclude_file) =
-                resolve_git_exclude_file(ws, manifest.project.git_mode)?
-            {
+            if let Some(exclude_file) = resolve_git_exclude_file(ws, manifest.project.git_mode)? {
                 let entries = compute_desired_exclude_entries(ws, &ledger, &[]);
-                let _ = write_fenced_exclude_block(
-                    &exclude_file,
-                    &workspace_fence_key(ws),
-                    &entries,
-                );
+                let _ =
+                    write_fenced_exclude_block(&exclude_file, &workspace_fence_key(ws), &entries);
             }
         }
 
@@ -3207,17 +3210,16 @@ fn chain_overlapping_patch_diffs(ops: &mut [SyncOp]) -> Result<()> {
         } = op
         {
             if let Some(prev_after) = virtual_contents.get(target) {
-                let chained = match format {
-                    ConfigFormat::Toml => {
-                        TomlConfigPatcher.plan_patch_str(target, prev_after, patch_ops)?
-                    }
-                    ConfigFormat::Json => {
-                        JsoncConfigPatcher::json().plan_patch_str(target, prev_after, patch_ops)?
-                    }
-                    ConfigFormat::Jsonc => {
-                        JsoncConfigPatcher::jsonc().plan_patch_str(target, prev_after, patch_ops)?
-                    }
-                };
+                let chained =
+                    match format {
+                        ConfigFormat::Toml => {
+                            TomlConfigPatcher.plan_patch_str(target, prev_after, patch_ops)?
+                        }
+                        ConfigFormat::Json => JsoncConfigPatcher::json()
+                            .plan_patch_str(target, prev_after, patch_ops)?,
+                        ConfigFormat::Jsonc => JsoncConfigPatcher::jsonc()
+                            .plan_patch_str(target, prev_after, patch_ops)?,
+                    };
                 *diff = chained;
             }
             virtual_contents.insert(target.clone(), diff.after.clone());
@@ -3249,7 +3251,8 @@ fn select_discovered<'a>(
                 .iter()
                 .find(|d| d.name == name || d.rel_subpath == name)
                 .ok_or_else(|| {
-                    let candidates: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
+                    let candidates: Vec<&str> =
+                        discovered.iter().map(|d| d.name.as_str()).collect();
                     SkmError::UnknownSkill(with_did_you_mean(name, &candidates))
                 })?;
             if !out
@@ -3420,7 +3423,11 @@ fn compute_desired_exclude_entries(
     ops: &[SyncOp],
 ) -> Vec<String> {
     let mut targets: HashSet<PathBuf> = ledger
-        .entries_for_scope(LedgerScope::Project, Some(workspace_root), ArtifactKind::Skill)
+        .entries_for_scope(
+            LedgerScope::Project,
+            Some(workspace_root),
+            ArtifactKind::Skill,
+        )
         .into_iter()
         .map(|e| e.target_path.clone())
         .collect();
@@ -3487,7 +3494,10 @@ fn collect_manifest_unknown_agent_errors(
                 if !known.contains(agent_id.as_str()) {
                     errors.push(unknown_agent_error(
                         agent_id,
-                        &format!("{} ([{section}.{entry_id}].agents)", manifest_path.display()),
+                        &format!(
+                            "{} ([{section}.{entry_id}].agents)",
+                            manifest_path.display()
+                        ),
                         known_agents,
                     ));
                 }
@@ -3533,7 +3543,9 @@ fn validate_resolved_agents(
                     .from_preset
                     .as_deref()
                     .map(|p| format!("preset '{p}' ([skills.{id}].agents)"))
-                    .unwrap_or_else(|| format!("{} ([skills.{id}].agents)", fallback_path.display()));
+                    .unwrap_or_else(|| {
+                        format!("{} ([skills.{id}].agents)", fallback_path.display())
+                    });
                 return Err(unknown_agent_error(agent_id, &origin, known_agents));
             }
         }
@@ -3557,7 +3569,9 @@ fn validate_resolved_agents(
                     .from_preset
                     .as_deref()
                     .map(|p| format!("preset '{p}' ([hooks.{id}].agents)"))
-                    .unwrap_or_else(|| format!("{} ([hooks.{id}].agents)", fallback_path.display()));
+                    .unwrap_or_else(|| {
+                        format!("{} ([hooks.{id}].agents)", fallback_path.display())
+                    });
                 return Err(unknown_agent_error(agent_id, &origin, known_agents));
             }
         }
@@ -3603,7 +3617,10 @@ impl Engine {
             return None;
         };
         let preset_id = id.strip_prefix("preset:").unwrap_or(id);
-        for (path, file) in [(base_path, ManifestFile::Base), (local_path, ManifestFile::Local)] {
+        for (path, file) in [
+            (base_path, ManifestFile::Base),
+            (local_path, ManifestFile::Local),
+        ] {
             if !path.is_file() {
                 continue;
             }
@@ -3700,8 +3717,14 @@ impl Engine {
         let cfg_path = self.paths.config_file();
         let known: HashSet<&str> = known_agents.iter().map(ResolvedAgent::id).collect();
         for (field, list) in [
-            ("agents.overrides.pinned", &self.config.agents.overrides.pinned),
-            ("agents.overrides.ignored", &self.config.agents.overrides.ignored),
+            (
+                "agents.overrides.pinned",
+                &self.config.agents.overrides.pinned,
+            ),
+            (
+                "agents.overrides.ignored",
+                &self.config.agents.overrides.ignored,
+            ),
         ] {
             for agent_id in list {
                 if !known.contains(agent_id.as_str()) {
@@ -3757,11 +3780,19 @@ mod tests {
         write_skill(&repo.join("skills/beta"), "beta-skill", "# Beta");
         write_skill(&repo.join("skills/alpha"), "alpha-skill", "# Alpha");
 
-        let found = engine.discover_source(tmp.path(), "./skills-repo", None).unwrap();
+        let found = engine
+            .discover_source(tmp.path(), "./skills-repo", None)
+            .unwrap();
         let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["alpha-skill", "beta-skill"]);
         assert_eq!(found[0].rel_subpath, "skills/alpha");
-        assert!(found[0].description.as_deref().unwrap().contains("test skill"));
+        assert!(
+            found[0]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("test skill")
+        );
     }
 
     #[test]
@@ -3824,7 +3855,13 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["dup-skill", "unique-skill"]);
         assert_eq!(found[0].rel_subpath, "cli/assets/skills/dup-skill");
-        assert!(found[0].description.as_deref().unwrap().contains("dup-skill"));
+        assert!(
+            found[0]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("dup-skill")
+        );
 
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -3875,8 +3912,14 @@ mod tests {
         let raw = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
         assert!(raw.contains("registry = \"community\""));
         let parsed = Manifest::load(&ws.join("skm.toml")).unwrap();
-        assert_eq!(parsed.skills["remote-one"].source.as_deref(), Some("github:org/repo"));
-        assert_eq!(parsed.skills["remote-one"].subpath.as_deref(), Some("skills/remote-one"));
+        assert_eq!(
+            parsed.skills["remote-one"].source.as_deref(),
+            Some("github:org/repo")
+        );
+        assert_eq!(
+            parsed.skills["remote-one"].subpath.as_deref(),
+            Some("skills/remote-one")
+        );
     }
 
     #[test]
@@ -3948,7 +3991,11 @@ mod tests {
         };
         assert!(matches!(
             engine.add_registry_skill(
-                LedgerScope::Project, Some(&ws), "community", &unrelated, false
+                LedgerScope::Project,
+                Some(&ws),
+                "community",
+                &unrelated,
+                false
             ),
             Err(SkmError::UnknownSkill(_))
         ));
@@ -4007,7 +4054,13 @@ agents = ["claude"]
             ..Default::default()
         };
         let dry_adopt = engine.sync(LedgerScope::Project, Some(&ws), &opts).unwrap();
-        assert!(!dry_adopt.plan.ops.iter().any(|op| matches!(op, SyncOp::SkipConflict { .. })));
+        assert!(
+            !dry_adopt
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::SkipConflict { .. }))
+        );
         assert!(dry_adopt.plan.ops.iter().any(|op| matches!(
             op,
             SyncOp::Adopt { target: t, .. } if t == &target
@@ -4064,7 +4117,13 @@ agents = ["claude"]
                 },
             )
             .unwrap();
-        assert!(dry_replace.plan.ops.iter().any(|op| matches!(op, SyncOp::Update { .. })));
+        assert!(
+            dry_replace
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::Update { .. }))
+        );
 
         engine
             .sync(
@@ -4110,7 +4169,12 @@ agents = ["claude"]
         std::fs::write(&target, "---\nname: fix-skill\n---\nlocal edit\n").unwrap();
 
         let before = engine.doctor(Some(&ws), false).unwrap();
-        assert!(before.diagnostics.iter().any(|d| d.code == "copy_drift" && !d.fixed));
+        assert!(
+            before
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "copy_drift" && !d.fixed)
+        );
 
         let fixed = engine.doctor(Some(&ws), true).unwrap();
         let drift = fixed
@@ -4119,7 +4183,11 @@ agents = ["claude"]
             .find(|d| d.code == "copy_drift")
             .expect("copy_drift diagnostic present during fix");
         assert!(drift.fixed, "copy drift should be marked fixed");
-        assert!(std::fs::read_to_string(&target).unwrap().contains("Canonical"));
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Canonical")
+        );
 
         let after = engine.doctor(Some(&ws), false).unwrap();
         assert!(!after.diagnostics.iter().any(|d| d.code == "copy_drift"));
@@ -4176,7 +4244,12 @@ agents = ["agy", "opencode", "pi"]
         let (tmp, paths) = test_env();
         let mut cfg = GlobalConfig::load(&paths).unwrap();
         cfg.agents.overrides.pinned = vec!["agy".into(), "opencode".into()];
-        cfg.agents.overrides.ignored = vec!["claude".into(), "codex".into(), "cursor".into(), "pi".into()];
+        cfg.agents.overrides.ignored = vec![
+            "claude".into(),
+            "codex".into(),
+            "cursor".into(),
+            "pi".into(),
+        ];
         cfg.save(&paths).unwrap();
         let engine = Engine::open(paths).unwrap();
 
@@ -4201,13 +4274,19 @@ agents = ["agy", "opencode"]
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
         // Manually create an unmanaged duplicate in .opencode/skills
-        write_skill(&ws.join(".opencode/skills/dup-skill"), "dup-skill", "# Manual");
+        write_skill(
+            &ws.join(".opencode/skills/dup-skill"),
+            "dup-skill",
+            "# Manual",
+        );
 
         let report = engine.doctor(Some(&ws), false).unwrap();
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "duplicate_shared_root"));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "duplicate_shared_root")
+        );
         assert!(report.has_issues());
         assert!(
             !report.has_fixable_issues(),
@@ -4341,7 +4420,11 @@ agents = ["claude", "claud"]
                 .current_dir(&ws)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         git(&["init", "-b", "main"]);
         write_skill(&ws.join("src-skill"), "git-skill", "# Git skill");
@@ -4360,7 +4443,13 @@ agents = ["claude"]
         let first = engine
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
-        assert!(first.plan.ops.iter().any(|op| matches!(op, SyncOp::UpdateGitExclude { .. })));
+        assert!(
+            first
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::UpdateGitExclude { .. }))
+        );
 
         let second = engine
             .sync(
@@ -4423,7 +4512,12 @@ agents = "all"
             .unwrap();
         let target = ws.join(".agents/skills/shared-skill");
         assert!(target.is_dir());
-        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         // Filtered sync for codex must NOT drop opencode from ledger ownership!
         let filtered = engine
@@ -4436,7 +4530,11 @@ agents = "all"
                 },
             )
             .unwrap();
-        assert!(filtered.plan.ops.is_empty(), "unexpected ops: {:?}", filtered.plan.ops);
+        assert!(
+            filtered.plan.ops.is_empty(),
+            "unexpected ops: {:?}",
+            filtered.plan.ops
+        );
         let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
         assert_eq!(
             ledger.find_by_target(&target).unwrap().agent_ids,
@@ -4461,11 +4559,13 @@ agents = "all"
         let switched = engine
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
-        assert!(switched
-            .plan
-            .ops
-            .iter()
-            .any(|op| matches!(op, SyncOp::Update { .. })));
+        assert!(
+            switched
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::Update { .. }))
+        );
         let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
         assert_ne!(
             ledger.find_by_target(&target).unwrap().strategy,
@@ -4543,11 +4643,13 @@ agents = "all"
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
         assert!(
-            migrated
-                .plan
-                .ops
-                .iter()
-                .any(|op| matches!(op, SyncOp::Update { supports_symlinks: false, .. })),
+            migrated.plan.ops.iter().any(|op| matches!(
+                op,
+                SyncOp::Update {
+                    supports_symlinks: false,
+                    ..
+                }
+            )),
             "expected Update op migrating symlink to copy, got {:?}",
             migrated.plan.ops
         );
@@ -4564,7 +4666,11 @@ agents = "all"
         let noop = engine
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
-        assert!(noop.plan.ops.is_empty(), "unexpected ops: {:?}", noop.plan.ops);
+        assert!(
+            noop.plan.ops.is_empty(),
+            "unexpected ops: {:?}",
+            noop.plan.ops
+        );
         let st_ok = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
         assert_eq!(st_ok.pending_ops, 0);
         assert_eq!(st_ok.rows[0].cells.get("agy"), Some(&CellStatus::Copied));
@@ -4581,10 +4687,11 @@ agents = "all"
         broken_ledger.save_atomic(&paths.ledger_file()).unwrap();
 
         let doc = engine.doctor(Some(&ws), true).unwrap();
-        assert!(doc
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "broken_target" && d.fixed));
+        assert!(
+            doc.diagnostics
+                .iter()
+                .any(|d| d.code == "broken_target" && d.fixed)
+        );
         assert!(!is_link_target(&target));
         assert!(target.join("SKILL.md").is_file());
         let repaired_ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
@@ -4686,9 +4793,18 @@ agents = ["claude"]
 
         // Local edits on managed copy block removal unless force = true
         std::fs::write(target.join("SKILL.md"), "---\nname: demo\n---\nedited\n").unwrap();
-        assert!(engine
-            .remove_skill_with_force(LedgerScope::Project, Some(&ws), "demo", false, false, false)
-            .is_err());
+        assert!(
+            engine
+                .remove_skill_with_force(
+                    LedgerScope::Project,
+                    Some(&ws),
+                    "demo",
+                    false,
+                    false,
+                    false
+                )
+                .is_err()
+        );
         assert!(target.join("SKILL.md").is_file());
 
         let unlinked = engine
@@ -4790,7 +4906,10 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
         assert!(codex_raw.contains("[mcp_servers.manual]"));
         assert!(codex_raw.contains("[mcp_servers.postgres]"));
         // Codex forwards the variable by name instead of a literal `${VAR}` string
-        assert!(codex_raw.contains("env_vars = [\"DATABASE_URL\"]"), "{codex_raw}");
+        assert!(
+            codex_raw.contains("env_vars = [\"DATABASE_URL\"]"),
+            "{codex_raw}"
+        );
         assert!(!codex_raw.contains("${DATABASE_URL}"), "{codex_raw}");
 
         let opencode_raw = std::fs::read_to_string(ws.join("opencode.json")).unwrap();
@@ -4820,11 +4939,13 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
                 },
             )
             .unwrap();
-        assert!(!second
-            .plan
-            .ops
-            .iter()
-            .any(|op| matches!(op, SyncOp::PatchConfig { .. })));
+        assert!(
+            !second
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::PatchConfig { .. }))
+        );
 
         // Manually edit managed key in .mcp.json -> drift conflict + doctor diagnostic
         let edited = claude_raw.replace("\"npx\"", "\"uvx\"");
@@ -4880,7 +5001,8 @@ agents = ["claude", "codex", "opencode", "agy", "pi"]
         assert!(oc_after.contains("\"manual\""));
         assert!(!oc_after.contains("\"postgres\""));
         let pi_after: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(ws.join(".pi/mcp.json")).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(ws.join(".pi/mcp.json")).unwrap())
+                .unwrap();
         assert!(pi_after["mcpServers"].get("manual").is_some());
         assert!(pi_after["mcpServers"].get("postgres").is_none());
     }
@@ -4980,14 +5102,19 @@ agents = "all"
 
         // Codex config.toml received BOTH [mcp_servers.docs] AND [hooks.lint-guard] without clobbering
         let codex_raw = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
-        assert!(codex_raw.contains("[mcp_servers.docs]"), "codex: {codex_raw}");
-        assert!(codex_raw.contains("[hooks.lint-guard]"), "codex: {codex_raw}");
+        assert!(
+            codex_raw.contains("[mcp_servers.docs]"),
+            "codex: {codex_raw}"
+        );
+        assert!(
+            codex_raw.contains("[hooks.lint-guard]"),
+            "codex: {codex_raw}"
+        );
 
         // Cursor hooks.json has version = 1 and preToolUse entry
-        let cursor_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(ws.join(".cursor/hooks.json")).unwrap(),
-        )
-        .unwrap();
+        let cursor_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ws.join(".cursor/hooks.json")).unwrap())
+                .unwrap();
         assert_eq!(cursor_json["version"], 1);
         assert_eq!(
             cursor_json["hooks"]["preToolUse"][0]["command"],
@@ -5052,10 +5179,11 @@ uninstall_cmd = ["skm_definitely_missing_binary_xyz", "uninstall"]
         )));
 
         let doc = engine.doctor(Some(&ws), false).unwrap();
-        assert!(doc
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "recipe_binary_missing"));
+        assert!(
+            doc.diagnostics
+                .iter()
+                .any(|d| d.code == "recipe_binary_missing")
+        );
     }
 
     #[cfg(unix)]
@@ -5126,7 +5254,11 @@ status_cmd = ["{tool_str}", "status"]
 
         // Doctor health check passes
         let doc = engine.doctor(Some(&ws), false).unwrap();
-        assert!(!doc.has_issues(), "unexpected diagnostics: {:?}", doc.diagnostics);
+        assert!(
+            !doc.has_issues(),
+            "unexpected diagnostics: {:?}",
+            doc.diagnostics
+        );
 
         // Removing hook runs uninstall_cmd
         engine
@@ -5213,7 +5345,10 @@ status_cmd = ["{tool_str}", "status"]
         assert_eq!(untrusted.skipped_conflicts, 1);
         assert!(untrusted.plan.ops.iter().any(|op| matches!(
             op,
-            SyncOp::SkipConflict { reason: ConflictReason::UntrustedRecipeCommand { .. }, .. }
+            SyncOp::SkipConflict {
+                reason: ConflictReason::UntrustedRecipeCommand { .. },
+                ..
+            }
         )));
         assert!(!ws.join(".inline-tool-installed").exists());
         let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
@@ -5236,7 +5371,13 @@ status_cmd = ["{tool_str}", "status"]
         let plain = engine
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
-        assert!(!plain.plan.ops.iter().any(|op| matches!(op, SyncOp::RunHookRecipe { .. })));
+        assert!(
+            !plain
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::RunHookRecipe { .. }))
+        );
     }
 
     #[cfg(unix)]
@@ -5262,14 +5403,18 @@ status_cmd = ["{tool_str}", "status"]
         )
         .unwrap();
         let engine = Engine::open(paths.clone()).unwrap();
-        assert!(engine
-            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
-            .is_err());
+        assert!(
+            engine
+                .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+                .is_err()
+        );
 
         let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
-        assert!(ledger
-            .find_by_target_and_key(&ws.join(".mcp.json"), "mcpServers.postgres")
-            .is_some());
+        assert!(
+            ledger
+                .find_by_target_and_key(&ws.join(".mcp.json"), "mcpServers.postgres")
+                .is_some()
+        );
         // Next sync does not report the key it wrote as unmanaged
         std::fs::write(
             ws.join("skm.toml"),
@@ -5330,7 +5475,10 @@ status_cmd = ["{tool_str}", "status"]
             .unwrap();
         assert!(report.plan.ops.iter().any(|op| matches!(
             op,
-            SyncOp::SkipConflict { reason: ConflictReason::UnmanagedConfigKey { .. }, .. }
+            SyncOp::SkipConflict {
+                reason: ConflictReason::UnmanagedConfigKey { .. },
+                ..
+            }
         )));
 
         let adopted = engine
@@ -5360,12 +5508,17 @@ status_cmd = ["{tool_str}", "status"]
             )
             .unwrap();
             for i in 1..=4 {
-                std::fs::write(dir.join(format!("part_{i}.txt")), format!("{skill}-{i}\n")).unwrap();
+                std::fs::write(dir.join(format!("part_{i}.txt")), format!("{skill}-{i}\n"))
+                    .unwrap();
             }
         }
         crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
-        crate::git::run_git(&["config", "user.email", "test@example.com"], Some(&work), &[])
-            .unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
         crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
         crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
         crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
@@ -5446,8 +5599,14 @@ agents = ["claude"]
             .unwrap();
         assert_eq!(report.skipped_conflicts, 0);
         for skill in ["alpha", "beta", "gamma"] {
-            assert!(ws.join(format!(".claude/skills/{skill}/SKILL.md")).is_file());
-            assert!(ws.join(format!(".claude/skills/{skill}/part_4.txt")).is_file());
+            assert!(
+                ws.join(format!(".claude/skills/{skill}/SKILL.md"))
+                    .is_file()
+            );
+            assert!(
+                ws.join(format!(".claude/skills/{skill}/part_4.txt"))
+                    .is_file()
+            );
         }
 
         // All 15 blobs across all 3 skills should have been fetched in ONE single batch pack
@@ -5463,13 +5622,16 @@ agents = ["claude"]
             "expected at most 2 packs across all 3 skills, got {pack_count}"
         );
 
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, SyncProgress::FetchingRepo { .. })));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            SyncProgress::PrefetchingBlobs { count: 15, .. }
-        )));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SyncProgress::FetchingRepo { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SyncProgress::PrefetchingBlobs { count: 15, .. }))
+        );
         assert_eq!(
             events
                 .iter()
@@ -5477,8 +5639,10 @@ agents = ["claude"]
                 .count(),
             3
         );
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3))
+        );
     }
 }

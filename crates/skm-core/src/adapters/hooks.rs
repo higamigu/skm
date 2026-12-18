@@ -1,6 +1,6 @@
 use crate::adapters::mcp::hash_json_value;
 use crate::adapters::patcher::{
-    encode_key_path, patcher_for_format, read_config_key, ConfigFormat,
+    ConfigFormat, encode_key_path, patcher_for_format, read_config_key,
 };
 use crate::adapters::{ArtifactAdapter, PatchOp};
 use crate::agents::ResolvedAgent;
@@ -12,10 +12,10 @@ use crate::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger
 use crate::manifest::{
     HookEvent, HookKind, HookSpec, ManifestLayer, ResolvedHookEntry, ResolvedManifest,
 };
-use crate::recipes::{compare_semver, probe_binary_version, RecipeDescriptor};
+use crate::recipes::{RecipeDescriptor, compare_semver, probe_binary_version};
 use crate::store::validate_skill_id;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value as JsonValue};
+use serde_json::{Map, Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,11 @@ pub struct StoredArrayHookMetadata {
     pub item_json: String,
 }
 
-pub fn recipe_target_path(scope: LedgerScope, workspace_root: Option<&Path>, hook_id: &str) -> PathBuf {
+pub fn recipe_target_path(
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    hook_id: &str,
+) -> PathBuf {
     match scope {
         LedgerScope::Project => workspace_root
             .map(|ws| ws.join(format!(".skm-recipe/{hook_id}")))
@@ -142,10 +146,7 @@ pub fn untrusted_recipe_source(
             "team presets may only reference built-in or user recipes by ID; copy the hook into skm.local.toml to run custom commands".into(),
         ));
     }
-    if scope == LedgerScope::Project
-        && layers.contains(&ManifestLayer::Base)
-        && !trust_recipes
-    {
+    if scope == LedgerScope::Project && layers.contains(&ManifestLayer::Base) && !trust_recipes {
         return Some((
             "skm.toml".into(),
             "review the hook's commands, then run `skm sync --trust-recipes` to allow them".into(),
@@ -214,9 +215,17 @@ pub fn render_native_hook(
                 "matcher".into(),
                 JsonValue::String(spec.matcher.clone().unwrap_or_else(|| "*".into())),
             );
-            group.insert("hooks".into(), JsonValue::Array(vec![JsonValue::Object(inner)]));
+            group.insert(
+                "hooks".into(),
+                JsonValue::Array(vec![JsonValue::Object(inner)]),
+            );
             let array_key = encode_key_path(&["hooks", claude_event_name(event)]);
-            Ok((ConfigFormat::Json, array_key, JsonValue::Object(group), true))
+            Ok((
+                ConfigFormat::Json,
+                array_key,
+                JsonValue::Object(group),
+                true,
+            ))
         }
         "cursor_hooks" => {
             let mut item = Map::new();
@@ -317,7 +326,9 @@ impl ArtifactAdapter for HookAdapter {
 
                     let target =
                         recipe_target_path(ctx.scope, ctx.workspace_root.as_deref(), hook_id);
-                    if let Some((source, hint)) = untrusted_recipe_source(entry, ctx.scope, ctx.trust_recipes) {
+                    if let Some((source, hint)) =
+                        untrusted_recipe_source(entry, ctx.scope, ctx.trust_recipes)
+                    {
                         // Do not resolve or probe anything: even `binary --version` would run
                         // an executable chosen by an untrusted manifest. The hook stays in
                         // `desired_recipes`, so an earlier install is kept, not uninstalled.
@@ -580,15 +591,15 @@ impl ArtifactAdapter for HookAdapter {
                 };
 
                 if needs_patch {
-                    let acc = file_patches
-                        .entry(target_file.clone())
-                        .or_insert_with(|| FileHookPatchAcc {
+                    let acc = file_patches.entry(target_file.clone()).or_insert_with(|| {
+                        FileHookPatchAcc {
                             format: bucket.format,
                             artifact_ids: BTreeSet::new(),
                             agent_ids: BTreeSet::new(),
                             patch_ops: Vec::new(),
                             managed_entries: Vec::new(),
-                        });
+                        }
+                    });
                     acc.artifact_ids.insert(bucket.hook_id.clone());
                     for a in &bucket.agent_ids {
                         acc.agent_ids.insert(a.clone());
@@ -660,14 +671,15 @@ impl ArtifactAdapter for HookAdapter {
                                 });
                                 continue;
                             }
-                            let acc = file_patches
-                                .entry(target_file.clone())
-                                .or_insert_with(|| FileHookPatchAcc {
-                                    format: bucket.format,
-                                    artifact_ids: BTreeSet::new(),
-                                    agent_ids: BTreeSet::new(),
-                                    patch_ops: Vec::new(),
-                                    managed_entries: Vec::new(),
+                            let acc =
+                                file_patches.entry(target_file.clone()).or_insert_with(|| {
+                                    FileHookPatchAcc {
+                                        format: bucket.format,
+                                        artifact_ids: BTreeSet::new(),
+                                        agent_ids: BTreeSet::new(),
+                                        patch_ops: Vec::new(),
+                                        managed_entries: Vec::new(),
+                                    }
                                 });
                             acc.artifact_ids.insert(bucket.hook_id.clone());
                             for a in &bucket.agent_ids {
@@ -688,14 +700,15 @@ impl ArtifactAdapter for HookAdapter {
                                 remove: false,
                             });
                         } else {
-                            let acc = file_patches
-                                .entry(target_file.clone())
-                                .or_insert_with(|| FileHookPatchAcc {
-                                    format: bucket.format,
-                                    artifact_ids: BTreeSet::new(),
-                                    agent_ids: BTreeSet::new(),
-                                    patch_ops: Vec::new(),
-                                    managed_entries: Vec::new(),
+                            let acc =
+                                file_patches.entry(target_file.clone()).or_insert_with(|| {
+                                    FileHookPatchAcc {
+                                        format: bucket.format,
+                                        artifact_ids: BTreeSet::new(),
+                                        agent_ids: BTreeSet::new(),
+                                        patch_ops: Vec::new(),
+                                        managed_entries: Vec::new(),
+                                    }
                                 });
                             acc.artifact_ids.insert(bucket.hook_id.clone());
                             for a in &bucket.agent_ids {
@@ -742,14 +755,15 @@ impl ArtifactAdapter for HookAdapter {
                             }
                         };
                         if needs_patch {
-                            let acc = file_patches
-                                .entry(target_file.clone())
-                                .or_insert_with(|| FileHookPatchAcc {
-                                    format: bucket.format,
-                                    artifact_ids: BTreeSet::new(),
-                                    agent_ids: BTreeSet::new(),
-                                    patch_ops: Vec::new(),
-                                    managed_entries: Vec::new(),
+                            let acc =
+                                file_patches.entry(target_file.clone()).or_insert_with(|| {
+                                    FileHookPatchAcc {
+                                        format: bucket.format,
+                                        artifact_ids: BTreeSet::new(),
+                                        agent_ids: BTreeSet::new(),
+                                        patch_ops: Vec::new(),
+                                        managed_entries: Vec::new(),
+                                    }
                                 });
                             acc.artifact_ids.insert(bucket.hook_id.clone());
                             for a in &bucket.agent_ids {
@@ -774,11 +788,9 @@ impl ArtifactAdapter for HookAdapter {
         }
 
         // Plan removals for managed hooks (both recipes and native hooks) no longer desired
-        for entry in ledger.entries_for_scope(
-            ctx.scope,
-            ctx.workspace_root.as_deref(),
-            ArtifactKind::Hook,
-        ) {
+        for entry in
+            ledger.entries_for_scope(ctx.scope, ctx.workspace_root.as_deref(), ArtifactKind::Hook)
+        {
             let Some(managed_key) = entry.managed_key.as_ref() else {
                 continue;
             };
@@ -816,15 +828,13 @@ impl ArtifactAdapter for HookAdapter {
                                 .map(|r| r.descriptor.uninstall_command_for(ctx.scope))
                         })
                         .unwrap_or_default();
-                    let working_dir = meta
-                        .and_then(|m| m.working_dir)
-                        .or_else(|| {
-                            if ctx.scope == LedgerScope::Project {
-                                ctx.workspace_root.clone()
-                            } else {
-                                None
-                            }
-                        });
+                    let working_dir = meta.and_then(|m| m.working_dir).or_else(|| {
+                        if ctx.scope == LedgerScope::Project {
+                            ctx.workspace_root.clone()
+                        } else {
+                            None
+                        }
+                    });
                     ops.push(SyncOp::RunHookRecipe {
                         hook_id: entry.artifact_id.clone(),
                         recipe_id,
@@ -847,7 +857,8 @@ impl ArtifactAdapter for HookAdapter {
                             continue;
                         }
                     }
-                    if desired_native.contains_key(&(entry.target_path.clone(), managed_key.clone()))
+                    if desired_native
+                        .contains_key(&(entry.target_path.clone(), managed_key.clone()))
                     {
                         continue;
                     }

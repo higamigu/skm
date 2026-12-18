@@ -2,21 +2,21 @@ use crate::worker::{
     ApplyOutcome, Command, DoctorFixOutcome, Event, HookDetail, McpDetail, OverrideAction,
     RefreshPayload, SkillDetail,
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use skm_core::agents::{AgentState, ResolvedAgent};
-use skm_core::config::{atomic_write, AppPaths, GlobalConfig};
+use skm_core::config::{AppPaths, GlobalConfig, atomic_write};
 use skm_core::engine::plan::{RecipeAction, SyncOp, SyncPlan};
 use skm_core::engine::{
     CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, McpCellStatus,
 };
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
-    remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
-    set_hook_agents_in_manifest, set_hook_enabled_in_manifest, set_mcp_agents_in_manifest,
-    set_mcp_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
-    upsert_hook_in_manifest, AgentSelection, HookKind, HookSpec, Manifest, McpTransport,
+    AgentSelection, HookKind, HookSpec, Manifest, McpTransport, remove_hook_from_manifest,
+    remove_mcp_from_manifest, remove_skill_from_manifest, set_hook_agents_in_manifest,
+    set_hook_enabled_in_manifest, set_mcp_agents_in_manifest, set_mcp_enabled_in_manifest,
+    set_skill_agents_in_manifest, set_skill_enabled_in_manifest, upsert_hook_in_manifest,
 };
 use skm_core::recipes::ResolvedRecipe;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -531,8 +531,10 @@ impl App {
 
     fn request_open_toml(&mut self, agent_id: String) {
         let id = self.next_id();
-        self.commands
-            .push_back(Command::OpenAgentToml { request_id: id, agent_id });
+        self.commands.push_back(Command::OpenAgentToml {
+            request_id: id,
+            agent_id,
+        });
     }
 
     fn request_search(&mut self) {
@@ -744,7 +746,10 @@ impl App {
                 }
             }
             Event::UpdatesApplied { request_id, result } => {
-                if self.apply_updates_request.is_some_and(|id| id != request_id) {
+                if self
+                    .apply_updates_request
+                    .is_some_and(|id| id != request_id)
+                {
                     return;
                 }
                 self.updating = false;
@@ -974,7 +979,12 @@ impl App {
     }
 
     fn finish_doctor_fix(&mut self, outcome: DoctorFixOutcome) {
-        let fixed = outcome.report.diagnostics.iter().filter(|d| d.fixed).count();
+        let fixed = outcome
+            .report
+            .diagnostics
+            .iter()
+            .filter(|d| d.fixed)
+            .count();
         self.apply_refresh(outcome.refresh);
         self.toast_info(format!("Doctor repaired {fixed} diagnostic(s)"));
     }
@@ -1002,7 +1012,11 @@ impl App {
                 self.open_diff_modal();
             }
         } else {
-            self.toast_info(format!("{verb} {} skill(s): {}", added.len(), added.join(", ")));
+            self.toast_info(format!(
+                "{verb} {} skill(s): {}",
+                added.len(),
+                added.join(", ")
+            ));
         }
     }
 
@@ -1039,15 +1053,13 @@ impl App {
         if let Some(status) = &self.status {
             for row in &status.rows {
                 let detail = detail_for(&row.skill_id);
-                let badge = detail
-                    .map(|d| d.source_badge.clone())
-                    .unwrap_or_else(|| {
-                        if row.from_preset.is_some() {
-                            "preset".to_string()
-                        } else {
-                            "git".to_string()
-                        }
-                    });
+                let badge = detail.map(|d| d.source_badge.clone()).unwrap_or_else(|| {
+                    if row.from_preset.is_some() {
+                        "preset".to_string()
+                    } else {
+                        "git".to_string()
+                    }
+                });
                 map.insert(
                     row.skill_id.clone(),
                     MatrixSkillRow {
@@ -1115,9 +1127,7 @@ impl App {
 
     pub fn selected_agent_id(&self) -> Option<String> {
         let agents = self.visible_agents();
-        agents
-            .get(self.selected_agent)
-            .map(|a| a.id().to_string())
+        agents.get(self.selected_agent).map(|a| a.id().to_string())
     }
 
     pub fn display_cell(&self, skill_id: &str, agent_id: &str) -> CellGlyph {
@@ -1289,8 +1299,7 @@ impl App {
                     ..
                 } => {
                     for rec in managed_entries {
-                        if rec.artifact_id == mcp_id
-                            && rec.agent_ids.iter().any(|a| a == agent_id)
+                        if rec.artifact_id == mcp_id && rec.agent_ids.iter().any(|a| a == agent_id)
                         {
                             let g = if rec.remove {
                                 McpCellGlyph::StagedRemove
@@ -1428,8 +1437,7 @@ impl App {
                     ..
                 } => {
                     for rec in managed_entries {
-                        if rec.artifact_id == hook_id
-                            && rec.agent_ids.iter().any(|a| a == agent_id)
+                        if rec.artifact_id == hook_id && rec.agent_ids.iter().any(|a| a == agent_id)
                         {
                             let g = if rec.remove {
                                 HookCellGlyph::StagedRemove
@@ -1632,13 +1640,17 @@ impl App {
     /// manifest, or coming from a preset (which teammates share), are edited in the base.
     fn manifest_path_for_entry(&self, in_manifest: impl Fn(&Manifest) -> bool) -> Option<PathBuf> {
         let base = self.base_manifest_path()?;
-        let in_base = Manifest::load(&base).map(|m| in_manifest(&m)).unwrap_or(false);
+        let in_base = Manifest::load(&base)
+            .map(|m| in_manifest(&m))
+            .unwrap_or(false);
         if in_base {
             return Some(base);
         }
         if let Some(local) = self.local_manifest_path()
             && local.is_file()
-            && Manifest::load(&local).map(|m| in_manifest(&m)).unwrap_or(false)
+            && Manifest::load(&local)
+                .map(|m| in_manifest(&m))
+                .unwrap_or(false)
         {
             return Some(local);
         }
@@ -2239,30 +2251,30 @@ impl App {
         match key.code {
             KeyCode::Up => {
                 if !self.discover.results.is_empty() {
-                    self.discover.selected_result =
-                        self.discover.selected_result.saturating_sub(1);
+                    self.discover.selected_result = self.discover.selected_result.saturating_sub(1);
                 }
             }
             KeyCode::Down => {
                 if !self.discover.results.is_empty() {
-                    self.discover.selected_result = (self.discover.selected_result + 1)
-                        .min(self.discover.results.len() - 1);
+                    self.discover.selected_result =
+                        (self.discover.selected_result + 1).min(self.discover.results.len() - 1);
                 }
             }
             KeyCode::Enter => match self.discover.focus {
                 DiscoverFocus::Source => self.request_discover_source(),
                 DiscoverFocus::Search => {
                     let q = self.discover.query.trim().to_string();
-                    if q.starts_with("preset:")
-                        || skm_core::registry::looks_like_git_or_local(&q)
-                    {
+                    if q.starts_with("preset:") || skm_core::registry::looks_like_git_or_local(&q) {
                         self.request_discover_source_raw(q);
                     } else if self.discover.results.is_empty()
                         || self.discover.last_sent_query != self.discover.query
                     {
                         self.request_search();
-                    } else if let Some(hit) =
-                        self.discover.results.get(self.discover.selected_result).cloned()
+                    } else if let Some(hit) = self
+                        .discover
+                        .results
+                        .get(self.discover.selected_result)
+                        .cloned()
                     {
                         self.request_add_registry_skill(hit.provider_id, hit.entry);
                     }
@@ -2514,7 +2526,10 @@ impl App {
             }
         };
         let in_base = base_manifest.mcp.contains_key(&row.mcp_id);
-        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_ref()).is_some();
+        let from_preset = detail
+            .as_ref()
+            .and_then(|d| d.from_preset.as_ref())
+            .is_some();
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
         self.push_undo_snapshot(&path);
         let result = if in_base && !from_preset && !local_override {
@@ -2684,7 +2699,9 @@ impl App {
     }
 
     fn stage_remove_focused_hook(&mut self) {
-        let Some(HookListItem::Configured { row, is_removed, .. }) = self.selected_hook_item()
+        let Some(HookListItem::Configured {
+            row, is_removed, ..
+        }) = self.selected_hook_item()
         else {
             return;
         };
@@ -2705,7 +2722,10 @@ impl App {
             }
         };
         let in_base = base_manifest.hooks.contains_key(&row.hook_id);
-        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_ref()).is_some();
+        let from_preset = detail
+            .as_ref()
+            .and_then(|d| d.from_preset.as_ref())
+            .is_some();
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
         self.push_undo_snapshot(&path);
         let result = if in_base && !from_preset && !local_override {
@@ -2952,7 +2972,10 @@ mod tests {
         };
         let groups = plan_groups(&plan);
         let titles: Vec<&str> = groups.iter().map(|(t, _)| *t).collect();
-        assert_eq!(titles, vec!["Installs", "Removals", "Conflicts", "Git Exclude"]);
+        assert_eq!(
+            titles,
+            vec!["Installs", "Removals", "Conflicts", "Git Exclude"]
+        );
         assert_eq!(ordered_plan_ops(&plan), vec![2, 0, 3, 1]);
     }
 }

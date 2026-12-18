@@ -1,6 +1,6 @@
 use crate::app::{
-    plan_groups, App, CellGlyph, DiscoverFocus, HookCellGlyph, HookListItem, McpCellGlyph,
-    ModalState, Tab,
+    App, CellGlyph, DiscoverFocus, HookCellGlyph, HookListItem, McpCellGlyph, ModalState, Tab,
+    plan_groups,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -8,9 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
-use skm_core::engine::{
-    ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus,
-};
+use skm_core::engine::{ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus};
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::HookKind;
 
@@ -142,7 +140,11 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_widget(Paragraph::new(Line::from(middle)), chunks[1]);
 
-    let mode_tag = if app.instant_apply { "Instant" } else { "Staged" };
+    let mode_tag = if app.instant_apply {
+        "Instant"
+    } else {
+        "Staged"
+    };
     let mode_style = if app.instant_apply {
         Style::default().fg(Color::Cyan)
     } else {
@@ -151,13 +153,19 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let badge_text = app.staged_badge_text();
     let (adds, updates, removes, conflicts) = app.staged_counts();
     let badge_style = if app.applying || app.refreshing || app.updating || app.initializing {
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
     } else if app.plan_error.is_some() || conflicts > 0 {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else if adds + updates + removes + conflicts == 0 {
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -228,18 +236,15 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
 fn render_matrix_tab(frame: &mut Frame, app: &App, area: Rect) {
     if app.preview_visible {
         if area.width >= 100 {
-            let chunks = Layout::horizontal([
-                Constraint::Percentage(62),
-                Constraint::Percentage(38),
-            ])
-            .split(area);
+            let chunks =
+                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+                    .split(area);
             render_matrix_grid(frame, app, chunks[0]);
             render_preview(frame, app, chunks[1]);
         } else {
             // Narrow terminals: bottom drawer keeps the matrix readable
-            let rows =
-                Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
-                    .split(area);
+            let rows = Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
+                .split(area);
             render_matrix_grid(frame, app, rows[0]);
             render_preview(frame, app, rows[1]);
         }
@@ -252,7 +257,12 @@ fn render_no_agents_state(frame: &mut Frame, app: &App, area: Rect) {
     let supported: Vec<&str> = app
         .status
         .as_ref()
-        .map(|s| s.agents.iter().map(|a| a.descriptor.name.as_str()).collect())
+        .map(|s| {
+            s.agents
+                .iter()
+                .map(|a| a.descriptor.name.as_str())
+                .collect()
+        })
         .unwrap_or_default();
     let mut lines = vec![
         Line::from(Span::styled(
@@ -261,7 +271,9 @@ fn render_no_agents_state(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("Items are saved in your manifest, but nothing is deployed until an agent is detected or pinned."),
+        Line::from(
+            "Items are saved in your manifest, but nothing is deployed until an agent is detected or pinned.",
+        ),
     ];
     if !supported.is_empty() {
         lines.push(Line::from(format!(
@@ -315,7 +327,9 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled(
                 "Filter: ",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw(app.filter.clone()),
             Span::styled("▌", Style::default().fg(Color::Yellow)),
@@ -371,10 +385,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                         id,
                         Style::default().fg(Color::DarkGray).add_modifier(focus_mod),
                     )),
-                    Line::from(Span::styled(
-                        "[repo]",
-                        Style::default().fg(Color::DarkGray),
-                    )),
+                    Line::from(Span::styled("[repo]", Style::default().fg(Color::DarkGray))),
                 ])));
             }
             _ => {
@@ -400,11 +411,9 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     if rows_data.is_empty() {
-        let empty_chunks = Layout::vertical([
-            Constraint::Length(header_height),
-            Constraint::Min(1),
-        ])
-        .split(chunks[1]);
+        let empty_chunks =
+            Layout::vertical([Constraint::Length(header_height), Constraint::Min(1)])
+                .split(chunks[1]);
         let empty_table = Table::new(Vec::<Row>::new(), widths)
             .header(header)
             .column_spacing(1);
@@ -508,10 +517,14 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
 
 fn glyph_style(glyph: CellGlyph) -> Style {
     match glyph {
-        CellGlyph::Linked => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        CellGlyph::Linked => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
         CellGlyph::Copied => Style::default().fg(Color::Cyan),
         CellGlyph::InheritedShared => Style::default().fg(Color::Yellow),
-        CellGlyph::StagedAdd => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        CellGlyph::StagedAdd => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
         CellGlyph::StagedRemove => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         CellGlyph::Conflict => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         CellGlyph::Off => Style::default().fg(Color::DarkGray),
@@ -770,9 +783,14 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
         let selected = if app.discover.results.is_empty() {
             None
         } else {
-            Some(app.discover.selected_result.min(app.discover.results.len() - 1))
+            Some(
+                app.discover
+                    .selected_result
+                    .min(app.discover.results.len() - 1),
+            )
         };
-        let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        let list =
+            List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected(selected);
         frame.render_stateful_widget(list, results_inner, &mut state);
     }
@@ -827,7 +845,8 @@ fn focus_border(focused: bool) -> Style {
 // ---------------------------------------------------------------------------
 
 fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).split(area);
+    let chunks =
+        Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).split(area);
     let agents = app.agent_rows();
     let title = format!(
         " Agents — {} of {} shown (a: toggle undetected) ",
@@ -970,7 +989,9 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                             format!(
                                 "{} ({:?} / {})",
                                 p.display(),
-                                agent.mcp_format().unwrap_or(skm_core::adapters::patcher::ConfigFormat::Json),
+                                agent
+                                    .mcp_format()
+                                    .unwrap_or(skm_core::adapters::patcher::ConfigFormat::Json),
                                 agent.mcp_adapter_name().unwrap_or("standard_mcp")
                             )
                         })
@@ -993,7 +1014,10 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(Span::styled(
                 format!(
                     "descriptor: {}",
-                    app.paths.user_agents_dir().join(format!("{}.toml", agent.id())).display()
+                    app.paths
+                        .user_agents_dir()
+                        .join(format!("{}.toml", agent.id()))
+                        .display()
                 ),
                 Style::default().fg(Color::DarkGray),
             )),
@@ -1042,8 +1066,11 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
     };
     if report.diagnostics.is_empty() {
         frame.render_widget(
-            Paragraph::new("All checks passed — no issues found.")
-                .style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Paragraph::new("All checks passed — no issues found.").style(
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             inner,
         );
         return;
@@ -1075,7 +1102,9 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
             if d.fixed {
                 spans.push(Span::styled(
                     " [FIXED]",
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
                 ));
             }
             let mut line = Line::from(spans);
@@ -1085,7 +1114,9 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
             line
         })
         .collect();
-    let selected_line = app.doctor_selected.min(report.diagnostics.len().saturating_sub(1));
+    let selected_line = app
+        .doctor_selected
+        .min(report.diagnostics.len().saturating_sub(1));
     let visible = inner.height as usize;
     let scroll = if selected_line >= visible && visible > 0 {
         (selected_line + 1 - visible) as u16
@@ -1107,11 +1138,9 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
 fn render_mcp_tab(frame: &mut Frame, app: &App, area: Rect) {
     if app.preview_visible {
         if area.width >= 100 {
-            let chunks = Layout::horizontal([
-                Constraint::Percentage(62),
-                Constraint::Percentage(38),
-            ])
-            .split(area);
+            let chunks =
+                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+                    .split(area);
             render_mcp_grid(frame, app, chunks[0]);
             render_mcp_preview(frame, app, chunks[1]);
         } else {
@@ -1212,11 +1241,21 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
                     .unwrap_or(McpCellStatus::Off);
                 let glyph = app.mcp_cell_glyph(&row.mcp_id, agent.id(), base);
                 let mut style = match glyph {
-                    McpCellGlyph::Synced => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                    McpCellGlyph::StagedAdd => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                    McpCellGlyph::StagedRemove => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    McpCellGlyph::Conflict => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    McpCellGlyph::Unsupported | McpCellGlyph::Off => Style::default().fg(Color::DarkGray),
+                    McpCellGlyph::Synced => Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                    McpCellGlyph::StagedAdd => Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    McpCellGlyph::StagedRemove => {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    }
+                    McpCellGlyph::Conflict => {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    }
+                    McpCellGlyph::Unsupported | McpCellGlyph::Off => {
+                        Style::default().fg(Color::DarkGray)
+                    }
                 };
                 if idx == app.selected_mcp && col_idx == app.selected_mcp_agent {
                     style = style.add_modifier(Modifier::REVERSED);
@@ -1263,7 +1302,10 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(row.mcp_id.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                row.mcp_id.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
             Span::styled(
                 format!("[{}]", row.transport.as_str()),
@@ -1326,7 +1368,10 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
             ))),
         }
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1336,11 +1381,9 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
 fn render_hooks_tab(frame: &mut Frame, app: &App, area: Rect) {
     if app.preview_visible {
         if area.width >= 100 {
-            let chunks = Layout::horizontal([
-                Constraint::Percentage(62),
-                Constraint::Percentage(38),
-            ])
-            .split(area);
+            let chunks =
+                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+                    .split(area);
             render_hooks_grid(frame, app, chunks[0]);
             render_hooks_preview(frame, app, chunks[1]);
         } else {
@@ -1400,7 +1443,9 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(idx, item)| match item {
-            HookListItem::Configured { row, is_removed, .. } => {
+            HookListItem::Configured {
+                row, is_removed, ..
+            } => {
                 let mut name_spans = vec![
                     Span::styled(
                         row.hook_id.clone(),
@@ -1414,7 +1459,10 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                 ];
                 match row.kind {
                     HookKind::Recipe => {
-                        name_spans.push(Span::styled("[recipe]", Style::default().fg(Color::Magenta)));
+                        name_spans.push(Span::styled(
+                            "[recipe]",
+                            Style::default().fg(Color::Magenta),
+                        ));
                         if !row.binary_found {
                             name_spans.push(Span::styled(" !bin", Style::default().fg(Color::Red)));
                         }
@@ -1439,10 +1487,18 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                         .unwrap_or(HookCellStatus::Off);
                     let glyph = app.hook_cell_glyph(&row.hook_id, agent.id(), base);
                     let mut style = match glyph {
-                        HookCellGlyph::Synced => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                        HookCellGlyph::StagedAdd => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                        HookCellGlyph::StagedRemove => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                        HookCellGlyph::Conflict => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        HookCellGlyph::Synced => Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                        HookCellGlyph::StagedAdd => Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                        HookCellGlyph::StagedRemove => {
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                        }
+                        HookCellGlyph::Conflict => {
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                        }
                         HookCellGlyph::UnsupportedDriver => Style::default().fg(Color::Yellow),
                         HookCellGlyph::Off => Style::default().fg(Color::DarkGray),
                     };
@@ -1464,16 +1520,28 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                 staged_uninstall,
             } => {
                 let mut name_spans = vec![
-                    Span::styled(recipe.descriptor.id.clone(), Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        recipe.descriptor.id.clone(),
+                        Style::default().fg(Color::Gray),
+                    ),
                     Span::raw(" "),
                     Span::styled("[recipe]", Style::default().fg(Color::DarkGray)),
                 ];
                 if *staged_uninstall {
-                    name_spans.push(Span::styled(" × uninstall", Style::default().fg(Color::Red)));
+                    name_spans.push(Span::styled(
+                        " × uninstall",
+                        Style::default().fg(Color::Red),
+                    ));
                 } else if recipe.binary_path.is_some() {
-                    name_spans.push(Span::styled(" (available)", Style::default().fg(Color::Green)));
+                    name_spans.push(Span::styled(
+                        " (available)",
+                        Style::default().fg(Color::Green),
+                    ));
                 } else {
-                    name_spans.push(Span::styled(" (bin missing)", Style::default().fg(Color::DarkGray)));
+                    name_spans.push(Span::styled(
+                        " (bin missing)",
+                        Style::default().fg(Color::DarkGray),
+                    ));
                 }
                 let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
                 for (col_idx, _) in visible.iter().enumerate() {
@@ -1522,7 +1590,8 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(block, area);
     let Some(item) = app.selected_hook_item() else {
         frame.render_widget(
-            Paragraph::new("No hook or recipe selected.").style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new("No hook or recipe selected.")
+                .style(Style::default().fg(Color::DarkGray)),
             inner,
         );
         return;
@@ -1545,7 +1614,11 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                 lines.push(Line::from(desc.clone()));
             }
             let bin_line = match &recipe.binary_path {
-                Some(p) => format!("binary: {} (found: {})", recipe.descriptor.binary, p.display()),
+                Some(p) => format!(
+                    "binary: {} (found: {})",
+                    recipe.descriptor.binary,
+                    p.display()
+                ),
                 None => format!("binary: {} (NOT FOUND on PATH)", recipe.descriptor.binary),
             };
             lines.push(Line::from(bin_line));
@@ -1581,7 +1654,10 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
         }
         HookListItem::Configured { row, .. } => {
             lines.push(Line::from(vec![
-                Span::styled(row.hook_id.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    row.hook_id.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
                 Span::styled(
                     format!("[{}]", row.kind.as_str()),
@@ -1606,7 +1682,11 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                     }
                     lines.push(Line::from(format!(
                         "state: {}",
-                        if row.recipe_installed { "installed" } else { "pending install" }
+                        if row.recipe_installed {
+                            "installed"
+                        } else {
+                            "pending install"
+                        }
                     )));
                     lines.push(Line::from(Span::styled(
                         "Space / d disables and stages uninstall",
@@ -1647,7 +1727,10 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1691,8 +1774,12 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 "j/k select · p pin/unpin · i ignore · o open TOML · a toggle undetected · ? help · q quit"
             }
             Tab::Doctor => "j/k select · f repair · r re-run · ? help · q quit",
-            Tab::Mcp => "Space toggle · a all · d remove · u undo · s diff · m mode · ? help · q quit",
-            Tab::Hooks => "Space toggle/enable · a all · d remove · u undo · s diff · m mode · ? help · q quit",
+            Tab::Mcp => {
+                "Space toggle · a all · d remove · u undo · s diff · m mode · ? help · q quit"
+            }
+            Tab::Hooks => {
+                "Space toggle/enable · a all · d remove · u undo · s diff · m mode · ? help · q quit"
+            }
         };
         Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
     };
@@ -1761,7 +1848,9 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         Line::from("Enter / p            Open or toggle preview drawer"),
         Line::from("/ / Esc              Fuzzy filter active skill list / clear filter"),
         Line::from("g                    Toggle Global vs Project scope (or init project)"),
-        Line::from("1-6 / Alt+1-6 / Tab  Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks"),
+        Line::from(
+            "1-6 / Alt+1-6 / Tab  Switch tabs: Matrix, Discover, Agents, Doctor, MCP, Hooks",
+        ),
         Line::from("r                    Re-scan filesystem & recompute SyncPlan"),
         Line::from("? / q                Toggle this help overlay / quit"),
         Line::from(""),
@@ -1787,7 +1876,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
             Style::default().fg(Color::Cyan),
         )),
     ];
-    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn render_quit_modal(frame: &mut Frame, app: &App, area: Rect) {
@@ -1808,10 +1900,15 @@ fn render_quit_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             "[y] Quit    [n / Esc] Stay",
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         )),
     ];
-    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }), inner);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
@@ -1828,8 +1925,7 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
     if inner.height < 2 {
         return;
     }
-    let chunks =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
 
     let mut lines: Vec<Line> = Vec::new();
     if app.plan.ops.is_empty() {
@@ -1841,7 +1937,9 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
         for (group, indices) in plan_groups(&app.plan) {
             lines.push(Line::from(Span::styled(
                 format!("── {group} ──"),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )));
             for idx in indices {
                 let selected = idx == app.diff_modal.selected_op;
@@ -2085,7 +2183,11 @@ fn render_source_picker(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(idx, candidate)| {
-            let mark = if picker.chosen.contains(&idx) { "[x]" } else { "[ ]" };
+            let mark = if picker.chosen.contains(&idx) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
             let mut spans = vec![
                 Span::styled(
                     format!("{mark} {}", candidate.name),

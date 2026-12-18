@@ -31,7 +31,9 @@ pub enum SkmError {
     #[error("unsafe path or identifier '{value}': {reason}")]
     UnsafePath { value: String, reason: String },
 
-    #[error("preset collision for skill '{skill_id}' between presets '{first}' and '{second}'; add an explicit [skills.{skill_id}] override in skm.toml")]
+    #[error(
+        "preset collision for skill '{skill_id}' between presets '{first}' and '{second}'; add an explicit [skills.{skill_id}] override in skm.toml"
+    )]
     PresetCollision {
         skill_id: String,
         first: String,
@@ -154,8 +156,14 @@ mod tests {
         }
         .to_string();
         assert!(env_err.contains("secret literal detected in 'gh' (env.GITHUB_TOKEN)"));
-        assert!(env_err.contains("-e 'GITHUB_TOKEN=${GITHUB_TOKEN}'"), "{env_err}");
-        assert!(env_err.contains("export GITHUB_TOKEN=<your-secret>"), "{env_err}");
+        assert!(
+            env_err.contains("-e 'GITHUB_TOKEN=${GITHUB_TOKEN}'"),
+            "{env_err}"
+        );
+        assert!(
+            env_err.contains("export GITHUB_TOKEN=<your-secret>"),
+            "{env_err}"
+        );
         assert!(env_err.contains("skm doctor"), "{env_err}");
         assert!(
             env_err.contains("\n  Use an environment variable reference")
@@ -170,8 +178,14 @@ mod tests {
             reason: "header contains a raw bearer token".into(),
         }
         .to_string();
-        assert!(hdr_err.contains("-H 'Authorization=Bearer ${API_TOKEN}'"), "{hdr_err}");
-        assert!(hdr_err.contains("export API_TOKEN=<your-secret>"), "{hdr_err}");
+        assert!(
+            hdr_err.contains("-H 'Authorization=Bearer ${API_TOKEN}'"),
+            "{hdr_err}"
+        );
+        assert!(
+            hdr_err.contains("export API_TOKEN=<your-secret>"),
+            "{hdr_err}"
+        );
 
         let basic_err = SkmError::SecretLiteral {
             artifact_id: "api".into(),
@@ -191,6 +205,9 @@ mod tests {
         }
         .to_string();
         assert!(url_err.contains("${MCP_PASSWORD}"), "{url_err}");
-        assert!(url_err.contains("export MCP_PASSWORD=<your-secret>"), "{url_err}");
+        assert!(
+            url_err.contains("export MCP_PASSWORD=<your-secret>"),
+            "{url_err}"
+        );
     }
 }

@@ -151,10 +151,7 @@ pub fn probe_recipes(paths: &AppPaths) -> Result<Vec<ResolvedRecipe>> {
 }
 
 /// Runs version and status checks for a recipe (used by `skm doctor` and `skm hooks recipes`).
-pub fn check_recipe_health(
-    recipe: &ResolvedRecipe,
-    working_dir: Option<&Path>,
-) -> RecipeHealth {
+pub fn check_recipe_health(recipe: &ResolvedRecipe, working_dir: Option<&Path>) -> RecipeHealth {
     let binary_found = recipe.binary_path.is_some();
     if !binary_found {
         return RecipeHealth {
@@ -168,10 +165,8 @@ pub fn check_recipe_health(
         };
     }
 
-    let detected_version = probe_binary_version(
-        &recipe.descriptor.binary,
-        &recipe.descriptor.version_args,
-    );
+    let detected_version =
+        probe_binary_version(&recipe.descriptor.binary, &recipe.descriptor.version_args);
     let version_ok = match (&recipe.descriptor.min_version, &detected_version) {
         (Some(req), Some(found)) => compare_semver(found, req)
             .map(|ord| ord != std::cmp::Ordering::Less)
@@ -255,7 +250,9 @@ pub fn extract_semver(text: &str) -> Option<String> {
         let core = trimmed.split('-').next().unwrap_or(trimmed);
         let parts: Vec<&str> = core.split('.').collect();
         if (parts.len() == 2 || parts.len() == 3)
-            && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
         {
             return Some(if parts.len() == 2 {
                 format!("{}.{}.0", parts[0], parts[1])
@@ -314,9 +311,11 @@ status_cmd = ["custom-tool", "status"]
         )
         .unwrap();
         let recipes2 = load_recipes(&paths).unwrap();
-        assert!(recipes2
-            .iter()
-            .any(|(r, custom)| r.id == "custom-tool" && *custom));
+        assert!(
+            recipes2
+                .iter()
+                .any(|(r, custom)| r.id == "custom-tool" && *custom)
+        );
     }
 
     #[test]

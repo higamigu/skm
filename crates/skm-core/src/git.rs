@@ -42,9 +42,7 @@ pub fn validate_git_source(url: &str) -> Result<()> {
 pub fn validate_git_ref(ref_spec: &str) -> Result<()> {
     let trimmed = ref_spec.trim();
     if trimmed.is_empty() {
-        return Err(SkmError::InvalidArgument(
-            "git ref cannot be empty".into(),
-        ));
+        return Err(SkmError::InvalidArgument("git ref cannot be empty".into()));
     }
     if trimmed.starts_with('-') {
         return Err(SkmError::UnsafePath {
@@ -134,10 +132,7 @@ pub fn parse_source_shorthand(raw: &str) -> ParsedSource {
                 subpath,
             };
         }
-        if parts.len() == 2
-            && is_valid_repo_segment(parts[0])
-            && is_valid_repo_segment(parts[1])
-        {
+        if parts.len() == 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
             let owner = parts[0];
             let repo = parts[1].trim_end_matches(".git");
             return ParsedSource {
@@ -210,10 +205,7 @@ pub fn parse_source_shorthand(raw: &str) -> ParsedSource {
             _ => (trimmed, None),
         };
         let parts: Vec<&str> = repo_spec.split('/').collect();
-        if parts.len() == 2
-            && is_valid_repo_segment(parts[0])
-            && is_valid_repo_segment(parts[1])
-        {
+        if parts.len() == 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
             let repo = parts[1].trim_end_matches(".git");
             return ParsedSource {
                 source: format!("github:{}/{repo}", parts[0]),
@@ -609,14 +601,9 @@ impl GitClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| {
-                SkmError::Git(format!("failed to invoke system git (cat-file): {e}"))
-            })?;
+            .map_err(|e| SkmError::Git(format!("failed to invoke system git (cat-file): {e}")))?;
 
-        let input: String = paths
-            .iter()
-            .map(|p| format!("{commit}:{p}\n"))
-            .collect();
+        let input: String = paths.iter().map(|p| format!("{commit}:{p}\n")).collect();
         let mut stdin = child
             .stdin
             .take()
@@ -624,9 +611,9 @@ impl GitClient {
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
         });
-        let output = child.wait_with_output().map_err(|e| {
-            SkmError::Git(format!("failed to read git cat-file output: {e}"))
-        })?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| SkmError::Git(format!("failed to read git cat-file output: {e}")))?;
         let _ = writer.join();
         if !output.status.success() {
             return Err(SkmError::Git(format!(
@@ -771,9 +758,9 @@ fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str]) -> Result<()> {
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
         });
-        let output = child.wait_with_output().map_err(|e| {
-            SkmError::Git(format!("failed to wait for git fetch --stdin: {e}"))
-        })?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| SkmError::Git(format!("failed to wait for git fetch --stdin: {e}")))?;
         let _ = writer.join();
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -903,14 +890,22 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
 // ---------------------------------------------------------------------------
 
 /// Resolves the target ignore/exclude file for a workspace (worktree & submodule safe).
-pub fn resolve_git_exclude_file(workspace_root: &Path, git_mode: GitMode) -> Result<Option<PathBuf>> {
+pub fn resolve_git_exclude_file(
+    workspace_root: &Path,
+    git_mode: GitMode,
+) -> Result<Option<PathBuf>> {
     match git_mode {
         GitMode::Vendored => Ok(None),
         GitMode::Gitignore => Ok(Some(workspace_root.join(".gitignore"))),
         GitMode::LocalExclude => {
             if !workspace_root.join(".git").exists() {
                 // Also support running inside a subdirectory of a git repo
-                if run_git(&["rev-parse", "--is-inside-work-tree"], Some(workspace_root), &[]).is_err()
+                if run_git(
+                    &["rev-parse", "--is-inside-work-tree"],
+                    Some(workspace_root),
+                    &[],
+                )
+                .is_err()
                 {
                     return Ok(None);
                 }
@@ -1035,18 +1030,17 @@ mod tests {
         let file = tmp.path().join("exclude");
         std::fs::write(&file, "*.log\n# user rule\n").unwrap();
 
-        assert!(write_fenced_exclude_block(
-            &file,
-            "ws111111",
-            &[".claude/skills/foo".into(), "skm.local.toml".into()]
-        )
-        .unwrap());
-        assert!(write_fenced_exclude_block(
-            &file,
-            "ws222222",
-            &[".agents/skills/bar".into()]
-        )
-        .unwrap());
+        assert!(
+            write_fenced_exclude_block(
+                &file,
+                "ws111111",
+                &[".claude/skills/foo".into(), "skm.local.toml".into()]
+            )
+            .unwrap()
+        );
+        assert!(
+            write_fenced_exclude_block(&file, "ws222222", &[".agents/skills/bar".into()]).unwrap()
+        );
 
         let content = std::fs::read_to_string(&file).unwrap();
         assert!(content.contains("*.log"));
@@ -1081,7 +1075,10 @@ mod tests {
             fenced_exclude_needs_update(
                 &file,
                 "ws1",
-                &[".claude/skills/a".to_string(), ".claude/skills/b".to_string()]
+                &[
+                    ".claude/skills/a".to_string(),
+                    ".claude/skills/b".to_string()
+                ]
             )
             .unwrap()
         );
@@ -1097,7 +1094,12 @@ mod tests {
         let main_repo = tmp.path().join("main");
         std::fs::create_dir_all(&main_repo).unwrap();
         run_git(&["init", "-b", "main"], Some(&main_repo), &[]).unwrap();
-        run_git(&["config", "user.email", "test@example.com"], Some(&main_repo), &[]).unwrap();
+        run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&main_repo),
+            &[],
+        )
+        .unwrap();
         run_git(&["config", "user.name", "Test"], Some(&main_repo), &[]).unwrap();
         std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
         run_git(&["add", "."], Some(&main_repo), &[]).unwrap();
@@ -1105,7 +1107,13 @@ mod tests {
 
         let wt = tmp.path().join("wt1");
         run_git(
-            &["worktree", "add", "-b", "feat", wt.to_string_lossy().as_ref()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat",
+                wt.to_string_lossy().as_ref(),
+            ],
             Some(&main_repo),
             &[],
         )
@@ -1117,8 +1125,12 @@ mod tests {
             .unwrap()
             .expect("should resolve info/exclude");
         assert!(exclude.ends_with("info/exclude"));
-        write_fenced_exclude_block(&exclude, &workspace_fence_key(&wt), &[".claude/skills/a".into()])
-            .unwrap();
+        write_fenced_exclude_block(
+            &exclude,
+            &workspace_fence_key(&wt),
+            &[".claude/skills/a".into()],
+        )
+        .unwrap();
         assert!(exclude.is_file());
     }
 
@@ -1172,9 +1184,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_source_shorthand(
-                "https://github.com/org/repo/blob/v2/skills/demo/SKILL.md"
-            ),
+            parse_source_shorthand("https://github.com/org/repo/blob/v2/skills/demo/SKILL.md"),
             ParsedSource {
                 source: "github:org/repo".into(),
                 ref_name: Some("v2".into()),
@@ -1182,9 +1192,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_source_shorthand(
-                "https://gitlab.com/org/repo/-/tree/main/skills/deploy"
-            ),
+            parse_source_shorthand("https://gitlab.com/org/repo/-/tree/main/skills/deploy"),
             ParsedSource {
                 source: "gitlab:org/repo".into(),
                 ref_name: Some("main".into()),
@@ -1219,7 +1227,12 @@ mod tests {
         std::fs::create_dir_all(work.join("skills/alpha/sub")).unwrap();
         std::fs::create_dir_all(work.join("skills/beta")).unwrap();
         run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
-        run_git(&["config", "user.email", "test@example.com"], Some(&work), &[]).unwrap();
+        run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
         run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
 
         std::fs::write(
@@ -1302,12 +1315,20 @@ mod tests {
             .unwrap();
         let bare_dir = client.cache_repo_path(&checkout.canonical_url);
         let cfg = std::fs::read_to_string(bare_dir.join("config")).unwrap();
-        assert!(cfg.contains("promisor = true"), "expected partial clone promisor cache");
+        assert!(
+            cfg.contains("promisor = true"),
+            "expected partial clone promisor cache"
+        );
         assert_eq!(count_pack_files(&bare_dir), 1);
 
         let dest = tmp.path().join("export-alpha");
         client
-            .export_tree(&checkout.canonical_url, &checkout.resolved_commit, Some("skills/alpha"), &dest)
+            .export_tree(
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                Some("skills/alpha"),
+                &dest,
+            )
             .unwrap();
 
         assert!(dest.join("SKILL.md").is_file());
