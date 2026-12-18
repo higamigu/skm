@@ -2,8 +2,22 @@ use crate::config::atomic_write;
 use crate::error::{Result, SkmError};
 use crate::manifest::GitMode;
 use crate::store::validate_subpath;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+
+static GIT_VERBOSE_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables streaming sanitized Git transfer progress to stderr.
+pub fn set_verbose_progress(enabled: bool) {
+    GIT_VERBOSE_PROGRESS.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether verbose Git progress streaming is currently enabled.
+pub fn verbose_progress_enabled() -> bool {
+    GIT_VERBOSE_PROGRESS.load(Ordering::Relaxed)
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -939,7 +953,42 @@ fn format_git_failure(args: &[&str], status: std::process::ExitStatus, stderr: &
     format!("git {sanitized_args} exited with {status}: {sanitized_stderr}")
 }
 
+fn is_network_git_op(args: &[&str]) -> bool {
+    args.iter()
+        .any(|a| matches!(*a, "fetch" | "clone" | "ls-remote"))
+}
+
+fn verbose_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let supports_progress = args.iter().any(|a| matches!(*a, "fetch" | "clone"));
+    if !supports_progress {
+        return args.to_vec();
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut saw_progress = false;
+    for &arg in args {
+        if arg == "--quiet" || arg == "-q" {
+            if !saw_progress {
+                out.push("--progress");
+                saw_progress = true;
+            }
+        } else {
+            if arg == "--progress" {
+                saw_progress = true;
+            }
+            out.push(arg);
+        }
+    }
+    out
+}
+
 pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -> Result<String> {
+    let stream_progress = verbose_progress_enabled() && is_network_git_op(args);
+    let effective_args: Vec<&str> = if stream_progress {
+        verbose_git_args(args)
+    } else {
+        args.to_vec()
+    };
+
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(dir) = cwd {
@@ -948,24 +997,83 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
-    cmd.args(args);
+    cmd.args(&effective_args);
 
-    let output = cmd.output().map_err(|e| {
+    let map_spawn_err = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::NotFound {
             SkmError::Git(format!(
                 "Git is not installed or not on your PATH. skm needs Git to download skills and presets from GitHub, GitLab, and other Git repositories.\n  {}",
                 git_install_guidance()
             ))
         } else {
-            let sanitized_args = sanitize_git_text(&args.join(" "));
-            SkmError::Git(format!("failed to invoke system git ({sanitized_args}): {e}"))
+            let sanitized_args = sanitize_git_text(&effective_args.join(" "));
+            SkmError::Git(format!(
+                "failed to invoke system git ({sanitized_args}): {e}"
+            ))
         }
-    })?;
+    };
+
+    if stream_progress {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(map_spawn_err)?;
+        let mut child_stdout = child.stdout.take();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = child_stdout {
+                let _ = out.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut stderr_buf = String::new();
+        if let Some(mut child_stderr) = child.stderr.take() {
+            let mut chunk = [0u8; 1024];
+            let mut line_buf = String::new();
+            let mut err_out = std::io::stderr();
+            while let Ok(n) = child_stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                stderr_buf.push_str(&text);
+                for ch in text.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        let trimmed = line_buf.trim();
+                        if !trimmed.is_empty() {
+                            let safe = sanitize_git_text(trimmed);
+                            let _ = writeln!(err_out, "git: {safe}");
+                        }
+                        line_buf.clear();
+                    } else {
+                        line_buf.push(ch);
+                    }
+                }
+            }
+            let trimmed = line_buf.trim();
+            if !trimmed.is_empty() {
+                let safe = sanitize_git_text(trimmed);
+                let _ = writeln!(err_out, "git: {safe}");
+            }
+        }
+
+        let status = child.wait().map_err(map_spawn_err)?;
+        let stdout_bytes = stdout_thread.join().unwrap_or_default();
+        if !status.success() {
+            return Err(SkmError::Git(format_git_failure(
+                &effective_args,
+                status,
+                &stderr_buf,
+            )));
+        }
+        return Ok(String::from_utf8_lossy(&stdout_bytes).into_owned());
+    }
+
+    let output = cmd.output().map_err(map_spawn_err)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(SkmError::Git(format_git_failure(
-            args,
+            &effective_args,
             output.status,
             &stderr,
         )));
