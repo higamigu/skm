@@ -479,7 +479,7 @@ enum Commands {
         #[arg(long)]
         no_sync: bool,
         /// Replace an existing skill entry if the same ID is already defined from a different source
-        #[arg(long)]
+        #[arg(long, conflicts_with = "preset")]
         replace: bool,
     },
     /// Remove a skill from the manifest and unlink managed targets
