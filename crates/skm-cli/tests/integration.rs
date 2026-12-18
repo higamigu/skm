@@ -864,7 +864,16 @@ ignored = ["agy", "cursor", "pi"]
         ],
     );
     assert_eq!(bad.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("secret literal"));
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_stderr.contains("secret literal"), "{bad_stderr}");
+    assert!(
+        bad_stderr.contains("-e 'DATABASE_URL=${DATABASE_URL}'"),
+        "{bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("export DATABASE_URL=<your-secret>"),
+        "{bad_stderr}"
+    );
 
     // 2. Adding with ${ENV_VAR} indirection succeeds and patches all 3 agents
     let ok = env.skm(
