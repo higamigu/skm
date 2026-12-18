@@ -293,7 +293,7 @@ Layout summary:
 |---|---|
 | `skm` | Launch TUI (falls back to `status` when not a TTY) |
 | `skm init` | Initialize project `skm.toml`, auto-adopting & syncing existing skills; `--empty`, `--from-existing [adopt\|import]`, `--git-mode`, `--no-sync` |
-| `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `-g`/`--global`, `-l`/`--local`, `--no-sync` |
+| `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `-g`/`--global`, `-l`/`--local`, `--no-sync`, `--replace` (overwrite a skill ID already defined from a different source; prompts instead in a TTY) |
 | `skm remove <id>` (`rm`) | Unlink managed targets and remove from manifest; `-g`/`--global`, `-l`/`--local`, `--purge-store`, `-f`/`--force` |
 | `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |
 | `skm update [id]` (`up`) | Fetch upstream changes, update lockfile, re-sync; `--check`, `-n`/`--dry-run`, `--scope`, `-g`/`--global`, `--json` |
@@ -312,6 +312,7 @@ Exit codes:
 * `1` — runtime, I/O, Git, registry, or integrity error
 * `2` — sync completed with unresolved conflicts, or `doctor` / `update --check` found issues
 * `3` — invalid CLI arguments or unknown agent/skill/provider ID
+* `4` — `skm add` refused because a skill ID is already defined from a different source (nothing was written; re-run with `--replace` to use the new source)
 
 ## Development
 

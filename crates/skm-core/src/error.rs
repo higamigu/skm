@@ -81,11 +81,15 @@ pub type Result<T> = std::result::Result<T, SkmError>;
 impl SkmError {
     /// Maps domain errors to the CLI exit code contract:
     /// 1 = runtime / IO / integrity / git / manifest error
-    /// 2 = conflict (e.g. skill ID already defined from a different source)
     /// 3 = invalid CLI argument / unknown agent or skill ID / selection required
+    /// 4 = refused: skill ID already defined from a different source (nothing written)
+    ///
+    /// Exit code 2 is reserved for runs that completed but left conflicts or issues
+    /// (sync conflicts, `doctor` findings, `update --check`), which is returned as a
+    /// successful result rather than an error.
     pub fn exit_code(&self) -> i32 {
         match self {
-            SkmError::SkillIdConflict { .. } => 2,
+            SkmError::SkillIdConflict { .. } => 4,
             SkmError::InvalidArgument(_)
             | SkmError::SelectionRequired(_)
             | SkmError::UnknownAgent(_)
