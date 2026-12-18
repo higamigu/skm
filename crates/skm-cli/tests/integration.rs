@@ -1697,16 +1697,16 @@ fn add_refuses_silently_replacing_existing_skill_from_different_source_unless_re
     assert!(stderr_diff.contains(&b_str), "{stderr_diff}");
     assert!(stderr_diff.contains("--replace"), "{stderr_diff}");
 
-    // Manifest must still point to skill A
-    let manifest_after_reject = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
-    assert!(
-        manifest_after_reject.contains(&toml_path(&skill_a)),
-        "{manifest_after_reject}"
-    );
-    assert!(
-        !manifest_after_reject.contains(&toml_path(&skill_b)),
-        "{manifest_after_reject}"
-    );
+    // Manifest must still point to skill A. Compare the parsed value: an outside path is
+    // stored as typed, which on Windows keeps its backslashes.
+    let dup_path = || {
+        skm_core::manifest::Manifest::load(&ws.path().join("skm.toml"))
+            .unwrap()
+            .skills["dup"]
+            .path
+            .clone()
+    };
+    assert_eq!(dup_path().as_deref(), Some(a_str.as_str()));
 
     // 4. Passing --replace explicitly overwrites the entry with skill B
     let out_replace = env.skm(ws.path(), &["add", &b_str, "--replace", "--no-sync"]);
@@ -1715,11 +1715,7 @@ fn add_refuses_silently_replacing_existing_skill_from_different_source_unless_re
         "{}",
         String::from_utf8_lossy(&out_replace.stderr)
     );
-    let manifest_after_replace = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
-    assert!(
-        manifest_after_replace.contains(&toml_path(&skill_b)),
-        "{manifest_after_replace}"
-    );
+    assert_eq!(dup_path().as_deref(), Some(b_str.as_str()));
 }
 
 #[test]
