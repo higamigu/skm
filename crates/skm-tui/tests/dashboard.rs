@@ -1553,9 +1553,21 @@ agents = ["claude"]
     let body_pos = screen.find("# PDF Helper").expect("SKILL.md body missing");
     let store_pos = screen.find("store:").expect("store detail missing");
     let lock_pos = screen.find("lock:").expect("lock detail missing");
+    // The preview doesn't scroll, so store/lock sit above the body to stay visible.
     assert!(
-        desc_pos < body_pos && body_pos < store_pos && store_pos < lock_pos,
-        "expected description -> body -> store -> lock order:\n{screen}"
+        desc_pos < store_pos && store_pos < lock_pos && lock_pos < body_pos,
+        "expected description -> store -> lock -> body order:\n{screen}"
+    );
+
+    // A long SKILL.md must not push store/lock out of view.
+    if let Some(detail) = app.details.get_mut("pdf") {
+        let long_body: Vec<String> = (0..120).map(|i| format!("line {i}")).collect();
+        detail.body = Some(long_body.join("\n"));
+    }
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains("store:") && screen.contains("lock: (unlocked)"),
+        "store/lock should stay visible with a long SKILL.md:\n{screen}"
     );
 }
 
