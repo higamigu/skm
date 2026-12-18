@@ -469,7 +469,28 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Walks upward from `start` looking for a `.git` file or directory.
+///
+/// Respects `GIT_CEILING_DIRECTORIES` the same way `git` does: searching stops
+/// before inspecting any ancestor directory listed in `GIT_CEILING_DIRECTORIES`.
 pub fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let ceilings = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|raw| parse_git_ceiling_directories(&raw))
+        .unwrap_or_default();
+    find_git_root_with_ceilings(start, &ceilings)
+}
+
+fn parse_git_ceiling_directories(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(raw)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .collect()
+}
+
+fn find_git_root_with_ceilings(start: &Path, ceilings: &[PathBuf]) -> Option<PathBuf> {
+    let resolved_ceilings: Vec<(PathBuf, Option<PathBuf>)> = ceilings
+        .iter()
+        .map(|p| (p.clone(), std::fs::canonicalize(p).ok()))
+        .collect();
+
     let mut cur = start.to_path_buf();
     loop {
         if cur.join(".git").exists() {
@@ -478,7 +499,24 @@ pub fn find_git_root(start: &Path) -> Option<PathBuf> {
         if !cur.pop() {
             return None;
         }
+        if matches_git_ceiling(&cur, &resolved_ceilings) {
+            return None;
+        }
     }
+}
+
+fn matches_git_ceiling(dir: &Path, ceilings: &[(PathBuf, Option<PathBuf>)]) -> bool {
+    if ceilings.is_empty() {
+        return false;
+    }
+    let dir_canon = std::fs::canonicalize(dir).ok();
+    ceilings.iter().any(|(raw, canon)| {
+        dir == raw
+            || dir_canon
+                .as_deref()
+                .zip(canon.as_deref())
+                .is_some_and(|(a, b)| a == b)
+    })
 }
 
 #[cfg(test)]
@@ -550,5 +588,50 @@ enabled = true
         assert!(msg.contains("registries.sources[].provider"), "{msg}");
         assert!(msg.contains("skills_sh, static, static_git"), "{msg}");
         assert!(msg.contains("did you mean 'static_git'"), "{msg}");
+    }
+
+    #[test]
+    fn find_git_root_respects_ceiling_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("sub");
+        let deep = sub.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+
+        // Without ceilings, walks up to repo
+        assert_eq!(find_git_root_with_ceilings(&deep, &[]), Some(repo.clone()));
+
+        // Ceiling at an ancestor stops search before inspecting the ceiling
+        assert_eq!(
+            find_git_root_with_ceilings(&deep, std::slice::from_ref(&sub)),
+            None
+        );
+        assert_eq!(
+            find_git_root_with_ceilings(&sub, std::slice::from_ref(&repo)),
+            None
+        );
+
+        // Matching git(1): ceiling only applies to parent directories, not start itself
+        assert_eq!(
+            find_git_root_with_ceilings(&sub, std::slice::from_ref(&sub)),
+            Some(repo.clone())
+        );
+        assert_eq!(
+            find_git_root_with_ceilings(&repo, std::slice::from_ref(&repo)),
+            Some(repo.clone())
+        );
+
+        // Nested repo inside start is still found even if an ancestor is a ceiling
+        std::fs::create_dir(sub.join(".git")).unwrap();
+        assert_eq!(
+            find_git_root_with_ceilings(&sub, std::slice::from_ref(&repo)),
+            Some(sub.clone())
+        );
+
+        // Parser ignores empty and relative entries
+        let joined =
+            std::env::join_paths([Path::new(""), Path::new("relative/dir"), &repo]).unwrap();
+        assert_eq!(parse_git_ceiling_directories(&joined), vec![repo]);
     }
 }
