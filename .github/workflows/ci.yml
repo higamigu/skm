@@ -28,6 +28,9 @@ jobs:
       - name: Test installer fallback
         if: runner.os == 'Linux'
         run: python3 tests/install_fallback_test.py
+      - name: Test release script
+        if: runner.os == 'Linux'
+        run: python3 tests/release_script_test.py
 
   clippy:
     name: Clippy
