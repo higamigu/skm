@@ -236,6 +236,7 @@ enum McpCommands {
     /// List configured MCP servers and their per-agent status
     #[command(visible_alias = "ls")]
     List {
+        /// Target scope (default: project if inside one, else global)
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Shortcut for --scope global
@@ -288,10 +289,13 @@ enum McpCommands {
     Remove {
         /// MCP server ID to remove
         id: String,
+        /// Remove from global skm.toml
         #[arg(short, long)]
         global: bool,
+        /// Remove from gitignored skm.local.toml
         #[arg(short, long)]
         local: bool,
+        /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
     },
@@ -302,31 +306,37 @@ enum HookCommands {
     /// List configured hooks (recipes and native command hooks)
     #[command(visible_alias = "ls")]
     List {
+        /// Target scope (default: project if inside one, else global)
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Shortcut for --scope global
         #[arg(short, long, conflicts_with = "scope")]
         global: bool,
+        /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
     /// List available external hook recipes and their binary/health status
     Recipes {
+        /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
     /// Enable an external tool hook recipe (e.g. rtk)
-    #[command(visible_alias = "enable")]
-    AddRecipe {
+    #[command(alias = "add-recipe")]
+    Enable {
         /// Recipe ID (e.g. rtk)
         recipe: String,
         /// Optional custom hook ID in manifest (defaults to recipe ID)
         #[arg(long)]
         id: Option<String>,
+        /// Write to global skm.toml
         #[arg(short, long)]
         global: bool,
+        /// Write to gitignored skm.local.toml
         #[arg(short, long)]
         local: bool,
+        /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
     },
@@ -349,10 +359,13 @@ enum HookCommands {
         /// Target specific agent ID(s) (defaults to all)
         #[arg(long = "agent")]
         agents: Vec<String>,
+        /// Write to global skm.toml
         #[arg(short, long)]
         global: bool,
+        /// Write to gitignored skm.local.toml
         #[arg(short, long)]
         local: bool,
+        /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
         /// Shorthand command after `--` (e.g. `-- ./scripts/lint.sh`)
@@ -364,10 +377,13 @@ enum HookCommands {
     Remove {
         /// Hook ID to remove
         id: String,
+        /// Remove from global skm.toml
         #[arg(short, long)]
         global: bool,
+        /// Remove from gitignored skm.local.toml
         #[arg(short, long)]
         local: bool,
+        /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
     },
@@ -451,6 +467,7 @@ enum Commands {
     },
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
+        /// Target scope (default: project if inside one, else global)
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Shortcut for --scope global
@@ -484,6 +501,7 @@ enum Commands {
     Update {
         /// Optional specific skill ID to update
         id: Option<String>,
+        /// Target scope (default: project if inside one, else global)
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Shortcut for --scope global
@@ -502,6 +520,7 @@ enum Commands {
     /// Show desired vs. actual Skills x Agents matrix and drift summary
     #[command(visible_aliases = ["ls", "list"])]
     Status {
+        /// Target scope (default: project if inside one, else global)
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Shortcut for --scope global
@@ -571,6 +590,7 @@ enum Commands {
     },
     /// Generate shell completion scripts
     Completions {
+        /// Target shell to generate completions for
         #[arg(value_enum)]
         shell: Shell,
     },
@@ -1406,7 +1426,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                     Ok(0)
                 }
-                HookCommands::AddRecipe {
+                HookCommands::Enable {
                     recipe,
                     id,
                     global,
@@ -2013,6 +2033,62 @@ mod tests {
         let clipped = truncate_progress(long, 50);
         assert_eq!(clipped.chars().count(), 50);
         assert!(clipped.ends_with("..."));
+    }
+
+    #[test]
+    fn hooks_enable_help_shows_enable_usage_and_keeps_add_recipe_alias() {
+        let mut cmd = Cli::command();
+        let hooks = cmd.find_subcommand_mut("hooks").expect("hooks subcommand");
+        let enable = hooks
+            .find_subcommand_mut("enable")
+            .expect("hooks enable subcommand");
+        let help = enable.render_help().to_string();
+        assert!(
+            help.contains("Usage: enable [OPTIONS] <RECIPE>")
+                || help.contains("Usage: skm hooks enable [OPTIONS] <RECIPE>"),
+            "unexpected help output:\n{help}"
+        );
+        assert!(
+            !help.contains("add-recipe"),
+            "hooks enable help should not display add-recipe:\n{help}"
+        );
+
+        let parsed = Cli::try_parse_from(["skm", "hooks", "add-recipe", "rtk", "-g"])
+            .expect("legacy add-recipe alias should remain accepted");
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Hooks {
+                action: HookCommands::Enable {
+                    ref recipe,
+                    global: true,
+                    ..
+                }
+            }) if recipe == "rtk"
+        ));
+    }
+
+    #[test]
+    fn all_cli_arguments_and_flags_have_help_descriptions() {
+        fn check_command(cmd: &clap::Command, path: &str) {
+            for arg in cmd.get_arguments() {
+                let id = arg.get_id().as_str();
+                if id == "help" || id == "version" {
+                    continue;
+                }
+                assert!(
+                    arg.get_help().is_some(),
+                    "missing help description for argument '{id}' on command '{path}'"
+                );
+            }
+            for sub in cmd.get_subcommands() {
+                if sub.get_name() == "help" {
+                    continue;
+                }
+                check_command(sub, &format!("{path} {}", sub.get_name()));
+            }
+        }
+        let cmd = Cli::command();
+        check_command(&cmd, "skm");
     }
 }
 
