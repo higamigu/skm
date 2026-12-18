@@ -46,6 +46,8 @@ cargo build --release --locked --bin skm
 
 Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.2.0`) builds Linux `x86_64` / `aarch64` and Windows `x86_64` archives, publishes them immediately with checksums and automatically generated release notes, then builds both macOS `aarch64` / `x86_64` archives sequentially in one `macos-latest` job and uploads them in a second wave with a complete `SHA256SUMS`. While the latest release lacks a compatible archive or checksum entry, `install.sh` falls back to the newest published release that has one. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
 
+To prepare a release locally, run `scripts/release.sh <version>` from a clean working tree. It bumps the workspace version in `Cargo.toml`, updates `Cargo.lock` and the version references in this README, commits `chore: release v<version>`, and creates the annotated tag `v<version>`; add `--push` to push the current branch and tag to `origin`.
+
 ### Shell completions
 
 ```bash
