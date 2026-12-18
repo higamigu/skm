@@ -856,17 +856,17 @@ async fn run(cli: Cli) -> Result<i32> {
                     if let Some(override_ref) = &ref_name {
                         resolved.entry.default_ref = Some(override_ref.clone());
                     }
+                    let plan = engine.plan_add_registry_skill(
+                        scope,
+                        ws,
+                        &resolved.provider_id,
+                        &resolved.entry,
+                        local,
+                    )?;
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                        engine.add_registry_skill(
-                            scope,
-                            ws,
-                            &resolved.provider_id,
-                            &resolved.entry,
-                            local,
-                            allow_rep,
-                        )
+                        engine.apply_skill_add_plan(&plan, allow_rep)
                     })? {
-                        Some(id) => id,
+                        Some(ids) => ids.join(", "),
                         None => {
                             println!("Cancelled.");
                             return Ok(0);
@@ -898,16 +898,16 @@ async fn run(cli: Cli) -> Result<i32> {
                             }
                         }
                     };
+                    let plan = engine.plan_add_source_candidates(
+                        scope,
+                        ws,
+                        &source,
+                        ref_name.as_deref(),
+                        &chosen,
+                        local,
+                    )?;
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                        engine.add_source_candidates(
-                            scope,
-                            ws,
-                            &source,
-                            ref_name.as_deref(),
-                            &chosen,
-                            local,
-                            allow_rep,
-                        )
+                        engine.apply_skill_add_plan(&plan, allow_rep)
                     })? {
                         Some(ids) => ids,
                         None => {
@@ -923,20 +923,23 @@ async fn run(cli: Cli) -> Result<i32> {
                     );
                     warn_if_external_local_source(scope, local, ws, &source);
                 } else {
+                    // Resolve (and for Git sources, fetch) once: confirming a replacement
+                    // writes exactly the entries listed in the prompt.
+                    let plan = engine.plan_add_source(
+                        scope,
+                        ws,
+                        &AddSourceOptions {
+                            source: &source,
+                            skill_filter: None,
+                            skill_filters: &skills,
+                            all_skills: all,
+                            ref_name: ref_name.as_deref(),
+                            local_override_file: local,
+                            replace,
+                        },
+                    )?;
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                        engine.add_source(
-                            scope,
-                            ws,
-                            &AddSourceOptions {
-                                source: &source,
-                                skill_filter: None,
-                                skill_filters: &skills,
-                                all_skills: all,
-                                ref_name: ref_name.as_deref(),
-                                local_override_file: local,
-                                replace: allow_rep,
-                            },
-                        )
+                        engine.apply_skill_add_plan(&plan, allow_rep)
                     })? {
                         Some(ids) => ids,
                         None => {
@@ -2218,6 +2221,9 @@ fn warn_if_external_local_source(scope: LedgerScope, local: bool, ws: Option<&Pa
     }
 }
 
+/// Runs `op(replace)`; on a skill ID conflict in an interactive session, asks before
+/// running `op(true)`. `op` must only write an already-resolved plan, so the second
+/// call writes what the prompt showed instead of re-resolving the source.
 fn run_with_replace_confirm<T, F>(interactive: bool, replace: bool, mut op: F) -> Result<Option<T>>
 where
     F: FnMut(bool) -> Result<T>,
