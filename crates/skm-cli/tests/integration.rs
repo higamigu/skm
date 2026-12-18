@@ -1180,6 +1180,14 @@ fn init_in_subfolder_refuses_shadowing_parent_unless_nested_flag_passed() {
 #[test]
 fn init_writes_commented_manifest_notes_non_git_and_lists_agents() {
     let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
     let ws = TempDir::new().unwrap();
 
     let out = env.skm(ws.path(), &["init"]);
@@ -1191,13 +1199,28 @@ fn init_writes_commented_manifest_notes_non_git_and_lists_agents() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("not a Git repository"), "{stdout}");
     assert!(
-        stdout.contains("Skills added here will sync to:") && stdout.contains("Claude Code"),
+        stdout.contains("Skills added here will sync to: Claude Code"),
         "{stdout}"
     );
 
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(manifest.contains("# How deployed skill folders are handled in Git:"));
     assert!(manifest.contains("# Where project skills are deployed:"));
+
+    // When no agents are active, init explains that clearly instead of listing agents
+    let empty_env = TestEnv::new();
+    empty_env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws2 = TempDir::new().unwrap();
+    let out2 = empty_env.skm(ws2.path(), &["init"]);
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stdout2.contains("No supported agents detected yet"), "{stdout2}");
 }
 
 #[test]
