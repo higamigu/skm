@@ -64,23 +64,24 @@ PowerShell and Elvish are supported by `skm completions <shell>` as well.
 ## Quick start
 
 ```bash
-# 1. Scaffold a project-local skm.toml (run `git init` first if needed)
+# 1. Initialize project skm.toml (auto-adopts & syncs any existing project skills; pass --empty to skip)
 skm init
 
-# 2. Add a skill from Git, a local path, or a registry
-skm add github:org/agent-skills --skill spec-driven-development --ref main
+# 2. Add a skill from GitHub shorthand, a pasted GitHub tree URL, a local path, or a registry
+skm add addyosmani/agent-skills --skill spec-driven-development
+skm add https://github.com/addyosmani/agent-skills/tree/main/skills/spec-driven-development
 skm add ./local-skills/my-skill
 skm add registry:company/internal-deploy
 
-# 3. Inspect desired vs. actual state and preview the plan
+# 3. Inspect desired vs. actual state (alias: `skm ls`)
 skm status
-skm sync --dry-run
 
-# 4. Apply the SyncPlan
+# 4. Sync or update upstream skills (alias: `skm up`)
 skm sync
+skm update
 
-# 5. Check for drift, broken links, frontmatter issues, stale workspaces, etc.
-skm doctor
+# 5. Check & repair drift, broken links, frontmatter issues, stale workspaces, etc.
+skm doctor --fix
 ```
 
 Run `skm` with no subcommand inside an interactive terminal to open the TUI. Outside a TTY it falls back to `skm status`.
@@ -89,7 +90,9 @@ Run `skm` with no subcommand inside an interactive terminal to open the TUI. Out
 
 Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Hooks`.
 
-Matrix tabs and panes show the filterable skill list, the interactive **Skills × Agents** grid, and the `SKILL.md` preview drawer.
+The Matrix, MCP, and Hooks tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
+
+Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode).
 
 Cell glyphs:
 
@@ -98,7 +101,7 @@ Cell glyphs:
 | `●` | linked (symlink/junction) |
 | `◐` | managed copy |
 | `⫘` | inherited via shared `.agents/skills` |
-| `◇` | staged add/update |
+| `◇` | pending / staged add or update |
 | `×` | staged removal |
 | `⚠` | conflict / drift |
 | `○` | off |
@@ -107,30 +110,32 @@ Common keys:
 
 | Key | Action |
 |---|---|
-| `j/k` or `↓/↑` | Move between skills |
+| `j/k` or `↓/↑` | Move between skills / items |
 | `h/l` or `←/→` | Move between agent columns |
-| `Space` | Toggle focused agent for focused skill (applies immediately if `tui.instant_apply = true`) |
-| `a` | Toggle all active agents for focused skill (Agents tab: show/hide undetected agents) |
-| `d` | Stage removal of focused skill |
-| `Enter` | Open/inspect focused skill in preview drawer |
-| `p` | Toggle preview drawer (Matrix tab; pin/unpin agent in Agents tab) |
+| `Space` | Toggle focused agent for focused skill/MCP/hook (applies immediately in Instant mode) |
+| `a` | Toggle all active agents for focused item (Agents tab: show/hide undetected agents) |
+| `+` / `n` | Jump to Discover tab to add a skill |
+| `d` | Remove focused skill / MCP server / hook |
+| `Enter` / `p` | Open or toggle preview drawer (Agents tab: `p` pins/unpins agent) |
 | `/` / `Esc` | Fuzzy filter skill list / clear filter or close modal |
-| `s` | Open Diff & Apply modal |
-| `u` / `U` | Undo last staged edit / check upstream updates |
-| `g` | Toggle Global vs. Project scope |
+| `m` | Toggle **Instant** vs **Staged** apply mode |
+| `s` | Open Diff & Apply / Conflict Resolution modal |
+| `u` | Undo last edit (re-syncs disk in Instant mode) |
+| `U` | Check upstream updates; press `U` again to apply available updates in-TUI |
+| `g` | Toggle Global vs. Project scope (prompts to initialize `skm.toml` if none exists) |
 | `r` | Refresh filesystem scan and SyncPlan |
-| `Tab` / `1`–`6` | Switch tabs |
+| `Tab` / `Shift+Tab` / `1`–`6` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
 
 Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Enter` applies, `Esc` cancels.
 
 Other tab keys:
 
-* **Discover:** type a query for live registry search; `↑/↓` select a result; `Enter` searches/adds; `Ctrl+u` focuses the direct source input (Git URL, local path, or `preset:<git-url>` for a team preset bundle).
+* **Discover:** type a keyword for live registry search, **or** paste `owner/repo[@ref]`, a GitHub/GitLab URL, `./local-path`, or `preset:<url>` directly into the search bar and press `Enter`; `↑/↓` selects a result; `Ctrl+u` focuses the dedicated source input; `Esc` clears or returns to Matrix. In the multi-skill picker: `Space` toggles, `a` toggles all, `Enter` installs.
 * **Agents:** `p` pin/unpin, `i` ignore/unignore, `o` open the user TOML override, `a` toggle undetected agents.
 * **Doctor:** `f` repair safe diagnostics (broken targets, copy drift, stale workspaces), `r` re-run.
-* **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` stage removal, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
-* **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` stage removal/uninstall.
+* **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
+* **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall.
 
 ## Manifest & lockfile
 
@@ -287,18 +292,18 @@ Layout summary:
 | Command | Description |
 |---|---|
 | `skm` | Launch TUI (falls back to `status` when not a TTY) |
-| `skm init` | Scaffold project `skm.toml`; `--from-existing [adopt\|import]`, `--git-mode` |
-| `skm add <source>` | Add skill(s) or preset from Git, local path, or registry; flags include `--skill`, `--all`, `--ref`, `--preset`, `--preset-path`, `--global`, `--local`, `--no-sync` |
-| `skm remove <id>` | Unlink managed targets and remove from manifest; `--global`, `--local`, `--purge-store` |
-| `skm sync` | Reconcile disk against manifest + lockfile; `--scope`, `--dry-run`, `--agent`, `--all`, `--adopt`, `--force`, `--trust-recipes`, `--json` |
-| `skm update [id]` | Fetch upstream changes, update lockfile, re-sync; `--check`, `--dry-run`, `--scope`, `--json` |
-| `skm status` | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `--json` |
-| `skm search <query>` | Search enabled registries; `--limit`, `--json` |
+| `skm init` | Initialize project `skm.toml`, auto-adopting & syncing existing skills; `--empty`, `--from-existing [adopt\|import]`, `--git-mode`, `--no-sync` |
+| `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `-g`/`--global`, `-l`/`--local`, `--no-sync` |
+| `skm remove <id>` (`rm`) | Unlink managed targets and remove from manifest; `-g`/`--global`, `-l`/`--local`, `--purge-store`, `-f`/`--force` |
+| `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |
+| `skm update [id]` (`up`) | Fetch upstream changes, update lockfile, re-sync; `--check`, `-n`/`--dry-run`, `--scope`, `-g`/`--global`, `--json` |
+| `skm status` (`ls`, `list`) | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `-g`/`--global`, `--json` |
+| `skm search <query>` (`find`) | Search enabled registries; `--limit`, `--json` |
 | `skm agents` | List agents/detection/probes/paths and manage overrides; `--all`, `--pin`, `--ignore`, `--reset`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
-| `skm mcp <list\|add\|remove>` | Manage unified MCP servers with `${ENV_VAR}` secret hygiene and lossless config patching |
-| `skm hooks <list\|recipes\|add-recipe\|add\|remove>` | Manage external hook recipes (e.g. `rtk`) and declarative native command hooks |
+| `skm mcp <list\|add\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`) |
+| `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`) |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Exit codes:
