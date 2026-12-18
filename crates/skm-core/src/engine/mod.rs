@@ -25,7 +25,7 @@ pub use crate::engine::plan::{ConflictKey, ConflictReason, ConflictResolution};
 use crate::engine::plan::{
     MaterializedSkill, PlanContext, RecipeAction, SkillAdapter, SyncOp, SyncPlan,
 };
-use crate::error::{Result, SkmError};
+use crate::error::{Result, SkillSourceConflict, SkmError};
 use crate::git::{
     GitClient, fenced_exclude_needs_update, resolve_git_exclude_file, workspace_fence_key,
     write_fenced_exclude_block,
@@ -267,6 +267,7 @@ pub struct AddSourceOptions<'a> {
     pub all_skills: bool,
     pub ref_name: Option<&'a str>,
     pub local_override_file: bool,
+    pub replace: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2524,7 +2525,7 @@ impl Engine {
                 all_skills,
                 source,
             )?;
-            let mut ids = Vec::new();
+            let mut planned = Vec::new();
             for sk in selected {
                 validate_skill_id(&sk.name)?;
                 let path_str = format_manifest_local_path(
@@ -2534,17 +2535,21 @@ impl Engine {
                     &candidate_local,
                     &sk.rel_subpath,
                 );
-                upsert_skill_in_manifest(
-                    &target_manifest,
-                    &sk.name,
-                    &SkillSpec {
+                planned.push((
+                    sk.name.clone(),
+                    SkillSpec {
                         path: Some(path_str),
                         link_mode: Some(LocalLinkMode::Direct),
                         agents: Some(AgentSelection::All),
                         ..Default::default()
                     },
-                )?;
-                ids.push(sk.name.clone());
+                ));
+            }
+            check_skill_source_conflicts(&target_manifest, &base_dir, &planned, opts.replace)?;
+            let mut ids = Vec::with_capacity(planned.len());
+            for (id, spec) in planned {
+                upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
+                ids.push(id);
             }
             return Ok(ids);
         }
@@ -2585,7 +2590,7 @@ impl Engine {
             all_skills,
             effective_source,
         )?;
-        let mut ids = Vec::new();
+        let mut planned = Vec::new();
         for sk in selected {
             validate_skill_id(&sk.name)?;
             let subpath = if sk.rel_subpath == "." {
@@ -2593,18 +2598,22 @@ impl Engine {
             } else {
                 Some(sk.rel_subpath.clone())
             };
-            upsert_skill_in_manifest(
-                &target_manifest,
-                &sk.name,
-                &SkillSpec {
+            planned.push((
+                sk.name.clone(),
+                SkillSpec {
                     source: Some(effective_source.to_string()),
                     subpath,
                     ref_name: effective_ref.map(str::to_string),
                     agents: Some(AgentSelection::All),
                     ..Default::default()
                 },
-            )?;
-            ids.push(sk.name.clone());
+            ));
+        }
+        check_skill_source_conflicts(&target_manifest, &base_dir, &planned, opts.replace)?;
+        let mut ids = Vec::with_capacity(planned.len());
+        for (id, spec) in planned {
+            upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
+            ids.push(id);
         }
         Ok(ids)
     }
@@ -2659,6 +2668,7 @@ impl Engine {
     }
 
     /// Registers already-discovered skill candidates from a source without re-fetching or re-scanning.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_source_candidates(
         &self,
         scope: LedgerScope,
@@ -2667,6 +2677,7 @@ impl Engine {
         ref_name: Option<&str>,
         candidates: &[SourceSkillCandidate],
         local_override_file: bool,
+        replace: bool,
     ) -> Result<Vec<String>> {
         if candidates.is_empty() {
             return Err(SkmError::InvalidArgument(
@@ -2698,7 +2709,7 @@ impl Engine {
         let effective_source = parsed.as_ref().map(|p| p.source.as_str()).unwrap_or(source);
         let effective_ref =
             ref_name.or_else(|| parsed.as_ref().and_then(|p| p.ref_name.as_deref()));
-        let mut ids = Vec::new();
+        let mut planned = Vec::new();
         for candidate in candidates {
             validate_skill_id(&candidate.name)?;
             let spec = if is_local_dir {
@@ -2729,8 +2740,13 @@ impl Engine {
                     ..Default::default()
                 }
             };
-            upsert_skill_in_manifest(&target_manifest, &candidate.name, &spec)?;
-            ids.push(candidate.name.clone());
+            planned.push((candidate.name.clone(), spec));
+        }
+        check_skill_source_conflicts(&target_manifest, &base_dir, &planned, replace)?;
+        let mut ids = Vec::with_capacity(planned.len());
+        for (id, spec) in planned {
+            upsert_skill_in_manifest(&target_manifest, &id, &spec)?;
+            ids.push(id);
         }
         Ok(ids)
     }
@@ -2743,6 +2759,7 @@ impl Engine {
         provider_id: &str,
         entry: &crate::registry::RegistryEntry,
         local_override_file: bool,
+        replace: bool,
     ) -> Result<String> {
         let skill_id = entry.id.rsplit('/').next().unwrap_or(&entry.id);
         validate_skill_id(skill_id)?;
@@ -2758,30 +2775,31 @@ impl Engine {
         } else {
             base_path
         };
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
         let subpath = match &entry.subpath {
             Some(subpath) => Some(subpath.clone()),
-            None => {
-                let base_dir = match scope {
-                    LedgerScope::Project => workspace_root
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| self.paths.config_dir.clone()),
-                    LedgerScope::Global => self.paths.config_dir.clone(),
-                };
-                self.resolve_registry_subpath(&base_dir, entry)?
-            }
+            None => self.resolve_registry_subpath(&base_dir, entry)?,
         };
-        upsert_skill_in_manifest(
+        let spec = SkillSpec {
+            source: Some(entry.source.clone()),
+            subpath,
+            ref_name: entry.default_ref.clone(),
+            agents: Some(AgentSelection::All),
+            registry: Some(provider_id.to_string()),
+            ..Default::default()
+        };
+        check_skill_source_conflicts(
             &target_manifest,
-            skill_id,
-            &SkillSpec {
-                source: Some(entry.source.clone()),
-                subpath,
-                ref_name: entry.default_ref.clone(),
-                agents: Some(AgentSelection::All),
-                registry: Some(provider_id.to_string()),
-                ..Default::default()
-            },
+            &base_dir,
+            &[(skill_id.to_string(), spec.clone())],
+            replace,
         )?;
+        upsert_skill_in_manifest(&target_manifest, skill_id, &spec)?;
         Ok(skill_id.to_string())
     }
 
@@ -3305,6 +3323,86 @@ fn format_skill_choice_line(skill: &crate::discovery::DiscoveredSkill) -> String
         }
         None => format!("  - {}", skill.name),
     }
+}
+
+fn check_skill_source_conflicts(
+    manifest_path: &Path,
+    base_dir: &Path,
+    planned: &[(String, SkillSpec)],
+    allow_replace: bool,
+) -> Result<()> {
+    if allow_replace {
+        return Ok(());
+    }
+    if !manifest_path.exists() {
+        return Ok(());
+    }
+    let existing_manifest = Manifest::load(manifest_path)?;
+    let mut conflicts = Vec::new();
+    for (id, new_spec) in planned {
+        if let Some(existing_spec) = existing_manifest.skills.get(id)
+            && !skill_spec_same_origin(base_dir, existing_spec, new_spec)
+        {
+            conflicts.push(SkillSourceConflict {
+                skill_id: id.clone(),
+                existing_source: describe_skill_origin(existing_spec),
+                new_source: describe_skill_origin(new_spec),
+            });
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(SkmError::SkillIdConflict { conflicts })
+    }
+}
+
+fn skill_spec_same_origin(base_dir: &Path, existing: &SkillSpec, incoming: &SkillSpec) -> bool {
+    if existing.source.is_none() && existing.path.is_none() {
+        return true;
+    }
+    match (
+        &existing.path,
+        &existing.source,
+        &incoming.path,
+        &incoming.source,
+    ) {
+        (Some(old_p), None, Some(new_p), None) => {
+            let old_res =
+                crate::config::normalize_lexical_path(&resolve_local_path(base_dir, old_p));
+            let new_res =
+                crate::config::normalize_lexical_path(&resolve_local_path(base_dir, new_p));
+            old_res == new_res
+        }
+        (None, Some(old_s), None, Some(new_s)) => {
+            GitClient::normalize_source_url(old_s) == GitClient::normalize_source_url(new_s)
+                && normalize_subpath(existing.subpath.as_deref())
+                    == normalize_subpath(incoming.subpath.as_deref())
+        }
+        _ => false,
+    }
+}
+
+fn normalize_subpath(subpath: Option<&str>) -> Option<&str> {
+    let s = subpath?.trim().trim_matches('/');
+    if s.is_empty() || s == "." {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn describe_skill_origin(spec: &SkillSpec) -> String {
+    if let Some(p) = &spec.path {
+        return p.clone();
+    }
+    if let Some(s) = &spec.source {
+        return match normalize_subpath(spec.subpath.as_deref()) {
+            Some(sub) => format!("{s} (subpath: {sub})"),
+            None => s.clone(),
+        };
+    }
+    "<unspecified>".to_string()
 }
 
 fn format_manifest_local_path(
@@ -3875,6 +3973,7 @@ mod tests {
                 Some("main"),
                 &found,
                 false,
+                false,
             )
             .unwrap();
         assert_eq!(added, vec!["dup-skill", "unique-skill"]);
@@ -3903,7 +4002,14 @@ mod tests {
             default_ref: Some("main".into()),
         };
         let added = engine
-            .add_registry_skill(LedgerScope::Project, Some(&ws), "community", &entry, false)
+            .add_registry_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "community",
+                &entry,
+                false,
+                false,
+            )
             .unwrap();
         assert_eq!(added, "remote-one");
         let raw = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
@@ -3971,7 +4077,14 @@ mod tests {
             default_ref: None,
         };
         engine
-            .add_registry_skill(LedgerScope::Project, Some(&ws), "community", &entry, false)
+            .add_registry_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "community",
+                &entry,
+                false,
+                false,
+            )
             .unwrap();
 
         let parsed = Manifest::load(&ws.join("skm.toml")).unwrap();
@@ -3992,7 +4105,8 @@ mod tests {
                 Some(&ws),
                 "community",
                 &unrelated,
-                false
+                false,
+                false,
             ),
             Err(SkmError::UnknownSkill(_))
         ));
@@ -4570,12 +4684,155 @@ agents = ["claude", "claud"]
                 None,
                 &candidates,
                 false,
+                false,
             )
             .unwrap();
         let manifest2 = Manifest::load(&ws.join("skm.toml")).unwrap();
         assert_eq!(
             manifest2.skills["sub-skill"].path.as_deref(),
             Some("./pack/sub-skill")
+        );
+    }
+
+    #[test]
+    fn add_guards_against_silently_replacing_existing_skill_origin() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        engine
+            .init_project(&ws, GitMode::LocalExclude, None)
+            .unwrap();
+
+        let dir_a = ws.join("pack-a/dup");
+        let dir_b = ws.join("pack-b");
+        write_skill(&dir_a, "dup", "# From A");
+        write_skill(&dir_b.join("dup"), "dup", "# From B");
+        write_skill(&dir_b.join("fresh"), "fresh", "# Fresh");
+
+        // Add `dup` from pack-a
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-a/dup",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Re-adding the exact same source via absolute path stays idempotent
+        let abs_a = dir_a.to_string_lossy().to_string();
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: &abs_a,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Adding pack-b (--all) collides on `dup` and must NOT partially write `fresh`
+        let err = engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-b",
+                    all_skills: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(err, SkmError::SkillIdConflict { .. }), "{err}");
+        let manifest_mid = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest_mid.skills["dup"].path.as_deref(),
+            Some("./pack-a/dup")
+        );
+        assert!(
+            !manifest_mid.skills.contains_key("fresh"),
+            "conflicting batch add must not partially write non-conflicting skills"
+        );
+
+        // Replacing with `replace: true` succeeds and writes both
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./pack-b",
+                    all_skills: true,
+                    replace: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let manifest_after = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest_after.skills["dup"].path.as_deref(),
+            Some("./pack-b/dup")
+        );
+        assert!(manifest_after.skills.contains_key("fresh"));
+
+        // Registry/Git: same source + same subpath with updated ref is idempotent; different subpath conflicts
+        let reg_v1 = RegistryEntry {
+            id: "reg-skill".into(),
+            name: "Reg Skill".into(),
+            description: None,
+            tags: vec![],
+            source: "github:org/repo".into(),
+            subpath: Some("skills/a".into()),
+            default_ref: Some("v1".into()),
+        };
+        engine
+            .add_registry_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "community",
+                &reg_v1,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let reg_v2_same_origin = RegistryEntry {
+            source: "org/repo".into(),
+            default_ref: Some("v2".into()),
+            ..reg_v1.clone()
+        };
+        engine
+            .add_registry_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "community",
+                &reg_v2_same_origin,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let reg_diff_subpath = RegistryEntry {
+            subpath: Some("skills/b".into()),
+            ..reg_v1
+        };
+        let err_sub = engine
+            .add_registry_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "community",
+                &reg_diff_subpath,
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_sub, SkmError::SkillIdConflict { .. }),
+            "{err_sub}"
         );
     }
 

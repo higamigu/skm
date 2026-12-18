@@ -1,6 +1,13 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSourceConflict {
+    pub skill_id: String,
+    pub existing_source: String,
+    pub new_source: String,
+}
+
 #[derive(Debug, Error)]
 pub enum SkmError {
     #[error("invalid argument: {0}")]
@@ -59,6 +66,9 @@ pub enum SkmError {
     #[error("{path}: {message}")]
     SkillMd { path: PathBuf, message: String },
 
+    #[error("{}", format_skill_id_conflict(.conflicts))]
+    SkillIdConflict { conflicts: Vec<SkillSourceConflict> },
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -71,9 +81,11 @@ pub type Result<T> = std::result::Result<T, SkmError>;
 impl SkmError {
     /// Maps domain errors to the CLI exit code contract:
     /// 1 = runtime / IO / integrity / git / manifest error
+    /// 2 = conflict (e.g. skill ID already defined from a different source)
     /// 3 = invalid CLI argument / unknown agent or skill ID / selection required
     pub fn exit_code(&self) -> i32 {
         match self {
+            SkmError::SkillIdConflict { .. } => 2,
             SkmError::InvalidArgument(_)
             | SkmError::SelectionRequired(_)
             | SkmError::UnknownAgent(_)
@@ -83,6 +95,29 @@ impl SkmError {
             | SkmError::UnsafePath { .. } => 3,
             _ => 1,
         }
+    }
+}
+
+fn format_skill_id_conflict(conflicts: &[SkillSourceConflict]) -> String {
+    if conflicts.len() == 1 {
+        let c = &conflicts[0];
+        format!(
+            "skill '{}' already exists from a different source:\n  current: {}\n  new:     {}\n\nRe-run with `--replace` to overwrite the existing entry, or keep both by renaming one skill in skm.toml (for example `[skills.{}-2]`).",
+            c.skill_id, c.existing_source, c.new_source, c.skill_id
+        )
+    } else {
+        let mut out = format!(
+            "{} skill(s) already exist from different sources:",
+            conflicts.len()
+        );
+        for c in conflicts {
+            out.push_str(&format!(
+                "\n  - '{}':\n      current: {}\n      new:     {}",
+                c.skill_id, c.existing_source, c.new_source
+            ));
+        }
+        out.push_str("\n\nRe-run with `--replace` to overwrite the existing entries, or keep both by renaming the colliding IDs in skm.toml.");
+        out
     }
 }
 

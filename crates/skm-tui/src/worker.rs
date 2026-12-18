@@ -556,6 +556,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                         ref_name.as_deref(),
                         &skills,
                         false,
+                        false,
                     )
                     .map_err(|e| e.to_string())?;
                 let report = engine
@@ -588,6 +589,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                         workspace_root.as_deref(),
                         &provider_id,
                         &entry,
+                        false,
                         false,
                     )
                     .map_err(|e| e.to_string())?;
