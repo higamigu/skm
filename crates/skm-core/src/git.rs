@@ -854,6 +854,91 @@ fn fetch_full_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns an OS-appropriate plain-language hint for installing Git.
+pub fn git_install_guidance() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Install Git with: `xcode-select --install` (or `brew install git`)."
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Install Git with: `winget install Git.Git` (or download from https://git-scm.com/downloads)."
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Install Git using your package manager (for example `sudo apt install git`, `sudo dnf install git`, or `sudo pacman -S git`)."
+    }
+}
+
+/// Redacts embedded userinfo credentials from `scheme://user:pass@host/...` URLs
+/// inside text so secrets are never echoed in error or progress output.
+pub fn sanitize_git_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+
+        // Authority runs up to the first `/`, `?`, `#`, whitespace, or quote.
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_git_auth_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "authentication failed",
+        "permission denied (publickey",
+        "http basic: access denied",
+        "invalid username or token",
+        "invalid username or password",
+        "repository not found",
+        "access denied",
+        "403",
+        "401",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn format_git_failure(args: &[&str], status: std::process::ExitStatus, stderr: &str) -> String {
+    let sanitized_stderr = sanitize_git_text(stderr.trim());
+    if is_git_auth_error(&sanitized_stderr) {
+        let detail_line = sanitized_stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("authentication or permission denied");
+        return format!(
+            "could not access the Git repository (authentication failed and skm disables interactive Git prompts).\n\
+             \x20 Details: {detail_line}\n\
+             \x20 For private repositories, configure Git credentials first:\n\
+             \x20   - GitHub CLI: run `gh auth login` then `gh auth setup-git`\n\
+             \x20   - SSH: load your key (`ssh-add`) and use an SSH URL (`git@github.com:owner/repo.git`)\n\
+             \x20   - HTTPS: configure a Git credential helper (`git config --global credential.helper ...`)\n\
+             \x20 Also check that the repository name or URL is spelled correctly."
+        );
+    }
+    let sanitized_args = sanitize_git_text(&args.join(" "));
+    format!("git {sanitized_args} exited with {status}: {sanitized_stderr}")
+}
+
 pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -866,19 +951,23 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
     cmd.args(args);
 
     let output = cmd.output().map_err(|e| {
-        SkmError::Git(format!(
-            "failed to invoke system git ({}): {e}",
-            args.join(" ")
-        ))
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SkmError::Git(format!(
+                "Git is not installed or not on your PATH. skm needs Git to download skills and presets from GitHub, GitLab, and other Git repositories.\n  {}",
+                git_install_guidance()
+            ))
+        } else {
+            let sanitized_args = sanitize_git_text(&args.join(" "));
+            SkmError::Git(format!("failed to invoke system git ({sanitized_args}): {e}"))
+        }
     })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(SkmError::Git(format!(
-            "git {} exited with {}: {}",
-            args.join(" "),
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SkmError::Git(format_git_failure(
+            args,
             output.status,
-            stderr
+            &stderr,
         )));
     }
 
@@ -1400,5 +1489,65 @@ mod tests {
         assert!(dest_a.join("sub/nested.txt").is_file());
         assert!(dest_b.join("doc_5.txt").is_file());
         assert_eq!(count_pack_files(&bare_dir), 2);
+    }
+
+    #[test]
+    fn sanitize_git_text_redacts_url_credentials_and_preserves_scp_style() {
+        assert_eq!(
+            sanitize_git_text(
+                "fatal: Authentication failed for 'https://alice:ghp_secret123@github.com/org/private.git/'"
+            ),
+            "fatal: Authentication failed for 'https://***@github.com/org/private.git/'"
+        );
+        assert_eq!(
+            sanitize_git_text("ssh://git:tok@gitlab.com/org/repo.git"),
+            "ssh://***@gitlab.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_text("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+    }
+
+    #[test]
+    fn format_git_failure_gives_plain_language_guidance_for_private_repo_auth() {
+        let failed_status = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .args(if cfg!(windows) {
+                ["/C", "exit 128"]
+            } else {
+                ["-c", "exit 128"]
+            })
+            .status()
+            .unwrap();
+
+        let msg = format_git_failure(
+            &[
+                "-c",
+                "core.autocrlf=false",
+                "fetch",
+                "https://user:secret_token@github.com/org/private.git",
+            ],
+            failed_status,
+            "fatal: could not read Username for 'https://user:secret_token@github.com': terminal prompts disabled\n",
+        );
+        assert!(msg.contains("private repositories"), "{msg}");
+        assert!(msg.contains("gh auth setup-git"), "{msg}");
+        assert!(msg.contains("ssh-add"), "{msg}");
+        assert!(
+            !msg.contains("core.autocrlf=false"),
+            "auth guidance should not dump raw git invocation flags:\n{msg}"
+        );
+        assert!(
+            !msg.contains("secret_token"),
+            "credentials must be redacted:\n{msg}"
+        );
+
+        let ssh_msg = format_git_failure(
+            &["ls-remote", "git@github.com:org/private.git"],
+            failed_status,
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n",
+        );
+        assert!(ssh_msg.contains("private repositories"), "{ssh_msg}");
+        assert!(ssh_msg.contains("gh auth setup-git"), "{ssh_msg}");
     }
 }

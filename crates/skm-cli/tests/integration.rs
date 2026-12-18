@@ -2330,3 +2330,61 @@ agents = ["claude"]
         "suggested next action missing:\n{doc_stdout}"
     );
 }
+
+#[test]
+fn missing_git_gives_plain_language_guidance_in_add_and_doctor() {
+    let env = TestEnv::new();
+    let empty_bin = TempDir::new().unwrap();
+    let empty_path = empty_bin.path().to_string_lossy().to_string();
+    let ws = TempDir::new().unwrap();
+
+    assert!(
+        env.skm_with_env(ws.path(), &["init"], &[("PATH", &empty_path)])
+            .status
+            .success()
+    );
+
+    // 1. `skm add` with a remote repo when `git` is missing gives plain-language install guidance
+    let add_out = env.skm_with_env(
+        ws.path(),
+        &[
+            "add",
+            "https://github.com/example/demo-skills.git",
+            "--no-sync",
+        ],
+        &[("PATH", &empty_path)],
+    );
+    assert!(!add_out.status.success());
+    let add_stderr = String::from_utf8_lossy(&add_out.stderr);
+    assert!(
+        !add_stderr.contains("failed to invoke system git"),
+        "should not dump raw invocation error:\n{add_stderr}"
+    );
+    assert!(
+        add_stderr.contains("Git is not installed"),
+        "plain-language missing-git message expected:\n{add_stderr}"
+    );
+    assert!(
+        add_stderr.contains("Install Git"),
+        "OS install instruction expected:\n{add_stderr}"
+    );
+
+    // 2. `skm doctor` reports `git_missing` in both JSON and plain-language output
+    let doc_json = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &empty_path)]);
+    assert_eq!(doc_json.status.code(), Some(2));
+    let parsed: serde_json::Value = serde_json::from_slice(&doc_json.stdout).unwrap();
+    assert!(
+        parsed["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "git_missing"),
+        "expected git_missing diagnostic: {parsed}"
+    );
+
+    let doc_human = env.skm_with_env(ws.path(), &["doctor"], &[("PATH", &empty_path)]);
+    assert_eq!(doc_human.status.code(), Some(2));
+    let doc_stdout = String::from_utf8_lossy(&doc_human.stdout);
+    assert!(doc_stdout.contains("Git is not installed"), "{doc_stdout}");
+    assert!(doc_stdout.contains("Install Git"), "{doc_stdout}");
+}

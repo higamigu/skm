@@ -131,6 +131,14 @@ else
 fi
 
 echo "Installed skm ${tag} to ${INSTALL_DIR}/skm"
+if ! command -v git >/dev/null 2>&1; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    git_hint="xcode-select --install (or 'brew install git')"
+  else
+    git_hint="your package manager (e.g. 'sudo apt install git' or 'sudo dnf install git')"
+  fi
+  echo "skm installer: warning: 'git' was not found on PATH. skm needs Git to install skills from GitHub/GitLab — install it via ${git_hint}." >&2
+fi
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
