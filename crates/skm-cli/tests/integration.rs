@@ -1167,3 +1167,26 @@ fn init_in_subfolder_refuses_shadowing_parent_unless_nested_flag_passed() {
     let stdout = String::from_utf8_lossy(&sub_init.stdout);
     assert!(stdout.contains("Git repository root is"), "{stdout}");
 }
+
+#[test]
+fn init_writes_commented_manifest_notes_non_git_and_lists_agents() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+
+    let out = env.skm(ws.path(), &["init"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("not a Git repository"), "{stdout}");
+    assert!(
+        stdout.contains("Skills added here will sync to:") && stdout.contains("Claude Code"),
+        "{stdout}"
+    );
+
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("# How deployed skill folders are handled in Git:"));
+    assert!(manifest.contains("# Where project skills are deployed:"));
+}

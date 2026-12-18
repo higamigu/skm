@@ -685,16 +685,39 @@ async fn run(cli: Cli) -> Result<i32> {
                 ansi.green("Initialized"),
                 cwd.join("skm.toml").display()
             );
-            if let Some(git_root) = find_git_root(&cwd)
-                && !same_dir(&git_root, &cwd)
-            {
+            match find_git_root(&cwd) {
+                Some(git_root) if !same_dir(&git_root, &cwd) => {
+                    println!(
+                        "{}",
+                        ansi.yellow(&format!(
+                            "Note: initialized in subfolder '{}'; Git repository root is '{}'.",
+                            cwd.display(),
+                            git_root.display()
+                        ))
+                    );
+                }
+                None => {
+                    println!(
+                        "{}",
+                        ansi.dim("Note: not a Git repository; git_mode in skm.toml will apply if you run `git init` later.")
+                    );
+                }
+                Some(_) => {}
+            }
+            let active_agents: Vec<String> = probe_agents(&engine.paths, &engine.config, Some(&cwd))?
+                .into_iter()
+                .filter(|a| a.state.included_in_sync())
+                .map(|a| a.descriptor.name)
+                .collect();
+            if active_agents.is_empty() {
                 println!(
                     "{}",
-                    ansi.yellow(&format!(
-                        "Note: initialized in subfolder '{}'; Git repository root is '{}'.",
-                        cwd.display(),
-                        git_root.display()
-                    ))
+                    ansi.dim("No supported agents detected yet (run `skm agents --all` to view or pin agents).")
+                );
+            } else {
+                println!(
+                    "Skills added here will sync to: {}",
+                    active_agents.join(", ")
                 );
             }
             if !added.is_empty() {
