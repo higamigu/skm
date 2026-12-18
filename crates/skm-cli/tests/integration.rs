@@ -31,18 +31,24 @@ impl TestEnv {
     }
 
     fn skm(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.skm_with_env(cwd, args, &[])
+    }
+
+    fn skm_with_env(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let bin = env!("CARGO_BIN_EXE_skm");
-        Command::new(bin)
-            .current_dir(cwd)
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(cwd)
             .env("SKM_CONFIG_DIR", &self.config_dir)
             .env("SKM_DATA_DIR", &self.data_dir)
             .env("SKM_CACHE_DIR", &self.cache_dir)
             .env("HOME", &self.home_dir)
             // Keep PATH minimal so system binaries don't leak unexpected agents into hermetic tests
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .args(args)
-            .output()
-            .expect("failed to execute skm binary")
+            .args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("failed to execute skm binary")
     }
 
     fn write_config(&self, toml_content: &str) {
@@ -1456,9 +1462,15 @@ pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 "#,
     );
-    let ws = TempDir::new().unwrap();
+    // Simulate TMPDIR living inside an enclosing Git checkout: GIT_CEILING_DIRECTORIES
+    // stops `find_git_root` at the ceiling so `skm init` treats the folder as non-Git.
+    let outer_repo = TempDir::new().unwrap();
+    git(outer_repo.path(), &["init", "-b", "main"]);
+    let ws = outer_repo.path().join("project");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ceiling = outer_repo.path().to_string_lossy().to_string();
 
-    let out = env.skm(ws.path(), &["init"]);
+    let out = env.skm_with_env(&ws, &["init"], &[("GIT_CEILING_DIRECTORIES", &ceiling)]);
     assert!(
         out.status.success(),
         "{}",
@@ -1471,7 +1483,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{stdout}"
     );
 
-    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    let manifest = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
     assert!(manifest.contains("# How deployed skill folders are handled in Git:"));
     assert!(manifest.contains("# Where project skills are deployed:"));
 
@@ -1484,8 +1496,15 @@ schema_version = 1
 ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
 "#,
     );
-    let ws2 = TempDir::new().unwrap();
-    let out2 = empty_env.skm(ws2.path(), &["init"]);
+    let ws2_parent = TempDir::new().unwrap();
+    let ws2 = ws2_parent.path().join("project");
+    std::fs::create_dir_all(&ws2).unwrap();
+    let ws2_ceiling = ws2_parent.path().to_string_lossy().to_string();
+    let out2 = empty_env.skm_with_env(
+        &ws2,
+        &["init"],
+        &[("GIT_CEILING_DIRECTORIES", &ws2_ceiling)],
+    );
     assert!(out2.status.success());
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(
