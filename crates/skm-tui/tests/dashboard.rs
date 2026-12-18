@@ -1509,3 +1509,52 @@ async fn help_overlay_scrolls_at_80x24_and_lists_mcp_hooks_and_picker() {
     assert_eq!(app.modal, Some(ModalState::Help));
     assert_eq!(app.help_scroll, 0);
 }
+
+#[tokio::test]
+async fn preview_drawer_leads_with_description_and_readable_source_before_store_and_lock() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest(
+        r#"schema_version = 1
+[project]
+git_mode = "vendored"
+
+[skills.pdf]
+source = "github:openai/skills"
+registry = "community"
+agents = ["claude"]
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Populate materialized preview metadata for the registry skill
+    if let Some(detail) = app.details.get_mut("pdf") {
+        detail.frontmatter_name = Some("pdf".into());
+        detail.frontmatter_description = Some("Use when tasks involve reading PDFs.".into());
+        detail.body = Some("# PDF Helper\nExtracts text cleanly.".into());
+        detail.store_path = Some(env.ws.join("store/blobs/48e5761a2c6247be"));
+    }
+
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains("from registry: community"),
+        "expected spelled-out registry origin in preview:\n{screen}"
+    );
+    assert!(
+        screen.contains("https://github.com/openai/skills"),
+        "expected readable GitHub link in preview:\n{screen}"
+    );
+
+    let desc_pos = screen
+        .find("Use when tasks involve reading PDFs.")
+        .expect("description missing");
+    let body_pos = screen.find("# PDF Helper").expect("SKILL.md body missing");
+    let store_pos = screen.find("store:").expect("store detail missing");
+    let lock_pos = screen.find("lock:").expect("lock detail missing");
+    assert!(
+        desc_pos < body_pos && body_pos < store_pos && store_pos < lock_pos,
+        "expected description -> body -> store -> lock order:\n{screen}"
+    );
+}

@@ -23,6 +23,7 @@ pub struct SkillDetail {
     pub id: String,
     /// One of: git, reg, preset, local
     pub source_badge: String,
+    pub registry_id: Option<String>,
     pub agent_selection: AgentSelection,
     pub from_preset: Option<String>,
     pub is_local_override: bool,
@@ -801,6 +802,7 @@ pub fn build_refresh(
                     SkillDetail {
                         id: id.clone(),
                         source_badge,
+                        registry_id: entry.spec.registry.clone(),
                         agent_selection: entry.agents.clone(),
                         from_preset: entry.from_preset.clone(),
                         is_local_override: entry.is_local_override,
