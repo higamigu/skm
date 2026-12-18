@@ -1361,3 +1361,82 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let typo_agent_err = String::from_utf8_lossy(&typo_agent.stderr);
     assert!(typo_agent_err.contains("did you mean 'claude'"), "{typo_agent_err}");
 }
+
+#[test]
+fn cross_scope_unknown_id_errors_hint_other_scope_for_skills_mcp_hooks_and_update() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    let global_skill_src = TempDir::new().unwrap();
+    let proj_skill_src = TempDir::new().unwrap();
+
+    std::fs::write(
+        global_skill_src.path().join("SKILL.md"),
+        "---\nname: global-only\ndescription: Global\n---\n# Global\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj_skill_src.path().join("SKILL.md"),
+        "---\nname: proj-only\ndescription: Project\n---\n# Project\n",
+    )
+    .unwrap();
+
+    assert!(env.skm(ws.path(), &["init"]).status.success());
+    let g_arg = global_skill_src.path().to_string_lossy().to_string();
+    let p_arg = proj_skill_src.path().to_string_lossy().to_string();
+    assert!(env.skm(ws.path(), &["add", &g_arg, "-g", "--no-sync"]).status.success());
+    assert!(env.skm(ws.path(), &["add", &p_arg, "--no-sync"]).status.success());
+    assert!(
+        env.skm(ws.path(), &["mcp", "add", "gmcp", "-g", "--no-sync", "--", "npx", "srv"])
+            .status
+            .success()
+    );
+    assert!(
+        env.skm(ws.path(), &["hooks", "add", "ghook", "-g", "--no-sync", "-e", "pre-tool-use", "--", "echo", "hi"])
+            .status
+            .success()
+    );
+
+    // Project -> Global hints
+    let rm_proj = env.skm(ws.path(), &["remove", "global-only"]);
+    assert_eq!(rm_proj.status.code(), Some(3));
+    let rm_proj_err = String::from_utf8_lossy(&rm_proj.stderr);
+    assert!(rm_proj_err.contains("found in Global scope"), "{rm_proj_err}");
+    assert!(rm_proj_err.contains("skm remove -g global-only"), "{rm_proj_err}");
+
+    let up_proj = env.skm(ws.path(), &["update", "--check", "global-only"]);
+    assert_eq!(up_proj.status.code(), Some(3));
+    let up_proj_err = String::from_utf8_lossy(&up_proj.stderr);
+    assert!(up_proj_err.contains("skm update --check -g global-only"), "{up_proj_err}");
+
+    let mcp_proj = env.skm(ws.path(), &["mcp", "remove", "gmcp", "--no-sync"]);
+    assert_eq!(mcp_proj.status.code(), Some(3));
+    let mcp_proj_err = String::from_utf8_lossy(&mcp_proj.stderr);
+    assert!(mcp_proj_err.contains("skm mcp remove -g gmcp"), "{mcp_proj_err}");
+
+    let hook_proj = env.skm(ws.path(), &["hooks", "remove", "ghook", "--no-sync"]);
+    assert_eq!(hook_proj.status.code(), Some(3));
+    let hook_proj_err = String::from_utf8_lossy(&hook_proj.stderr);
+    assert!(hook_proj_err.contains("skm hooks remove -g ghook"), "{hook_proj_err}");
+
+    // Global -> Project reverse hint (-g passed for a project-only skill)
+    let rm_global = env.skm(ws.path(), &["remove", "-g", "proj-only"]);
+    assert_eq!(rm_global.status.code(), Some(3));
+    let rm_global_err = String::from_utf8_lossy(&rm_global.stderr);
+    assert!(rm_global_err.contains("found in this project"), "{rm_global_err}");
+    assert!(rm_global_err.contains("skm remove proj-only"), "{rm_global_err}");
+
+    // Same-named skill in both scopes: removing from project notes global copy is unchanged
+    assert!(env.skm(ws.path(), &["add", &p_arg, "-g", "--no-sync"]).status.success());
+    let rm_both = env.skm(ws.path(), &["remove", "proj-only"]);
+    assert!(rm_both.status.success());
+    let rm_both_out = String::from_utf8_lossy(&rm_both.stdout);
+    assert!(rm_both_out.contains("also exists in Global scope"), "{rm_both_out}");
+}
