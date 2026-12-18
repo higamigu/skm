@@ -553,7 +553,10 @@ enum Commands {
         json: bool,
     },
     /// Show desired vs. actual Skills x Agents matrix and drift summary
-    #[command(visible_aliases = ["ls", "list"])]
+    #[command(
+        visible_aliases = ["ls", "list"],
+        after_help = "Legend:\n  ● linked    Live symlink to the skill source/store\n  ◐ copy      Managed copy (doesn't auto-update on source edits; run `skm sync`)\n  ⫘ shared    Inherited through a shared folder such as .agents/skills\n  ◇ pending   Waiting to be deployed (run `skm sync`)\n  ⚠ conflict  Blocked by existing files or local edits\n  ○ off       Disabled for this agent"
+    )]
     Status {
         /// Target scope (default: project if inside one, else global)
         #[arg(long, value_enum)]
@@ -561,6 +564,9 @@ enum Commands {
         /// Shortcut for --scope global
         #[arg(short, long, conflicts_with = "scope")]
         global: bool,
+        /// Include undetected agents visible via shared/project folders
+        #[arg(short, long)]
+        all: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -672,7 +678,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 Ok(0)
             } else {
                 let engine = Engine::open(paths)?;
-                cmd_status(&engine, cli.scope, workspace_root.as_deref(), false)
+                cmd_status(&engine, cli.scope, workspace_root.as_deref(), false, false)
             }
         }
         Some(Commands::Completions { shell }) => {
@@ -1226,6 +1232,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::Status {
             scope,
             global,
+            all,
             json,
         }) => {
             let engine = Engine::open(paths)?;
@@ -1234,7 +1241,13 @@ async fn run(cli: Cli) -> Result<i32> {
             } else {
                 scope
             };
-            cmd_status(&engine, effective_scope, workspace_root.as_deref(), json)
+            cmd_status(
+                &engine,
+                effective_scope,
+                workspace_root.as_deref(),
+                all,
+                json,
+            )
         }
         Some(Commands::Search { query, limit, json }) => {
             let engine = Engine::open(paths)?;
@@ -1437,7 +1450,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         );
                     } else {
                         for report in &reports {
-                            print_mcp_section(report);
+                            print_mcp_section(report, false);
                         }
                     }
                     Ok(0)
@@ -1587,7 +1600,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         );
                     } else {
                         for report in &reports {
-                            print_hooks_section(report);
+                            print_hooks_section(report, false);
                         }
                     }
                     Ok(0)
@@ -1755,8 +1768,10 @@ fn cmd_status(
     engine: &Engine,
     scope: Option<ScopeArg>,
     workspace_root: Option<&Path>,
+    show_all_agents: bool,
     json: bool,
 ) -> Result<i32> {
+    let implicit_global_fallback = scope.is_none() && workspace_root.is_none();
     let scopes = resolve_target_scopes(scope, workspace_root)?;
     let mut reports = Vec::new();
     for sc in scopes {
@@ -1797,10 +1812,29 @@ fn cmd_status(
             ),
         };
         println!("{}", ansi.bold(&format!("== Scope: {scope_label} ==")));
+        if report.scope == LedgerScope::Global && implicit_global_fallback {
+            println!(
+                "{}",
+                ansi.dim(
+                    "No project here; showing your global skills (apply to all projects). Run `skm init` to manage skills for this folder."
+                )
+            );
+        }
+        let project_only_agents: Vec<_> = report
+            .agents
+            .iter()
+            .filter(|a| a.state == AgentState::ProjectVisible)
+            .collect();
         let visible_agents: Vec<_> = report
             .agents
             .iter()
-            .filter(|a| a.state.visible_in_matrix())
+            .filter(|a| {
+                if show_all_agents {
+                    a.state.visible_in_matrix()
+                } else {
+                    a.state.included_in_sync()
+                }
+            })
             .collect();
 
         if report.rows.is_empty() && report.mcp_rows.is_empty() && report.hook_rows.is_empty() {
@@ -1861,6 +1895,16 @@ fn cmd_status(
                 "  {}",
                 ansi.yellow("Warning: no supported agents detected — configured items are saved in the manifest but not deployed.")
             );
+            if !project_only_agents.is_empty() {
+                let names: Vec<_> = project_only_agents.iter().map(|a| a.id()).collect();
+                println!(
+                    "  {}",
+                    ansi.dim(&format!(
+                        "Project folders found for undetected agent(s): {} (run `skm status --all` to inspect).",
+                        names.join(", ")
+                    ))
+                );
+            }
             if !supported.is_empty() {
                 println!("  Supported agents: {}", supported.join(", "));
             }
@@ -1880,29 +1924,104 @@ fn cmd_status(
             }
             println!();
 
+            let mut any_copied = false;
+            let mut no_symlink_copy_agents: Vec<&str> = Vec::new();
             for row in &report.rows {
                 print!("{:<28}", row.skill_id);
                 for a in &visible_agents {
-                    let (raw, painted) =
-                        match row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off) {
-                            CellStatus::Linked => ("● linked", ansi.green("● linked")),
-                            CellStatus::Copied => ("◐ copy", ansi.cyan("◐ copy")),
-                            CellStatus::InheritedShared => ("⫘ shared", ansi.yellow("⫘ shared")),
-                            CellStatus::Conflict => ("⚠ conflict", ansi.red("⚠ conflict")),
-                            CellStatus::Missing => ("◇ pending", ansi.yellow("◇ pending")),
-                            CellStatus::Off => ("○ off", ansi.dim("○ off")),
-                        };
+                    let cell = row.cells.get(a.id()).copied().unwrap_or(CellStatus::Off);
+                    if cell == CellStatus::Copied {
+                        any_copied = true;
+                        if !a.descriptor.skills.supports_symlinks
+                            && !no_symlink_copy_agents.contains(&a.id())
+                        {
+                            no_symlink_copy_agents.push(a.id());
+                        }
+                    }
+                    let (raw, painted) = match cell {
+                        CellStatus::Linked => ("● linked", ansi.green("● linked")),
+                        CellStatus::Copied => ("◐ copy", ansi.cyan("◐ copy")),
+                        CellStatus::InheritedShared => ("⫘ shared", ansi.yellow("⫘ shared")),
+                        CellStatus::Conflict => ("⚠ conflict", ansi.red("⚠ conflict")),
+                        CellStatus::Missing => ("◇ pending", ansi.yellow("◇ pending")),
+                        CellStatus::Off => ("○ off", ansi.dim("○ off")),
+                    };
                     let pad = 10usize.saturating_sub(raw.chars().count());
                     print!(" {painted}{}", " ".repeat(pad));
                 }
                 println!();
             }
+            println!(
+                "{}",
+                ansi.dim(
+                    "Legend: ● linked (live link) · ◐ copy (managed copy) · ⫘ shared (via .agents/skills) · ◇ pending · ⚠ conflict · ○ off"
+                )
+            );
+            if any_copied {
+                if !no_symlink_copy_agents.is_empty() {
+                    let (verb, neg) = if no_symlink_copy_agents.len() == 1 {
+                        ("uses", "doesn't")
+                    } else {
+                        ("use", "don't")
+                    };
+                    println!(
+                        "{}",
+                        ansi.dim(&format!(
+                            "Note: {} {verb} managed copies ({neg} support symlinks). Copies don't auto-update on source edits — run `skm sync` to refresh.",
+                            no_symlink_copy_agents.join(", ")
+                        ))
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        ansi.dim(
+                            "Note: ◐ copy targets are managed copies and don't auto-update on source edits — run `skm sync` to refresh."
+                        )
+                    );
+                }
+            }
         }
         if !report.mcp_rows.is_empty() {
-            print_mcp_section(report);
+            print_mcp_section(report, show_all_agents);
         }
         if !report.hook_rows.is_empty() {
-            print_hooks_section(report);
+            print_hooks_section(report, show_all_agents);
+        }
+        if !show_all_agents && !project_only_agents.is_empty() {
+            let desc: Vec<String> = project_only_agents
+                .iter()
+                .map(|a| {
+                    if let Some(shared) = &a.descriptor.skills.shared_project_dir {
+                        format!("{} (reads {shared})", a.id())
+                    } else {
+                        format!("{} (project folder)", a.id())
+                    }
+                })
+                .collect();
+            println!(
+                "{}",
+                ansi.dim(&format!(
+                    "Note: hidden undetected agent(s): {}. Run `skm status --all` to show them.",
+                    desc.join(", ")
+                ))
+            );
+        } else if show_all_agents && !project_only_agents.is_empty() {
+            for a in &project_only_agents {
+                let via = a
+                    .descriptor
+                    .skills
+                    .shared_project_dir
+                    .as_deref()
+                    .map(|s| format!("would inherit via {s}"))
+                    .unwrap_or_else(|| "detected only via project folder".to_string());
+                println!(
+                    "{}",
+                    ansi.dim(&format!(
+                        "Note: {}: not installed ({via}; `skm sync` won't manage it unless pinned).",
+                        a.id()
+                    ))
+                );
+            }
         }
         print_status_summary(report, &ansi);
         if !visible_agents.iter().any(|a| a.state.included_in_sync()) {
@@ -1936,11 +2055,17 @@ fn print_status_summary(report: &skm_core::engine::StatusReport, ansi: &Ansi) {
     }
 }
 
-fn print_mcp_section(report: &skm_core::engine::StatusReport) {
+fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: bool) {
     let visible_agents: Vec<_> = report
         .agents
         .iter()
-        .filter(|a| a.state.visible_in_matrix())
+        .filter(|a| {
+            if show_all_agents {
+                a.state.visible_in_matrix()
+            } else {
+                a.state.included_in_sync()
+            }
+        })
         .collect();
     if report.mcp_rows.is_empty() {
         println!("  (no MCP servers configured)");
@@ -1967,11 +2092,17 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport) {
     }
 }
 
-fn print_hooks_section(report: &skm_core::engine::StatusReport) {
+fn print_hooks_section(report: &skm_core::engine::StatusReport, show_all_agents: bool) {
     let visible_agents: Vec<_> = report
         .agents
         .iter()
-        .filter(|a| a.state.visible_in_matrix())
+        .filter(|a| {
+            if show_all_agents {
+                a.state.visible_in_matrix()
+            } else {
+                a.state.included_in_sync()
+            }
+        })
         .collect();
     if report.hook_rows.is_empty() {
         println!("  (no hooks configured)");
