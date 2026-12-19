@@ -1882,6 +1882,40 @@ impl Engine {
         Ok(items)
     }
 
+    fn any_configured_git_sources(&self, workspace_root: Option<&Path>) -> bool {
+        if self
+            .config
+            .registries
+            .sources
+            .iter()
+            .any(|s| s.enabled && s.provider.trim() == "static_git")
+        {
+            return true;
+        }
+        let mut manifest_paths = vec![
+            self.paths.global_manifest_file(),
+            self.paths.global_local_manifest_file(),
+        ];
+        if let Some(ws) = workspace_root {
+            manifest_paths.push(ws.join("skm.toml"));
+            manifest_paths.push(ws.join("skm.local.toml"));
+        }
+        for path in manifest_paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(m) = Manifest::load(&path)
+                && (!m.presets.is_empty()
+                    || m.skills
+                        .values()
+                        .any(|s| s.enabled != Some(false) && s.source.is_some()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Runs `skm doctor` diagnostics across ledger, targets, frontmatter, shadowing, and duplicates.
     pub fn doctor(&self, workspace_root: Option<&Path>, fix: bool) -> Result<DoctorReport> {
         let _lock = if fix {
@@ -1893,10 +1927,15 @@ impl Engine {
         let mut diagnostics = Vec::new();
         let mut ledger_dirty = false;
 
-        // 0. System `git` prerequisite (required for remote skills, presets, and Git registries)
+        // 0. System `git` prerequisite (Warning when any manifest/registry uses Git; Info for local-only setups)
         if which::which("git").is_err() {
+            let uses_git_sources = self.any_configured_git_sources(workspace_root);
             diagnostics.push(Diagnostic {
-                severity: DiagnosticSeverity::Warning,
+                severity: if uses_git_sources {
+                    DiagnosticSeverity::Warning
+                } else {
+                    DiagnosticSeverity::Info
+                },
                 code: "git_missing".into(),
                 message: format!(
                     "system `git` binary was not found on PATH; remote skills, presets, and Git-backed registries require Git. {}",
