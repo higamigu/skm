@@ -13,6 +13,7 @@ use skm_core::engine::{
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{HookKind, McpTransport};
+use unicode_segmentation::UnicodeSegmentation;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ASCII_SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
@@ -30,6 +31,15 @@ fn spinner(app: &App) -> &'static str {
     };
     let idx = ((app.tick / 4) as usize) % frames.len();
     frames[idx]
+}
+
+fn input_cursor_parts(text: &str, cursor: usize) -> (String, String) {
+    let byte = text
+        .grapheme_indices(true)
+        .nth(cursor)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    (text[..byte].to_string(), text[byte..].to_string())
 }
 
 fn display_width(text: &str) -> usize {
@@ -693,6 +703,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
     .split(inner);
 
     let filter_line = if app.filter_editing {
+        let (before, after) = input_cursor_parts(&app.filter, app.filter_cursor);
         Line::from(vec![
             Span::styled(
                 "Filter: ",
@@ -700,8 +711,9 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(app.filter.clone()),
+            Span::raw(before),
             Span::styled("▌", Style::default().fg(Color::Yellow)),
+            Span::raw(after),
         ])
     } else if !app.filter.is_empty() {
         Line::from(vec![
@@ -1201,14 +1213,20 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
     let search_block = Block::bordered()
         .title(search_title)
         .border_style(focus_border(search_focused));
+    let (query_before, query_after) = if search_focused {
+        input_cursor_parts(&app.discover.query, app.discover.query_cursor)
+    } else {
+        (app.discover.query.clone(), String::new())
+    };
     let query_line = Line::from(vec![
         Span::styled("Add / Search: ", Style::default().fg(Color::Gray)),
-        Span::raw(app.discover.query.clone()),
+        Span::raw(query_before),
         if search_focused {
             Span::styled("▌", Style::default().fg(Color::Yellow))
         } else {
             Span::raw("")
         },
+        Span::raw(query_after),
     ]);
     frame.render_widget(Paragraph::new(query_line).block(search_block), chunks[0]);
 
@@ -1336,14 +1354,20 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
     let source_block = Block::bordered()
         .title(" Direct Git URL / Local Path (Ctrl+u) ")
         .border_style(focus_border(source_focused));
+    let (source_before, source_after) = if source_focused {
+        input_cursor_parts(&app.discover.source_input, app.discover.source_cursor)
+    } else {
+        (app.discover.source_input.clone(), String::new())
+    };
     let mut source_spans = vec![
         Span::styled("Source: ", Style::default().fg(Color::Gray)),
-        Span::raw(app.discover.source_input.clone()),
+        Span::raw(source_before),
         if source_focused {
             Span::styled("▌", Style::default().fg(Color::Yellow))
         } else {
             Span::raw("")
         },
+        Span::raw(source_after),
     ];
     if app.discover.source_loading {
         source_spans.push(Span::styled(
@@ -2942,6 +2966,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  d / + or n         Remove focused skill / jump to Discover to add"),
         Line::from("  Enter / p          Open or toggle skill preview drawer"),
         Line::from("  / / Esc            Fuzzy filter skills / clear active filter"),
+        Line::from(
+            "  Input editing      ←/→ Home/End Delete · Ctrl+A/E/W/K · bracketed paste supported",
+        ),
         Line::from(""),
         section("Discover (2) & Source Picker"),
         Line::from(

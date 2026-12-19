@@ -5,7 +5,9 @@ pub mod worker;
 pub use app::{App, ModalState, Tab};
 
 use anyhow::Result;
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event as CrosstermEvent, EventStream, KeyEventKind,
+};
 use futures_util::StreamExt;
 use skm_core::config::{AppPaths, find_workspace_root};
 use skm_core::ledger::LedgerScope;
@@ -34,7 +36,9 @@ pub async fn run_tui(paths: &AppPaths, scope: Option<&str>) -> Result<()> {
     let mut worker = Worker::spawn(paths.clone());
     let mut terminal = ratatui::try_init()
         .map_err(|e| anyhow::anyhow!("failed to initialize terminal UI: {e}"))?;
+    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     let result = run_event_loop(&mut terminal, &mut app, &mut worker).await;
+    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -62,6 +66,7 @@ async fn run_event_loop(
                             app.handle_key(key);
                         }
                     }
+                    Some(Ok(CrosstermEvent::Paste(text))) => app.handle_paste(&text),
                     Some(Ok(CrosstermEvent::Resize(_, _))) => {}
                     Some(Ok(_)) => {}
                     Some(Err(e)) => app.toast_error(format!("terminal input error: {e}")),

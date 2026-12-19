@@ -24,6 +24,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -147,7 +148,9 @@ pub enum DiscoverFocus {
 #[derive(Debug, Clone)]
 pub struct DiscoverState {
     pub query: String,
+    pub query_cursor: usize,
     pub source_input: String,
+    pub source_cursor: usize,
     pub focus: DiscoverFocus,
     pub results: Vec<crate::worker::RegistrySearchHit>,
     pub selected_result: usize,
@@ -174,7 +177,9 @@ impl Default for DiscoverState {
     fn default() -> Self {
         Self {
             query: String::new(),
+            query_cursor: 0,
             source_input: String::new(),
+            source_cursor: 0,
             focus: DiscoverFocus::Search,
             results: Vec::new(),
             selected_result: 0,
@@ -466,6 +471,7 @@ pub struct App {
     pub import_selected: BTreeSet<String>,
     pub import_cursor: usize,
     pub filter: String,
+    pub filter_cursor: usize,
     pub filter_editing: bool,
     pub selected_skill: usize,
     pub selected_agent: usize,
@@ -577,6 +583,7 @@ impl App {
             import_selected: BTreeSet::new(),
             import_cursor: 0,
             filter: String::new(),
+            filter_cursor: 0,
             filter_editing: false,
             selected_skill: 0,
             selected_agent: 0,
@@ -1526,7 +1533,9 @@ impl App {
                         }
                         self.update_available.clear();
                         self.discover.query.clear();
+                        self.discover.query_cursor = 0;
                         self.discover.source_input.clear();
+                        self.discover.source_cursor = 0;
                         self.discover.results.clear();
                         self.discover.preview = None;
                         self.discover.preview_error = None;
@@ -1760,7 +1769,9 @@ impl App {
         }
         self.update_available.clear();
         self.discover.query.clear();
+        self.discover.query_cursor = 0;
         self.discover.source_input.clear();
+        self.discover.source_cursor = 0;
         self.discover.results.clear();
         self.discover.preview = None;
         self.discover.preview_error = None;
@@ -2766,6 +2777,41 @@ impl App {
         self.toast_info(format!("Switched to {label} scope"));
     }
 
+    pub fn handle_paste(&mut self, raw: &str) {
+        if self.terminal_too_small || self.modal.is_some() {
+            return;
+        }
+        let paste = sanitize_pasted_input(raw);
+        if paste.is_empty() {
+            return;
+        }
+        if self.tab == Tab::Matrix && self.filter_editing {
+            insert_text_at_cursor(&mut self.filter, &mut self.filter_cursor, &paste);
+            self.selected_skill = 0;
+            self.clamp_selection();
+        } else if self.tab == Tab::Discover {
+            match self.discover.focus {
+                DiscoverFocus::Search => {
+                    insert_text_at_cursor(
+                        &mut self.discover.query,
+                        &mut self.discover.query_cursor,
+                        &paste,
+                    );
+                    self.discover.last_edit = Some(Instant::now());
+                    self.invalidate_discover_query_change();
+                }
+                DiscoverFocus::Source => {
+                    insert_text_at_cursor(
+                        &mut self.discover.source_input,
+                        &mut self.discover.source_cursor,
+                        &paste,
+                    );
+                    self.discover.source_error = None;
+                }
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -2806,21 +2852,20 @@ impl App {
                 }
                 KeyCode::Esc => {
                     self.filter.clear();
+                    self.filter_cursor = 0;
                     self.filter_editing = false;
                     self.selected_skill = 0;
                     self.clamp_selection();
                 }
-                KeyCode::Backspace => {
-                    self.filter.pop();
-                    self.selected_skill = 0;
-                    self.clamp_selection();
+                _ => {
+                    if let Some(changed) =
+                        edit_text_input(&mut self.filter, &mut self.filter_cursor, &key, true)
+                        && changed
+                    {
+                        self.selected_skill = 0;
+                        self.clamp_selection();
+                    }
                 }
-                KeyCode::Char(c) if !ctrl && !alt => {
-                    self.filter.push(c);
-                    self.selected_skill = 0;
-                    self.clamp_selection();
-                }
-                _ => {}
             }
             return;
         }
@@ -2898,6 +2943,7 @@ impl App {
         if key.code == KeyCode::Esc {
             if !self.filter.is_empty() {
                 self.filter.clear();
+                self.filter_cursor = 0;
                 self.selected_skill = 0;
                 self.clamp_selection();
             }
@@ -3457,6 +3503,7 @@ impl App {
         match key.code {
             KeyCode::Char('/') => {
                 self.filter_editing = true;
+                self.filter_cursor = self.filter.graphemes(true).count();
             }
             KeyCode::Char('+') | KeyCode::Char('n') => {
                 self.set_tab(Tab::Discover);
@@ -3540,6 +3587,7 @@ impl App {
                 DiscoverFocus::Search => {
                     if !self.discover.query.is_empty() {
                         self.discover.query.clear();
+                        self.discover.query_cursor = 0;
                         self.discover.last_sent_query.clear();
                         self.discover.last_edit = None;
                         self.invalidate_discover_query_change();
@@ -3563,29 +3611,33 @@ impl App {
                     self.discover.preview_last_move = None;
                 }
             }
-            KeyCode::Backspace => match self.discover.focus {
-                DiscoverFocus::Search => {
-                    self.discover.query.pop();
-                    self.discover.last_edit = Some(Instant::now());
-                    self.invalidate_discover_query_change();
+            _ => {
+                let changed = match self.discover.focus {
+                    DiscoverFocus::Search => edit_text_input(
+                        &mut self.discover.query,
+                        &mut self.discover.query_cursor,
+                        &key,
+                        false,
+                    ),
+                    DiscoverFocus::Source => edit_text_input(
+                        &mut self.discover.source_input,
+                        &mut self.discover.source_cursor,
+                        &key,
+                        false,
+                    ),
+                };
+                if let Some(true) = changed {
+                    match self.discover.focus {
+                        DiscoverFocus::Search => {
+                            self.discover.last_edit = Some(Instant::now());
+                            self.invalidate_discover_query_change();
+                        }
+                        DiscoverFocus::Source => {
+                            self.discover.source_error = None;
+                        }
+                    }
                 }
-                DiscoverFocus::Source => {
-                    self.discover.source_input.pop();
-                    self.discover.source_error = None;
-                }
-            },
-            KeyCode::Char(c) if !ctrl && !alt => match self.discover.focus {
-                DiscoverFocus::Search => {
-                    self.discover.query.push(c);
-                    self.discover.last_edit = Some(Instant::now());
-                    self.invalidate_discover_query_change();
-                }
-                DiscoverFocus::Source => {
-                    self.discover.source_input.push(c);
-                    self.discover.source_error = None;
-                }
-            },
-            _ => {}
+            }
         }
     }
 
@@ -4043,6 +4095,176 @@ impl App {
         {
             self.request_discover_preview();
         }
+    }
+}
+
+fn cursor_byte_index(text: &str, grapheme_cursor: usize) -> usize {
+    text.grapheme_indices(true)
+        .nth(grapheme_cursor)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len())
+}
+
+fn clamp_input_cursor(text: &str, cursor: &mut usize) {
+    *cursor = (*cursor).min(text.graphemes(true).count());
+}
+
+fn insert_text_at_cursor(text: &mut String, cursor: &mut usize, insert: &str) {
+    clamp_input_cursor(text, cursor);
+    let byte = cursor_byte_index(text, *cursor);
+    text.insert_str(byte, insert);
+    *cursor += insert.graphemes(true).count();
+}
+
+fn delete_prev_char(text: &mut String, cursor: &mut usize) -> bool {
+    clamp_input_cursor(text, cursor);
+    if *cursor == 0 {
+        return false;
+    }
+    let start = cursor_byte_index(text, *cursor - 1);
+    let end = cursor_byte_index(text, *cursor);
+    text.replace_range(start..end, "");
+    *cursor -= 1;
+    true
+}
+
+fn delete_next_char(text: &mut String, cursor: &mut usize) -> bool {
+    clamp_input_cursor(text, cursor);
+    let len = text.graphemes(true).count();
+    if *cursor >= len {
+        return false;
+    }
+    let start = cursor_byte_index(text, *cursor);
+    let end = cursor_byte_index(text, *cursor + 1);
+    text.replace_range(start..end, "");
+    true
+}
+
+fn delete_prev_word(text: &mut String, cursor: &mut usize) -> bool {
+    clamp_input_cursor(text, cursor);
+    let mut boundaries: Vec<usize> = text.grapheme_indices(true).map(|(idx, _)| idx).collect();
+    boundaries.push(text.len());
+    let end = *cursor;
+    let is_ws = |idx: usize| {
+        text[boundaries[idx]..boundaries[idx + 1]]
+            .chars()
+            .all(char::is_whitespace)
+    };
+    let mut idx = end;
+    while idx > 0 && is_ws(idx - 1) {
+        idx -= 1;
+    }
+    while idx > 0 && !is_ws(idx - 1) {
+        idx -= 1;
+    }
+    if idx == end {
+        return false;
+    }
+    text.replace_range(boundaries[idx]..boundaries[end], "");
+    *cursor = idx;
+    true
+}
+
+fn sanitize_pasted_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                ) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Applies one editing key to a single-line text input. Returns `Some(changed)` when the key
+/// was consumed (`changed` indicates whether the text changed), or `None` if the caller should
+/// handle the key.
+fn edit_text_input(
+    text: &mut String,
+    cursor: &mut usize,
+    key: &KeyEvent,
+    allow_ctrl_u_clear: bool,
+) -> Option<bool> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Left => {
+            clamp_input_cursor(text, cursor);
+            *cursor = cursor.saturating_sub(1);
+            Some(false)
+        }
+        KeyCode::Right => {
+            clamp_input_cursor(text, cursor);
+            *cursor = (*cursor + 1).min(text.graphemes(true).count());
+            Some(false)
+        }
+        KeyCode::Home => {
+            *cursor = 0;
+            Some(false)
+        }
+        KeyCode::End => {
+            *cursor = text.graphemes(true).count();
+            Some(false)
+        }
+        KeyCode::Delete => Some(delete_next_char(text, cursor)),
+        KeyCode::Backspace => Some(delete_prev_char(text, cursor)),
+        KeyCode::Char(c) if ctrl && alt && !c.is_control() => {
+            // AltGr on Windows layouts arrives as Ctrl+Alt plus a printable character.
+            insert_text_at_cursor(text, cursor, &c.to_string());
+            Some(true)
+        }
+        KeyCode::Char(c) if ctrl && !alt => match c.to_ascii_lowercase() {
+            'a' => {
+                *cursor = 0;
+                Some(false)
+            }
+            'e' => {
+                *cursor = text.graphemes(true).count();
+                Some(false)
+            }
+            'w' => Some(delete_prev_word(text, cursor)),
+            'k' => {
+                clamp_input_cursor(text, cursor);
+                let byte = cursor_byte_index(text, *cursor);
+                if byte < text.len() {
+                    text.truncate(byte);
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            'u' if allow_ctrl_u_clear => {
+                if text.is_empty() {
+                    Some(false)
+                } else {
+                    text.clear();
+                    *cursor = 0;
+                    Some(true)
+                }
+            }
+            _ => None,
+        },
+        KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+            insert_text_at_cursor(text, cursor, &c.to_string());
+            Some(true)
+        }
+        _ => None,
     }
 }
 
