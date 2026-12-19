@@ -214,7 +214,7 @@ pub enum HookListItem {
         agent_selection: Option<AgentSelection>,
     },
     AvailableRecipe {
-        recipe: ResolvedRecipe,
+        recipe: Box<ResolvedRecipe>,
         staged_uninstall: bool,
     },
 }
@@ -1515,7 +1515,7 @@ impl App {
                 {
                     let staged_uninstall = uninstalling_recipes.contains(&recipe.descriptor.id);
                     items.push(HookListItem::AvailableRecipe {
-                        recipe: recipe.clone(),
+                        recipe: Box::new(recipe.clone()),
                         staged_uninstall,
                     });
                 }
