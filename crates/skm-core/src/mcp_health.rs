@@ -56,6 +56,17 @@ pub fn check_mcp_server_health(
     spec: &McpServerSpec,
     timeout: Duration,
 ) -> McpHealthReport {
+    check_mcp_server_health_in(mcp_id, spec, timeout, None)
+}
+
+/// Like [`check_mcp_server_health`], resolving relative stdio commands and running them in
+/// `working_dir` (the workspace root for project scope).
+pub fn check_mcp_server_health_in(
+    mcp_id: &str,
+    spec: &McpServerSpec,
+    timeout: Duration,
+    working_dir: Option<&std::path::Path>,
+) -> McpHealthReport {
     let transport = spec.transport.unwrap_or(McpTransport::Stdio);
     let report = |status: McpHealthStatus, summary: String| McpHealthReport {
         mcp_id: mcp_id.to_string(),
@@ -86,13 +97,21 @@ pub fn check_mcp_server_health(
     match transport {
         McpTransport::Stdio => {
             let cmd = expand_env_refs(spec.command.as_deref().map(str::trim).unwrap_or_default());
-            let Ok(resolved_cmd) = which::which(&cmd) else {
+            let candidate = match (working_dir, std::path::Path::new(&cmd)) {
+                (Some(base), rel)
+                    if rel.is_relative() && (cmd.contains('/') || cmd.contains('\\')) =>
+                {
+                    base.join(rel)
+                }
+                (_, rel) => rel.to_path_buf(),
+            };
+            let Ok(resolved_cmd) = which::which(&candidate) else {
                 return report(
                     McpHealthStatus::Unhealthy,
                     format!("Command '{cmd}' was not found on PATH."),
                 );
             };
-            match probe_stdio_initialize(spec, &resolved_cmd, timeout) {
+            match probe_stdio_initialize(spec, &resolved_cmd, timeout, working_dir) {
                 Ok(()) => match env_warning {
                     Some(warn) => report(
                         McpHealthStatus::Warning,
@@ -199,8 +218,12 @@ fn probe_stdio_initialize(
     spec: &McpServerSpec,
     resolved_cmd: &std::path::Path,
     timeout: Duration,
+    working_dir: Option<&std::path::Path>,
 ) -> std::result::Result<(), String> {
     let mut command = Command::new(resolved_cmd);
+    if let Some(dir) = working_dir {
+        command.current_dir(dir);
+    }
     if let Some(args) = &spec.args {
         for arg in args {
             command.arg(expand_env_refs(arg));
@@ -412,6 +435,14 @@ mod tests {
             redact_mcp_url("https://${MCP_HOST}:${MCP_PORT}/mcp/secret-token"),
             "https://${MCP_HOST}:${MCP_PORT}"
         );
+        assert_eq!(
+            redact_mcp_url("https://example.com\\sk-secret-token-abcdefghijklmnop"),
+            "https://example.com"
+        );
+        // Whole-URL or leading env placeholders are accepted without strict shape checks.
+        assert!(validate_mcp_spec("web", &base("${REMOTE_MCP_URL}")).is_ok());
+        assert!(validate_mcp_spec("web", &base("${MCP_BASE}/mcp")).is_ok());
+        assert_eq!(redact_mcp_url("${MCP_BASE}/mcp/secret"), "${MCP_BASE}");
 
         let stdio = McpServerSpec {
             transport: Some(McpTransport::Stdio),
@@ -504,6 +535,35 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(4),
             "probe took too long: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_mcp_health_resolves_relative_command_against_working_dir() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("relative-mcp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nIFS= read -r line || exit 1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("./relative-mcp".into()),
+            ..Default::default()
+        };
+        let health =
+            check_mcp_server_health_in("relative", &spec, Duration::from_secs(3), Some(tmp.path()));
+        assert_eq!(
+            health.status,
+            McpHealthStatus::Healthy,
+            "{}",
+            health.summary
         );
     }
 
