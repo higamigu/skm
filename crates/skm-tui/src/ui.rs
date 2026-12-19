@@ -1793,7 +1793,7 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
         chunks[1].width as usize,
         &[
             "● synced (config only)  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
-            "● cfg  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
+            "● sync  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
         ],
     );
     frame.render_widget(
