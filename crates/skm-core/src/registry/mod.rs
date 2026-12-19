@@ -683,6 +683,34 @@ pub fn sanitize_remote_text(raw: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Sanitizes multi-line untrusted text (such as `SKILL.md`) for safe human terminal display.
+///
+/// Preserves `\n` (normalizing `\r\n` to `\n`) and `\t`, while replacing other control,
+/// bidi-override, and zero-width characters with visible `\u{...}` escapes so concealed text
+/// or terminal-control sequences cannot hide instructions or hijack the terminal.
+pub fn sanitize_terminal_multiline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    out.push('\n');
+                } else {
+                    out.push_str("\\u{d}");
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() || is_bidi_or_zero_width(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn collapse_whitespace(raw: &str) -> String {
     sanitize_remote_text(raw)
 }
@@ -2230,6 +2258,14 @@ default_ref = "main"
         assert_eq!(
             sanitize_remote_text("hi\x1b[31m\u{202E}\n\tworld"),
             "hi[31m world"
+        );
+        let multi = sanitize_terminal_multiline("line1\r\n\t\x1b[8mHIDDEN\x1b[0m\u{202E}\rbad");
+        assert!(!multi.contains('\x1b'), "{multi}");
+        assert!(!multi.contains('\r'), "{multi}");
+        assert!(!multi.contains('\u{202E}'), "{multi}");
+        assert_eq!(
+            multi,
+            "line1\n\t\\u{1b}[8mHIDDEN\\u{1b}[0m\\u{202e}\\u{d}bad"
         );
         assert!(is_safe_skill_detail_path("anthropics/skills/pdf"));
         assert!(!is_safe_skill_detail_path("owner/%2e%2e/admin"));
