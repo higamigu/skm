@@ -405,7 +405,7 @@ pub fn run_recipe_command(cmd: &[String], working_dir: Option<&Path>) -> Result<
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("exit status {}", output.status)
+            output.status.to_string()
         };
         return Err(SkmError::Other(anyhow::anyhow!(
             "recipe command '{}' failed: {detail}",
@@ -493,6 +493,15 @@ status_cmd = ["custom-tool", "status"]
                 .iter()
                 .any(|(r, custom)| r.id == "custom-tool" && *custom)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_recipe_command_without_output_reports_exit_status_once() {
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "exit 3".to_string()];
+        let err = run_recipe_command(&cmd, None).unwrap_err().to_string();
+        assert!(err.contains("exit status: 3"), "{err}");
+        assert!(!err.contains("exit status exit status"), "{err}");
     }
 
     #[test]
