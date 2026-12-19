@@ -437,6 +437,7 @@ Every TUI capability has a scriptable CLI counterpart executing the exact same `
 | `skm agents` | List agents, detection states, matched probes, and resolved paths | `--all`, `--pin <id>`, `--ignore <id>`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter validity, and duplicate roots | `--fix`, `--json` |
 | `skm init` | Scaffold a project-local `skm.toml` (previews and confirms adoption of existing skills) | `--from-existing`, `--dry-run`, `--yes`, `--skill <id>`, `--empty`, `--git-mode <mode>` |
+| `skm import` | Preview and import existing unmanaged skills, MCP servers, and native command hooks (Project or `--global`) | `--dry-run`, `--yes`, `--skill <id>`, `--mcp <id>`, `--hook <id>`, `--no-sync`, `--json` |
 
 ### Exit Codes (CI & Automation Contract)
 * `0` — Success / in sync.
