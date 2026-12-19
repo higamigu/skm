@@ -4813,6 +4813,67 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 
 #[cfg(unix)]
 #[test]
+fn status_and_show_surface_recorded_author_and_locked_commit_provenance() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n[skills.alpha]\nsource = \"https://github.com/alice/repo.git\"\nagents = [\"claude\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.lock"),
+        "schema_version = 1\ngenerated_by = \"skm\"\n\n[[skills]]\nid = \"alpha\"\nsource_kind = \"git\"\nsource = \"https://github.com/alice/repo.git\"\nresolved_commit = \"abcdef1234567890abcdef1234567890abcdef12\"\ncontent_hash = \"blake3:deadbeef\"\nskill_name = \"alpha\"\nauthor = \"alice\"\n",
+    )
+    .unwrap();
+
+    let status_json = env.skm(ws.path(), &["status", "--json"]);
+    assert!(
+        status_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_json.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    let report = value
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&value);
+    let row = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["skill_id"] == "alpha")
+        .unwrap();
+    assert_eq!(row["author"], "alice", "{row}");
+    assert_eq!(
+        row["locked_commit"], "abcdef1234567890abcdef1234567890abcdef12",
+        "{row}"
+    );
+
+    let status_human = env.skm(ws.path(), &["status"]);
+    assert!(status_human.status.success());
+    let out = String::from_utf8_lossy(&status_human.stdout);
+    assert!(out.contains("by alice"), "{out}");
+    assert!(out.contains("commit:abcdef1"), "{out}");
+    assert!(out.contains("skm show <id>"), "{out}");
+
+    let shown = env.skm(ws.path(), &["show", "alpha"]);
+    assert!(shown.status.success());
+    let show_out = String::from_utf8_lossy(&shown.stdout);
+    assert!(show_out.contains("author: alice"), "{show_out}");
+    assert!(show_out.contains("commit: abcdef1234"), "{show_out}");
+}
+
+#[cfg(unix)]
+#[test]
 fn project_import_scans_symlinked_skills_claude_project_mcp_and_settings_local_hooks() {
     let env = TestEnv::new();
     env.write_config(
