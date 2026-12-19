@@ -17,8 +17,12 @@ pub const DEFAULT_COMMUNITY_CACHE_TTL_SECS: i64 = 3600;
 pub struct RegistryEntry {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installs: Option<u64>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub source: String,
@@ -26,6 +30,54 @@ pub struct RegistryEntry {
     pub subpath: Option<String>,
     #[serde(default)]
     pub default_ref: Option<String>,
+}
+
+impl RegistryEntry {
+    /// Returns the explicit author if set, otherwise infers the owner segment from `source`.
+    pub fn display_author(&self) -> Option<String> {
+        self.author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| infer_author_from_source(&self.source))
+    }
+}
+
+/// Extracts an owner/author name from common Git source specs (`github:owner/repo`,
+/// `https://github.com/owner/repo`, `git@github.com:owner/repo`).
+pub fn infer_author_from_source(source: &str) -> Option<String> {
+    let trimmed = source.trim().trim_end_matches('/').trim_end_matches(".git");
+    let rest = trimmed
+        .strip_prefix("github:")
+        .or_else(|| trimmed.strip_prefix("gitlab:"))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("https://github.com/")
+                .or_else(|| trimmed.strip_prefix("http://github.com/"))
+                .or_else(|| trimmed.strip_prefix("https://gitlab.com/"))
+                .or_else(|| trimmed.strip_prefix("http://gitlab.com/"))
+                .or_else(|| trimmed.strip_prefix("git@github.com:"))
+                .or_else(|| trimmed.strip_prefix("git@gitlab.com:"))
+        })?;
+    let owner = rest.trim_start_matches('/').split('/').next()?.trim();
+    (!owner.is_empty() && !owner.contains(' ') && !owner.contains(':')).then(|| owner.to_string())
+}
+
+/// Formats an install count compactly for CLI/TUI columns (e.g. `842`, `12k`, `254.4k`, `1.2M`).
+pub fn format_install_count(n: u64) -> String {
+    fn format_scaled(value: f64, suffix: char) -> String {
+        let s = format!("{value:.1}");
+        let trimmed = s.strip_suffix(".0").unwrap_or(&s);
+        format!("{trimmed}{suffix}")
+    }
+    if n >= 1_000_000 {
+        format_scaled(n as f64 / 1_000_000.0, 'M')
+    } else if n >= 1_000 {
+        format_scaled(n as f64 / 1_000.0, 'k')
+    } else {
+        n.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +550,10 @@ struct SkillsShSearchSkill {
     skill_id: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    installs: Option<u64>,
 }
 
 impl SkillsShSearchSkill {
@@ -561,16 +617,171 @@ impl SkillsShSearchSkill {
         } else {
             format!("github:{source_trimmed}")
         };
+        let author = infer_author_from_source(&source);
+        let description = self
+            .description
+            .as_deref()
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
         Some(RegistryEntry {
             id,
             name,
-            description: None,
+            author,
+            description,
+            installs: self.installs,
             tags: Vec::new(),
             source,
             subpath: None,
             default_ref: None,
         })
     }
+}
+
+const MAX_ENRICH_ENTRIES: usize = 20;
+const ENRICH_CONCURRENCY: usize = 6;
+const ENRICH_TIMEOUT_SECS: u64 = 3;
+const MAX_CACHED_DESCRIPTIONS: usize = 512;
+
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn unescape_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                "nbsp" => Some(" ".to_string()),
+                "hellip" => Some("…".to_string()),
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                s if s.starts_with('#') => s[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(&ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let prev = lower[..pos].chars().next_back();
+        if prev.is_some_and(|c| !c.is_whitespace()) {
+            search_from = pos + needle.len();
+            continue;
+        }
+        let val_start = pos + needle.len();
+        let after = &tag[val_start..];
+        let quote = after.chars().next()?;
+        if quote == '"' || quote == '\'' {
+            let inner = &after[quote.len_utf8()..];
+            let end = inner.find(quote)?;
+            return Some(inner[..end].to_string());
+        }
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(after.len());
+        return Some(after[..end].to_string());
+    }
+    None
+}
+
+/// Extracts a skill description from a `skills.sh` detail HTML page.
+///
+/// Prefers the untruncated JSON-LD `SoftwareApplication.description` field and falls back to
+/// `<meta name="description" content="...">`.
+pub fn parse_skills_sh_description(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let start = pos + rel;
+        let Some(tag_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + tag_end_rel + 1];
+        let body_start = start + tag_end_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</script>") else {
+            break;
+        };
+        let body = html[body_start..body_start + close_rel].trim();
+        pos = body_start + close_rel + "</script>".len();
+
+        let is_ld_json = extract_html_attr(tag, "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"));
+        if !is_ld_json {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
+            && let Some(desc) = val.get("description").and_then(|v| v.as_str())
+        {
+            let cleaned = collapse_whitespace(desc);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+
+    let mut mpos = 0;
+    while let Some(rel) = lower[mpos..].find("<meta") {
+        let start = mpos + rel;
+        let Some(tag_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + tag_end_rel + 1];
+        mpos = start + tag_end_rel + 1;
+        let is_desc = extract_html_attr(tag, "name")
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("description"));
+        if !is_desc {
+            continue;
+        }
+        if let Some(content) = extract_html_attr(tag, "content") {
+            let decoded = unescape_html_entities(&content);
+            let cleaned = collapse_whitespace(&decoded);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_skill_detail_path(id: &str) -> bool {
+    let trimmed = id.trim().trim_matches('/');
+    let mut count = 0usize;
+    for seg in trimmed.split('/') {
+        count += 1;
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['?', '#', '\\', ':', ' ']) {
+            return false;
+        }
+    }
+    count >= 2
 }
 
 fn community_entry_match_rank(entry: &RegistryEntry, requested: &str) -> Option<u8> {
@@ -645,10 +856,19 @@ struct CachedQuery {
     entries: Vec<RegistryEntry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedDescription {
+    fetched_at: i64,
+    #[serde(default)]
+    description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CommunityCacheFile {
     #[serde(default)]
     queries: BTreeMap<String, CachedQuery>,
+    #[serde(default)]
+    descriptions: BTreeMap<String, CachedDescription>,
 }
 
 impl CommunityIndexProvider {
@@ -740,6 +960,149 @@ impl CommunityIndexProvider {
             let _ = atomic_write(path, raw.as_bytes());
         }
     }
+
+    fn cached_descriptions_sync(
+        path: &PathBuf,
+        ttl_secs: i64,
+        keys: &[String],
+    ) -> BTreeMap<String, Option<String>> {
+        let mut found = BTreeMap::new();
+        if ttl_secs <= 0 {
+            return found;
+        }
+        let cache = Self::read_cache_file(path);
+        let now = Utc::now().timestamp();
+        for key in keys {
+            if let Some(entry) = cache.descriptions.get(key)
+                && now.saturating_sub(entry.fetched_at) <= ttl_secs
+            {
+                found.insert(key.clone(), entry.description.clone());
+            }
+        }
+        found
+    }
+
+    fn store_descriptions_sync(path: &PathBuf, updates: &[(String, Option<String>)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut cache = Self::read_cache_file(path);
+        let now = Utc::now().timestamp();
+        for (key, desc) in updates {
+            cache.descriptions.insert(
+                key.clone(),
+                CachedDescription {
+                    fetched_at: now,
+                    description: desc.clone(),
+                },
+            );
+        }
+        while cache.descriptions.len() > MAX_CACHED_DESCRIPTIONS {
+            let Some(oldest) = cache
+                .descriptions
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.descriptions.remove(&oldest);
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(&cache) {
+            let _ = atomic_write(path, raw.as_bytes());
+        }
+    }
+
+    /// Populates missing descriptions on up to `max_fetch` entries from cached or live
+    /// `skills.sh` detail pages. Network/parse errors leave `description` as `None`.
+    pub async fn enrich_descriptions(&self, entries: &mut [RegistryEntry], max_fetch: usize) {
+        if !self.enabled || max_fetch == 0 || entries.is_empty() {
+            return;
+        }
+        let candidates: Vec<(usize, String, String)> = entries
+            .iter()
+            .enumerate()
+            .take(max_fetch)
+            .filter(|(_, e)| {
+                e.description.as_deref().is_none_or(|d| d.trim().is_empty())
+                    && is_safe_skill_detail_path(&e.id)
+            })
+            .map(|(idx, e)| {
+                let id = e.id.trim().trim_matches('/').to_string();
+                (idx, id.to_ascii_lowercase(), id)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+
+        let mut cached_map = BTreeMap::new();
+        if let Some(path) = self.cache_path.clone() {
+            let ttl = self.cache_ttl_secs;
+            let keys: Vec<String> = candidates.iter().map(|(_, k, _)| k.clone()).collect();
+            if let Ok(map) = tokio::task::spawn_blocking(move || {
+                Self::cached_descriptions_sync(&path, ttl, &keys)
+            })
+            .await
+            {
+                cached_map = map;
+            }
+        }
+
+        let mut to_fetch = Vec::new();
+        for (idx, key, id) in candidates {
+            if let Some(desc) = cached_map.get(&key) {
+                if desc.is_some() {
+                    entries[idx].description = desc.clone();
+                }
+            } else {
+                to_fetch.push((idx, key, id));
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+
+        let mut cache_updates = Vec::new();
+        for chunk in to_fetch.chunks(ENRICH_CONCURRENCY) {
+            let futures = chunk.iter().map(|(idx, key, id)| {
+                let url = format!("{}/{id}", self.base_url);
+                let client = self.client.clone();
+                let key = key.clone();
+                let idx = *idx;
+                async move {
+                    let resp = client
+                        .get(&url)
+                        .timeout(Duration::from_secs(ENRICH_TIMEOUT_SECS))
+                        .send()
+                        .await;
+                    let desc = match resp {
+                        Ok(r) if r.status().is_success() => r
+                            .text()
+                            .await
+                            .ok()
+                            .and_then(|html| parse_skills_sh_description(&html)),
+                        _ => None,
+                    };
+                    (idx, key, desc)
+                }
+            });
+            for (idx, key, desc) in join_all(futures).await {
+                if desc.is_some() {
+                    entries[idx].description = desc.clone();
+                }
+                cache_updates.push((key, desc));
+            }
+        }
+
+        if let Some(path) = self.cache_path.clone() {
+            let _ = tokio::task::spawn_blocking(move || {
+                Self::store_descriptions_sync(&path, &cache_updates);
+            })
+            .await;
+        }
+    }
+
     pub async fn resolve_entry(&self, skill_id: &str) -> Result<Option<RegistryEntry>> {
         if !self.enabled {
             return Ok(None);
@@ -764,7 +1127,9 @@ impl CommunityIndexProvider {
         }
         for query in queries {
             let entries = self.search(&query, 100).await?;
-            if let Some(found) = select_community_entry(entries, requested) {
+            if let Some(mut found) = select_community_entry(entries, requested) {
+                self.enrich_descriptions(std::slice::from_mut(&mut found), 1)
+                    .await;
                 return Ok(Some(found));
             }
         }
@@ -894,7 +1259,13 @@ impl RegistryManager {
     ) -> Result<Vec<RegistryEntry>> {
         match classify_provider_kind(source) {
             RegistryProviderKind::Community => {
-                self.community_provider(source).search(query, limit).await
+                let provider = self.community_provider(source);
+                let mut entries = provider.search(query, limit).await?;
+                let enrich_count = entries.len().min(MAX_ENRICH_ENTRIES);
+                provider
+                    .enrich_descriptions(&mut entries, enrich_count)
+                    .await;
+                Ok(entries)
             }
             RegistryProviderKind::Static => {
                 materialize_static_catalog_with_client(&self.paths, source, &self.client)
@@ -1122,7 +1493,9 @@ mod tests {
         RegistryEntry {
             id: id.into(),
             name: format!("{id} name"),
+            author: None,
             description: Some(format!("{id} description")),
+            installs: None,
             tags: vec!["test".into()],
             source: source_url.into(),
             subpath: Some(format!("skills/{id}")),
@@ -1670,7 +2043,9 @@ default_ref = "main"
                 RegistryEntry {
                     id: "other/repo/different".into(),
                     name: "caveman".into(),
+                    author: None,
                     description: None,
+                    installs: None,
                     tags: vec![],
                     source: "github:other/repo".into(),
                     subpath: None,
@@ -1682,6 +2057,142 @@ default_ref = "main"
         )
         .unwrap();
         assert_eq!(picked.id, "owner/repo/caveman");
+    }
+
+    #[test]
+    fn infer_author_and_format_install_count_work() {
+        assert_eq!(
+            infer_author_from_source("github:anthropics/skills"),
+            Some("anthropics".into())
+        );
+        assert_eq!(
+            infer_author_from_source("https://github.com/openai/skills.git"),
+            Some("openai".into())
+        );
+        assert_eq!(
+            infer_author_from_source("git@github.com:org/repo.git"),
+            Some("org".into())
+        );
+        assert_eq!(infer_author_from_source("./local/skill"), None);
+
+        assert_eq!(format_install_count(842), "842");
+        assert_eq!(format_install_count(1_000), "1k");
+        assert_eq!(format_install_count(254_393), "254.4k");
+        assert_eq!(format_install_count(1_200_000), "1.2M");
+        assert_eq!(format_install_count(2_000_000), "2M");
+    }
+
+    #[test]
+    fn parse_skills_sh_description_prefers_ld_json_and_falls_back_to_meta() {
+        let with_ld = r#"<html><head>
+            <meta name="description" content="Truncated summary&hellip;">
+            <script type="application/ld+json">{"@type":"SoftwareApplication","description":"Full PDF\n   toolkit &amp; guide"}</script>
+        </head></html>"#;
+        assert_eq!(
+            parse_skills_sh_description(with_ld),
+            Some("Full PDF toolkit &amp; guide".into())
+        );
+
+        let meta_only = r#"<html><head>
+            <meta content='Read &amp; edit PDFs &#39;fast&#39;' name='description'/>
+        </head></html>"#;
+        assert_eq!(
+            parse_skills_sh_description(meta_only),
+            Some("Read & edit PDFs 'fast'".into())
+        );
+
+        assert_eq!(
+            parse_skills_sh_description("<html><body></body></html>"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn community_provider_parses_installs_author_and_caches_descriptions() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let detail_hits_srv = detail_hits.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = if path.starts_with("/api/search") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"skills":[
+                            {"id":"anthropics/skills/pdf","source":"anthropics/skills","skillId":"pdf","name":"pdf","installs":254393},
+                            {"id":"acme/tools/missing","source":"acme/tools","skillId":"missing","name":"missing","installs":42}
+                        ]}"#,
+                    )
+                } else if path == "/anthropics/skills/pdf" {
+                    detail_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script type="application/ld+json">{"description":"Read, merge, and extract PDF files."}</script></head></html>"#,
+                    )
+                } else {
+                    detail_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    ("404 Not Found", "text/plain", "not found")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("community.json");
+        let provider =
+            CommunityIndexProvider::new("community".into(), format!("http://{addr}"), true)
+                .unwrap()
+                .with_cache(cache_path, 3600);
+
+        let mut entries = provider.search("pdf", 10).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].author.as_deref(), Some("anthropics"));
+        assert_eq!(entries[0].installs, Some(254_393));
+        assert_eq!(entries[1].author.as_deref(), Some("acme"));
+        assert_eq!(entries[1].installs, Some(42));
+
+        provider.enrich_descriptions(&mut entries, 10).await;
+        assert_eq!(
+            entries[0].description.as_deref(),
+            Some("Read, merge, and extract PDF files.")
+        );
+        assert_eq!(entries[1].description, None);
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
+
+        // Second enrich call hits the cache (including negative cache for 404).
+        let mut second = provider.search("pdf", 10).await.unwrap();
+        provider.enrich_descriptions(&mut second, 10).await;
+        assert_eq!(
+            second[0].description.as_deref(),
+            Some("Read, merge, and extract PDF files.")
+        );
+        assert_eq!(second[1].description, None);
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
     }
 
     #[tokio::test]

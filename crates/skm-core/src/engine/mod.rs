@@ -4431,7 +4431,9 @@ mod tests {
         let entry = RegistryEntry {
             id: "remote-one".into(),
             name: "Remote One".into(),
+            author: None,
             description: Some("From catalog".into()),
+            installs: None,
             tags: vec!["ci".into()],
             source: "github:org/repo".into(),
             subpath: Some("skills/remote-one".into()),
@@ -4506,7 +4508,9 @@ mod tests {
         let entry = RegistryEntry {
             id: "owner/repository/caveman".into(),
             name: "Caveman display name".into(),
+            author: None,
             description: None,
+            installs: None,
             tags: vec![],
             source: bare_arg,
             subpath: None,
@@ -5388,7 +5392,9 @@ agents = ["claude", "claud"]
         let reg_v1 = RegistryEntry {
             id: "reg-skill".into(),
             name: "Reg Skill".into(),
+            author: None,
             description: None,
+            installs: None,
             tags: vec![],
             source: "github:org/repo".into(),
             subpath: Some("skills/a".into()),
