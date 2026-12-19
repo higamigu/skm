@@ -929,6 +929,22 @@ fn find_url_userinfo_at(url_span: &str) -> Option<usize> {
         return Some(at);
     }
 
+    // `first.last:12/34@host/...` reads as `host:port/path` up to the first `/`, so the check
+    // above lets it through. Still redact when a later `@` is preceded by password text (not a
+    // `/`) and followed by a host and path.
+    if prefix.contains(':')
+        && let Some((at, _)) = url_span.match_indices('@').rfind(|(idx, _)| {
+            let before = &url_span[first_delim..*idx];
+            let after = &url_span[idx + 1..];
+            !before.ends_with('/')
+                && after.split_once('/').is_some_and(|(host, _)| {
+                    host.contains('.') || host == "localhost" || host.starts_with('[')
+                })
+        })
+    {
+        return Some(at);
+    }
+
     // Bare token containing `/` without `:` (e.g. `tok/en@git.example.com/org/repo`)
     if !prefix.is_empty()
         && !prefix.contains('.')
@@ -978,9 +994,19 @@ pub fn sanitize_git_text(input: &str) -> String {
         out.push_str(&rest[..after_scheme]);
         rest = &rest[after_scheme..];
 
-        let url_end = rest
+        let mut url_end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>' | ')'))
             .unwrap_or(rest.len());
+        // Stop before a second `scheme://` in the same token (e.g. comma-joined URLs) so the
+        // next loop iteration redacts it on its own.
+        if let Some(next_scheme) = rest[..url_end].find("://") {
+            let scheme_start = rest[..next_scheme]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map_or(0, |i| i + 1);
+            if scheme_start > 0 {
+                url_end = scheme_start;
+            }
+        }
         let url_span = &rest[..url_end];
         if let Some(at_pos) = find_url_userinfo_at(url_span) {
             out.push_str("***@");
@@ -1868,6 +1894,32 @@ mod tests {
         assert_eq!(
             sanitize_git_text("http://localhost:8080/@scope/repo.git"),
             "http://localhost:8080/@scope/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_text("https://git.example.com:8443/org/repo.git"),
+            "https://git.example.com:8443/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_text("https://git.example.com:8443/org/repo@main"),
+            "https://git.example.com:8443/org/repo@main"
+        );
+        // A dotted username plus a digits-then-`/` password looks like `host:port/path`
+        assert_eq!(
+            sanitize_git_text("fatal: https://first.last:12/34@git.example.com/org/repo.git"),
+            "fatal: https://***@git.example.com/org/repo.git"
+        );
+        // A second URL joined to the first without whitespace is redacted on its own
+        assert_eq!(
+            sanitize_git_text(
+                "mirrors: https://mirror.example.com/a,https://u:ghp_tok@github.com/o/r.git"
+            ),
+            "mirrors: https://mirror.example.com/a,https://***@github.com/o/r.git"
+        );
+        assert_eq!(
+            sanitize_git_text(
+                "https://u:p@host.example.com/x?next=https://v:q@other.example.com/y"
+            ),
+            "https://***@host.example.com/x?next=https://***@other.example.com/y"
         );
     }
 

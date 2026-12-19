@@ -2406,6 +2406,22 @@ fn missing_git_gives_plain_language_guidance_in_add_and_doctor() {
             .any(|d| d["code"] == "git_missing" && d["severity"] == "warning"),
         "expected warning-level git_missing diagnostic when Git sources exist: {parsed_git}"
     );
+
+    // 4. A Git registry written with the accepted `git` alias in any case also counts.
+    std::fs::write(ws.path().join("skm.toml"), "schema_version = 1\n").unwrap();
+    env.write_config(
+        "schema_version = 1\n[[registries.sources]]\nid = \"team\"\nprovider = \"Git\"\nurl = \"https://example.com/catalog.git\"\nenabled = true\n",
+    );
+    let doc_alias = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &empty_path)]);
+    let parsed_alias: serde_json::Value = serde_json::from_slice(&doc_alias.stdout).unwrap();
+    assert!(
+        parsed_alias["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "git_missing" && d["severity"] == "warning"),
+        "provider alias `Git` must escalate git_missing to warning: {parsed_alias}"
+    );
 }
 
 #[test]
@@ -2459,23 +2475,14 @@ fn cli_verbose_flag_streams_git_progress_and_keeps_non_tty_and_json_clean() {
     );
 }
 
+/// Writes a fake `rtk` into `fake_bin` that records install/uninstall calls in `$HOME/rtk.log`,
+/// touches per-agent marker files, and prints `rtk init --show`-style status lines.
+/// Returns a PATH value with `fake_bin` first.
 #[cfg(unix)]
-#[test]
-fn rtk_recipe_runs_per_agent_auto_patch_respects_supported_agents_and_checks_status_output() {
+fn install_fake_rtk(fake_bin: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
 
-    let env = TestEnv::new();
-    env.write_config(
-        r#"
-schema_version = 1
-[agents.overrides]
-pinned = ["claude", "opencode", "pi"]
-ignored = ["agy", "codex", "cursor"]
-"#,
-    );
-
-    let fake_bin = TempDir::new().unwrap();
-    let rtk_path = fake_bin.path().join("rtk");
+    let rtk_path = fake_bin.join("rtk");
     std::fs::write(
         &rtk_path,
         r#"#!/bin/sh
@@ -2529,11 +2536,28 @@ exit 0
     perms.set_mode(0o755);
     std::fs::set_permissions(&rtk_path, perms).unwrap();
 
-    let path_env = format!(
+    format!(
         "{}:{}",
-        fake_bin.path().display(),
+        fake_bin.display(),
         std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn rtk_recipe_runs_per_agent_auto_patch_respects_supported_agents_and_checks_status_output() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor"]
+"#,
     );
+
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
     let ws = TempDir::new().unwrap();
 
     // 1. Enable rtk globally: should run per-agent --auto-patch commands and surface output
@@ -2616,4 +2640,189 @@ exit 0
             .any(|d| d["code"] == "recipe_status_failed"),
         "missing hook in status_cmd output must trigger recipe_status_failed even on exit 0: {doc_fail_json}"
     );
+}
+
+/// Upgrading from a ledger written before per-agent rtk keys: the single `recipe:rtk` entry
+/// listed every matched agent, but its one `rtk init --global` only set up the Claude hook.
+#[cfg(unix)]
+#[test]
+fn rtk_legacy_single_key_ledger_passes_doctor_and_migrates_without_uninstall() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "opencode"]
+ignored = ["agy", "codex", "cursor", "pi"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+
+    let enable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "rtk", "-g"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        enable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+
+    // Rewrite the ledger into the legacy shape: one `recipe:rtk` entry for both agents.
+    let ledger_path = env.data_dir.join("state.json");
+    let mut ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
+    let entries = ledger["entries"].as_array_mut().unwrap();
+    let is_rtk = |e: &serde_json::Value| e["artifact_id"] == "rtk" && e["strategy"] == "recipe";
+    let mut legacy = entries
+        .iter()
+        .find(|e| is_rtk(e))
+        .cloned()
+        .expect("rtk ledger entry");
+    entries.retain(|e| !is_rtk(e));
+    legacy["managed_key"] = "recipe:rtk".into();
+    legacy["agent_ids"] = serde_json::json!(["claude", "opencode"]);
+    legacy["content_hash"] = "legacy".into();
+    entries.push(legacy);
+    std::fs::write(&ledger_path, serde_json::to_string_pretty(&ledger).unwrap()).unwrap();
+    std::fs::remove_file(env.home_dir.join(".rtk-opencode-hook")).unwrap();
+    std::fs::remove_file(env.home_dir.join("rtk.log")).unwrap();
+
+    // Doctor must not demand per-agent markers the legacy install never created.
+    let doc = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &path_env)]);
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(
+        !doc_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "recipe_status_failed"),
+        "legacy rtk entry should not report recipe_status_failed: {doc_json}"
+    );
+
+    // Sync migrates to per-agent keys and drops the legacy key without uninstalling.
+    let sync = env.skm_with_env(ws.path(), &["sync", "-g"], &[("PATH", &path_env)]);
+    assert!(
+        sync.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let log = std::fs::read_to_string(env.home_dir.join("rtk.log")).unwrap_or_default();
+    assert!(!log.contains("--uninstall"), "{log}");
+    assert!(log.contains("--opencode --auto-patch"), "{log}");
+    assert!(env.home_dir.join(".rtk-claude-hook").exists());
+    assert!(env.home_dir.join(".rtk-opencode-hook").exists());
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
+    let keys: Vec<&str> = ledger["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["artifact_id"] == "rtk")
+        .filter_map(|e| e["managed_key"].as_str())
+        .collect();
+    assert!(!keys.contains(&"recipe:rtk"), "{keys:?}");
+    assert!(keys.contains(&"recipe:rtk:claude"), "{keys:?}");
+    assert!(keys.contains(&"recipe:rtk:opencode"), "{keys:?}");
+}
+
+/// A shared-command recipe with `supported_agents`: `--agent` syncs must not reinstall it or
+/// shrink its ledger entry, and losing every supported agent must run its real uninstall.
+#[cfg(unix)]
+#[test]
+fn shared_recipe_ignores_agent_filter_and_uninstalls_when_no_supported_agent_remains() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let config_with = |ignored: &str| {
+        format!(
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"opencode\"]\nignored = [{ignored}]\n"
+        )
+    };
+    env.write_config(&config_with(r#""agy", "codex", "cursor", "pi""#));
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("guard.toml"),
+        r#"
+schema_version = 1
+id = "guard"
+binary = "guardbin"
+install_cmd = ["guardbin", "install"]
+uninstall_cmd = ["guardbin", "uninstall"]
+supported_agents = ["claude", "opencode"]
+"#,
+    )
+    .unwrap();
+    let fake_bin = TempDir::new().unwrap();
+    let bin = fake_bin.path().join("guardbin");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo \"guardbin 1.0.0\"; exit 0; }\necho \"$*\" >> \"$HOME/guard.log\"\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ws = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let out = env.skm_with_env(ws.path(), args, &[("PATH", &path_env)]);
+        assert!(
+            out.status.success(),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let log = || std::fs::read_to_string(env.home_dir.join("guard.log")).unwrap_or_default();
+    let guard_agents = || {
+        let ledger: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(env.data_dir.join("state.json")).unwrap(),
+        )
+        .unwrap();
+        ledger["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["artifact_id"] == "guard")
+            .map(|e| e["agent_ids"].clone())
+    };
+
+    run(&["hooks", "enable", "guard", "-g"]);
+    assert_eq!(log().matches("install").count(), 1, "{}", log());
+    assert_eq!(
+        guard_agents(),
+        Some(serde_json::json!(["claude", "opencode"]))
+    );
+
+    run(&["sync", "-g", "--agent", "claude"]);
+    run(&["sync", "-g"]);
+    assert_eq!(
+        log().lines().filter(|l| *l == "install").count(),
+        1,
+        "filtered and unfiltered syncs must not reinstall: {}",
+        log()
+    );
+    assert_eq!(
+        guard_agents(),
+        Some(serde_json::json!(["claude", "opencode"]))
+    );
+
+    env.write_config(&config_with(
+        r#""agy", "claude", "codex", "cursor", "opencode", "pi""#,
+    ));
+    run(&["sync", "-g"]);
+    assert!(
+        log().lines().any(|l| l == "uninstall"),
+        "losing every supported agent must run the uninstall command: {}",
+        log()
+    );
+    assert_eq!(guard_agents(), None);
 }
