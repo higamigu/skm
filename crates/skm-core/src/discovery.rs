@@ -154,7 +154,17 @@ fn discover_skills_impl(
         let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
         let is_symlinked_skill_md = entry.file_type().is_symlink()
             && entry.file_name() == "SKILL.md"
-            && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file());
+            && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file())
+            && {
+                let leaf_dir = entry.path().parent().unwrap_or(root);
+                match (
+                    std::fs::canonicalize(entry.path()),
+                    std::fs::canonicalize(leaf_dir),
+                ) {
+                    (Ok(file), Ok(root)) => file.starts_with(root),
+                    _ => false,
+                }
+            };
         let (skill_md_path, leaf_dir, resolved_dir) =
             if entry.file_type().is_file() || is_symlinked_skill_md {
                 if entry.file_name() != "SKILL.md" {
@@ -477,15 +487,25 @@ mod tests {
         );
 
         let symlink_md_dir = scan_root.join("symlink-md");
-        std::fs::create_dir_all(&symlink_md_dir).unwrap();
-        let real_md = tmp.path().join("elsewhere/SKILL.md");
-        std::fs::create_dir_all(real_md.parent().unwrap()).unwrap();
+        let in_folder_md = symlink_md_dir.join("real/SKILL.md");
+        std::fs::create_dir_all(in_folder_md.parent().unwrap()).unwrap();
         std::fs::write(
-            &real_md,
+            &in_folder_md,
             "---\nname: symlink-md\ndescription: Symlink md\n---\n# Symlink\n",
         )
         .unwrap();
-        std::os::unix::fs::symlink(&real_md, symlink_md_dir.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink("real/SKILL.md", symlink_md_dir.join("SKILL.md")).unwrap();
+
+        let escaping_md_dir = scan_root.join("escaping-md");
+        std::fs::create_dir_all(&escaping_md_dir).unwrap();
+        let outside_md = tmp.path().join("elsewhere/SKILL.md");
+        std::fs::create_dir_all(outside_md.parent().unwrap()).unwrap();
+        std::fs::write(
+            &outside_md,
+            "---\nname: escaping-md\ndescription: Escapes\n---\n# Escape\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_md, escaping_md_dir.join("SKILL.md")).unwrap();
 
         let found = discover_skills(&scan_root).unwrap();
         let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
