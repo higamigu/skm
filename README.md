@@ -353,7 +353,7 @@ skm sync -g     # unlink global-scope deployments
 
 ### 3. Remove the `skm` binary
 
-* **Linux & macOS** (`install.sh` default): `rm -f ~/.local/bin/skm` (or `$SKM_INSTALL_DIR/skm` if you customized the install directory).
+* **Linux & macOS** (`install.sh` default): `rm -f ~/.local/bin/skm`. If you set `SKM_INSTALL_DIR` when installing, remove `$SKM_INSTALL_DIR/skm` instead; if you didn't but have `XDG_BIN_HOME` set, the installer used `$XDG_BIN_HOME/skm`.
 * **Windows** (`install.ps1` default): `Remove-Item "$env:LOCALAPPDATA\Programs\skm\bin\skm.exe"` (and delete `%LOCALAPPDATA%\Programs\skm` if empty).
 
 ### 4. Remove `skm` config, data, and cache directories

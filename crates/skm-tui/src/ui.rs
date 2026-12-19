@@ -69,7 +69,13 @@ fn shorten_right_label(text: &str, max_width: usize) -> String {
     if display_width(text) <= max_width {
         return text.to_string();
     }
-    if let Some(base) = text.rsplit(['/', '\\']).find(|segment| !segment.is_empty()) {
+    // Only paths get the "…/basename" form; other labels (e.g. the conflict
+    // count) are plainly truncated so they don't look like a path.
+    let is_path = text.contains(['/', '\\']);
+    if let Some(base) = is_path
+        .then(|| text.rsplit(['/', '\\']).find(|segment| !segment.is_empty()))
+        .flatten()
+    {
         let compact = format!("…/{base}");
         if display_width(&compact) <= max_width {
             return compact;
@@ -79,24 +85,88 @@ fn shorten_right_label(text: &str, max_width: usize) -> String {
     truncate_end_ellipsis(text, max_width)
 }
 
-fn split_with_preview(area: Rect, preview_visible: bool) -> (Rect, Option<Rect>) {
+/// Where the preview pane goes, given the body area and whether the user has
+/// asked for it.
+struct PreviewSplit {
+    grid: Rect,
+    preview: Option<Rect>,
+    /// Set when the preview is on but the body is too small to show it: a
+    /// one-row strip under the grid for a hint explaining why.
+    hidden_hint: Option<Rect>,
+}
+
+fn split_with_preview(area: Rect, preview_visible: bool) -> PreviewSplit {
     if !preview_visible {
-        return (area, None);
+        return PreviewSplit {
+            grid: area,
+            preview: None,
+            hidden_hint: None,
+        };
     }
     if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
         let chunks = Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
             .split(area);
-        (chunks[0], Some(chunks[1]))
+        PreviewSplit {
+            grid: chunks[0],
+            preview: Some(chunks[1]),
+            hidden_hint: None,
+        }
     } else if area.height >= STACKED_PREVIEW_MIN_BODY_HEIGHT {
         let rows =
             Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)]).split(area);
-        (rows[0], Some(rows[1]))
+        PreviewSplit {
+            grid: rows[0],
+            preview: Some(rows[1]),
+            hidden_hint: None,
+        }
     } else {
-        (area, None)
+        let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+        PreviewSplit {
+            grid: rows[0],
+            preview: None,
+            hidden_hint: Some(rows[1]),
+        }
     }
 }
 
-fn render_too_small(frame: &mut Frame, area: Rect) {
+fn preview_hidden_hint(width: usize) -> String {
+    let min_rows = STACKED_PREVIEW_MIN_BODY_HEIGHT + 3;
+    let full = format!(
+        "Preview hidden: needs a terminal {min_rows}+ rows tall or {SIDE_BY_SIDE_MIN_WIDTH}+ columns wide · p: hide"
+    );
+    let medium =
+        format!("Preview needs {min_rows}+ rows or {SIDE_BY_SIDE_MIN_WIDTH}+ cols · p: hide");
+    let short = format!("Preview needs {min_rows}+ rows · p: hide");
+    let candidates = [full.as_str(), medium.as_str(), short.as_str()];
+    truncate_end_ellipsis(pick_fitting_str(width, &candidates), width)
+}
+
+fn render_preview_hidden_hint(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            preview_hidden_hint(area.width as usize),
+            Style::default().fg(Color::DarkGray),
+        ))),
+        area,
+    );
+}
+
+/// True when the terminal is below the minimum size and [`render`] shows only
+/// the "too small" notice. The event loop mirrors this into
+/// `App::terminal_too_small` so keys are not sent to screens nobody can see.
+pub fn is_too_small(area: Rect) -> bool {
+    area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT
+}
+
+fn too_small_quit_hint(has_pending_changes: bool) -> &'static str {
+    if has_pending_changes {
+        "You have unapplied changes: make the terminal bigger to review them, or press Ctrl+C to quit without applying."
+    } else {
+        "Press q or Ctrl+C to quit."
+    }
+}
+
+fn render_too_small(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(
             format!(
@@ -108,7 +178,7 @@ fn render_too_small(frame: &mut Frame, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            "Press q to quit.",
+            too_small_quit_hint(app.has_pending_changes()),
             Style::default().fg(Color::DarkGray),
         )),
     ];
@@ -130,8 +200,8 @@ fn render_too_small(frame: &mut Frame, area: Rect) {
 
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
-        render_too_small(frame, area);
+    if is_too_small(area) {
+        render_too_small(frame, app, area);
         return;
     }
     let chunks = Layout::vertical([
@@ -237,7 +307,8 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         Style::default().fg(Color::Yellow)
     };
-    let badge_text = app.staged_badge_text();
+    let badge_full = app.staged_badge_text();
+    let badge_compact = app.staged_badge_text_compact();
     let (adds, updates, removes, conflicts) = app.staged_counts();
     let badge_style = if app.applying || app.refreshing || app.updating || app.initializing {
         Style::default()
@@ -289,18 +360,27 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         ),
     ];
 
+    // Prefer the full badge, shrinking the left and middle first; only when no
+    // layout fits does the badge drop to its compact form.
     let mut chosen = combos[4];
-    for combo in combos {
-        let lw = display_width(combo.0);
-        let mw = middle_width(combo.1, combo.2);
-        let rw = display_width(combo.3) + display_width(&badge_text);
-        if lw + 1 + mw + 1 + rw <= total_w {
-            chosen = combo;
-            break;
+    let mut badge_text = badge_compact.clone();
+    'pick: for badge in [&badge_full, &badge_compact] {
+        for combo in combos {
+            let lw = display_width(combo.0);
+            let mw = middle_width(combo.1, combo.2);
+            let rw = display_width(combo.3) + display_width(badge);
+            if lw + 1 + mw + 1 + rw <= total_w {
+                chosen = combo;
+                badge_text = badge.clone();
+                break 'pick;
+            }
         }
     }
 
     let (raw_left, chosen_agents, chosen_acts, chosen_mode) = chosen;
+    // Last resort: never let the badge squeeze the left label below 8 columns.
+    let max_badge = total_w.saturating_sub(display_width(chosen_mode) + 8 + 2);
+    let badge_text = truncate_end_ellipsis(&badge_text, max_badge);
     let right_w = (display_width(chosen_mode) + display_width(&badge_text)).min(total_w);
     let mid_needed = middle_width(chosen_agents, chosen_acts);
     let max_left = total_w.saturating_sub(right_w + mid_needed + 2).max(8);
@@ -442,10 +522,13 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_matrix_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let (grid_area, preview_area) = split_with_preview(area, app.preview_visible);
-    render_matrix_grid(frame, app, grid_area);
-    if let Some(p_area) = preview_area {
+    let split = split_with_preview(area, app.preview_visible);
+    render_matrix_grid(frame, app, split.grid);
+    if let Some(p_area) = split.preview {
         render_preview(frame, app, p_area);
+    }
+    if let Some(hint_area) = split.hidden_hint {
+        render_preview_hidden_hint(frame, hint_area);
     }
 }
 
@@ -1187,6 +1270,20 @@ fn agent_state_short(state: skm_core::agents::AgentState) -> &'static str {
     state.plain_short_label()
 }
 
+/// Status labels short enough for the narrow Agents table (at most 13
+/// columns); the details pane below still shows the full wording.
+fn agent_state_narrow(state: skm_core::agents::AgentState) -> &'static str {
+    use skm_core::agents::AgentState;
+    match state {
+        AgentState::Active => "Installed",
+        AgentState::ConfigOnly => "Config found",
+        AgentState::ProjectVisible => "Project only",
+        AgentState::NotFound => "Not installed",
+        AgentState::Pinned => "Pinned",
+        AgentState::Ignored => "Ignored",
+    }
+}
+
 fn agent_state_detail(state: skm_core::agents::AgentState) -> &'static str {
     state.plain_detail_label()
 }
@@ -1222,13 +1319,30 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
         0
     };
     let end = (start + max_rows.max(1)).min(agents.len());
+    // Fixed widths for ID, NAME and STATUS; DETECTED VIA takes what is left.
+    // Narrow widths fit every built-in agent (ids ≤ 8, names ≤ 18) and the
+    // compact status labels, so nothing built-in is cut mid-word at 60 cols.
+    let narrow = inner.width < 72;
+    let (id_w, name_w, status_w, probe_min) = if narrow {
+        (8u16, 18u16, 13u16, 10u16)
+    } else {
+        (10, 20, 21, 16)
+    };
+    let probe_w = inner
+        .width
+        .saturating_sub(id_w + name_w + status_w + 3)
+        .max(probe_min);
     let rows: Vec<Row> = agents
         .iter()
         .enumerate()
         .skip(start)
         .take(end.saturating_sub(start))
         .map(|(idx, agent)| {
-            let state_text = agent_state_short(agent.state);
+            let state_text = if narrow {
+                agent_state_narrow(agent.state)
+            } else {
+                agent_state_short(agent.state)
+            };
             let state_style = match agent.state {
                 skm_core::agents::AgentState::Active => Style::default().fg(Color::Green),
                 skm_core::agents::AgentState::Pinned => Style::default().fg(Color::Yellow),
@@ -1236,15 +1350,19 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
                 _ => Style::default().fg(Color::DarkGray),
             };
             let mut row = Row::new(vec![
-                ratatui::widgets::Cell::from(agent.id().to_string()),
-                ratatui::widgets::Cell::from(agent.descriptor.name.clone()),
-                ratatui::widgets::Cell::from(Span::styled(state_text, state_style)),
-                ratatui::widgets::Cell::from(
-                    agent
-                        .matched_probe
-                        .clone()
-                        .unwrap_or_else(|| "—".to_string()),
-                ),
+                ratatui::widgets::Cell::from(truncate_end_ellipsis(agent.id(), id_w as usize)),
+                ratatui::widgets::Cell::from(truncate_end_ellipsis(
+                    &agent.descriptor.name,
+                    name_w as usize,
+                )),
+                ratatui::widgets::Cell::from(Span::styled(
+                    truncate_end_ellipsis(state_text, status_w as usize),
+                    state_style,
+                )),
+                ratatui::widgets::Cell::from(truncate_end_ellipsis(
+                    agent.matched_probe.as_deref().unwrap_or("—"),
+                    probe_w as usize,
+                )),
             ]);
             if idx == app.agents_selected {
                 row = row.style(Style::default().bg(Color::DarkGray));
@@ -1252,21 +1370,12 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
             row
         })
         .collect();
-    let col_widths = if inner.width >= 72 {
-        [
-            Constraint::Length(10),
-            Constraint::Length(20),
-            Constraint::Length(21),
-            Constraint::Min(16),
-        ]
-    } else {
-        [
-            Constraint::Length(9),
-            Constraint::Length(14),
-            Constraint::Min(18),
-            Constraint::Min(10),
-        ]
-    };
+    let col_widths = [
+        Constraint::Length(id_w),
+        Constraint::Length(name_w),
+        Constraint::Length(status_w),
+        Constraint::Min(probe_min),
+    ];
     let table = Table::new(rows, col_widths)
         .header(header)
         .column_spacing(1);
@@ -1532,10 +1641,13 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_mcp_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let (grid_area, preview_area) = split_with_preview(area, app.preview_visible);
-    render_mcp_grid(frame, app, grid_area);
-    if let Some(p_area) = preview_area {
+    let split = split_with_preview(area, app.preview_visible);
+    render_mcp_grid(frame, app, split.grid);
+    if let Some(p_area) = split.preview {
         render_mcp_preview(frame, app, p_area);
+    }
+    if let Some(hint_area) = split.hidden_hint {
+        render_preview_hidden_hint(frame, hint_area);
     }
 }
 
@@ -1771,10 +1883,13 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_hooks_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let (grid_area, preview_area) = split_with_preview(area, app.preview_visible);
-    render_hooks_grid(frame, app, grid_area);
-    if let Some(p_area) = preview_area {
+    let split = split_with_preview(area, app.preview_visible);
+    render_hooks_grid(frame, app, split.grid);
+    if let Some(p_area) = split.preview {
         render_hooks_preview(frame, app, p_area);
+    }
+    if let Some(hint_area) = split.hidden_hint {
+        render_preview_hidden_hint(frame, hint_area);
     }
 }
 
@@ -2458,11 +2573,12 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
             "Lines {first}-{last}/{total_lines} ({dir}) · j/k PgUp/PgDn scroll · ?/Esc/q close"
         );
         let compact = format!("Lines {first}-{last}/{total_lines} ({dir}) · j/k · ?/Esc close");
-        if display_width(&full) <= chunks[1].width as usize {
-            full
-        } else {
-            compact
-        }
+        let minimal = format!("{first}-{last}/{total_lines} · Esc");
+        let width = chunks[1].width as usize;
+        truncate_end_ellipsis(
+            pick_fitting_str(width, &[full.as_str(), compact.as_str(), minimal.as_str()]),
+            width,
+        )
     } else {
         pick_fitting_str(
             chunks[1].width as usize,
@@ -3087,9 +3203,12 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Tab, display_width, format_footer_hints, format_readable_source, shorten_right_label,
-        truncate_end_ellipsis,
+        MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, STACKED_PREVIEW_MIN_BODY_HEIGHT, Tab,
+        agent_state_narrow, display_width, format_footer_hints, format_readable_source,
+        is_too_small, preview_hidden_hint, shorten_right_label, split_with_preview,
+        too_small_quit_hint, truncate_end_ellipsis,
     };
+    use ratatui::layout::Rect;
 
     #[test]
     fn readable_source_turns_shorthands_into_working_links() {
@@ -3156,5 +3275,77 @@ mod tests {
         let tiny = truncate_end_ellipsis("alpha-beta-gamma", 6);
         assert!(display_width(&tiny) <= 6);
         assert!(tiny.ends_with('…'));
+    }
+
+    #[test]
+    fn shorten_right_label_plainly_truncates_non_paths() {
+        assert_eq!(
+            shorten_right_label("1234 conflict(s)", 15),
+            "1234 conflict(…"
+        );
+        assert!(!shorten_right_label("1234 conflict(s)", 10).starts_with("…/"));
+    }
+
+    #[test]
+    fn too_small_threshold_and_quit_hint() {
+        assert!(is_too_small(Rect::new(
+            0,
+            0,
+            MIN_TERMINAL_WIDTH - 1,
+            MIN_TERMINAL_HEIGHT
+        )));
+        assert!(is_too_small(Rect::new(
+            0,
+            0,
+            MIN_TERMINAL_WIDTH,
+            MIN_TERMINAL_HEIGHT - 1
+        )));
+        assert!(!is_too_small(Rect::new(
+            0,
+            0,
+            MIN_TERMINAL_WIDTH,
+            MIN_TERMINAL_HEIGHT
+        )));
+        assert!(too_small_quit_hint(false).contains("q"));
+        let pending = too_small_quit_hint(true);
+        assert!(pending.contains("Ctrl+C"));
+        assert!(!pending.contains("Press q"));
+    }
+
+    #[test]
+    fn suppressed_preview_leaves_a_hint_row() {
+        let short = Rect::new(0, 0, 80, STACKED_PREVIEW_MIN_BODY_HEIGHT - 1);
+        let split = split_with_preview(short, true);
+        assert!(split.preview.is_none());
+        let hint = split.hidden_hint.expect("hint row when preview cannot fit");
+        assert_eq!(hint.height, 1);
+        assert_eq!(split.grid.height, short.height - 1);
+
+        let off = split_with_preview(short, false);
+        assert!(off.preview.is_none() && off.hidden_hint.is_none());
+        assert_eq!(off.grid, short);
+
+        let tall = Rect::new(0, 0, 80, STACKED_PREVIEW_MIN_BODY_HEIGHT);
+        let split = split_with_preview(tall, true);
+        assert!(split.preview.is_some() && split.hidden_hint.is_none());
+
+        for width in [20usize, 40, 58, 98] {
+            assert!(display_width(&preview_hidden_hint(width)) <= width);
+        }
+    }
+
+    #[test]
+    fn narrow_agent_status_labels_fit_their_column() {
+        use skm_core::agents::AgentState;
+        for state in [
+            AgentState::Active,
+            AgentState::ConfigOnly,
+            AgentState::ProjectVisible,
+            AgentState::NotFound,
+            AgentState::Pinned,
+            AgentState::Ignored,
+        ] {
+            assert!(display_width(agent_state_narrow(state)) <= 13, "{state:?}");
+        }
     }
 }
