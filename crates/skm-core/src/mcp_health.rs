@@ -106,10 +106,15 @@ pub fn check_mcp_server_health_in(
                 (_, rel) => rel.to_path_buf(),
             };
             let Ok(resolved_cmd) = which::which(&candidate) else {
-                return report(
-                    McpHealthStatus::Unhealthy,
-                    format!("Command '{cmd}' was not found on PATH."),
-                );
+                let message = if cmd.contains('/') || cmd.contains('\\') {
+                    format!(
+                        "Command '{cmd}' was not found (checked {}).",
+                        candidate.display()
+                    )
+                } else {
+                    format!("Command '{cmd}' was not found on PATH.")
+                };
+                return report(McpHealthStatus::Unhealthy, message);
             };
             match probe_stdio_initialize(spec, &resolved_cmd, timeout, working_dir) {
                 Ok(()) => match env_warning {
@@ -443,6 +448,8 @@ mod tests {
         assert!(validate_mcp_spec("web", &base("${REMOTE_MCP_URL}")).is_ok());
         assert!(validate_mcp_spec("web", &base("${MCP_BASE}/mcp")).is_ok());
         assert_eq!(redact_mcp_url("${MCP_BASE}/mcp/secret"), "${MCP_BASE}");
+        assert!(validate_mcp_spec("web", &base("${MCP_BASE/sk-secret-xyz")).is_err());
+        assert_eq!(redact_mcp_url("${MCP_BASE/sk-secret-xyz"), "<invalid URL>");
 
         let stdio = McpServerSpec {
             transport: Some(McpTransport::Stdio),

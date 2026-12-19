@@ -222,14 +222,23 @@ pub fn validate_mcp_spec(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
 pub fn validate_mcp_url(mcp_id: &str, transport: McpTransport, url: &str) -> Result<()> {
     let trimmed = url.trim();
     let expanded;
-    let source = if trimmed.starts_with("${") {
-        expanded = expand_env_refs(trimmed);
-        if expanded.trim().starts_with("${") {
-            // The whole URL/base comes from an unset env var: defer shape validation until
-            // the variable is available in the agent's environment.
-            return Ok(());
+    let source = if let Some(rest) = trimmed.strip_prefix("${") {
+        let Some(end_rel) = rest.find('}') else {
+            return Err(SkmError::InvalidArgument(format!(
+                "MCP server '{mcp_id}' URL has an unclosed ${{...}} placeholder"
+            )));
+        };
+        if is_valid_env_var_name(&rest[..end_rel]) {
+            expanded = expand_env_refs(trimmed);
+            if expanded.trim().starts_with("${") {
+                // The whole URL/base comes from an unset env var: defer shape validation
+                // until the variable is available in the agent's environment.
+                return Ok(());
+            }
+            expanded.trim()
+        } else {
+            trimmed
         }
-        expanded.trim()
     } else {
         trimmed
     };
@@ -261,8 +270,10 @@ pub fn redact_mcp_url(raw: &str) -> String {
     if trimmed.starts_with("${") {
         let expanded = expand_env_refs(trimmed);
         if expanded.trim().starts_with("${") {
-            let end = trimmed.find('}').map(|i| i + 1).unwrap_or(trimmed.len());
-            return trimmed[..end].to_string();
+            return match trimmed.find('}') {
+                Some(end) => trimmed[..=end].to_string(),
+                None => "<invalid URL>".to_string(),
+            };
         }
         return redact_mcp_url_inner(expanded.trim());
     }
