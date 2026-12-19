@@ -4816,10 +4816,19 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let port = listener.local_addr().unwrap().port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     let _accept_thread = std::thread::spawn(move || {
-        for _ in 0..2 {
-            if listener.accept().is_err() {
+        use std::io::{Read, Write};
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
                 break;
-            }
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
         }
     });
 
@@ -4865,12 +4874,12 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         .iter()
         .find(|r| r["mcp_id"] == "localhttp")
         .expect("localhttp report");
-    assert_eq!(local_report["status"], "warning", "{local_report}");
+    assert_eq!(local_report["status"], "healthy", "{local_report}");
     assert!(
         local_report["summary"]
             .as_str()
             .unwrap()
-            .contains("TCP connection succeeded"),
+            .contains("MCP initialize"),
         "{local_report}"
     );
     assert!(
@@ -4890,9 +4899,29 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{bad_report}"
     );
     let one = env.skm(ws.path(), &["mcp", "test", "localhttp", "--json", "--yes"]);
-    assert_eq!(one.status.code(), Some(2));
+    assert_eq!(one.status.code(), Some(0));
     let one_reports: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
     assert_eq!(one_reports.as_array().unwrap().len(), 1);
+    assert_eq!(one_reports[0]["status"], "healthy", "{one_reports}");
+
+    // Cached test results are surfaced by status without rerunning probes.
+    let status_after = env.skm(ws.path(), &["status", "--json"]);
+    assert!(status_after.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status_after.stdout).unwrap();
+    let report = status_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&status_val);
+    let row = report["mcp_rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mcp_id"] == "localhttp")
+        .unwrap();
+    assert_eq!(row["last_test"]["status"], "healthy", "{row}");
+    let status_human = env.skm(ws.path(), &["status"]);
+    let status_out = String::from_utf8_lossy(&status_human.stdout);
+    assert!(status_out.contains("last test: ok"), "{status_out}");
 
     let unknown = env.skm(ws.path(), &["mcp", "test", "nope"]);
     assert_eq!(unknown.status.code(), Some(3));
