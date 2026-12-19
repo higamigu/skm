@@ -2572,6 +2572,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
             touches: vec!["./CLAUDE.md".into()],
         }],
         touches: vec!["./CLAUDE.md".into()],
+        dry_run_output: None,
         is_instant: true,
         remove_via_disable: false,
         scroll: 0,

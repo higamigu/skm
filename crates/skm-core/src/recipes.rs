@@ -50,6 +50,9 @@ pub struct RecipeAgentCommands {
     /// Tool only supports global-scope installation for this agent; skip project-scope sync.
     #[serde(default)]
     pub global_only: bool,
+    /// Optional per-agent dry-run command whose output describes dynamic file changes.
+    #[serde(default)]
+    pub dry_run_cmd: Option<Vec<String>>,
 }
 
 impl RecipeAgentCommands {
@@ -160,6 +163,10 @@ pub struct RecipeDescriptor {
     /// Files/configs modified in project scope; falls back to `touches`.
     #[serde(default)]
     pub project_touches: Option<Vec<String>>,
+    /// Optional dry-run command whose output is shown in the confirmation preview alongside
+    /// static `touches` (for tools whose affected files vary by version/config).
+    #[serde(default)]
+    pub dry_run_cmd: Option<Vec<String>>,
     /// Optional per-agent command overrides keyed by agent ID.
     #[serde(default)]
     pub agents: BTreeMap<String, RecipeAgentCommands>,

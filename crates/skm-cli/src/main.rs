@@ -4544,6 +4544,12 @@ fn format_recipe_action_preview(
             let _ = writeln!(out, "    - {}", sanitize_remote_text(path));
         }
     }
+    if let Some(output) = &preview.dry_run_output {
+        let _ = writeln!(out, "  Dry-run output:");
+        for line in skm_core::registry::sanitize_terminal_multiline(output).lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
     let _ = writeln!(out, "  {}", ansi.dim(&preview.undo_note));
     out
 }
@@ -6309,6 +6315,7 @@ mod tests {
                 touches: vec!["~/.claude/CLAUDE.md".into()],
             }],
             touches: vec!["~/.claude/CLAUDE.md".into()],
+            dry_run_output: None,
             undo_note: "Runs uninstall on undo.".into(),
         };
         let rendered_recipe = format_recipe_action_preview(&recipe_prev, &Ansi(false));
