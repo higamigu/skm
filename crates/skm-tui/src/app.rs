@@ -492,6 +492,12 @@ pub struct App {
     pub update_available: HashSet<String>,
     pub updates_checked: bool,
     pub mouse_enabled: bool,
+    pub updates_last_checked: Option<Instant>,
+    pub update_check_error: Option<String>,
+    pub auto_check_updates: bool,
+    pending_auto_update_check: bool,
+    last_update_check_attempt: Option<Instant>,
+    update_check_auto: bool,
     pub agents_selected: usize,
     pub agents_show_undetected: bool,
     pub doctor_selected: usize,
@@ -608,6 +614,12 @@ impl App {
             update_available: HashSet::new(),
             updates_checked: false,
             mouse_enabled: config.tui.mouse,
+            updates_last_checked: None,
+            update_check_error: None,
+            auto_check_updates: config.tui.auto_check_updates,
+            pending_auto_update_check: config.tui.auto_check_updates,
+            last_update_check_attempt: None,
+            update_check_auto: false,
             agents_selected: 0,
             agents_show_undetected: true,
             doctor_selected: 0,
@@ -709,9 +721,68 @@ impl App {
     }
 
     fn request_check_updates(&mut self) {
-        if self.checking_updates || self.updating {
+        if self.updating {
             return;
         }
+        if self.checking_updates {
+            // An explicit U press during an automatic check should still surface its result.
+            self.update_check_auto = false;
+            return;
+        }
+        self.last_update_check_attempt = Some(Instant::now());
+        self.update_check_auto = false;
+        let id = self.next_id();
+        self.updates_request = Some(id);
+        self.checking_updates = true;
+        self.commands.push_back(Command::CheckUpdates {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+        });
+    }
+
+    pub fn update_status_short(&self) -> Option<String> {
+        if self.checking_updates {
+            return None;
+        }
+        if self.update_check_error.is_some() {
+            return Some("updates: check failed".to_string());
+        }
+        let checked = self.updates_last_checked?;
+        let age = Instant::now().saturating_duration_since(checked);
+        if age.as_secs() < 60 {
+            Some("updates: just now".to_string())
+        } else if age.as_secs() < 3600 {
+            Some(format!("updates: {}m ago", age.as_secs() / 60))
+        } else {
+            Some(format!("updates: {}h ago", age.as_secs() / 3600))
+        }
+    }
+
+    pub fn update_status_compact(&self) -> Option<String> {
+        if self.checking_updates {
+            return None;
+        }
+        if self.update_check_error.is_some() {
+            return Some("upd!".to_string());
+        }
+        let checked = self.updates_last_checked?;
+        let age = Instant::now().saturating_duration_since(checked);
+        if age.as_secs() < 60 {
+            Some("upd ok".to_string())
+        } else if age.as_secs() < 3600 {
+            Some(format!("upd {}m", age.as_secs() / 60))
+        } else {
+            Some(format!("upd {}h", age.as_secs() / 3600))
+        }
+    }
+
+    fn request_automatic_update_check(&mut self) {
+        if !self.auto_check_updates || self.checking_updates || self.updating {
+            return;
+        }
+        self.last_update_check_attempt = Some(Instant::now());
+        self.update_check_auto = true;
         let id = self.next_id();
         self.updates_request = Some(id);
         self.checking_updates = true;
@@ -1124,6 +1195,10 @@ impl App {
                     Ok(payload) => self.apply_refresh(payload),
                     Err(e) => self.toast_error(format!("Refresh failed: {e}")),
                 }
+                if self.pending_auto_update_check {
+                    self.pending_auto_update_check = false;
+                    self.request_automatic_update_check();
+                }
             }
             Event::PlanApplied { request_id, result } => {
                 if self.apply_request.is_some_and(|id| id != request_id) {
@@ -1139,12 +1214,16 @@ impl App {
                 }
             }
             Event::UpdatesChecked { request_id, result } => {
-                if self.updates_request.is_some_and(|id| id != request_id) {
+                if self.updates_request != Some(request_id) {
                     return;
                 }
                 self.checking_updates = false;
+                let was_auto = self.update_check_auto;
+                self.update_check_auto = false;
+                self.updates_last_checked = Some(Instant::now());
                 match result {
                     Ok(items) => {
+                        self.update_check_error = None;
                         let mut available: HashSet<String> = HashSet::new();
                         let mut preset_updates: HashSet<String> = HashSet::new();
                         for item in items.iter().filter(|i| i.has_update) {
@@ -1168,15 +1247,22 @@ impl App {
                         self.update_available = available;
                         self.updates_checked = true;
                         let count = self.update_available.len();
-                        if count == 0 {
-                            self.toast_info("All Git-sourced skills are up to date");
-                        } else {
-                            self.toast_info(format!(
-                                "{count} skill(s) have upstream updates — press U again to review & apply"
-                            ));
+                        if !was_auto {
+                            if count == 0 {
+                                self.toast_info("All Git-sourced skills are up to date");
+                            } else {
+                                self.toast_info(format!(
+                                    "{count} skill(s) have upstream updates — press U again to review & apply"
+                                ));
+                            }
                         }
                     }
-                    Err(e) => self.toast_error(format!("Update check failed: {e}")),
+                    Err(e) => {
+                        self.update_check_error = Some(e.clone());
+                        if !was_auto {
+                            self.toast_error(format!("Update check failed: {e}"));
+                        }
+                    }
                 }
             }
             Event::UpdatesPreviewed {
@@ -1195,6 +1281,8 @@ impl App {
                     Ok(diffs) if diffs.is_empty() => {
                         self.update_available.clear();
                         self.updates_checked = true;
+                        self.updates_last_checked = Some(Instant::now());
+                        self.update_check_error = None;
                         self.toast_info("All Git-sourced skills are already up to date");
                     }
                     Ok(diffs) => {
@@ -1267,6 +1355,8 @@ impl App {
                         self.apply_refresh(outcome.refresh);
                         self.update_available.clear();
                         self.updates_checked = true;
+                        self.updates_last_checked = Some(Instant::now());
+                        self.update_check_error = None;
                         if skipped > 0 {
                             self.toast_error(format!(
                                 "Updated ({applied} op(s)); {skipped} conflict(s) need review"
@@ -2779,6 +2869,13 @@ impl App {
         self.last_recipe_outputs.clear();
         self.update_available.clear();
         self.updates_checked = false;
+        self.updates_request = None;
+        self.checking_updates = false;
+        self.update_check_auto = false;
+        self.updates_last_checked = None;
+        self.update_check_error = None;
+        self.last_update_check_attempt = None;
+        self.pending_auto_update_check = self.auto_check_updates;
         self.diff_modal.resolutions.clear();
         self.request_refresh();
         let label = match self.scope {
@@ -4341,6 +4438,19 @@ impl App {
 
     pub fn on_tick_at(&mut self, now: Instant) {
         self.tick = self.tick.wrapping_add(1);
+        if self.auto_check_updates
+            && !self.pending_auto_update_check
+            && !self.refreshing
+            && !self.applying
+            && self.modal.is_none()
+            && !self.checking_updates
+            && !self.updating
+            && self
+                .last_update_check_attempt
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15 * 60))
+        {
+            self.request_automatic_update_check();
+        }
         let q = self.discover.query.trim();
         let is_direct_source =
             q.starts_with("preset:") || skm_core::registry::looks_like_git_or_local(q);

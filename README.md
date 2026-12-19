@@ -108,7 +108,7 @@ Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Ho
 
 The Matrix, MCP, and Hooks tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
 
-Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode).
+Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates.
 
 Cell glyphs:
 

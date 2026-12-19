@@ -137,6 +137,9 @@ pub struct TuiConfig {
     /// Enable terminal mouse capture (disable to keep native terminal text selection).
     #[serde(default = "default_true")]
     pub mouse: bool,
+    /// Check for upstream skill/preset updates automatically on launch and periodically.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for TuiConfig {
@@ -148,6 +151,7 @@ impl Default for TuiConfig {
             ascii_glyphs: false,
             monochrome: false,
             mouse: true,
+            auto_check_updates: true,
         }
     }
 }
