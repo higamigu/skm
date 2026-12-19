@@ -885,7 +885,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let plan = engine
+                let mut plan = engine
                     .plan_add_source_candidates(
                         scope,
                         workspace_root.as_deref(),
@@ -896,7 +896,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                     )
                     .map_err(|e| e.to_string())?;
                 let previews = engine
-                    .preview_skill_add_plan(&plan, None, false)
+                    .preview_skill_add_plan(&mut plan, None, false)
                     .map_err(|e| e.to_string())?;
                 if previews.iter().any(|p| p.has_blocking_risks()) {
                     return Err(AddError::ConfirmInstall {
@@ -931,7 +931,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                         skm_core::registry::classify_provider_kind(s)
                             == skm_core::registry::RegistryProviderKind::Community
                     });
-                let plan = engine
+                let mut plan = engine
                     .plan_add_registry_skill(
                         scope,
                         workspace_root.as_deref(),
@@ -941,7 +941,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                     )
                     .map_err(|e| e.to_string())?;
                 let previews = engine
-                    .preview_skill_add_plan(&plan, Some(&entry), is_public)
+                    .preview_skill_add_plan(&mut plan, Some(&entry), is_public)
                     .map_err(|e| e.to_string())?;
                 if is_public || previews.iter().any(|p| p.has_blocking_risks()) {
                     return Err(AddError::ConfirmInstall {

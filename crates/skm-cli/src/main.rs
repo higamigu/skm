@@ -1333,7 +1333,7 @@ async fn run_add_command(
                     plan = plan.with_agents(sel.clone());
                 }
                 let previews = engine.preview_skill_add_plan(
-                    &plan,
+                    &mut plan,
                     Some(&resolved.entry),
                     resolved.is_public,
                 )?;
@@ -1404,7 +1404,7 @@ async fn run_add_command(
                 if let Some(sel) = &agent_selection {
                     plan = plan.with_agents(sel.clone());
                 }
-                let previews = engine.preview_skill_add_plan(&plan, None, false)?;
+                let previews = engine.preview_skill_add_plan(&mut plan, None, false)?;
                 if !confirm_skill_install(&previews, &scope_label, interactive, yes, false, false)?
                 {
                     println!("Cancelled.");
@@ -1447,7 +1447,7 @@ async fn run_add_command(
                 if let Some(sel) = &agent_selection {
                     plan = plan.with_agents(sel.clone());
                 }
-                let previews = engine.preview_skill_add_plan(&plan, None, false)?;
+                let previews = engine.preview_skill_add_plan(&mut plan, None, false)?;
                 progress.clear();
                 let is_bulk_all = all && previews.len() > 1;
                 if !confirm_skill_install(
