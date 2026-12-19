@@ -4593,6 +4593,8 @@ fn confirm_new_recipe_installs(
                     return entry.content_hash == content_hash.as_str();
                 }
                 if mk != &legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
+                    // One-time legacy whole-recipe migration; re-confirming changed commands
+                    // after migration is tracked by issue #151.
                     return entry.agent_ids.is_empty()
                         || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
                 }
