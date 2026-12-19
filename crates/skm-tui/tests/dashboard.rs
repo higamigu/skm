@@ -1276,6 +1276,10 @@ agents = ["claude", "opencode"]
     assert!(mcp_screen.contains("5: MCP"), "screen: {mcp_screen}");
     assert!(mcp_screen.contains("postgres"), "screen: {mcp_screen}");
     assert!(mcp_screen.contains("TEAM_DB_URL"), "screen: {mcp_screen}");
+    assert!(
+        mcp_screen.contains("config was written") && mcp_screen.contains("mcp test"),
+        "expected MCP config-written note: {mcp_screen}"
+    );
 
     // Space toggles focused agent (claude) for postgres MCP server
     press(&mut app, KeyCode::Char(' '));
