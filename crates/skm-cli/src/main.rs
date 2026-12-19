@@ -1,7 +1,8 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use skm_core::adapters::mcp::{
-    collect_mcp_env_refs, mcp_command_on_path_in, redact_mcp_url, validate_mcp_spec,
+    collect_mcp_env_refs, mcp_command_on_path_in, redact_mcp_command_line, redact_mcp_url,
+    validate_mcp_spec,
 };
 use skm_core::agents::{AgentState, probe_agents};
 use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
@@ -5369,18 +5370,11 @@ fn format_import_preview(preview: &ImportPreview, ansi: &Ansi) -> String {
         let transport = server.spec.transport.unwrap_or(McpTransport::Stdio);
         let target = match transport {
             McpTransport::Stdio => {
-                let mut cmd = vec![
-                    server
-                        .spec
-                        .command
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_string(),
-                ];
-                if let Some(args) = &server.spec.args {
-                    cmd.extend(args.iter().cloned());
-                }
-                format!("stdio: {}", sanitize_remote_text(&cmd.join(" ")))
+                let cmd = redact_mcp_command_line(
+                    server.spec.command.as_deref(),
+                    server.spec.args.as_deref(),
+                );
+                format!("stdio: {}", sanitize_remote_text(&cmd))
             }
             McpTransport::Http | McpTransport::Sse => format!(
                 "{}: {}",
@@ -5608,14 +5602,11 @@ fn format_mcp_add_preview(
     match transport {
         McpTransport::Stdio => {
             let cmd = spec.command.as_deref().unwrap_or_default().trim();
-            let mut command_line = vec![cmd.to_string()];
-            if let Some(args) = &spec.args {
-                command_line.extend(args.iter().cloned());
-            }
+            let command_line = redact_mcp_command_line(Some(cmd), spec.args.as_deref());
             let _ = writeln!(
                 out,
                 "  Agents will execute this command: {}",
-                sanitize_remote_text(&command_line.join(" "))
+                sanitize_remote_text(&command_line)
             );
             if mcp_command_on_path_in(spec, workspace_root) == Some(false) && allow_missing_binary {
                 let _ = writeln!(

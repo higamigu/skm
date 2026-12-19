@@ -4475,6 +4475,77 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
             .contains("notool")
     );
 
+    // Raw secret literals in stdio args are rejected without echoing them.
+    let secret_arg = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "secretargs",
+            "--no-sync",
+            "--allow-missing-binary",
+            "--",
+            "my-server",
+            "--api-key",
+            "plain-secret-value-123",
+        ],
+    );
+    assert_eq!(secret_arg.status.code(), Some(1));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&secret_arg.stdout),
+        String::from_utf8_lossy(&secret_arg.stderr)
+    );
+    assert!(!combined.contains("plain-secret-value-123"), "{combined}");
+    assert!(combined.contains("args["), "{combined}");
+    assert!(
+        !std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("secretargs")
+    );
+    let token_arg = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "tokenargs",
+            "--no-sync",
+            "--allow-missing-binary",
+            "--",
+            "my-server",
+            "--token=ghp_1234567890abcdef",
+        ],
+    );
+    assert_eq!(token_arg.status.code(), Some(1));
+    let token_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&token_arg.stdout),
+        String::from_utf8_lossy(&token_arg.stderr)
+    );
+    assert!(!token_out.contains("ghp_1234567890abcdef"), "{token_out}");
+
+    let env_ref_arg = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "envref",
+            "--no-sync",
+            "--allow-missing-binary",
+            "--",
+            "my-server",
+            "--api-key",
+            "${MY_API_KEY}",
+        ],
+    );
+    assert!(
+        env_ref_arg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_ref_arg.stderr)
+    );
+    let env_ref_err = String::from_utf8_lossy(&env_ref_arg.stderr);
+    assert!(env_ref_err.contains("${MY_API_KEY}"), "{env_ref_err}");
+
     // Env placeholders in URLs stay valid and are preserved; secret-looking URL paths never leak.
     let env_url = env.skm(
         ws.path(),
