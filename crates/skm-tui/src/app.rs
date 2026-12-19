@@ -278,6 +278,7 @@ pub struct App {
     pub details: BTreeMap<String, SkillDetail>,
     pub mcp_details: BTreeMap<String, McpDetail>,
     pub hook_details: BTreeMap<String, HookDetail>,
+    pub last_recipe_outputs: BTreeMap<String, String>,
     pub detail_error: Option<String>,
     pub doctor: Option<skm_core::engine::DoctorReport>,
     pub doctor_error: Option<String>,
@@ -368,6 +369,7 @@ impl App {
             details: BTreeMap::new(),
             mcp_details: BTreeMap::new(),
             hook_details: BTreeMap::new(),
+            last_recipe_outputs: BTreeMap::new(),
             detail_error: None,
             doctor: None,
             doctor_error: None,
@@ -984,6 +986,42 @@ impl App {
     fn finish_apply(&mut self, outcome: ApplyOutcome) {
         let applied_ops = outcome.report.applied_ops;
         let skipped = outcome.report.skipped_conflicts;
+        let mut recipe_warning: Option<String> = None;
+        for rec in &outcome.report.recipe_outputs {
+            let header = if rec.agent_ids.is_empty() {
+                rec.output.clone()
+            } else {
+                format!("[{}]\n{}", rec.agent_ids.join(","), rec.output)
+            };
+            self.last_recipe_outputs
+                .entry(rec.hook_id.clone())
+                .and_modify(|existing| {
+                    existing.push('\n');
+                    existing.push_str(&header);
+                })
+                .or_insert(header);
+            let lower = rec.output.to_ascii_lowercase();
+            if recipe_warning.is_none()
+                && [
+                    "not found",
+                    "warning",
+                    "warn:",
+                    "skipped",
+                    "no hook",
+                    "failed",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))
+            {
+                let first = rec
+                    .output
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or(&rec.output);
+                recipe_warning = Some(format!("{}: {first}", rec.hook_id));
+            }
+        }
         self.apply_refresh(outcome.refresh);
         let scope = self.scope;
         if !self.instant_apply {
@@ -997,6 +1035,8 @@ impl App {
             if self.modal.is_none() {
                 self.open_diff_modal();
             }
+        } else if let Some(warn) = recipe_warning {
+            self.toast_error(format!("Applied {applied_ops} op(s) — recipe note: {warn}"));
         } else {
             self.toast_info(format!("Applied {applied_ops} operation(s)"));
         }

@@ -2458,3 +2458,162 @@ fn cli_verbose_flag_streams_git_progress_and_keeps_non_tty_and_json_clean() {
         String::from_utf8_lossy(&add_verbose.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn rtk_recipe_runs_per_agent_auto_patch_respects_supported_agents_and_checks_status_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor"]
+"#,
+    );
+
+    let fake_bin = TempDir::new().unwrap();
+    let rtk_path = fake_bin.path().join("rtk");
+    std::fs::write(
+        &rtk_path,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "rtk 1.3.0"
+  exit 0
+fi
+if [ "$1" = "init" ] && [ "$2" = "--show" ]; then
+  if [ -f "$HOME/.rtk-claude-hook" ]; then
+    echo "[ok] Hook: $HOME/.claude/hooks/rtk-rewrite.sh"
+  else
+    echo "[--] Hook: not found"
+  fi
+  echo "[ok] RTK.md: $HOME/.claude/RTK.md (slim mode)"
+  if [ -f "$HOME/.rtk-opencode-hook" ]; then
+    echo "[ok] OpenCode: plugin installed"
+  else
+    echo "[--] OpenCode: plugin not found"
+  fi
+  exit 0
+fi
+echo "$*" >> "$HOME/rtk.log"
+case " $* " in
+  *" --uninstall "*)
+    case " $* " in
+      *" --opencode "*) rm -f "$HOME/.rtk-opencode-hook"; echo "rtk: removed opencode plugin" ;;
+      *) rm -f "$HOME/.rtk-claude-hook"; echo "rtk: removed claude hook" ;;
+    esac
+    exit 0
+    ;;
+esac
+case " $* " in
+  *" --opencode "*)
+    case " $* " in
+      *" --auto-patch "*) touch "$HOME/.rtk-opencode-hook"; echo "rtk: opencode plugin installed" ;;
+      *) echo "rtk: skipped opencode patch (no --auto-patch)" ;;
+    esac
+    ;;
+  *)
+    case " $* " in
+      *" --auto-patch "*) touch "$HOME/.rtk-claude-hook"; echo "rtk: claude hook patched" ;;
+      *) echo "rtk: no hook installed (interactive prompt declined)" ;;
+    esac
+    ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&rtk_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&rtk_path, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ws = TempDir::new().unwrap();
+
+    // 1. Enable rtk globally: should run per-agent --auto-patch commands and surface output
+    let enable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "rtk", "-g"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        enable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+    let enable_stdout = String::from_utf8_lossy(&enable.stdout);
+    assert!(
+        enable_stdout.contains("--auto-patch"),
+        "expected --auto-patch in recipe command:\n{enable_stdout}"
+    );
+    assert!(
+        enable_stdout.contains("--opencode"),
+        "expected per-agent --opencode command:\n{enable_stdout}"
+    );
+    assert!(
+        enable_stdout.contains("rtk: claude hook patched")
+            && enable_stdout.contains("rtk: opencode plugin installed"),
+        "recipe output should be surfaced in CLI sync output:\n{enable_stdout}"
+    );
+
+    let log = std::fs::read_to_string(env.home_dir.join("rtk.log")).unwrap();
+    assert!(log.contains("init --global --auto-patch"), "{log}");
+    assert!(
+        log.contains("init --global --opencode --auto-patch"),
+        "{log}"
+    );
+
+    // 2. `skm hooks list -g` shows synced for claude/opencode and `⊘ unsup` for pi
+    let list_json = env.skm_with_env(
+        ws.path(),
+        &["hooks", "list", "-g", "--json"],
+        &[("PATH", &path_env)],
+    );
+    assert!(list_json.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let rtk_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook_id"] == "rtk")
+        .expect("rtk row expected");
+    assert_eq!(rtk_row["cells"]["claude"], "synced", "{rtk_row}");
+    assert_eq!(rtk_row["cells"]["opencode"], "synced", "{rtk_row}");
+    assert_eq!(
+        rtk_row["cells"]["pi"], "unsupported_driver",
+        "unsupported agent pi must not show as synced: {rtk_row}"
+    );
+
+    // 3. `skm doctor` passes when both hooks are verified in `rtk init --show`
+    let doc_ok = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &path_env)]);
+    let doc_ok_json: serde_json::Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    assert!(
+        !doc_ok_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "recipe_status_failed"),
+        "healthy rtk should not report recipe_status_failed: {doc_ok_json}"
+    );
+
+    // 4. Removing the Claude hook causes `rtk init --show` to report `[--] Hook: not found`
+    // while still exiting 0 — doctor must detect this as `recipe_status_failed`.
+    std::fs::remove_file(env.home_dir.join(".rtk-claude-hook")).unwrap();
+    let doc_fail = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &path_env)]);
+    assert_eq!(doc_fail.status.code(), Some(2));
+    let doc_fail_json: serde_json::Value = serde_json::from_slice(&doc_fail.stdout).unwrap();
+    assert!(
+        doc_fail_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "recipe_status_failed"),
+        "missing hook in status_cmd output must trigger recipe_status_failed even on exit 0: {doc_fail_json}"
+    );
+}

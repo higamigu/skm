@@ -8,20 +8,8 @@ use std::process::Command;
 
 const BUILTIN_RECIPES: &[(&str, &str)] = &[("rtk", include_str!("../../../recipes/rtk.toml"))];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RecipeDescriptor {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
-    pub id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub binary: String,
-    #[serde(default)]
-    pub min_version: Option<String>,
-    #[serde(default = "default_version_args")]
-    pub version_args: Vec<String>,
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecipeAgentCommands {
     #[serde(default)]
     pub install_cmd: Vec<String>,
     #[serde(default)]
@@ -34,25 +22,12 @@ pub struct RecipeDescriptor {
     pub global_uninstall_cmd: Option<Vec<String>>,
     #[serde(default)]
     pub project_uninstall_cmd: Option<Vec<String>>,
+    /// Substring expected in `status_cmd` output when this agent's hook is installed.
     #[serde(default)]
-    pub status_cmd: Vec<String>,
-    #[serde(default)]
-    pub supported_agents: Vec<String>,
+    pub status_ok_contains: Option<String>,
 }
 
-fn default_schema_version() -> u32 {
-    1
-}
-
-fn default_version_args() -> Vec<String> {
-    vec!["--version".to_string()]
-}
-
-impl RecipeDescriptor {
-    pub fn display_name(&self) -> &str {
-        self.name.as_deref().unwrap_or(&self.id)
-    }
-
+impl RecipeAgentCommands {
     pub fn install_command_for(&self, scope: LedgerScope) -> Vec<String> {
         match scope {
             LedgerScope::Global => self
@@ -81,6 +56,125 @@ impl RecipeDescriptor {
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| self.uninstall_cmd.clone()),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecipeDescriptor {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub binary: String,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default = "default_version_args")]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub install_cmd: Vec<String>,
+    #[serde(default)]
+    pub global_install_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_install_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub uninstall_cmd: Vec<String>,
+    #[serde(default)]
+    pub global_uninstall_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_uninstall_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub status_cmd: Vec<String>,
+    /// Optional substrings where at least one must appear in `status_cmd` output for health to pass.
+    #[serde(default)]
+    pub status_ok_patterns: Vec<String>,
+    /// Optional substrings that mark `status_cmd` output as unhealthy even when it exits 0.
+    #[serde(default)]
+    pub status_fail_patterns: Vec<String>,
+    #[serde(default)]
+    pub supported_agents: Vec<String>,
+    /// Optional per-agent command overrides keyed by agent ID.
+    #[serde(default)]
+    pub agents: BTreeMap<String, RecipeAgentCommands>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_version_args() -> Vec<String> {
+    vec!["--version".to_string()]
+}
+
+impl RecipeDescriptor {
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn supports_agent(&self, agent_id: &str) -> bool {
+        if !self.supported_agents.is_empty() {
+            self.supported_agents.iter().any(|a| a == agent_id)
+        } else if !self.agents.is_empty() {
+            self.agents.contains_key(agent_id)
+        } else {
+            true
+        }
+    }
+
+    pub fn uses_per_agent_commands(&self) -> bool {
+        !self.agents.is_empty()
+    }
+
+    pub fn install_command_for(&self, scope: LedgerScope) -> Vec<String> {
+        match scope {
+            LedgerScope::Global => self
+                .global_install_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.install_cmd.clone()),
+            LedgerScope::Project => self
+                .project_install_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.install_cmd.clone()),
+        }
+    }
+
+    pub fn install_command_for_agent(&self, scope: LedgerScope, agent_id: &str) -> Vec<String> {
+        if let Some(cfg) = self.agents.get(agent_id) {
+            let cmd = cfg.install_command_for(scope);
+            if !cmd.is_empty() {
+                return cmd;
+            }
+        }
+        self.install_command_for(scope)
+    }
+
+    pub fn uninstall_command_for(&self, scope: LedgerScope) -> Vec<String> {
+        match scope {
+            LedgerScope::Global => self
+                .global_uninstall_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.uninstall_cmd.clone()),
+            LedgerScope::Project => self
+                .project_uninstall_cmd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| self.uninstall_cmd.clone()),
+        }
+    }
+
+    pub fn uninstall_command_for_agent(&self, scope: LedgerScope, agent_id: &str) -> Vec<String> {
+        if let Some(cfg) = self.agents.get(agent_id) {
+            let cmd = cfg.uninstall_command_for(scope);
+            if !cmd.is_empty() {
+                return cmd;
+            }
+        }
+        self.uninstall_command_for(scope)
     }
 }
 
@@ -152,6 +246,16 @@ pub fn probe_recipes(paths: &AppPaths) -> Result<Vec<ResolvedRecipe>> {
 
 /// Runs version and status checks for a recipe (used by `skm doctor` and `skm hooks recipes`).
 pub fn check_recipe_health(recipe: &ResolvedRecipe, working_dir: Option<&Path>) -> RecipeHealth {
+    check_recipe_health_for_agents(recipe, working_dir, &[])
+}
+
+/// Runs version and status checks for a recipe, optionally verifying per-agent status markers
+/// for the specific agents that skm installed.
+pub fn check_recipe_health_for_agents(
+    recipe: &ResolvedRecipe,
+    working_dir: Option<&Path>,
+    installed_agents: &[String],
+) -> RecipeHealth {
     let binary_found = recipe.binary_path.is_some();
     if !binary_found {
         return RecipeHealth {
@@ -179,7 +283,7 @@ pub fn check_recipe_health(recipe: &ResolvedRecipe, working_dir: Option<&Path>) 
         (None, None)
     } else {
         match run_recipe_command(&recipe.descriptor.status_cmd, working_dir) {
-            Ok(out) => (Some(true), if out.is_empty() { None } else { Some(out) }),
+            Ok(out) => evaluate_recipe_status_output(&recipe.descriptor, installed_agents, out),
             Err(err) => (Some(false), Some(err.to_string())),
         }
     };
@@ -193,6 +297,63 @@ pub fn check_recipe_health(recipe: &ResolvedRecipe, working_dir: Option<&Path>) 
         status_ok,
         status_output,
     }
+}
+
+fn evaluate_recipe_status_output(
+    desc: &RecipeDescriptor,
+    installed_agents: &[String],
+    out: String,
+) -> (Option<bool>, Option<String>) {
+    // If specific installed agents define `status_ok_contains`, verify every one of them.
+    let mut missing_agents = Vec::new();
+    let mut checked_per_agent = false;
+    for agent_id in installed_agents {
+        if let Some(marker) = desc
+            .agents
+            .get(agent_id)
+            .and_then(|cfg| cfg.status_ok_contains.as_deref())
+            .filter(|m| !m.is_empty())
+        {
+            checked_per_agent = true;
+            if !out.contains(marker) {
+                missing_agents.push(agent_id.as_str());
+            }
+        }
+    }
+    if checked_per_agent {
+        if !missing_agents.is_empty() {
+            let detail = if out.is_empty() {
+                format!(
+                    "hook not verified as installed for {}",
+                    missing_agents.join(", ")
+                )
+            } else {
+                format!(
+                    "hook not verified as installed for {}:\n{out}",
+                    missing_agents.join(", ")
+                )
+            };
+            return (Some(false), Some(detail));
+        }
+        return (Some(true), if out.is_empty() { None } else { Some(out) });
+    }
+
+    if desc
+        .status_fail_patterns
+        .iter()
+        .any(|p| !p.is_empty() && out.contains(p))
+    {
+        return (Some(false), if out.is_empty() { None } else { Some(out) });
+    }
+    if !desc.status_ok_patterns.is_empty()
+        && !desc
+            .status_ok_patterns
+            .iter()
+            .any(|p| !p.is_empty() && out.contains(p))
+    {
+        return (Some(false), if out.is_empty() { None } else { Some(out) });
+    }
+    (Some(true), if out.is_empty() { None } else { Some(out) })
 }
 
 pub fn probe_binary_version(binary: &str, version_args: &[String]) -> Option<String> {
@@ -240,7 +401,12 @@ pub fn run_recipe_command(cmd: &[String], working_dir: Option<&Path>) -> Result<
             cmd.join(" ")
         )));
     }
-    Ok(if !stdout.is_empty() { stdout } else { stderr })
+    Ok(match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => String::new(),
+    })
 }
 
 /// Extracts the first `MAJOR.MINOR.PATCH` (or `MAJOR.MINOR`) version token from output text.
@@ -330,5 +496,53 @@ status_cmd = ["custom-tool", "status"]
             compare_semver("0.1.0", "0.2.0"),
             Some(std::cmp::Ordering::Less)
         );
+    }
+
+    #[test]
+    fn rtk_recipe_enforces_supported_agents_per_agent_cmds_and_status_markers() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let rtk = load_recipes(&paths)
+            .unwrap()
+            .into_iter()
+            .find(|(r, _)| r.id == "rtk")
+            .unwrap()
+            .0;
+
+        assert!(rtk.supports_agent("claude"));
+        assert!(rtk.supports_agent("opencode"));
+        assert!(rtk.supports_agent("cursor"));
+        assert!(rtk.supports_agent("codex"));
+        assert!(!rtk.supports_agent("pi"));
+        assert!(!rtk.supports_agent("agy"));
+
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Global, "claude"),
+            vec!["rtk", "init", "--global", "--auto-patch"]
+        );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Global, "opencode"),
+            vec!["rtk", "init", "--global", "--opencode", "--auto-patch"]
+        );
+
+        // Exact issue #19 repro output: exits 0 with RTK.md ok, but Hook: not found
+        let partial_out = "[--] Hook: not found\n[ok] RTK.md: ~/.claude/RTK.md (slim mode)\n[--] OpenCode: plugin not found\n".to_string();
+        let (ok, _) = evaluate_recipe_status_output(&rtk, &[], partial_out.clone());
+        assert_eq!(ok, Some(false));
+        let (ok_claude, detail) =
+            evaluate_recipe_status_output(&rtk, &["claude".into()], partial_out);
+        assert_eq!(ok_claude, Some(false));
+        assert!(detail.unwrap().contains("claude"));
+
+        // Healthy output for Claude passes
+        let healthy_claude =
+            "[ok] Hook: ~/.claude/hooks/rtk-rewrite.sh\n[ok] RTK.md: ~/.claude/RTK.md\n"
+                .to_string();
+        let (ok_good, _) = evaluate_recipe_status_output(&rtk, &["claude".into()], healthy_claude);
+        assert_eq!(ok_good, Some(true));
     }
 }

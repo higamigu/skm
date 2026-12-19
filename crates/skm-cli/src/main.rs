@@ -2367,15 +2367,24 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 hook_id,
                 recipe_id,
                 action,
+                agent_ids,
                 command,
                 ..
             } => {
+                if command.is_empty() {
+                    continue;
+                }
                 let verb = match action {
                     RecipeAction::Install => "install",
                     RecipeAction::Uninstall => "uninstall",
                 };
+                let agent_tag = if agent_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", agent_ids.join(","))
+                };
                 println!(
-                    "  {} {verb} {hook_id} ({recipe_id}): {}",
+                    "  {} {verb} {hook_id} ({recipe_id}){agent_tag}: {}",
                     ansi.cyan("> recipe  "),
                     command.join(" ")
                 );
@@ -2390,6 +2399,23 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 "  {} {artifact_id} [{agent_id}] ({code}): {message}",
                 ansi.dim("i notice  ")
             ),
+        }
+    }
+    for rec in &report.recipe_outputs {
+        let agent_tag = if rec.agent_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", rec.agent_ids.join(","))
+        };
+        println!(
+            "  {}",
+            ansi.dim(&format!("Output from {}{agent_tag}:", rec.hook_id))
+        );
+        for line in rec.output.lines() {
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() {
+                println!("    | {trimmed}");
+            }
         }
     }
     if report.skipped_conflicts > 0 {
