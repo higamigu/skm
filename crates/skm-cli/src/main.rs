@@ -666,6 +666,9 @@ enum HookCommands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
+        /// Skip interactive confirmation before running the external recipe command
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Add a declarative native command hook
     Add {
@@ -713,6 +716,9 @@ enum HookCommands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
+        /// Skip interactive confirmation before running an external recipe uninstall command
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -729,6 +735,33 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(clap::Args, Debug)]
+struct UpdateArgs {
+    /// Optional specific skill ID to update
+    id: Option<String>,
+    /// Target scope (default: project if inside one, else global)
+    #[arg(long, value_enum)]
+    scope: Option<ScopeArg>,
+    /// Shortcut for --scope global
+    #[arg(short, long, conflicts_with = "scope")]
+    global: bool,
+    /// Check for upstream updates without modifying lockfile or disk
+    #[arg(long)]
+    check: bool,
+    /// Show readable SKILL.md and supporting file diffs for available updates
+    #[arg(short = 'd', long)]
+    diff: bool,
+    /// Preview update plan without applying
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    /// Skip interactive confirmation and allow applying updates with security warnings
+    #[arg(short = 'y', long)]
+    yes: bool,
+    /// Output structured JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -933,25 +966,7 @@ enum Commands {
     },
     /// Fetch upstream changes, update skm.lock, and re-sync
     #[command(visible_alias = "up")]
-    Update {
-        /// Optional specific skill ID to update
-        id: Option<String>,
-        /// Target scope (default: project if inside one, else global)
-        #[arg(long, value_enum)]
-        scope: Option<ScopeArg>,
-        /// Shortcut for --scope global
-        #[arg(short, long, conflicts_with = "scope")]
-        global: bool,
-        /// Check for upstream updates without modifying lockfile or disk
-        #[arg(long)]
-        check: bool,
-        /// Preview update plan without applying
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-        /// Output structured JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Update(UpdateArgs),
     /// Show desired vs. actual Skills x Agents matrix and drift summary
     #[command(
         visible_aliases = ["ls", "list"],
@@ -1797,158 +1812,7 @@ fn run_sync_command(
 
             Ok(if has_conflicts { 2 } else { 0 })
         }
-        Commands::Update {
-            id,
-            scope,
-            global,
-            check,
-            dry_run,
-            json,
-        } => {
-            let engine = Engine::open(paths)?;
-            let effective_scope = if global {
-                Some(ScopeArg::Global)
-            } else {
-                scope
-            };
-            let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
-
-            if check {
-                let mut all_items = Vec::new();
-                let mut progress = ProgressLine::stderr(!json);
-                progress.update("Checking for upstream updates...");
-                let mut matched_any = false;
-                let multi_scope = scopes.len() > 1;
-                for sc in scopes {
-                    let ws = if sc == LedgerScope::Project {
-                        workspace_root.as_deref()
-                    } else {
-                        None
-                    };
-                    match engine.check_updates(sc, ws, id.as_deref()) {
-                        Ok(mut items) => {
-                            matched_any = true;
-                            all_items.append(&mut items);
-                        }
-                        Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
-                        Err(e) => {
-                            progress.clear();
-                            if let Some(target_id) = id.as_deref() {
-                                return Err(enrich_global_scope_miss(
-                                    &engine,
-                                    e,
-                                    ArtifactKind::Skill,
-                                    target_id,
-                                    sc,
-                                    workspace_root.as_deref(),
-                                    "skm update --check",
-                                ));
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                progress.clear();
-                if !matched_any && let Some(target_id) = id {
-                    return Err(SkmError::UnknownSkill(target_id));
-                }
-                let has_updates = all_items.iter().any(|i| i.has_update);
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&all_items)
-                            .map_err(|e| SkmError::Other(e.into()))?
-                    );
-                } else if all_items.is_empty() {
-                    println!("No Git-sourced skills to check.");
-                } else {
-                    let ansi = Ansi::stdout();
-                    for item in &all_items {
-                        let cur = item
-                            .current_commit
-                            .as_deref()
-                            .map(|s| &s[..s.len().min(7)])
-                            .unwrap_or("unlocked");
-                        let latest = &item.latest_commit[..item.latest_commit.len().min(7)];
-                        let marker = if item.has_update {
-                            ansi.yellow("↑ update")
-                        } else {
-                            ansi.green("up-to-date")
-                        };
-                        println!("{:<28} {} -> {} [{}]", item.skill_id, cur, latest, marker);
-                    }
-                    if has_updates {
-                        println!("{}", ansi.dim("Tip: run `skm update` to apply updates."));
-                    }
-                }
-                return Ok(if has_updates { 2 } else { 0 });
-            }
-
-            let opts = SyncOptions {
-                dry_run,
-                force_fetch: true,
-                update_filter: id.clone(),
-                ..Default::default()
-            };
-            let mut reports = Vec::new();
-            let mut has_conflicts = false;
-            let multi_scope = scopes.len() > 1;
-            for sc in scopes {
-                let ws = if sc == LedgerScope::Project {
-                    workspace_root.as_deref()
-                } else {
-                    None
-                };
-                match run_sync_with_progress(&engine, sc, ws, &opts, !json) {
-                    Ok(r) => {
-                        if r.skipped_conflicts > 0 {
-                            has_conflicts = true;
-                        }
-                        reports.push(r);
-                    }
-                    Err(SkmError::UnknownSkill(_)) if multi_scope && id.is_some() => continue,
-                    Err(e) => {
-                        if let Some(target_id) = id.as_deref() {
-                            return Err(enrich_global_scope_miss(
-                                &engine,
-                                e,
-                                ArtifactKind::Skill,
-                                target_id,
-                                sc,
-                                workspace_root.as_deref(),
-                                "skm update",
-                            ));
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            if reports.is_empty()
-                && let Some(target_id) = id
-            {
-                return Err(SkmError::UnknownSkill(target_id));
-            }
-            if json {
-                if reports.len() == 1 {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&reports[0])
-                            .map_err(|e| SkmError::Other(e.into()))?
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&reports)
-                            .map_err(|e| SkmError::Other(e.into()))?
-                    );
-                }
-            } else {
-                for r in &reports {
-                    print_sync_human(r);
-                }
-            }
-            Ok(if has_conflicts { 2 } else { 0 })
-        }
+        Commands::Update(args) => run_update_command(paths, workspace_root, args),
         Commands::Status {
             scope,
             global,
@@ -2398,9 +2262,20 @@ fn run_sync_command(
                     global,
                     local,
                     no_sync,
+                    yes,
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
                     let hook_id = id.unwrap_or_else(|| recipe.clone());
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    if !no_sync
+                        && let Ok(preview) =
+                            engine.preview_recipe_action(scope, ws, &recipe, RecipeAction::Install)
+                        && !confirm_recipe_action(&preview, interactive, yes)?
+                    {
+                        println!("Cancelled enabling hook recipe '{hook_id}'.");
+                        return Ok(0);
+                    }
                     let spec = HookSpec {
                         kind: Some(HookKind::Recipe),
                         recipe: Some(recipe),
@@ -2474,8 +2349,24 @@ fn run_sync_command(
                     global,
                     local,
                     no_sync,
+                    yes,
                 } => {
                     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    if !no_sync
+                        && let Some(recipe_id) = lookup_recipe_id_for_hook(&engine, scope, ws, &id)
+                        && let Ok(preview) = engine.preview_recipe_action(
+                            scope,
+                            ws,
+                            &recipe_id,
+                            RecipeAction::Uninstall,
+                        )
+                        && !confirm_recipe_action(&preview, interactive, yes)?
+                    {
+                        println!("Cancelled removing hook recipe '{id}'.");
+                        return Ok(0);
+                    }
                     if let Err(err) = engine.remove_hook(scope, ws, &id, local) {
                         return Err(enrich_global_scope_miss(
                             &engine,
@@ -3047,7 +2938,8 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
             "  {}",
             ansi.dim(&format!("Output from {}{agent_tag}:", rec.hook_id))
         );
-        for line in rec.output.lines() {
+        let clean = skm_core::registry::sanitize_terminal_multiline(&rec.output);
+        for line in clean.lines() {
             let trimmed = line.trim_end();
             if !trimmed.is_empty() {
                 println!("    | {trimmed}");
@@ -3394,6 +3286,551 @@ fn confirm_skill_install(
             Ok(answer == "y" || answer == "yes")
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateConsentDecision {
+    Proceed,
+    PromptInteractive { has_blocking_risks: bool },
+    RequireYes(String),
+}
+
+fn evaluate_update_consent(
+    diffs: &[skm_core::engine::SkillUpdateDiff],
+    interactive: bool,
+    yes: bool,
+) -> UpdateConsentDecision {
+    if diffs.is_empty() || yes {
+        return UpdateConsentDecision::Proceed;
+    }
+    let blocking_count: usize = diffs
+        .iter()
+        .map(|d| {
+            d.risks
+                .iter()
+                .filter(|r| matches!(r.severity, RiskSeverity::High | RiskSeverity::Medium))
+                .count()
+        })
+        .sum();
+    let has_blocking_risks = blocking_count > 0;
+    if interactive {
+        UpdateConsentDecision::PromptInteractive { has_blocking_risks }
+    } else if has_blocking_risks {
+        UpdateConsentDecision::RequireYes(format!(
+            "confirmation required before applying updates: upstream content triggered {blocking_count} security warning(s) (review the diff above and re-run with `--yes` to apply)"
+        ))
+    } else {
+        UpdateConsentDecision::Proceed
+    }
+}
+
+fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi) -> String {
+    use skm_core::git::FileChangeKind;
+    use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} ({} item(s)):",
+        ansi.bold("Available upstream updates"),
+        diffs.len()
+    );
+    for d in diffs {
+        let cur: String = d
+            .current_commit
+            .as_deref()
+            .map(|s| s.chars().take(10).collect())
+            .unwrap_or_else(|| "unlocked".to_string());
+        let latest: String = d.latest_commit.chars().take(10).collect();
+        let id = sanitize_remote_text(&d.skill_id);
+        let _ = writeln!(
+            out,
+            "\n  {}  {} -> {}",
+            ansi.bold(&id),
+            ansi.dim(&cur),
+            ansi.yellow(&latest)
+        );
+        let agents_str = if d.affected_agents.is_empty() {
+            "none active".to_string()
+        } else {
+            d.affected_agents
+                .iter()
+                .map(|a| sanitize_remote_text(a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(out, "  Agents:   {agents_str}");
+        if d.is_preset && !d.preset_skills.is_empty() {
+            let skills_str = d
+                .preset_skills
+                .iter()
+                .map(|s| sanitize_remote_text(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "  Skills:   {skills_str}");
+        }
+        match &d.compare_url {
+            Some(url) => {
+                let _ = writeln!(out, "  Compare:  {}", sanitize_remote_text(url));
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  Compare:  {}",
+                    ansi.dim("local comparison shown below (no web compare link for this source)")
+                );
+            }
+        }
+        if !d.file_changes.is_empty() {
+            let _ = writeln!(out, "  Files changed:");
+            for ch in d.file_changes.iter().take(15) {
+                let (sym, colored) = match ch.kind {
+                    FileChangeKind::Added => ("+", ansi.green("+ added   ")),
+                    FileChangeKind::Modified => ("~", ansi.yellow("~ modified")),
+                    FileChangeKind::Removed => ("-", ansi.red("- removed ")),
+                };
+                let _ = sym;
+                let _ = writeln!(out, "    {colored} {}", sanitize_remote_text(&ch.path));
+            }
+            let extra = d.file_changes.len().saturating_sub(15) + d.file_changes_truncated;
+            if extra > 0 {
+                let _ = writeln!(out, "    {}", ansi.dim(&format!("… +{extra} more file(s)")));
+            }
+        }
+        if !d.risks.is_empty() {
+            let total = d.risks.len() + d.risks_truncated;
+            let _ = writeln!(
+                out,
+                "  {}",
+                ansi.yellow(&format!("Security warnings ({total}):"))
+            );
+            for risk in &d.risks {
+                let badge = match risk.severity {
+                    RiskSeverity::High => ansi.red("[HIGH]"),
+                    RiskSeverity::Medium => ansi.yellow("[WARN]"),
+                    RiskSeverity::Info => ansi.dim("[INFO]"),
+                };
+                let loc = match risk.line {
+                    Some(l) => format!("{}:{l}", sanitize_remote_text(&risk.file)),
+                    None => sanitize_remote_text(&risk.file),
+                };
+                let _ = writeln!(
+                    out,
+                    "    {badge} {} ({loc}): {}",
+                    risk.category.label(),
+                    sanitize_remote_text(&risk.summary)
+                );
+                if let Some(snip) = &risk.snippet {
+                    let _ = writeln!(out, "      {}", ansi.dim(&sanitize_remote_text(snip)));
+                }
+            }
+            if d.risks_truncated > 0 {
+                let _ = writeln!(
+                    out,
+                    "    {}",
+                    ansi.dim(&format!("… +{} more finding(s) omitted", d.risks_truncated))
+                );
+            }
+        }
+        let diff_label = if d.is_preset {
+            "--- preset diff ---"
+        } else {
+            "--- SKILL.md diff ---"
+        };
+        if let Some(diff_text) = &d.skill_md_diff {
+            let _ = writeln!(out, "  {}", ansi.dim(diff_label));
+            for line in sanitize_terminal_multiline(diff_text).lines() {
+                if line.starts_with("@@") {
+                    let _ = writeln!(out, "  {}", ansi.cyan(line));
+                } else if line.starts_with('+') && !line.starts_with("+++") {
+                    let _ = writeln!(out, "  {}", ansi.green(line));
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    let _ = writeln!(out, "  {}", ansi.red(line));
+                } else {
+                    let _ = writeln!(out, "  {line}");
+                }
+            }
+            if d.skill_md_diff_truncated {
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    ansi.dim("… (diff truncated; see upstream compare link or `skm show <id>`)")
+                );
+            }
+        } else {
+            let unchanged = if d.is_preset {
+                "(preset manifest unchanged)"
+            } else {
+                "(SKILL.md unchanged)"
+            };
+            let _ = writeln!(out, "  {}", ansi.dim(unchanged));
+        }
+        let _ = writeln!(out, "  {}", ansi.dim(&d.recovery_note));
+    }
+    out
+}
+
+fn run_update_command(
+    paths: AppPaths,
+    workspace_root: Option<std::path::PathBuf>,
+    args: UpdateArgs,
+) -> Result<i32> {
+    let engine = Engine::open(paths)?;
+    let effective_scope = if args.global {
+        Some(ScopeArg::Global)
+    } else {
+        args.scope
+    };
+    let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
+    let multi_scope = scopes.len() > 1;
+
+    if args.check {
+        let mut progress = ProgressLine::stderr(!args.json);
+        progress.update("Checking for upstream updates...");
+        let mut matched_any = false;
+        if args.diff {
+            let mut all_diffs = Vec::new();
+            for sc in &scopes {
+                let ws = if *sc == LedgerScope::Project {
+                    workspace_root.as_deref()
+                } else {
+                    None
+                };
+                match engine.preview_updates(*sc, ws, args.id.as_deref()) {
+                    Ok(mut diffs) => {
+                        matched_any = true;
+                        all_diffs.append(&mut diffs);
+                    }
+                    Err(SkmError::UnknownSkill(_)) if multi_scope && args.id.is_some() => continue,
+                    Err(e) => {
+                        progress.clear();
+                        if let Some(target_id) = args.id.as_deref() {
+                            return Err(enrich_global_scope_miss(
+                                &engine,
+                                e,
+                                ArtifactKind::Skill,
+                                target_id,
+                                *sc,
+                                workspace_root.as_deref(),
+                                "skm update --check --diff",
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            progress.clear();
+            if !matched_any && let Some(target_id) = args.id {
+                return Err(SkmError::UnknownSkill(target_id));
+            }
+            let has_updates = !all_diffs.is_empty();
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&all_diffs)
+                        .map_err(|e| SkmError::Other(e.into()))?
+                );
+            } else if all_diffs.is_empty() {
+                println!("All Git-sourced skills are up to date.");
+            } else {
+                let ansi = Ansi::stdout();
+                print!("{}", format_update_diffs(&all_diffs, &ansi));
+                println!("\n{}", ansi.dim("Tip: run `skm update` to apply updates."));
+            }
+            return Ok(if has_updates { 2 } else { 0 });
+        }
+
+        let mut all_items = Vec::new();
+        for sc in &scopes {
+            let ws = if *sc == LedgerScope::Project {
+                workspace_root.as_deref()
+            } else {
+                None
+            };
+            match engine.check_updates(*sc, ws, args.id.as_deref()) {
+                Ok(mut items) => {
+                    matched_any = true;
+                    all_items.append(&mut items);
+                }
+                Err(SkmError::UnknownSkill(_)) if multi_scope && args.id.is_some() => continue,
+                Err(e) => {
+                    progress.clear();
+                    if let Some(target_id) = args.id.as_deref() {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            e,
+                            ArtifactKind::Skill,
+                            target_id,
+                            *sc,
+                            workspace_root.as_deref(),
+                            "skm update --check",
+                        ));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        progress.clear();
+        if !matched_any && let Some(target_id) = args.id {
+            return Err(SkmError::UnknownSkill(target_id));
+        }
+        let has_updates = all_items.iter().any(|i| i.has_update);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&all_items).map_err(|e| SkmError::Other(e.into()))?
+            );
+        } else if all_items.is_empty() {
+            println!("No Git-sourced skills to check.");
+        } else {
+            let ansi = Ansi::stdout();
+            for item in &all_items {
+                let cur: String = item
+                    .current_commit
+                    .as_deref()
+                    .map(|s| s.chars().take(7).collect())
+                    .unwrap_or_else(|| "unlocked".to_string());
+                let latest: String = item.latest_commit.chars().take(7).collect();
+                let marker = if item.has_update {
+                    ansi.yellow("↑ update")
+                } else {
+                    ansi.green("up-to-date")
+                };
+                println!("{:<28} {} -> {} [{}]", item.skill_id, cur, latest, marker);
+            }
+            if has_updates {
+                println!(
+                    "{}",
+                    ansi.dim(
+                        "Tip: run `skm update --check --diff` to review content changes, or `skm update` to apply."
+                    )
+                );
+            }
+        }
+        return Ok(if has_updates { 2 } else { 0 });
+    }
+
+    // Preview readable diffs before applying (used for --dry-run, --diff, interactive TTY, or
+    // blocking security risk checks).
+    if !args.json {
+        let mut all_diffs = Vec::new();
+        for sc in &scopes {
+            let ws = if *sc == LedgerScope::Project {
+                workspace_root.as_deref()
+            } else {
+                None
+            };
+            match engine.preview_updates(*sc, ws, args.id.as_deref()) {
+                Ok(mut diffs) => all_diffs.append(&mut diffs),
+                Err(SkmError::UnknownSkill(_)) if multi_scope && args.id.is_some() => continue,
+                Err(e) => {
+                    if let Some(target_id) = args.id.as_deref() {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            e,
+                            ArtifactKind::Skill,
+                            target_id,
+                            *sc,
+                            workspace_root.as_deref(),
+                            "skm update",
+                        ));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if !all_diffs.is_empty() {
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let has_risks = all_diffs.iter().any(|d| d.has_blocking_risks());
+            if args.dry_run || args.diff || interactive || has_risks {
+                let ansi = Ansi::stderr();
+                eprint!("{}", format_update_diffs(&all_diffs, &ansi));
+            }
+            if !args.dry_run {
+                match evaluate_update_consent(&all_diffs, interactive, args.yes) {
+                    UpdateConsentDecision::Proceed => {}
+                    UpdateConsentDecision::RequireYes(msg) => {
+                        return Err(SkmError::InvalidArgument(msg));
+                    }
+                    UpdateConsentDecision::PromptInteractive { has_blocking_risks } => {
+                        let prompt = if has_blocking_risks {
+                            "Review the warnings above. Apply updates anyway? [y/N]: "
+                        } else {
+                            "Apply updates? [y/N]: "
+                        };
+                        eprint!("\n{prompt}");
+                        let _ = std::io::stderr().flush();
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line)?;
+                        let answer = line.trim().to_ascii_lowercase();
+                        if answer != "y" && answer != "yes" {
+                            println!("Update cancelled.");
+                            return Ok(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let opts = SyncOptions {
+        dry_run: args.dry_run,
+        force_fetch: true,
+        update_filter: args.id.clone(),
+        ..Default::default()
+    };
+    let mut reports = Vec::new();
+    let mut has_conflicts = false;
+    for sc in scopes {
+        let ws = if sc == LedgerScope::Project {
+            workspace_root.as_deref()
+        } else {
+            None
+        };
+        match run_sync_with_progress(&engine, sc, ws, &opts, !args.json) {
+            Ok(r) => {
+                if r.skipped_conflicts > 0 {
+                    has_conflicts = true;
+                }
+                reports.push(r);
+            }
+            Err(SkmError::UnknownSkill(_)) if multi_scope && args.id.is_some() => continue,
+            Err(e) => {
+                if let Some(target_id) = args.id.as_deref() {
+                    return Err(enrich_global_scope_miss(
+                        &engine,
+                        e,
+                        ArtifactKind::Skill,
+                        target_id,
+                        sc,
+                        workspace_root.as_deref(),
+                        "skm update",
+                    ));
+                }
+                return Err(e);
+            }
+        }
+    }
+    if reports.is_empty()
+        && let Some(target_id) = args.id
+    {
+        return Err(SkmError::UnknownSkill(target_id));
+    }
+    if args.json {
+        if reports.len() == 1 {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports[0]).map_err(|e| SkmError::Other(e.into()))?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).map_err(|e| SkmError::Other(e.into()))?
+            );
+        }
+    } else {
+        for r in &reports {
+            print_sync_human(r);
+        }
+    }
+    Ok(if has_conflicts { 2 } else { 0 })
+}
+
+fn lookup_recipe_id_for_hook(
+    engine: &Engine,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    hook_id: &str,
+) -> Option<String> {
+    let status = engine.status(scope, workspace_root).ok()?;
+    let row = status
+        .hook_rows
+        .into_iter()
+        .find(|h| h.hook_id == hook_id)?;
+    if row.kind == HookKind::Recipe {
+        Some(row.recipe_id.unwrap_or_else(|| hook_id.to_string()))
+    } else {
+        None
+    }
+}
+
+fn format_recipe_action_preview(
+    preview: &skm_core::engine::RecipeActionPreview,
+    ansi: &Ansi,
+) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let verb = match preview.action {
+        RecipeAction::Install => "Enable",
+        RecipeAction::Uninstall => "Uninstall",
+    };
+    let scope_name = match preview.scope {
+        LedgerScope::Global => "Global",
+        LedgerScope::Project => "Project",
+    };
+    let _ = writeln!(
+        out,
+        "{} ({scope_name} scope):",
+        ansi.bold(&format!(
+            "{verb} external hook recipe '{}'",
+            sanitize_remote_text(&preview.display_name)
+        ))
+    );
+    let _ = writeln!(out, "  Program: {}", sanitize_remote_text(&preview.binary));
+    for step in &preview.steps {
+        let agents = if step.agent_ids.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", step.agent_ids.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "  Command: {agents}{}",
+            sanitize_remote_text(&step.command.join(" "))
+        );
+    }
+    if preview.touches.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Files:   {}",
+            ansi.dim("not declared by recipe — review the command above")
+        );
+    } else {
+        let _ = writeln!(out, "  May modify:");
+        for path in &preview.touches {
+            let _ = writeln!(out, "    - {}", sanitize_remote_text(path));
+        }
+    }
+    let _ = writeln!(out, "  {}", ansi.dim(&preview.undo_note));
+    out
+}
+
+fn confirm_recipe_action(
+    preview: &skm_core::engine::RecipeActionPreview,
+    interactive: bool,
+    yes: bool,
+) -> Result<bool> {
+    if preview.steps.is_empty() {
+        return Ok(true);
+    }
+    let ansi = Ansi::stderr();
+    eprint!("{}", format_recipe_action_preview(preview, &ansi));
+    if yes || !interactive {
+        return Ok(true);
+    }
+    let prompt = match preview.action {
+        RecipeAction::Install => "Run external recipe command and enable? [y/N]: ",
+        RecipeAction::Uninstall => "Run external recipe uninstall command? [y/N]: ",
+    };
+    eprint!("\n{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
 }
 
 /// Runs `op(replace)`; on a skill ID conflict in an interactive session, asks before
@@ -4394,5 +4831,105 @@ mod tests {
             evaluate_install_consent(&clean, false, false, false, true),
             InstallConsentDecision::RequireYes(msg) if msg.contains("bulk `--all`")
         ));
+    }
+
+    #[test]
+    fn evaluate_update_consent_and_recipe_preview_formatting() {
+        use skm_core::engine::{RecipeActionPreview, RecipeStepPreview, SkillUpdateDiff};
+        use skm_core::git::{FileChange, FileChangeKind};
+        use skm_core::security::{RiskCategory, RiskFinding, RiskSeverity};
+
+        let make_diff = |risks: Vec<RiskFinding>| SkillUpdateDiff {
+            skill_id: "pdf".into(),
+            source: "github:acme/skills".into(),
+            subpath: None,
+            current_commit: Some("1111111111111111".into()),
+            latest_commit: "2222222222222222".into(),
+            affected_agents: vec!["claude".into()],
+            compare_url: Some("https://github.com/acme/skills/compare/1111..2222".into()),
+            skill_md_diff: Some("@@ -1 +1 @@\n-old\n+new".into()),
+            skill_md_diff_truncated: false,
+            file_changes: vec![FileChange {
+                path: "scripts/new.sh".into(),
+                kind: FileChangeKind::Added,
+            }],
+            file_changes_truncated: 0,
+            risks,
+            risks_truncated: 0,
+            is_preset: false,
+            preset_skills: Vec::new(),
+            recovery_note: "Recovery: pin ref in skm.toml.".into(),
+        };
+
+        let benign = vec![make_diff(vec![])];
+        assert_eq!(
+            evaluate_update_consent(&benign, false, false),
+            UpdateConsentDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_update_consent(&benign, true, false),
+            UpdateConsentDecision::PromptInteractive {
+                has_blocking_risks: false
+            }
+        );
+        assert_eq!(
+            evaluate_update_consent(&benign, true, true),
+            UpdateConsentDecision::Proceed
+        );
+
+        let risky = vec![make_diff(vec![RiskFinding {
+            category: RiskCategory::RemoteCodeExecution,
+            severity: RiskSeverity::High,
+            file: "SKILL.md".into(),
+            line: Some(3),
+            summary: "rce".into(),
+            snippet: None,
+        }])];
+        assert!(matches!(
+            evaluate_update_consent(&risky, false, false),
+            UpdateConsentDecision::RequireYes(msg) if msg.contains("--yes")
+        ));
+        assert_eq!(
+            evaluate_update_consent(&risky, false, true),
+            UpdateConsentDecision::Proceed
+        );
+
+        let rendered_diff = format_update_diffs(&benign, &Ansi(false));
+        assert!(rendered_diff.contains("claude"), "{rendered_diff}");
+        assert!(
+            rendered_diff.contains("compare/1111..2222"),
+            "{rendered_diff}"
+        );
+        assert!(rendered_diff.contains("scripts/new.sh"), "{rendered_diff}");
+        assert!(rendered_diff.contains("+new"), "{rendered_diff}");
+        assert!(rendered_diff.contains("Recovery:"), "{rendered_diff}");
+
+        let recipe_prev = RecipeActionPreview {
+            recipe_id: "rtk".into(),
+            display_name: "RTK".into(),
+            binary: "rtk".into(),
+            action: RecipeAction::Install,
+            scope: LedgerScope::Global,
+            steps: vec![RecipeStepPreview {
+                agent_ids: vec!["claude".into()],
+                command: vec!["rtk".into(), "init".into(), "--global".into()],
+                touches: vec!["~/.claude/CLAUDE.md".into()],
+            }],
+            touches: vec!["~/.claude/CLAUDE.md".into()],
+            undo_note: "Runs uninstall on undo.".into(),
+        };
+        let rendered_recipe = format_recipe_action_preview(&recipe_prev, &Ansi(false));
+        assert!(
+            rendered_recipe.contains("Program: rtk"),
+            "{rendered_recipe}"
+        );
+        assert!(
+            rendered_recipe.contains("rtk init --global"),
+            "{rendered_recipe}"
+        );
+        assert!(
+            rendered_recipe.contains("~/.claude/CLAUDE.md"),
+            "{rendered_recipe}"
+        );
     }
 }
