@@ -51,6 +51,15 @@ pub enum ModalState {
     SourcePicker,
     InitProject,
     ReplaceConfirm,
+    InstallConfirm,
+}
+
+/// A skill add awaiting explicit user confirmation after previewing provenance and risks.
+#[derive(Debug, Clone)]
+pub struct PendingInstall {
+    pub scope: LedgerScope,
+    pub previews: Vec<skm_core::security::SkillInstallPreview>,
+    pub plan: Box<skm_core::engine::SkillAddPlan>,
 }
 
 /// A skill add that was refused because its IDs already exist from another source,
@@ -296,6 +305,7 @@ pub struct App {
     pub diff_modal: DiffModal,
     pub source_picker: Option<SourcePicker>,
     pub pending_replace: Option<PendingReplace>,
+    pub pending_install: Option<PendingInstall>,
     pub filter: String,
     pub filter_editing: bool,
     pub selected_skill: usize,
@@ -390,6 +400,7 @@ impl App {
             diff_modal: DiffModal::default(),
             source_picker: None,
             pending_replace: None,
+            pending_install: None,
             filter: String::new(),
             filter_editing: false,
             selected_skill: 0,
@@ -1070,10 +1081,42 @@ impl App {
                 self.pending_replace = Some(PendingReplace { conflicts, plan });
                 self.modal = Some(ModalState::ReplaceConfirm);
             }
+            crate::worker::AddError::ConfirmInstall { previews, plan } => {
+                self.source_picker = None;
+                self.pending_install = Some(PendingInstall {
+                    scope: self.scope,
+                    previews,
+                    plan,
+                });
+                self.modal = Some(ModalState::InstallConfirm);
+            }
             crate::worker::AddError::Failed(e) => {
                 self.toast_error(format!("Add failed: {e}"));
                 self.request_refresh();
             }
+        }
+    }
+
+    fn confirm_pending_install(&mut self) {
+        self.modal = None;
+        let Some(pending) = self.pending_install.take() else {
+            return;
+        };
+        let id = self.next_id();
+        self.discover.add_request = Some(id);
+        self.discover.add_loading = true;
+        self.commands.push_back(Command::ConfirmInstallSkills {
+            request_id: id,
+            scope: pending.scope,
+            workspace_root: self.workspace_root.clone(),
+            plan: pending.plan,
+        });
+    }
+
+    fn cancel_pending_install(&mut self) {
+        self.modal = None;
+        if self.pending_install.take().is_some() {
+            self.toast_info("Install cancelled");
         }
     }
 
@@ -2300,6 +2343,13 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_pending_replace(),
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.cancel_pending_replace();
+                }
+                _ => {}
+            },
+            ModalState::InstallConfirm => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_pending_install(),
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.cancel_pending_install();
                 }
                 _ => {}
             },

@@ -111,6 +111,12 @@ pub enum AddError {
         conflicts: Vec<SkillSourceConflict>,
         plan: Box<SkillAddPlan>,
     },
+    /// Planned skill(s) require explicit user review before installing (public registry or
+    /// security risk warnings). Carries the preview and plan so confirmation writes exact entries.
+    ConfirmInstall {
+        previews: Vec<skm_core::security::SkillInstallPreview>,
+        plan: Box<SkillAddPlan>,
+    },
     Failed(String),
 }
 
@@ -124,6 +130,9 @@ impl std::fmt::Display for AddError {
                     "skill ID(s) already defined from a different source: {}",
                     ids.join(", ")
                 )
+            }
+            AddError::ConfirmInstall { previews, .. } => {
+                write!(f, "confirmation required for {} skill(s)", previews.len())
             }
             AddError::Failed(msg) => f.write_str(msg),
         }
@@ -224,6 +233,13 @@ pub enum Command {
         workspace_root: Option<PathBuf>,
         provider_id: String,
         entry: RegistryEntry,
+    },
+    /// Writes a previously planned add after the user confirmed the provenance/risk preview.
+    ConfirmInstallSkills {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        plan: Box<SkillAddPlan>,
     },
     /// Writes a previously planned add, replacing conflicting IDs the user confirmed.
     ReplaceSkills {
@@ -636,6 +652,15 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                         false,
                     )
                     .map_err(|e| e.to_string())?;
+                let previews = engine
+                    .preview_skill_add_plan(&plan, None, false)
+                    .map_err(|e| e.to_string())?;
+                if previews.iter().any(|p| p.has_blocking_risks()) {
+                    return Err(AddError::ConfirmInstall {
+                        previews,
+                        plan: Box::new(plan),
+                    });
+                }
                 apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, plan, false)
             })
             .await;
@@ -651,6 +676,16 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let is_public = engine
+                    .config
+                    .registries
+                    .sources
+                    .iter()
+                    .find(|s| s.id == provider_id)
+                    .is_some_and(|s| {
+                        skm_core::registry::classify_provider_kind(s)
+                            == skm_core::registry::RegistryProviderKind::Community
+                    });
                 let plan = engine
                     .plan_add_registry_skill(
                         scope,
@@ -660,10 +695,33 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                         false,
                     )
                     .map_err(|e| e.to_string())?;
+                let previews = engine
+                    .preview_skill_add_plan(&plan, Some(&entry), is_public)
+                    .map_err(|e| e.to_string())?;
+                if is_public || previews.iter().any(|p| p.has_blocking_risks()) {
+                    return Err(AddError::ConfirmInstall {
+                        previews,
+                        plan: Box::new(plan),
+                    });
+                }
                 apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, plan, false)
             })
             .await;
             vec![Event::RegistrySkillAdded { request_id, result }]
+        }
+        Command::ConfirmInstallSkills {
+            request_id,
+            scope,
+            workspace_root,
+            plan,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, *plan, false)
+            })
+            .await;
+            vec![Event::SourceSkillsAdded { request_id, result }]
         }
         Command::ReplaceSkills {
             request_id,
