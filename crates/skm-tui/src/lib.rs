@@ -6,7 +6,8 @@ pub use app::{App, ModalState, Tab};
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as CrosstermEvent, EventStream, KeyEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as CrosstermEvent, EventStream, KeyEventKind,
 };
 use futures_util::StreamExt;
 use skm_core::config::{AppPaths, find_workspace_root};
@@ -36,10 +37,35 @@ pub async fn run_tui(paths: &AppPaths, scope: Option<&str>) -> Result<()> {
     let mut worker = Worker::spawn(paths.clone());
     let mut terminal = ratatui::try_init()
         .map_err(|e| anyhow::anyhow!("failed to initialize terminal UI: {e}"))?;
+    // Issue each command separately: legacy Windows consoles can reject bracketed paste
+    // with `Unsupported`, and that must not prevent mouse capture from being enabled.
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
+    let mouse_enabled = app.mouse_enabled;
+    if mouse_enabled {
+        let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    let previous_hook = std::sync::Arc::new(std::sync::Mutex::new(Some(std::panic::take_hook())));
+    let hook_slot = std::sync::Arc::clone(&previous_hook);
+    std::panic::set_hook(Box::new(move |info| {
+        if mouse_enabled {
+            let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        }
+        let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+        if let Ok(slot) = hook_slot.lock()
+            && let Some(previous) = slot.as_ref()
+        {
+            previous(info);
+        }
+    }));
     let result = run_event_loop(&mut terminal, &mut app, &mut worker).await;
+    if mouse_enabled {
+        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    }
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    if let Some(previous) = previous_hook.lock().ok().and_then(|mut slot| slot.take()) {
+        std::panic::set_hook(previous);
+    }
     result
 }
 
@@ -67,6 +93,7 @@ async fn run_event_loop(
                         }
                     }
                     Some(Ok(CrosstermEvent::Paste(text))) => app.handle_paste(&text),
+                    Some(Ok(CrosstermEvent::Mouse(mouse))) => app.handle_mouse(mouse),
                     Some(Ok(CrosstermEvent::Resize(_, _))) => {}
                     Some(Ok(_)) => {}
                     Some(Err(e)) => app.toast_error(format!("terminal input error: {e}")),

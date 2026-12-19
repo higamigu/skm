@@ -2,7 +2,9 @@ use crate::worker::{
     ApplyOutcome, Command, DoctorFixOutcome, Event, HookDetail, McpDetail, OverrideAction,
     RefreshPayload, SkillDetail,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use skm_core::agents::{AgentState, ResolvedAgent};
 use skm_core::config::{AppPaths, GlobalConfig, atomic_write};
 use skm_core::engine::plan::{ConflictKey, ConflictReason, RecipeAction, SyncOp, SyncPlan};
@@ -480,12 +482,16 @@ pub struct App {
     pub selected_hook: usize,
     pub selected_hook_agent: usize,
     pub preview_visible: bool,
+    pub preview_scroll: u16,
+    pub(crate) preview_max_scroll: Cell<u16>,
+    pub hit_map: std::cell::RefCell<crate::ui::HitMap>,
     pub ascii_glyphs: bool,
     pub monochrome: bool,
     pub undo_stack: Vec<UndoEntry>,
     pending_add_undo: Option<UndoEntry>,
     pub update_available: HashSet<String>,
     pub updates_checked: bool,
+    pub mouse_enabled: bool,
     pub agents_selected: usize,
     pub agents_show_undetected: bool,
     pub doctor_selected: usize,
@@ -592,12 +598,16 @@ impl App {
             selected_hook: 0,
             selected_hook_agent: 0,
             preview_visible: config.tui.preview_pane,
+            preview_scroll: 0,
+            preview_max_scroll: Cell::new(0),
+            hit_map: std::cell::RefCell::new(crate::ui::HitMap::default()),
             ascii_glyphs: config.tui.ascii_glyphs,
             monochrome: config.tui.monochrome,
             undo_stack: Vec::new(),
             pending_add_undo: None,
             update_available: HashSet::new(),
             updates_checked: false,
+            mouse_enabled: config.tui.mouse,
             agents_selected: 0,
             agents_show_undetected: true,
             doctor_selected: 0,
@@ -2711,6 +2721,7 @@ impl App {
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        self.reset_preview_scroll();
         if tab != Tab::Matrix {
             self.filter_editing = false;
         }
@@ -2807,6 +2818,217 @@ impl App {
                         &paste,
                     );
                     self.discover.source_error = None;
+                }
+            }
+        }
+    }
+
+    fn reset_preview_scroll(&mut self) {
+        self.preview_scroll = 0;
+        self.preview_max_scroll.set(0);
+    }
+
+    fn scroll_preview(&mut self, delta: isize) {
+        let max = self.preview_max_scroll.get() as isize;
+        self.preview_scroll = (self.preview_scroll as isize + delta).clamp(0, max) as u16;
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.terminal_too_small {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.handle_mouse_scroll(mouse.column, mouse.row, -3),
+            MouseEventKind::ScrollDown => self.handle_mouse_scroll(mouse.column, mouse.row, 3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_mouse_click(mouse.column, mouse.row);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_scroll(&mut self, column: u16, row: u16, delta: isize) {
+        if self.modal.is_some() {
+            let steps = delta.unsigned_abs().max(1);
+            let code = if delta < 0 {
+                KeyCode::Up
+            } else {
+                KeyCode::Down
+            };
+            for _ in 0..steps {
+                self.handle_modal_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            return;
+        }
+        let preview_rect = self.hit_map.borrow().preview;
+        if preview_rect.is_some_and(|r| {
+            column >= r.x
+                && column < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y + r.height
+        }) {
+            self.scroll_preview(delta);
+            return;
+        }
+        match self.tab {
+            Tab::Matrix => {
+                let len = self.filtered_skill_indices().len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.selected_skill = self.selected_skill.saturating_sub(1);
+                    } else {
+                        self.selected_skill = (self.selected_skill + 1).min(len - 1);
+                    }
+                    self.reset_preview_scroll();
+                }
+            }
+            Tab::Discover => {
+                let len = self.discover.results.len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.discover.selected_result =
+                            self.discover.selected_result.saturating_sub(1);
+                    } else {
+                        self.discover.selected_result =
+                            (self.discover.selected_result + 1).min(len - 1);
+                    }
+                    self.schedule_discover_preview();
+                }
+            }
+            Tab::Agents => {
+                let len = self.agent_rows().len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.agents_selected = self.agents_selected.saturating_sub(1);
+                    } else {
+                        self.agents_selected = (self.agents_selected + 1).min(len - 1);
+                    }
+                }
+            }
+            Tab::Doctor => {
+                let len = self
+                    .doctor
+                    .as_ref()
+                    .map(|d| d.diagnostics.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    if delta < 0 {
+                        self.doctor_selected = self.doctor_selected.saturating_sub(1);
+                    } else {
+                        self.doctor_selected = (self.doctor_selected + 1).min(len - 1);
+                    }
+                }
+            }
+            Tab::Mcp => {
+                let len = self.mcp_rows().len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.selected_mcp = self.selected_mcp.saturating_sub(1);
+                    } else {
+                        self.selected_mcp = (self.selected_mcp + 1).min(len - 1);
+                    }
+                    self.reset_preview_scroll();
+                }
+            }
+            Tab::Hooks => {
+                let len = self.hook_items().len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.selected_hook = self.selected_hook.saturating_sub(1);
+                    } else {
+                        self.selected_hook = (self.selected_hook + 1).min(len - 1);
+                    }
+                    self.reset_preview_scroll();
+                }
+            }
+        }
+    }
+
+    fn handle_mouse_click(&mut self, column: u16, row: u16) {
+        if self.modal.is_some() {
+            return;
+        }
+        let action = {
+            let map = self.hit_map.borrow();
+            map.regions
+                .iter()
+                .rev()
+                .find(|region| {
+                    let r = region.rect;
+                    column >= r.x
+                        && column < r.x.saturating_add(r.width)
+                        && row >= r.y
+                        && row < r.y.saturating_add(r.height)
+                })
+                .map(|region| region.action)
+        };
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            crate::ui::HitAction::Tab(tab) => self.set_tab(tab),
+            crate::ui::HitAction::MatrixRow(idx) => {
+                self.selected_skill = idx;
+                self.reset_preview_scroll();
+            }
+            crate::ui::HitAction::MatrixCell(idx, col_idx) => {
+                if self.selected_skill == idx && self.selected_agent == col_idx {
+                    self.toggle_focused_agent();
+                } else {
+                    self.selected_skill = idx;
+                    self.selected_agent = col_idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::DiscoverResult(idx) => {
+                if idx < self.discover.results.len() {
+                    self.discover.selected_result = idx;
+                    self.request_discover_preview();
+                }
+            }
+            crate::ui::HitAction::AgentRow(idx) => {
+                if idx < self.agent_rows().len() {
+                    self.agents_selected = idx;
+                }
+            }
+            crate::ui::HitAction::DoctorRow(idx) => {
+                let len = self
+                    .doctor
+                    .as_ref()
+                    .map(|d| d.diagnostics.len())
+                    .unwrap_or(0);
+                if idx < len {
+                    self.doctor_selected = idx;
+                }
+            }
+            crate::ui::HitAction::McpRow(idx) => {
+                if idx < self.mcp_rows().len() {
+                    self.selected_mcp = idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::McpCell(idx, col_idx) => {
+                if self.selected_mcp == idx && self.selected_mcp_agent == col_idx {
+                    self.toggle_focused_mcp_agent();
+                } else if idx < self.mcp_rows().len() {
+                    self.selected_mcp = idx;
+                    self.selected_mcp_agent = col_idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::HookRow(idx) => {
+                if idx < self.hook_items().len() {
+                    self.selected_hook = idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::HookCell(idx, col_idx) => {
+                if self.selected_hook == idx && self.selected_hook_agent == col_idx {
+                    self.toggle_focused_hook();
+                } else if idx < self.hook_items().len() {
+                    self.selected_hook = idx;
+                    self.selected_hook_agent = col_idx;
+                    self.reset_preview_scroll();
                 }
             }
         }
@@ -3500,7 +3722,20 @@ impl App {
     }
 
     fn handle_matrix_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('d') {
+            self.scroll_preview(10);
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('u') {
+            self.scroll_preview(-10);
+            return;
+        }
         match key.code {
+            KeyCode::PageDown => self.scroll_preview(10),
+            KeyCode::PageUp => self.scroll_preview(-10),
+            KeyCode::Char('J') => self.scroll_preview(2),
+            KeyCode::Char('K') => self.scroll_preview(-2),
             KeyCode::Char('/') => {
                 self.filter_editing = true;
                 self.filter_cursor = self.filter.graphemes(true).count();
@@ -3510,6 +3745,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 self.preview_visible = !self.preview_visible;
+                self.reset_preview_scroll();
             }
             KeyCode::Char(' ') => self.toggle_focused_agent(),
             KeyCode::Char('a') => self.toggle_all_agents_focused(),
@@ -3518,10 +3754,12 @@ impl App {
                 let len = self.filtered_skill_indices().len();
                 if len > 0 {
                     self.selected_skill = (self.selected_skill + 1).min(len - 1);
+                    self.reset_preview_scroll();
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_skill = self.selected_skill.saturating_sub(1);
+                self.reset_preview_scroll();
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 let len = self.visible_agents().len();
@@ -3719,9 +3957,23 @@ impl App {
     }
 
     fn handle_mcp_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('d') {
+            self.scroll_preview(10);
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('u') {
+            self.scroll_preview(-10);
+            return;
+        }
         match key.code {
+            KeyCode::PageDown => self.scroll_preview(10),
+            KeyCode::PageUp => self.scroll_preview(-10),
+            KeyCode::Char('J') => self.scroll_preview(2),
+            KeyCode::Char('K') => self.scroll_preview(-2),
             KeyCode::Char('p') => {
                 self.preview_visible = !self.preview_visible;
+                self.reset_preview_scroll();
             }
             KeyCode::Enter => {
                 self.preview_visible = true;
@@ -3730,10 +3982,12 @@ impl App {
                 let len = self.mcp_rows().len();
                 if len > 0 {
                     self.selected_mcp = (self.selected_mcp + 1).min(len - 1);
+                    self.reset_preview_scroll();
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_mcp = self.selected_mcp.saturating_sub(1);
+                self.reset_preview_scroll();
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 let len = self.visible_agents().len();
@@ -3873,9 +4127,23 @@ impl App {
     }
 
     fn handle_hooks_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('d') {
+            self.scroll_preview(10);
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('u') {
+            self.scroll_preview(-10);
+            return;
+        }
         match key.code {
+            KeyCode::PageDown => self.scroll_preview(10),
+            KeyCode::PageUp => self.scroll_preview(-10),
+            KeyCode::Char('J') => self.scroll_preview(2),
+            KeyCode::Char('K') => self.scroll_preview(-2),
             KeyCode::Char('p') => {
                 self.preview_visible = !self.preview_visible;
+                self.reset_preview_scroll();
             }
             KeyCode::Enter => {
                 self.preview_visible = true;
@@ -3884,10 +4152,12 @@ impl App {
                 let len = self.hook_items().len();
                 if len > 0 {
                     self.selected_hook = (self.selected_hook + 1).min(len - 1);
+                    self.reset_preview_scroll();
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_hook = self.selected_hook.saturating_sub(1);
+                self.reset_preview_scroll();
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 let len = self.visible_agents().len();
