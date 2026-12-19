@@ -446,6 +446,15 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             .add_modifier(Modifier::BOLD)
     };
 
+    let total_w = area.width as usize;
+    let update_note = if total_w >= 100 {
+        app.update_status_short()
+    } else if total_w >= MIN_TERMINAL_WIDTH as usize {
+        app.update_status_compact()
+    } else {
+        None
+    };
+    let update_note_w = update_note.as_deref().map(display_width).unwrap_or(0);
     let middle_width = |agents: Option<&str>, acts: &[String]| -> usize {
         let mut w = agents.map(display_width).unwrap_or(0);
         for act in acts {
@@ -454,10 +463,14 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             }
             w += display_width(act);
         }
+        if update_note_w > 0 {
+            if w > 0 {
+                w += 2;
+            }
+            w += update_note_w;
+        }
         w
     };
-
-    let total_w = area.width as usize;
     let combos: [(&str, Option<&str>, &[String], &str); 5] = [
         (&scope_full, Some(&agents_full), &activity_full, mode_full),
         (&scope_full, Some(&agents_short), &activity_full, mode_full),
@@ -537,6 +550,17 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             act.clone(),
             Style::default().fg(Color::Yellow),
         ));
+    }
+    if let Some(note) = update_note {
+        if !middle.is_empty() {
+            middle.push(Span::raw("  "));
+        }
+        let style = if app.update_check_error.is_some() {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        middle.push(Span::styled(note, style));
     }
     frame.render_widget(Paragraph::new(Line::from(middle)), chunks[2]);
 
@@ -3201,6 +3225,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  m                  Toggle Instant apply vs Staged review mode"),
         Line::from("  s                  Open Diff & Apply / Conflict Resolution modal"),
         Line::from("  u / U              Undo last edit / check or apply upstream updates"),
+        Line::from(
+            "  Updates            Auto-checked on launch and every 15 min; top bar shows last check/errors",
+        ),
         Line::from(
             "                     Undo history is in-memory for this session (cleared on quit)",
         ),

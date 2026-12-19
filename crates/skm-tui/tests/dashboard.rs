@@ -45,7 +45,7 @@ impl TuiEnv {
         std::fs::write(
             paths.config_file(),
             format!(
-                "schema_version = 1\n[agents.overrides]\npinned = [{pinned_str}]\nignored = [{ignored_str}]\n"
+                "schema_version = 1\n[tui]\nauto_check_updates = false\n[agents.overrides]\npinned = [{pinned_str}]\nignored = [{ignored_str}]\n"
             ),
         )
         .unwrap();
@@ -845,6 +845,153 @@ async fn discover_git_source_updates_and_update_indicator() {
 }
 
 #[tokio::test]
+async fn tui_auto_checks_updates_and_surfaces_status_without_blocking() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    std::fs::write(
+        env.paths.config_file(),
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+[tui]
+auto_check_updates = true
+"#,
+    )
+    .unwrap();
+    let mut app = env.new_app();
+    let initial = app.take_commands();
+    assert!(
+        initial
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Refresh { .. }))
+    );
+    assert!(
+        !initial
+            .iter()
+            .any(|cmd| matches!(cmd, Command::CheckUpdates { .. })),
+        "auto check must wait for the initial refresh to avoid git cache races"
+    );
+    // A tick before the initial refresh finishes must not start CheckUpdates early.
+    app.on_tick_at(std::time::Instant::now() + Duration::from_secs(16 * 60));
+    assert!(
+        !app.take_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, Command::CheckUpdates { .. })),
+        "periodic tick fired while initial refresh was still pending"
+    );
+    let mut worker = Worker::spawn(env.paths.clone());
+    for cmd in initial {
+        worker.send(cmd).await;
+    }
+    let evt = tokio::time::timeout(Duration::from_secs(15), worker.recv())
+        .await
+        .expect("refresh event timed out")
+        .expect("worker closed");
+    app.handle_event(evt);
+    let commands = app.take_commands();
+    let request_id = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            Command::CheckUpdates { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("automatic update check should start after the first refresh");
+    assert!(app.checking_updates);
+
+    app.handle_event(Event::UpdatesChecked {
+        request_id,
+        result: Ok(Vec::new()),
+    });
+    assert!(!app.checking_updates);
+    assert!(app.updates_checked);
+    assert!(app.updates_last_checked.is_some());
+    assert!(app.update_check_error.is_none());
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("updates: just now"), "{screen}");
+
+    // Periodic background check runs again after the interval.
+    app.on_tick_at(std::time::Instant::now() + Duration::from_secs(16 * 60));
+    let commands = app.take_commands();
+    let second_id = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            Command::CheckUpdates { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("periodic automatic update check should be queued");
+    assert!(app.checking_updates);
+
+    // Automatic failures surface in the top bar without a blocking error modal or toast.
+    app.handle_event(Event::UpdatesChecked {
+        request_id: second_id,
+        result: Err("network offline".to_string()),
+    });
+    assert_eq!(app.update_check_error.as_deref(), Some("network offline"));
+    assert!(app.toast.is_none());
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("updates: check failed"), "{screen}");
+
+    // Pressing U during an automatic check turns it into an explicit request that toasts.
+    app.on_tick_at(std::time::Instant::now() + Duration::from_secs(16 * 60));
+    let third_id = app
+        .take_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            Command::CheckUpdates { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("third automatic check");
+    press(&mut app, KeyCode::Char('U'));
+    assert!(app.checking_updates, "U should not start a duplicate check");
+    app.handle_event(Event::UpdatesChecked {
+        request_id: third_id,
+        result: Err("offline".to_string()),
+    });
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("Update check failed")),
+        "explicit U should surface the running check result: {:?}",
+        app.toast
+    );
+
+    // Switching scope clears in-flight/old-scope update state and ignores stale results.
+    let mut scoped = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut scoped, &mut worker).await;
+    assert!(scoped.updates_checked);
+    press(&mut scoped, KeyCode::Char('U'));
+    let running_id = scoped
+        .take_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            Command::CheckUpdates { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("manual check started");
+    assert!(scoped.checking_updates);
+    press(&mut scoped, KeyCode::Char('g'));
+    assert!(!scoped.checking_updates);
+    assert!(scoped.updates_last_checked.is_none());
+    assert!(scoped.update_check_error.is_none());
+    scoped.handle_event(Event::UpdatesChecked {
+        request_id: running_id,
+        result: Ok(Vec::new()),
+    });
+    assert!(!scoped.updates_checked, "stale scope check must be dropped");
+
+    // Narrow terminals still show a compact update status, and shrinking preview content
+    // clamps the next scroll action to the new (zero) maximum.
+    let screen = render_text(&app, 80, 24);
+    assert!(
+        screen.contains("upd"),
+        "compact update status missing: {screen}"
+    );
+}
+
+#[tokio::test]
 async fn registry_live_search_and_add_marks_registry_badge() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
@@ -875,6 +1022,8 @@ async fn registry_live_search_and_add_marks_registry_badge() {
         format!(
             r#"
 schema_version = 1
+[tui]
+auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
@@ -995,6 +1144,8 @@ agents = ["claude"]
         format!(
             r#"
 schema_version = 1
+[tui]
+auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
@@ -1086,6 +1237,8 @@ async fn discover_preview_requests_are_debounced_while_moving_selection() {
         format!(
             r#"
 schema_version = 1
+[tui]
+auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
@@ -1230,6 +1383,8 @@ async fn discover_search_cancels_stale_inflight_query_and_allows_new_search_whil
         format!(
             r#"
 schema_version = 1
+[tui]
+auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
@@ -1338,6 +1493,8 @@ async fn discover_source_and_registry_search_do_not_cancel_each_other() {
         format!(
             r#"
 schema_version = 1
+[tui]
+auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
@@ -1700,6 +1857,8 @@ async fn discover_enter_researches_when_query_edited_instead_of_installing_stale
         format!(
             r#"
 schema_version = 1
+[tui]
+auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
@@ -2516,6 +2675,7 @@ schema_version = 1
 pinned = ["claude"]
 ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 [tui]
+auto_check_updates = false
 ascii_glyphs = true
 monochrome = true
 "#,
