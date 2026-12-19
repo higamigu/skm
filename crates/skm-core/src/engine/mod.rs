@@ -2850,16 +2850,42 @@ impl Engine {
                 continue;
             }
 
-            let preset_skills: Vec<String> = resolved
+            let old_preset = current.as_deref().and_then(|old| {
+                self.git
+                    .show_file(&latest.canonical_url, old, &spec.path)
+                    .ok()
+                    .and_then(|raw| toml::from_str::<PresetManifest>(&raw).ok())
+            });
+            let new_preset = self
+                .git
+                .show_file(&latest.canonical_url, &latest.resolved_commit, &spec.path)
+                .ok()
+                .and_then(|raw| toml::from_str::<PresetManifest>(&raw).ok());
+
+            let mut preset_skills_set: std::collections::BTreeSet<String> = resolved
                 .skills
                 .iter()
                 .filter(|(_, e)| e.from_preset.as_deref() == Some(preset_id.as_str()))
                 .map(|(id, _)| id.clone())
                 .collect();
+            if let Some(new_p) = &new_preset {
+                preset_skills_set.extend(new_p.skills.keys().cloned());
+            }
+            let preset_skills: Vec<String> = preset_skills_set.into_iter().collect();
             let mut affected_set = std::collections::BTreeSet::new();
             for sid in &preset_skills {
-                if let Some(entry) = resolved.skills.get(sid) {
-                    let sel = entry.spec.agents.as_ref().unwrap_or(&AgentSelection::All);
+                let sel = resolved
+                    .skills
+                    .get(sid)
+                    .map(|entry| entry.spec.agents.clone())
+                    .or_else(|| {
+                        new_preset
+                            .as_ref()
+                            .and_then(|p| p.skills.get(sid))
+                            .map(|spec| spec.agents.clone())
+                    })
+                    .unwrap_or(Some(AgentSelection::All));
+                if let Some(sel) = sel {
                     for a in &active_agents {
                         if sel.matches(a) {
                             affected_set.insert(a.clone());
@@ -2868,6 +2894,61 @@ impl Engine {
                 }
             }
             let affected_agents: Vec<String> = affected_set.into_iter().collect();
+
+            let mut preset_risks: Vec<RiskFinding> = Vec::new();
+            let mut preset_risks_truncated = 0usize;
+            if let Some(new_p) = &new_preset {
+                let scan_entries: Vec<(String, SkillSpec)> = new_p
+                    .skills
+                    .iter()
+                    .filter(|(_, skill)| skill.enabled.unwrap_or(true))
+                    .filter(|(sid, skill)| {
+                        let unchanged_spec = old_preset
+                            .as_ref()
+                            .and_then(|p| p.skills.get(*sid))
+                            .is_some_and(|old_spec| old_spec == *skill);
+                        let already_locked = lockfile.find_skill(sid).is_some();
+                        !(unchanged_spec && already_locked)
+                    })
+                    .map(|(sid, skill)| (sid.clone(), skill.clone()))
+                    .collect();
+                if !scan_entries.is_empty() {
+                    let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+                    let base_dir = match scope {
+                        LedgerScope::Project => workspace_root
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| self.paths.config_dir.clone()),
+                        LedgerScope::Global => self.paths.config_dir.clone(),
+                    };
+                    let mut plan = SkillAddPlan {
+                        target_manifest: base_path,
+                        sibling_manifest: local_path,
+                        base_dir,
+                        entries: scan_entries,
+                        pinned_commits: BTreeMap::new(),
+                    };
+                    match self.preview_skill_add_plan(&mut plan, None, false) {
+                        Ok(previews) => {
+                            for preview in previews {
+                                preset_risks.extend(preview.risks);
+                                preset_risks_truncated += preview.risks_truncated;
+                            }
+                        }
+                        Err(err) => {
+                            preset_risks.push(uninspected(
+                                "preset.toml",
+                                format!(
+                                    "could not inspect updated preset skills: {}",
+                                    crate::registry::sanitize_remote_text(
+                                        err.to_string().lines().next().unwrap_or_default()
+                                    )
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
             let compare_url = current
                 .as_deref()
                 .and_then(|old| upstream_compare_url(&spec.source, old, &latest.resolved_commit));
@@ -2948,8 +3029,8 @@ impl Engine {
                 local_diff_error,
                 file_changes,
                 file_changes_truncated,
-                risks: Vec::new(),
-                risks_truncated: 0,
+                risks: preset_risks,
+                risks_truncated: preset_risks_truncated,
                 is_preset: true,
                 preset_skills,
                 recovery_note,
@@ -9134,7 +9215,7 @@ agents = ["claude"]
 
         for (disable_in_local, local_override) in [(false, false), (true, true)] {
             if disable_in_local {
-                std::fs::write(&ws.join("skm.toml"), &preset_header).unwrap();
+                std::fs::write(ws.join("skm.toml"), &preset_header).unwrap();
                 std::fs::write(
                     ws.join("skm.local.toml"),
                     "schema_version = 1\n[skills.alpha]\nenabled = false\n",
