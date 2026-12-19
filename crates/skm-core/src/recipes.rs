@@ -517,8 +517,8 @@ status_cmd = ["custom-tool", "status"]
         assert!(rtk.supports_agent("opencode"));
         assert!(rtk.supports_agent("cursor"));
         assert!(rtk.supports_agent("codex"));
-        assert!(!rtk.supports_agent("pi"));
-        assert!(!rtk.supports_agent("agy"));
+        assert!(rtk.supports_agent("pi"));
+        assert!(rtk.supports_agent("agy"));
 
         assert_eq!(
             rtk.install_command_for_agent(LedgerScope::Global, "claude"),
@@ -527,6 +527,60 @@ status_cmd = ["custom-tool", "status"]
         assert_eq!(
             rtk.install_command_for_agent(LedgerScope::Global, "opencode"),
             vec!["rtk", "init", "--global", "--opencode", "--auto-patch"]
+        );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Global, "agy"),
+            vec!["rtk", "init", "--global", "--agent", "antigravity"]
+        );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Project, "agy"),
+            vec!["rtk", "init", "--agent", "antigravity"]
+        );
+        assert_eq!(
+            rtk.uninstall_command_for_agent(LedgerScope::Global, "agy"),
+            vec![
+                "rtk",
+                "init",
+                "--global",
+                "--agent",
+                "antigravity",
+                "--uninstall"
+            ]
+        );
+        assert_eq!(
+            rtk.uninstall_command_for_agent(LedgerScope::Project, "agy"),
+            vec!["rtk", "init", "--agent", "antigravity", "--uninstall"]
+        );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Global, "pi"),
+            vec!["rtk", "init", "--global", "--agent", "pi", "--auto-patch"]
+        );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Project, "pi"),
+            vec!["rtk", "init", "--agent", "pi", "--auto-patch"]
+        );
+        assert_eq!(
+            rtk.uninstall_command_for_agent(LedgerScope::Global, "pi"),
+            vec![
+                "rtk",
+                "init",
+                "--global",
+                "--agent",
+                "pi",
+                "--uninstall",
+                "--auto-patch"
+            ]
+        );
+        assert_eq!(
+            rtk.uninstall_command_for_agent(LedgerScope::Project, "pi"),
+            vec![
+                "rtk",
+                "init",
+                "--agent",
+                "pi",
+                "--uninstall",
+                "--auto-patch"
+            ]
         );
 
         // Exact issue #19 repro output: exits 0 with RTK.md ok, but Hook: not found

@@ -2509,6 +2509,8 @@ case " $* " in
   *" --uninstall "*)
     case " $* " in
       *" --opencode "*) rm -f "$HOME/.rtk-opencode-hook"; echo "rtk: removed opencode plugin" ;;
+      *" --agent pi"*) rm -f "$HOME/.rtk-pi-hook"; echo "rtk: removed pi extension" ;;
+      *" --agent antigravity"*) rm -f "$HOME/.rtk-agy-hook"; echo "rtk: removed antigravity plugin" ;;
       *) rm -f "$HOME/.rtk-claude-hook"; echo "rtk: removed claude hook" ;;
     esac
     exit 0
@@ -2520,6 +2522,15 @@ case " $* " in
       *" --auto-patch "*) touch "$HOME/.rtk-opencode-hook"; echo "rtk: opencode plugin installed" ;;
       *) echo "rtk: skipped opencode patch (no --auto-patch)" ;;
     esac
+    ;;
+  *" --agent pi"*)
+    case " $* " in
+      *" --auto-patch "*) touch "$HOME/.rtk-pi-hook"; echo "rtk: pi extension installed" ;;
+      *) echo "rtk: skipped pi extension (no --auto-patch)" ;;
+    esac
+    ;;
+  *" --agent antigravity"*)
+    touch "$HOME/.rtk-agy-hook"; echo "rtk: antigravity plugin installed"
     ;;
   *)
     case " $* " in
@@ -2551,8 +2562,8 @@ fn rtk_recipe_runs_per_agent_auto_patch_respects_supported_agents_and_checks_sta
         r#"
 schema_version = 1
 [agents.overrides]
-pinned = ["claude", "opencode", "pi"]
-ignored = ["agy", "codex", "cursor"]
+pinned = ["claude", "opencode", "pi", "agy"]
+ignored = ["codex", "cursor"]
 "#,
     );
 
@@ -2582,7 +2593,9 @@ ignored = ["agy", "codex", "cursor"]
     );
     assert!(
         enable_stdout.contains("rtk: claude hook patched")
-            && enable_stdout.contains("rtk: opencode plugin installed"),
+            && enable_stdout.contains("rtk: opencode plugin installed")
+            && enable_stdout.contains("rtk: pi extension installed")
+            && enable_stdout.contains("rtk: antigravity plugin installed"),
         "recipe output should be surfaced in CLI sync output:\n{enable_stdout}"
     );
 
@@ -2592,8 +2605,13 @@ ignored = ["agy", "codex", "cursor"]
         log.contains("init --global --opencode --auto-patch"),
         "{log}"
     );
+    assert!(log.contains("init --global --agent pi --auto-patch"), "{log}");
+    assert!(
+        log.contains("init --global --agent antigravity"),
+        "{log}"
+    );
 
-    // 2. `skm hooks list -g` shows synced for claude/opencode and `⊘ unsup` for pi
+    // 2. `skm hooks list -g` shows synced for claude/opencode/pi/agy
     let list_json = env.skm_with_env(
         ws.path(),
         &["hooks", "list", "-g", "--json"],
@@ -2609,10 +2627,8 @@ ignored = ["agy", "codex", "cursor"]
         .expect("rtk row expected");
     assert_eq!(rtk_row["cells"]["claude"], "synced", "{rtk_row}");
     assert_eq!(rtk_row["cells"]["opencode"], "synced", "{rtk_row}");
-    assert_eq!(
-        rtk_row["cells"]["pi"], "unsupported_driver",
-        "unsupported agent pi must not show as synced: {rtk_row}"
-    );
+    assert_eq!(rtk_row["cells"]["pi"], "synced", "{rtk_row}");
+    assert_eq!(rtk_row["cells"]["agy"], "synced", "{rtk_row}");
 
     // 3. `skm doctor` passes when both hooks are verified in `rtk init --show`
     let doc_ok = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &path_env)]);
