@@ -1436,6 +1436,7 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "crossterm",
  "serde_json",
  "skm-core",
  "skm-tui",
