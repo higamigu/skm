@@ -743,6 +743,43 @@ async fn instant_apply_toggle_deploys_immediately_and_supports_undo() {
 }
 
 #[tokio::test]
+async fn instant_removal_reports_what_changed_and_undo_hint() {
+    let env = TuiEnv::all_ignored_except(&["claude", "codex"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Remove me");
+    env.write_manifest(&demo_manifest("[\"claude\", \"codex\"]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
+
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    let message = app
+        .toast
+        .as_ref()
+        .map(|toast| toast.message.as_str())
+        .unwrap_or("");
+    assert!(
+        message.contains("Removed 'demo-skill' from claude, codex"),
+        "toast should name the change: {message:?}"
+    );
+    assert!(
+        message.contains("u to undo"),
+        "toast should advertise undo: {message:?}"
+    );
+    assert!(!env.ws.join(".claude/skills/demo-skill").exists());
+
+    // Undo hint actually works: u restores the removed skill and agents.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/skills/demo-skill/SKILL.md").is_file());
+}
+
+#[tokio::test]
 async fn stage_removal_ghost_row_and_undo() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Remove me");
