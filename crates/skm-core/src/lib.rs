@@ -7,6 +7,7 @@ pub mod error;
 pub mod git;
 pub mod ledger;
 pub mod manifest;
+pub mod mcp_health;
 pub mod recipes;
 pub mod registry;
 pub mod security;
