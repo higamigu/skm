@@ -4662,3 +4662,115 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     );
     assert!(!no_sync_out.contains("deployed at"), "{no_sync_out}");
 }
+
+#[test]
+fn import_discovers_existing_global_skills_mcp_and_hooks_with_preview_and_apply() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let skill_dir = env.home_dir.join(".claude/skills/old-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: old-skill\ndescription: Existing\n---\n# Old\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.home_dir.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "server"],
+      "env": { "DATABASE_URL": "${TEAM_DB_URL}" }
+    },
+    "secretone": {
+      "command": "srv",
+      "env": { "API_TOKEN": "raw-literal" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        env.home_dir.join(".claude/settings.json"),
+        r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "./check.sh", "timeout": 5 } ] }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let cwd = TempDir::new().unwrap();
+    let dry = env.skm(cwd.path(), &["import", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("Import preview (global"), "{dry_out}");
+    assert!(
+        dry_out.contains("Scanned existing agent sources"),
+        "{dry_out}"
+    );
+    assert!(dry_out.contains(".claude/skills"), "{dry_out}");
+    assert!(dry_out.contains(".claude.json"), "{dry_out}");
+    assert!(dry_out.contains(".claude/settings.json"), "{dry_out}");
+    assert!(dry_out.contains("old-skill"), "{dry_out}");
+    assert!(dry_out.contains("postgres"), "{dry_out}");
+    assert!(dry_out.contains("imported-hook-1"), "{dry_out}");
+    assert!(dry_out.contains("raw secret"), "{dry_out}");
+    assert!(!env.config_dir.join("skm.toml").exists());
+
+    // Filtered preview validates/filter IDs before applying.
+    let filtered = env.skm(cwd.path(), &["import", "--dry-run", "--skill", "old-skill"]);
+    assert!(filtered.status.success());
+    let filtered_out = String::from_utf8_lossy(&filtered.stdout);
+    assert!(filtered_out.contains("old-skill"), "{filtered_out}");
+    assert!(!filtered_out.contains("imported-hook-1"), "{filtered_out}");
+    let unknown = env.skm(cwd.path(), &["import", "--dry-run", "--skill", "nope"]);
+    assert_eq!(unknown.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("unknown skill id"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+
+    let refused = env.skm(cwd.path(), &["import"]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("confirmation required"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(!env.config_dir.join("skm.toml").exists());
+
+    let applied = env.skm(cwd.path(), &["import", "--yes"]);
+    assert!(
+        applied.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&applied.stderr),
+        String::from_utf8_lossy(&applied.stdout)
+    );
+    let manifest = std::fs::read_to_string(env.config_dir.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[skills.old-skill]"), "{manifest}");
+    assert!(manifest.contains("[mcp.postgres]"), "{manifest}");
+    assert!(manifest.contains("[hooks.imported-hook-1]"), "{manifest}");
+    assert!(!manifest.contains("secretone"), "{manifest}");
+    assert!(
+        String::from_utf8_lossy(&applied.stdout)
+            .contains("Imported 1 skill(s), 1 MCP server(s), 1 hook(s)"),
+        "{}",
+        String::from_utf8_lossy(&applied.stdout)
+    );
+}
