@@ -42,6 +42,8 @@ impl TestEnv {
             .env("SKM_DATA_DIR", &self.data_dir)
             .env("SKM_CACHE_DIR", &self.cache_dir)
             .env("HOME", &self.home_dir)
+            // Keep CODEX_HOME isolated so Codex recipe tests never touch a developer's real home
+            .env_remove("CODEX_HOME")
             // Keep PATH minimal so system binaries don't leak unexpected agents into hermetic tests
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .args(args);
@@ -2508,6 +2510,14 @@ echo "$*" >> "$HOME/rtk.log"
 case " $* " in
   *" --uninstall "*)
     case " $* " in
+      *" --codex "*)
+        case " $* " in
+          *" --global "*) target_dir="${CODEX_HOME:-$HOME/.codex}" ;;
+          *) target_dir=".codex" ;;
+        esac
+        rm -f "$target_dir/hooks.json"
+        echo "rtk: removed codex hook"
+        ;;
       *" --opencode "*) rm -f "$HOME/.rtk-opencode-hook"; echo "rtk: removed opencode plugin" ;;
       *" --agent pi "*) rm -f "$HOME/.rtk-pi-hook"; echo "rtk: removed pi extension" ;;
       *" --agent antigravity "*) rm -f "$HOME/.rtk-agy-hook"; echo "rtk: removed antigravity plugin" ;;
@@ -2517,6 +2527,34 @@ case " $* " in
     ;;
 esac
 case " $* " in
+  *" --codex "*)
+    case " $* " in
+      *" --auto-patch "*) echo "rtk: --codex cannot be combined with --auto-patch" >&2; exit 1 ;;
+    esac
+    case " $* " in
+      *" --global "*) target_dir="${CODEX_HOME:-$HOME/.codex}" ;;
+      *) target_dir=".codex" ;;
+    esac
+    mkdir -p "$target_dir"
+    cat > "$target_dir/hooks.json" <<'EOF'
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtk hook codex"
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+    echo "rtk: codex hook installed"
+    ;;
   *" --opencode "*)
     case " $* " in
       *" --auto-patch "*) touch "$HOME/.rtk-opencode-hook"; echo "rtk: opencode plugin installed" ;;
@@ -2687,6 +2725,114 @@ ignored = ["codex", "cursor"]
     assert!(!env.home_dir.join(".rtk-opencode-hook").exists());
     assert!(!env.home_dir.join(".rtk-pi-hook").exists());
     assert!(!env.home_dir.join(".rtk-agy-hook").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rtk_recipe_codex_install_omits_auto_patch_and_sets_status_message() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["codex"]
+ignored = ["claude", "cursor", "opencode", "pi", "agy"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+    let codex_home = env.home_dir.join("custom-codex-home");
+
+    // Global install honors CODEX_HOME and does not pass --auto-patch.
+    let global_enable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "rtk", "-g"],
+        &[
+            ("PATH", &path_env),
+            ("CODEX_HOME", codex_home.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        global_enable.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&global_enable.stdout),
+        String::from_utf8_lossy(&global_enable.stderr)
+    );
+    let global_hooks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(codex_home.join("hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        global_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["statusMessage"],
+        "RTK"
+    );
+
+    // Project install writes .codex/hooks.json in workspace root and patches statusMessage.
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let project_enable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "rtk"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        project_enable.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&project_enable.stdout),
+        String::from_utf8_lossy(&project_enable.stderr)
+    );
+    let project_hooks: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ws.path().join(".codex/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        project_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["statusMessage"],
+        "RTK"
+    );
+
+    let log = std::fs::read_to_string(env.home_dir.join("rtk.log")).unwrap();
+    assert!(log.lines().any(|l| l == "init --global --codex"), "{log}");
+    assert!(log.lines().any(|l| l == "init --codex"), "{log}");
+    assert!(!log.contains("--auto-patch"), "{log}");
+
+    // Disabling rtk removes both global (CODEX_HOME) and project hooks.json entries.
+    let global_disable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "disable", "rtk", "-g"],
+        &[
+            ("PATH", &path_env),
+            ("CODEX_HOME", codex_home.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        global_disable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&global_disable.stderr)
+    );
+    assert!(!codex_home.join("hooks.json").exists());
+
+    let project_disable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "disable", "rtk"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        project_disable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&project_disable.stderr)
+    );
+    assert!(!ws.path().join(".codex/hooks.json").exists());
+
+    let log_after = std::fs::read_to_string(env.home_dir.join("rtk.log")).unwrap();
+    assert!(
+        log_after
+            .lines()
+            .any(|l| l == "init --global --codex --uninstall"),
+        "{log_after}"
+    );
+    assert!(
+        log_after.lines().any(|l| l == "init --codex --uninstall"),
+        "{log_after}"
+    );
 }
 
 #[cfg(unix)]
