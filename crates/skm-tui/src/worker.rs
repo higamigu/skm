@@ -124,6 +124,13 @@ pub enum AddError {
         previews: Vec<skm_core::security::SkillInstallPreview>,
         plan: Box<SkillAddPlan>,
     },
+    /// A preset expansion needs explicit confirmation (multiple skills or blocking risks).
+    ConfirmPreset {
+        scope: LedgerScope,
+        preset_id: String,
+        spec: PresetSpec,
+        previews: Vec<skm_core::security::SkillInstallPreview>,
+    },
     Failed(String),
 }
 
@@ -140,6 +147,13 @@ impl std::fmt::Display for AddError {
             }
             AddError::ConfirmInstall { previews, .. } => {
                 write!(f, "confirmation required for {} skill(s)", previews.len())
+            }
+            AddError::ConfirmPreset { previews, .. } => {
+                write!(
+                    f,
+                    "confirmation required for preset with {} skill(s)",
+                    previews.len()
+                )
             }
             AddError::Failed(msg) => f.write_str(msg),
         }
@@ -301,6 +315,14 @@ pub enum Command {
         workspace_root: Option<PathBuf>,
         source: String,
     },
+    /// Writes a preset after the user confirmed its multi-skill/risky expansion preview.
+    ConfirmAddPreset {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        preset_id: String,
+        spec: PresetSpec,
+    },
 }
 
 #[derive(Debug)]
@@ -400,7 +422,7 @@ pub enum Event {
     },
     PresetAdded {
         request_id: u64,
-        result: Result<PresetAddOutcome, String>,
+        result: Result<PresetAddOutcome, AddError>,
     },
 }
 
@@ -1000,34 +1022,65 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
                 let parsed = skm_core::git::parse_source_shorthand(&source);
                 let preset_id = derive_preset_id(&parsed.source);
-                engine
-                    .add_preset(
+                let spec = PresetSpec {
+                    source: parsed.source,
+                    ref_name: parsed.ref_name,
+                    path: "preset.toml".to_string(),
+                };
+                let previews = engine
+                    .preview_preset_add(scope, workspace_root.as_deref(), &preset_id, &spec)
+                    .map_err(|e| e.to_string())?;
+                if previews.len() > 1 || previews.iter().any(|p| p.has_blocking_risks()) {
+                    return Err(AddError::ConfirmPreset {
                         scope,
-                        workspace_root.as_deref(),
-                        &preset_id,
-                        &PresetSpec {
-                            source: parsed.source,
-                            ref_name: parsed.ref_name,
-                            path: "preset.toml".to_string(),
-                        },
-                        false,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let report = engine
-                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
-                    .map_err(|e| e.to_string())?;
-                let refresh =
-                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
-                Ok(PresetAddOutcome {
-                    preset_id,
-                    report,
-                    refresh,
-                })
+                        preset_id,
+                        spec,
+                        previews,
+                    });
+                }
+                apply_preset_add_and_sync(&engine, &paths, scope, workspace_root, preset_id, spec)
+            })
+            .await;
+            vec![Event::PresetAdded { request_id, result }]
+        }
+        Command::ConfirmAddPreset {
+            request_id,
+            scope,
+            workspace_root,
+            preset_id,
+            spec,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                apply_preset_add_and_sync(&engine, &paths, scope, workspace_root, preset_id, spec)
             })
             .await;
             vec![Event::PresetAdded { request_id, result }]
         }
     }
+}
+
+fn apply_preset_add_and_sync(
+    engine: &Engine,
+    paths: &AppPaths,
+    scope: LedgerScope,
+    workspace_root: Option<PathBuf>,
+    preset_id: String,
+    spec: PresetSpec,
+) -> Result<PresetAddOutcome, AddError> {
+    engine
+        .add_preset(scope, workspace_root.as_deref(), &preset_id, &spec, false)
+        .map_err(|e| e.to_string())?;
+    let report = engine
+        .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+        .map_err(|e| e.to_string())?;
+    let refresh = build_refresh(paths, scope, workspace_root).map_err(|e| e.to_string())?;
+    Ok(PresetAddOutcome {
+        preset_id,
+        report,
+        refresh,
+    })
 }
 
 fn scope_base_dir(paths: &AppPaths, scope: LedgerScope, workspace_root: Option<&Path>) -> PathBuf {
