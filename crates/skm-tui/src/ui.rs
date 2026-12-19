@@ -2152,6 +2152,10 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             if !status.is_empty() {
                 lines.push(Line::from(format!("status: {}", status.join(" "))));
             }
+            let touches = collect_recipe_touches_for_scope(&recipe.descriptor, app);
+            if !touches.is_empty() {
+                lines.push(Line::from(format!("touches: {}", touches.join(", "))));
+            }
             lines.push(Line::from(""));
             if staged_uninstall {
                 lines.push(Line::from(Span::styled(
@@ -2207,7 +2211,8 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                             "Last recipe output:",
                             Style::default().fg(Color::Yellow),
                         )));
-                        for line in output.lines().take(8) {
+                        let clean = skm_core::registry::sanitize_terminal_multiline(output);
+                        for line in clean.lines().take(8) {
                             lines.push(Line::from(Span::styled(
                                 format!("  {line}"),
                                 Style::default().fg(Color::Gray),
@@ -2451,6 +2456,8 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::InitProject => render_init_modal(frame, app, area),
         ModalState::ReplaceConfirm => render_replace_modal(frame, app, area),
         ModalState::InstallConfirm => render_install_confirm_modal(frame, app, area),
+        ModalState::UpdateReview => render_update_review_modal(frame, app, area),
+        ModalState::RecipeConfirm => render_recipe_confirm_modal(frame, app, area),
     }
 }
 
@@ -3391,6 +3398,408 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
         "[↑/↓] Scroll    [y] Install    [n / Enter / Esc] Cancel"
     } else {
         "[y] Install    [n / Enter / Esc] Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        chunks[1],
+    );
+}
+
+fn collect_recipe_touches_for_scope(
+    desc: &skm_core::recipes::RecipeDescriptor,
+    app: &App,
+) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    if desc.uses_per_agent_commands() {
+        for agent in app.visible_agents() {
+            if agent.state.included_in_sync() && desc.supports_agent(agent.id()) {
+                for t in desc.touches_for_agent(app.scope, agent.id()) {
+                    seen.insert(t);
+                }
+            }
+        }
+    }
+    if seen.is_empty() {
+        for t in desc.touches_for(app.scope) {
+            seen.insert(t);
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn render_update_review_modal(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::git::FileChangeKind;
+    use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
+    use skm_core::security::RiskSeverity;
+
+    let Some(pending) = &app.pending_update_review else {
+        return;
+    };
+    let has_warnings = pending.diffs.iter().any(|d| d.has_blocking_risks());
+    let rect = centered_rect(86, 84, area);
+    frame.render_widget(Clear, rect);
+    let title = if has_warnings {
+        format!(
+            " Review Upstream Updates ({} — Security Warnings!) ",
+            pending.diffs.len()
+        )
+    } else {
+        format!(" Review Upstream Updates ({}) ", pending.diffs.len())
+    };
+    let border_color = if has_warnings {
+        Color::Red
+    } else {
+        Color::Cyan
+    };
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
+    let scope_label = match pending.scope {
+        LedgerScope::Global => "Global".to_string(),
+        LedgerScope::Project => match app.workspace_root.as_deref() {
+            Some(ws) => format!("Project ({})", ws.display()),
+            None => "Project".to_string(),
+        },
+    };
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled("Scope: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                scope_label,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    for diff in &pending.diffs {
+        let cur: String = diff
+            .current_commit
+            .as_deref()
+            .map(|s| s.chars().take(10).collect())
+            .unwrap_or_else(|| "unlocked".to_string());
+        let latest: String = diff.latest_commit.chars().take(10).collect();
+        lines.push(Line::from(vec![
+            Span::styled(
+                sanitize_remote_text(&diff.skill_id),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(cur, Style::default().fg(Color::DarkGray)),
+            Span::raw(" -> "),
+            Span::styled(latest, Style::default().fg(Color::Yellow)),
+        ]));
+        let agents_txt = if diff.affected_agents.is_empty() {
+            "none active".to_string()
+        } else {
+            diff.affected_agents
+                .iter()
+                .map(|a| sanitize_remote_text(a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  Agents:  {agents_txt}"),
+            Style::default().fg(Color::Gray),
+        )));
+        if diff.is_preset && !diff.preset_skills.is_empty() {
+            let skills_txt = diff
+                .preset_skills
+                .iter()
+                .map(|s| sanitize_remote_text(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(Line::from(Span::styled(
+                format!("  Skills:  {skills_txt}"),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        match &diff.compare_url {
+            Some(url) => lines.push(Line::from(Span::styled(
+                format!("  Compare: {}", sanitize_remote_text(url)),
+                Style::default().fg(Color::Cyan),
+            ))),
+            None => lines.push(Line::from(Span::styled(
+                "  Compare: local diff below (no web compare link for this source)",
+                Style::default().fg(Color::DarkGray),
+            ))),
+        }
+        if !diff.file_changes.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  Files changed:",
+                Style::default().fg(Color::Gray),
+            )));
+            for ch in diff.file_changes.iter().take(12) {
+                let (tag, color) = match ch.kind {
+                    FileChangeKind::Added => ("+ added   ", Color::Green),
+                    FileChangeKind::Modified => ("~ modified", Color::Yellow),
+                    FileChangeKind::Removed => ("- removed ", Color::Red),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("    {tag} "), Style::default().fg(color)),
+                    Span::raw(sanitize_remote_text(&ch.path)),
+                ]));
+            }
+            let extra = diff.file_changes.len().saturating_sub(12) + diff.file_changes_truncated;
+            if extra > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("    … +{extra} more file(s)"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        if !diff.risks.is_empty() {
+            for risk in &diff.risks {
+                let (badge, color) = match risk.severity {
+                    RiskSeverity::High => ("[HIGH]", Color::Red),
+                    RiskSeverity::Medium => ("[WARN]", Color::Yellow),
+                    RiskSeverity::Info => ("[INFO]", Color::DarkGray),
+                };
+                let loc = match risk.line {
+                    Some(l) => format!("{}:{l}", sanitize_remote_text(&risk.file)),
+                    None => sanitize_remote_text(&risk.file),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {badge} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{} ({loc}): {}",
+                            risk.category.label(),
+                            sanitize_remote_text(&risk.summary)
+                        ),
+                        Style::default().fg(color),
+                    ),
+                ]));
+                if let Some(snip) = &risk.snippet {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {}", sanitize_remote_text(snip)),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+            if diff.risks_truncated > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("  … +{} more finding(s) omitted", diff.risks_truncated),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        let header = if diff.is_preset {
+            "  --- preset diff ---"
+        } else {
+            "  --- SKILL.md diff ---"
+        };
+        if let Some(md_diff) = &diff.skill_md_diff {
+            lines.push(Line::from(Span::styled(
+                header,
+                Style::default().fg(Color::DarkGray),
+            )));
+            for line in sanitize_terminal_multiline(md_diff).lines() {
+                let style = if line.starts_with("@@") {
+                    Style::default().fg(Color::Cyan)
+                } else if line.starts_with('+') && !line.starts_with("+++") {
+                    Style::default().fg(Color::Green)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(format!("  {line}"), style)));
+            }
+            if diff.skill_md_diff_truncated {
+                lines.push(Line::from(Span::styled(
+                    "  … (diff truncated; see upstream compare link or `skm update --check --diff`)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  (SKILL.md unchanged)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("  {}", diff.recovery_note),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let content_width = chunks[0].width.max(1);
+    let visible_height = chunks[0].height as usize;
+    let total_lines = paragraph.line_count(content_width);
+    let max_scroll = total_lines
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
+    pending.max_scroll.set(Some(max_scroll));
+    pending.page_height.set(chunks[0].height.max(1));
+    let scroll = pending.scroll.min(max_scroll);
+
+    frame.render_widget(paragraph.scroll((scroll, 0)), chunks[0]);
+    let hint = if max_scroll > 0 {
+        "[↑/↓] Scroll    [y / Enter] Apply updates    [n / Esc] Cancel"
+    } else {
+        "[y / Enter] Apply updates    [n / Esc] Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        chunks[1],
+    );
+}
+
+fn render_recipe_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::engine::plan::RecipeAction;
+    use skm_core::registry::sanitize_remote_text;
+
+    let Some(pending) = &app.pending_recipe_action else {
+        return;
+    };
+    let rect = centered_rect(82, 74, area);
+    frame.render_widget(Clear, rect);
+    let verb = match pending.action {
+        RecipeAction::Install => "Enable",
+        RecipeAction::Uninstall => "Disable / Uninstall",
+    };
+    let title = format!(" Confirm External Hook Recipe ({verb}) ");
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
+    let scope_label = match pending.scope {
+        LedgerScope::Global => "Global (affects all projects for these agents)".to_string(),
+        LedgerScope::Project => match app.workspace_root.as_deref() {
+            Some(ws) => format!("Project ({})", ws.display()),
+            None => "Project".to_string(),
+        },
+    };
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled("Recipe:  ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                sanitize_remote_text(&pending.display_name),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Scope:   ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                scope_label,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Program: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                sanitize_remote_text(&pending.binary),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Command(s) to run:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if pending.steps.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (No supported active agents in this scope — updates skm.toml only)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for step in &pending.steps {
+            let agents = if step.agent_ids.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", step.agent_ids.join(", "))
+            };
+            lines.push(Line::from(format!(
+                "  {agents}{}",
+                sanitize_remote_text(&step.command.join(" "))
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Files / configs this program may modify:",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    if pending.touches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  Not declared by this recipe — review the command above before continuing.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for path in &pending.touches {
+            lines.push(Line::from(format!("  • {}", sanitize_remote_text(path))));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let undo_msg = if pending.is_instant {
+        "Instant mode is ON: confirming runs the external program immediately. Pressing `u` (undo) restores skm.toml and runs the recipe's uninstall command, which may not revert every manual edit."
+    } else {
+        "Staged mode: confirming updates skm.toml without running the external command yet (press `s` to apply). Pressing `u` before applying unstages it cleanly."
+    };
+    lines.push(Line::from(Span::styled(
+        undo_msg,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let content_width = chunks[0].width.max(1);
+    let visible_height = chunks[0].height as usize;
+    let total_lines = paragraph.line_count(content_width);
+    let max_scroll = total_lines
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
+    pending.max_scroll.set(Some(max_scroll));
+    pending.page_height.set(chunks[0].height.max(1));
+    let scroll = pending.scroll.min(max_scroll);
+
+    frame.render_widget(paragraph.scroll((scroll, 0)), chunks[0]);
+    let action_label = match (pending.action, pending.is_instant) {
+        (RecipeAction::Install, true) => "[y] Run & Enable",
+        (RecipeAction::Install, false) => "[y] Stage Enable",
+        (RecipeAction::Uninstall, true) => "[y] Run Uninstall",
+        (RecipeAction::Uninstall, false) => "[y] Stage Uninstall",
+    };
+    let hint = if max_scroll > 0 {
+        format!("[↑/↓] Scroll    {action_label}    [n / Enter / Esc] Cancel")
+    } else {
+        format!("{action_label}    [n / Enter / Esc] Cancel")
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(

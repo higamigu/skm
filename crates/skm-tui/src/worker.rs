@@ -188,6 +188,11 @@ pub enum Command {
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
     },
+    PreviewUpdates {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+    },
     ApplyUpdates {
         request_id: u64,
         scope: LedgerScope,
@@ -273,6 +278,11 @@ pub enum Event {
     UpdatesChecked {
         request_id: u64,
         result: Result<Vec<UpdateCheckItem>, String>,
+    },
+    UpdatesPreviewed {
+        request_id: u64,
+        scope: LedgerScope,
+        result: Result<Vec<skm_core::engine::SkillUpdateDiff>, String>,
     },
     UpdatesApplied {
         request_id: u64,
@@ -377,6 +387,7 @@ fn is_concurrent_read_command(cmd: &Command) -> bool {
         Command::SearchRegistries { .. }
             | Command::DiscoverSource { .. }
             | Command::CheckUpdates { .. }
+            | Command::PreviewUpdates { .. }
             | Command::OpenAgentToml { .. }
     )
 }
@@ -475,6 +486,25 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             })
             .await;
             vec![Event::UpdatesChecked { request_id, result }]
+        }
+        Command::PreviewUpdates {
+            request_id,
+            scope,
+            workspace_root,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths).map_err(|e| e.to_string())?;
+                engine
+                    .preview_updates(scope, workspace_root.as_deref(), None)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            vec![Event::UpdatesPreviewed {
+                request_id,
+                scope,
+                result,
+            }]
         }
         Command::ApplyUpdates {
             request_id,
