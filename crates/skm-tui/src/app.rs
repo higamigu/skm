@@ -161,6 +161,13 @@ pub struct DiscoverState {
     pub search_request: Option<u64>,
     pub discover_request: Option<u64>,
     pub add_request: Option<u64>,
+    pub preview: Option<skm_core::security::SkillInstallPreview>,
+    pub preview_error: Option<String>,
+    pub preview_loading: bool,
+    pub preview_request: Option<u64>,
+    pub preview_last_move: Option<Instant>,
+    pub public_index_enabled: bool,
+    pub team_catalogs: Vec<String>,
 }
 
 impl Default for DiscoverState {
@@ -181,6 +188,13 @@ impl Default for DiscoverState {
             search_request: None,
             discover_request: None,
             add_request: None,
+            preview: None,
+            preview_error: None,
+            preview_loading: false,
+            preview_request: None,
+            preview_last_move: None,
+            public_index_enabled: false,
+            team_catalogs: Vec::new(),
         }
     }
 }
@@ -327,6 +341,7 @@ pub struct UndoEntry {
     pub scope: LedgerScope,
     pub path: PathBuf,
     pub previous: Option<Vec<u8>>,
+    pub from_add: bool,
 }
 
 pub struct App {
@@ -380,6 +395,7 @@ pub struct App {
     pub selected_hook_agent: usize,
     pub preview_visible: bool,
     pub undo_stack: Vec<UndoEntry>,
+    pending_add_undo: Option<UndoEntry>,
     pub update_available: HashSet<String>,
     pub updates_checked: bool,
     pub agents_selected: usize,
@@ -488,6 +504,7 @@ impl App {
             selected_hook_agent: 0,
             preview_visible: config.tui.preview_pane,
             undo_stack: Vec::new(),
+            pending_add_undo: None,
             update_available: HashSet::new(),
             updates_checked: false,
             agents_selected: 0,
@@ -774,9 +791,75 @@ impl App {
         self.discover.search_loading = true;
         self.discover.last_sent_query = query.clone();
         self.discover.last_edit = None;
+        self.discover.preview = None;
+        self.discover.preview_error = None;
+        self.discover.preview_loading = false;
+        self.discover.preview_request = None;
+        self.discover.preview_last_move = None;
         self.commands.push_back(Command::SearchRegistries {
             request_id: id,
             query,
+        });
+    }
+
+    fn request_discover_preview(&mut self) {
+        self.discover.preview_last_move = None;
+        if !self.preview_visible || self.discover.results.is_empty() {
+            self.discover.preview = None;
+            self.discover.preview_error = None;
+            self.discover.preview_loading = false;
+            self.discover.preview_request = None;
+            return;
+        }
+        let idx = self
+            .discover
+            .selected_result
+            .min(self.discover.results.len() - 1);
+        let hit = self.discover.results[idx].clone();
+        let id = self.next_id();
+        self.discover.preview_request = Some(id);
+        self.discover.preview_loading = true;
+        self.discover.preview = None;
+        self.discover.preview_error = None;
+        self.commands.push_back(Command::PreviewRegistrySkill {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+            provider_id: hit.provider_id,
+            entry: hit.entry,
+        });
+    }
+
+    fn schedule_discover_preview(&mut self) {
+        self.discover.preview = None;
+        self.discover.preview_error = None;
+        self.discover.preview_loading = false;
+        self.discover.preview_request = None;
+        self.discover.preview_last_move = Some(Instant::now());
+    }
+
+    fn invalidate_discover_query_change(&mut self) {
+        self.discover.search_request = None;
+        self.discover.search_loading = false;
+        self.discover.results.clear();
+        self.discover.search_error = None;
+        self.discover.selected_result = 0;
+        self.discover.preview = None;
+        self.discover.preview_error = None;
+        self.discover.preview_loading = false;
+        self.discover.preview_request = None;
+        self.discover.preview_last_move = None;
+    }
+
+    fn capture_add_undo(&mut self) {
+        let Some(path) = self.base_manifest_path() else {
+            return;
+        };
+        self.pending_add_undo = Some(UndoEntry {
+            scope: self.scope,
+            previous: std::fs::read(&path).ok(),
+            path,
+            from_add: true,
         });
     }
 
@@ -804,6 +887,7 @@ impl App {
             self.discover.add_request = Some(id);
             self.discover.add_loading = true;
             self.discover.source_error = None;
+            self.capture_add_undo();
             self.commands.push_back(Command::AddPreset {
                 request_id: id,
                 scope: self.scope,
@@ -832,6 +916,7 @@ impl App {
         let id = self.next_id();
         self.discover.add_request = Some(id);
         self.discover.add_loading = true;
+        self.capture_add_undo();
         self.commands.push_back(Command::AddSourceSkills {
             request_id: id,
             scope: self.scope,
@@ -850,6 +935,7 @@ impl App {
         let id = self.next_id();
         self.discover.add_request = Some(id);
         self.discover.add_loading = true;
+        self.capture_add_undo();
         self.commands.push_back(Command::AddRegistrySkill {
             request_id: id,
             scope: self.scope,
@@ -1224,10 +1310,31 @@ impl App {
                         self.discover.results = hits;
                         self.discover.selected_result = 0;
                         self.discover.search_error = None;
+                        self.request_discover_preview();
                     }
                     Err(e) => {
                         self.discover.results.clear();
                         self.discover.search_error = Some(e);
+                        self.discover.preview = None;
+                        self.discover.preview_error = None;
+                        self.discover.preview_loading = false;
+                        self.discover.preview_request = None;
+                    }
+                }
+            }
+            Event::RegistrySkillPreviewed { request_id, result } => {
+                if self.discover.preview_request != Some(request_id) {
+                    return;
+                }
+                self.discover.preview_loading = false;
+                match result {
+                    Ok(preview) => {
+                        self.discover.preview = Some(preview);
+                        self.discover.preview_error = None;
+                    }
+                    Err(e) => {
+                        self.discover.preview = None;
+                        self.discover.preview_error = Some(e);
                     }
                 }
             }
@@ -1313,14 +1420,17 @@ impl App {
                         let applied = outcome.report.applied_ops;
                         let skipped = outcome.report.skipped_conflicts;
                         self.apply_refresh(outcome.refresh);
-                        let scope = self.scope;
-                        if !self.instant_apply {
-                            self.undo_stack.retain(|e| e.scope != scope);
+                        if let Some(undo) = self.pending_add_undo.take() {
+                            self.undo_stack.push(undo);
                         }
                         self.update_available.clear();
                         self.discover.query.clear();
                         self.discover.source_input.clear();
                         self.discover.results.clear();
+                        self.discover.preview = None;
+                        self.discover.preview_error = None;
+                        self.discover.preview_loading = false;
+                        self.discover.preview_request = None;
                         self.tab = Tab::Matrix;
                         if skipped > 0 {
                             self.toast_error(format!(
@@ -1470,6 +1580,7 @@ impl App {
                 self.modal = Some(ModalState::InstallConfirm);
             }
             crate::worker::AddError::Failed(e) => {
+                self.pending_add_undo = None;
                 self.toast_error(format!("Add failed: {e}"));
                 self.request_refresh();
             }
@@ -1510,6 +1621,7 @@ impl App {
     fn cancel_pending_install(&mut self) {
         self.modal = None;
         if self.pending_install.take().is_some() {
+            self.pending_add_undo = None;
             self.toast_info("Install cancelled");
         }
     }
@@ -1533,6 +1645,7 @@ impl App {
     fn cancel_pending_replace(&mut self) {
         self.modal = None;
         if self.pending_replace.take().is_some() {
+            self.pending_add_undo = None;
             self.toast_info("Add cancelled; existing skills kept");
         }
     }
@@ -1541,14 +1654,17 @@ impl App {
         let added = outcome.added.clone();
         let skipped = outcome.report.skipped_conflicts;
         self.apply_refresh(outcome.refresh);
-        let scope = self.scope;
-        if !self.instant_apply {
-            self.undo_stack.retain(|e| e.scope != scope);
+        if let Some(undo) = self.pending_add_undo.take() {
+            self.undo_stack.push(undo);
         }
         self.update_available.clear();
         self.discover.query.clear();
         self.discover.source_input.clear();
         self.discover.results.clear();
+        self.discover.preview = None;
+        self.discover.preview_error = None;
+        self.discover.preview_loading = false;
+        self.discover.preview_request = None;
         self.tab = Tab::Matrix;
         if skipped > 0 {
             self.toast_error(format!(
@@ -2245,6 +2361,7 @@ impl App {
             scope: self.scope,
             path: path.to_path_buf(),
             previous,
+            from_add: false,
         });
     }
 
@@ -2392,6 +2509,9 @@ impl App {
                 if self.instant_apply {
                     self.toast_info("Undid last change — syncing…");
                     self.request_apply(BTreeMap::new());
+                } else if entry.from_add {
+                    self.toast_info("Reverted add in skm.toml — press s to apply removal");
+                    self.request_refresh();
                 } else {
                     self.toast_info("Undid last staged change");
                     self.request_refresh();
@@ -3277,13 +3397,21 @@ impl App {
         match key.code {
             KeyCode::Up => {
                 if !self.discover.results.is_empty() {
-                    self.discover.selected_result = self.discover.selected_result.saturating_sub(1);
+                    let next = self.discover.selected_result.saturating_sub(1);
+                    if next != self.discover.selected_result {
+                        self.discover.selected_result = next;
+                        self.schedule_discover_preview();
+                    }
                 }
             }
             KeyCode::Down => {
                 if !self.discover.results.is_empty() {
-                    self.discover.selected_result =
+                    let next =
                         (self.discover.selected_result + 1).min(self.discover.results.len() - 1);
+                    if next != self.discover.selected_result {
+                        self.discover.selected_result = next;
+                        self.schedule_discover_preview();
+                    }
                 }
             }
             KeyCode::Enter => match self.discover.focus {
@@ -3320,6 +3448,21 @@ impl App {
                     }
                 }
             },
+            KeyCode::Char('p') if ctrl && !alt && self.discover.focus == DiscoverFocus::Search => {
+                self.preview_visible = !self.preview_visible;
+                if self.preview_visible {
+                    if !self.discover.results.is_empty()
+                        && self.discover.preview.is_none()
+                        && !self.discover.preview_loading
+                    {
+                        self.request_discover_preview();
+                    }
+                } else {
+                    self.discover.preview_loading = false;
+                    self.discover.preview_request = None;
+                    self.discover.preview_last_move = None;
+                }
+            }
             KeyCode::Backspace => match self.discover.focus {
                 DiscoverFocus::Search => {
                     self.discover.query.pop();
@@ -3792,6 +3935,15 @@ impl App {
                 .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(200))
         {
             self.request_search();
+        }
+        if self.tab == Tab::Discover
+            && !self.discover.results.is_empty()
+            && self
+                .discover
+                .preview_last_move
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(200))
+        {
+            self.request_discover_preview();
         }
     }
 }
