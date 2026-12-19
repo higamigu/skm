@@ -498,6 +498,7 @@ pub struct App {
     pending_auto_update_check: bool,
     last_update_check_attempt: Option<Instant>,
     update_check_auto: bool,
+    apply_can_undo: bool,
     pub agents_selected: usize,
     pub agents_show_undetected: bool,
     pub doctor_selected: usize,
@@ -620,6 +621,7 @@ impl App {
             pending_auto_update_check: config.tui.auto_check_updates,
             last_update_check_attempt: None,
             update_check_auto: false,
+            apply_can_undo: false,
             agents_selected: 0,
             agents_show_undetected: true,
             doctor_selected: 0,
@@ -1208,6 +1210,7 @@ impl App {
                 match result {
                     Ok(outcome) => self.finish_apply(outcome),
                     Err(e) => {
+                        self.apply_can_undo = false;
                         self.toast_error(format!("Apply failed: {e}"));
                         self.request_refresh();
                     }
@@ -1664,6 +1667,16 @@ impl App {
     fn finish_apply(&mut self, outcome: ApplyOutcome) {
         let applied_ops = outcome.report.applied_ops;
         let skipped = outcome.report.skipped_conflicts;
+        let apply_can_undo = std::mem::take(&mut self.apply_can_undo);
+        let applied_summary = summarize_applied_ops(&outcome.report.plan)
+            .unwrap_or_else(|| format!("Applied {applied_ops} operation(s)"));
+        let has_scope_undo = self.undo_stack.iter().any(|e| e.scope == self.scope);
+        let undo_hint = if self.instant_apply && applied_ops > 0 && apply_can_undo && has_scope_undo
+        {
+            " · u to undo"
+        } else {
+            ""
+        };
         let mut recipe_warning: Option<String> = None;
         let mut recipe_summary: Option<String> = None;
         // Outputs from this apply replace any earlier run's output for the same hook; several
@@ -1720,17 +1733,19 @@ impl App {
         self.update_available.clear();
         if skipped > 0 {
             self.toast_error(format!(
-                "Applied {applied_ops} operation(s); {skipped} conflict(s) need review"
+                "{applied_summary}; {skipped} conflict(s) need review"
             ));
             if self.modal.is_none() {
                 self.open_diff_modal();
             }
         } else if let Some(warn) = recipe_warning {
-            self.toast_error(format!("Applied {applied_ops} op(s) — recipe note: {warn}"));
+            self.toast_error(format!(
+                "{applied_summary} — recipe note: {warn}{undo_hint}"
+            ));
         } else if let Some(summary) = recipe_summary {
-            self.toast_info(format!("Applied {applied_ops} op(s) — {summary}"));
+            self.toast_info(format!("{applied_summary} — {summary}{undo_hint}"));
         } else {
-            self.toast_info(format!("Applied {applied_ops} operation(s)"));
+            self.toast_info(format!("{applied_summary}{undo_hint}"));
         }
     }
 
@@ -2579,8 +2594,10 @@ impl App {
 
     fn after_manifest_edit(&mut self) {
         if self.instant_apply {
+            self.apply_can_undo = true;
             self.request_apply(BTreeMap::new());
         } else {
+            self.apply_can_undo = false;
             self.request_refresh();
         }
     }
@@ -2720,6 +2737,7 @@ impl App {
             Ok(()) => {
                 if self.instant_apply {
                     self.toast_info("Undid last change — syncing…");
+                    self.apply_can_undo = false;
                     self.request_apply(BTreeMap::new());
                 } else if entry.from_add {
                     self.toast_info("Reverted add in skm.toml — press s to apply removal");
@@ -3721,6 +3739,7 @@ impl App {
                 if self.plan.ops.is_empty() {
                     self.toast_info("No pending operations to apply");
                 } else {
+                    self.apply_can_undo = false;
                     self.request_apply(resolutions);
                 }
             }
@@ -4646,6 +4665,139 @@ fn edit_text_input(
         }
         _ => None,
     }
+}
+
+fn summarize_agent_op(verb: &str, preposition: &str, id: &str, agents: &[String]) -> String {
+    if agents.is_empty() {
+        format!("{verb} '{id}'")
+    } else {
+        format!("{verb} '{id}' {preposition} {}", agents.join(", "))
+    }
+}
+
+fn summarize_applied_ops(plan: &SyncPlan) -> Option<String> {
+    enum Item {
+        Agent {
+            verb: &'static str,
+            preposition: &'static str,
+            id: String,
+            agents: Vec<String>,
+        },
+        Text(String),
+    }
+    let mut merged: Vec<Item> = Vec::new();
+    let push_agent = |merged: &mut Vec<Item>,
+                      verb: &'static str,
+                      preposition: &'static str,
+                      id: &str,
+                      agents: &[String]| {
+        if let Some(Item::Agent {
+            agents: existing_agents,
+            ..
+        }) = merged.iter_mut().find(|item| {
+            matches!(
+                item,
+                Item::Agent { verb: v, preposition: p, id: existing, .. }
+                    if *v == verb && *p == preposition && existing == id
+            )
+        }) {
+            for agent in agents {
+                if !existing_agents.contains(agent) {
+                    existing_agents.push(agent.clone());
+                }
+            }
+        } else {
+            merged.push(Item::Agent {
+                verb,
+                preposition,
+                id: id.to_string(),
+                agents: agents.to_vec(),
+            });
+        }
+    };
+    for op in &plan.ops {
+        match op {
+            SyncOp::Install {
+                artifact_id,
+                agent_ids,
+                ..
+            } => push_agent(&mut merged, "Installed", "for", artifact_id, agent_ids),
+            SyncOp::Update {
+                artifact_id,
+                agent_ids,
+                ..
+            } => push_agent(&mut merged, "Updated", "for", artifact_id, agent_ids),
+            SyncOp::Remove {
+                artifact_id,
+                agent_ids,
+                ..
+            } => push_agent(&mut merged, "Removed", "from", artifact_id, agent_ids),
+            SyncOp::Adopt {
+                artifact_id,
+                agent_ids,
+                ..
+            } => push_agent(&mut merged, "Adopted", "for", artifact_id, agent_ids),
+            SyncOp::UpdateGitExclude { .. } => {
+                merged.push(Item::Text("Updated Git exclude entries".to_string()));
+            }
+            SyncOp::PatchConfig {
+                artifact_kind,
+                artifact_ids,
+                agent_ids,
+                ..
+            } => {
+                let kind = match artifact_kind {
+                    ArtifactKind::Skill => "skill config",
+                    ArtifactKind::Mcp => "MCP config",
+                    ArtifactKind::Hook => "hook config",
+                };
+                let mut line = artifact_ids
+                    .first()
+                    .map(|id| format!("Updated {kind} for '{id}'"))
+                    .unwrap_or_else(|| format!("Updated {kind}"));
+                if !agent_ids.is_empty() {
+                    line.push_str(&format!(" ({})", agent_ids.join(", ")));
+                }
+                merged.push(Item::Text(line));
+            }
+            SyncOp::RunHookRecipe {
+                hook_id,
+                action,
+                agent_ids,
+                ..
+            } => {
+                let verb = match action {
+                    RecipeAction::Install => "Installed recipe",
+                    RecipeAction::Uninstall => "Uninstalled recipe",
+                };
+                push_agent(&mut merged, verb, "for", hook_id, agent_ids);
+            }
+            SyncOp::SkipConflict { .. } | SyncOp::Notice { .. } => {}
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    let total = merged.len();
+    let summaries: Vec<String> = merged
+        .into_iter()
+        .take(2)
+        .map(|item| match item {
+            Item::Agent {
+                verb,
+                preposition,
+                id,
+                agents,
+            } => summarize_agent_op(verb, preposition, &id, &agents),
+            Item::Text(text) => text,
+        })
+        .collect();
+    let extra = total.saturating_sub(summaries.len());
+    let mut out = summaries.join("; ");
+    if extra > 0 {
+        out.push_str(&format!(" (+{extra} more)"));
+    }
+    Some(out)
 }
 
 pub fn toggle_agent_in_selection(selection: &AgentSelection, agent_id: &str) -> AgentSelection {
