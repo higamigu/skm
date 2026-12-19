@@ -555,7 +555,6 @@ fn registry_search_and_add_uses_static_catalog_references() {
             {
                 "id": "beta-skill",
                 "name": "Beta Skill",
-                "description": "Beta from catalog",
                 "tags": ["review"],
                 "verified": true,
                 "source": toml_path(&bare),
@@ -621,6 +620,8 @@ enabled = true
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("beta-skill"), "stdout: {stdout}");
+    assert!(stdout.contains("[verified]"), "stdout: {stdout}");
+    assert!(stdout.contains("Beta test skill"), "stdout: {stdout}");
     assert!(stdout.contains("AUTHOR"), "stdout: {stdout}");
     assert!(stdout.contains("INSTALLS"), "stdout: {stdout}");
     assert!(stdout.contains("DESCRIPTION"), "stdout: {stdout}");
