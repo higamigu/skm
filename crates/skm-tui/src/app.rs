@@ -4218,6 +4218,20 @@ impl App {
         let parsed = (|| -> Result<(String, HookSpec), String> {
             let id = form.id.trim().to_string();
             skm_core::store::validate_skill_id(&id).map_err(|e| e.to_string())?;
+            let exists = self
+                .status
+                .as_ref()
+                .map(|status| status.hook_rows.iter().any(|row| row.hook_id == id))
+                .unwrap_or_else(|| {
+                    self.base_manifest_path()
+                        .and_then(|path| Manifest::load(&path).ok())
+                        .is_some_and(|manifest| manifest.hooks.contains_key(&id))
+                });
+            if exists {
+                return Err(format!(
+                    "hook '{id}' already exists; choose a different ID or remove it first"
+                ));
+            }
             let command = form.command.trim().to_string();
             if command.is_empty() {
                 return Err("command is required for a native hook".to_string());
@@ -4682,6 +4696,13 @@ impl App {
     }
 
     fn handle_hooks_key(&mut self, key: KeyEvent) {
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('+') | KeyCode::Char('n'))
+        {
+            self.open_hook_add_form();
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('d') {
             self.scroll_preview(10);

@@ -2821,6 +2821,61 @@ exit 0
     )
 }
 
+#[test]
+fn missing_recipe_binary_guidance_is_surfaced_in_hooks_recipes() {
+    let env = TestEnv::new();
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("missing-tool.toml"),
+        r#"
+schema_version = 1
+id = "missing-tool"
+name = "Missing Tool"
+description = "Recipe whose binary is absent"
+binary = "definitely-not-installed-skm-test"
+homepage = "https://example.com/missing-tool"
+install_hint = "Install missing-tool from https://example.com/missing-tool and retry."
+"#,
+    )
+    .unwrap();
+    let ws = TempDir::new().unwrap();
+    let json = env.skm(ws.path(), &["hooks", "recipes", "--json"]);
+    assert!(
+        json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["recipe_id"] == "missing-tool")
+        .unwrap();
+    assert_eq!(row["binary_found"], false, "{row}");
+    assert_eq!(row["homepage"], "https://example.com/missing-tool", "{row}");
+    assert!(
+        row["install_hint"]
+            .as_str()
+            .unwrap()
+            .contains("Install missing-tool"),
+        "{row}"
+    );
+
+    let human = env.skm(ws.path(), &["hooks", "recipes"]);
+    assert!(human.status.success());
+    let out = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        out.contains("missing-tool install: Install missing-tool"),
+        "{out}"
+    );
+    assert!(
+        out.contains("missing-tool homepage: https://example.com/missing-tool"),
+        "{out}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn generic_recipe_metadata_is_surfaced_in_recipes_and_hook_listings() {

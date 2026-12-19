@@ -2652,6 +2652,86 @@ agents = ["claude"]
 }
 
 #[tokio::test]
+async fn tui_hooks_tab_add_form_and_missing_binary_guidance() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let recipes_dir = env.paths.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("missing-tool.toml"),
+        r#"
+schema_version = 1
+id = "missing-tool"
+name = "Missing Tool"
+description = "Demo recipe with a missing binary"
+category = "hook"
+binary = "definitely-not-installed-skm-test"
+homepage = "https://example.com/missing-tool"
+install_hint = "Install missing-tool from https://example.com/missing-tool and retry."
+"#,
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('6'));
+    let idx = app
+        .hook_items()
+        .iter()
+        .position(|item| item.id() == "missing-tool")
+        .expect("custom recipe should be listed");
+    app.selected_hook = idx;
+    let preview = render_text(&app, 220, 35);
+    assert!(preview.contains("NOT FOUND on PATH"), "{preview}");
+    assert!(
+        preview.contains("homepage: https://example.com/missing-tool"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("install hint: Install missing-tool"),
+        "{preview}"
+    );
+
+    press(&mut app, KeyCode::Char('+'));
+    let form = render_text(&app, 140, 35);
+    assert!(form.contains("Add Native Command Hook"), "{form}");
+    assert!(form.contains("pre_tool_use"), "{form}");
+    type_text(&mut app, "post-lint");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Right); // pre_tool_use -> post_tool_use
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Bash");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "echo lint-done");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "claude");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[hooks.post-lint]"), "{manifest}");
+    assert!(manifest.contains("event = \"post_tool_use\""), "{manifest}");
+    assert!(manifest.contains("matcher = \"Bash\""), "{manifest}");
+    assert!(
+        manifest.contains("command = \"echo lint-done\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("agents = [\"claude\"]"), "{manifest}");
+    assert!(
+        app.hook_items().iter().any(|item| item.id() == "post-lint"),
+        "new hook should appear in the Hooks tab"
+    );
+
+    // Instant-mode add is undoable and removes the manifest entry again.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(!manifest.contains("[hooks.post-lint]"), "{manifest}");
+}
+
+#[tokio::test]
 async fn preview_drawer_sanitizes_control_and_bidi_sequences() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     let description = "Safe description";
