@@ -2200,7 +2200,7 @@ async fn install_confirm_modal_renders_warnings_scrolls_cancels_and_preserves_sc
         "expected warning modal title:\n{screen}"
     );
     assert!(
-        screen.contains("Project ("),
+        screen.contains("Scope: Project"),
         "modal must show original Project scope even after toggling self.scope:\n{screen}"
     );
     assert!(screen.contains("[HIGH]"), "{screen}");
