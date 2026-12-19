@@ -1147,6 +1147,7 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|hit| {
                 let e = &hit.entry;
+                let leaf = e.id.rsplit('/').next().unwrap_or(&e.id);
                 let mut spans = vec![
                     Span::styled(
                         format!("{} ", hit.provider_id),
@@ -1154,13 +1155,24 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     Span::styled(e.id.clone(), Style::default().add_modifier(Modifier::BOLD)),
                 ];
-                if !e.name.is_empty() && e.name != e.id {
+                if let Some(installs) = e.installs {
+                    spans.push(Span::styled(
+                        format!("  [{}]", skm_core::registry::format_install_count(installs)),
+                        Style::default().fg(Color::Green),
+                    ));
+                }
+                if !e.name.is_empty() && !e.name.eq_ignore_ascii_case(leaf) && e.name != e.id {
                     spans.push(Span::styled(
                         format!(" — {}", e.name),
                         Style::default().fg(Color::Cyan),
                     ));
                 }
-                if let Some(desc) = &e.description {
+                if let Some(desc) = e
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                {
                     spans.push(Span::styled(
                         format!("  {desc}"),
                         Style::default().fg(Color::DarkGray),
