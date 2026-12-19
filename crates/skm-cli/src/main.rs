@@ -874,6 +874,9 @@ enum Commands {
         /// Look up in global scope instead of checking project scope first
         #[arg(short, long)]
         global: bool,
+        /// Allow editing a skill stored in skm's shared content cache (not recommended)
+        #[arg(short, long)]
+        force: bool,
     },
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
@@ -1398,7 +1401,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let update = if validated.is_empty() {
                 SkillAgentUpdate::EnableAll
             } else {
-                SkillAgentUpdate::EnableAgents(validated)
+                SkillAgentUpdate::EnableAgents(validated.clone())
             };
             let next = match engine.set_skill_agents(scope, ws, &id, update, local) {
                 Ok(sel) => sel,
@@ -1418,6 +1421,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 "Enabled skill '{id}' in {scope_label} (targets: {})",
                 format_agent_selection(&next)
             );
+            warn_if_inactive_agents(&engine, ws, &validated);
             if !no_sync {
                 let report =
                     run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
@@ -1440,7 +1444,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
             let validated = dedup_validated_agents(&engine, ws, &agents)?;
-            let update = if validated.is_empty() {
+            let disable_all = validated.is_empty();
+            let update = if disable_all {
                 SkillAgentUpdate::DisableAll
             } else {
                 SkillAgentUpdate::DisableAgents(validated)
@@ -1459,10 +1464,16 @@ async fn run(cli: Cli) -> Result<i32> {
                     ));
                 }
             };
-            println!(
-                "Disabled skill '{id}' in {scope_label} (targets: {})",
-                format_agent_selection(&next)
-            );
+            if disable_all {
+                println!(
+                    "Disabled skill '{id}' in {scope_label} (targets: none — skill remains in manifest; use `skm remove {id}` to remove it)"
+                );
+            } else {
+                println!(
+                    "Disabled skill '{id}' in {scope_label} (targets: {})",
+                    format_agent_selection(&next)
+                );
+            }
             if !no_sync {
                 let report =
                     run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
@@ -1543,10 +1554,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 ))
             })?;
             open_path_in_os(&dir)?;
-            println!("Opened {}", dir.display());
+            let fallback_note =
+                if !global && workspace_root.is_some() && inspected.scope == LedgerScope::Global {
+                    " (global)"
+                } else {
+                    ""
+                };
+            println!("Opened {}{fallback_note}", dir.display());
             Ok(0)
         }
-        Some(Commands::Edit { id, global }) => {
+        Some(Commands::Edit { id, global, force }) => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
@@ -1563,9 +1580,19 @@ async fn run(cli: Cli) -> Result<i32> {
                 )));
             }
             if inspected.is_store_copy {
+                if !force {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "skill '{id}' is stored in skm's shared content cache ({}); editing it in place affects every project sharing this blob and breaks its content hash. Copy it to a local directory and add that path, or re-run with `--force` to edit the cached copy anyway.",
+                        dir.display()
+                    )));
+                }
                 eprintln!(
-                    "Note: '{id}' is a remote skill stored in skm's managed cache; edits here may be overwritten on update."
+                    "Warning: editing '{id}' directly in skm's shared content cache ({}); changes affect all projects using this blob and may be overwritten on update.",
+                    dir.display()
                 );
+            }
+            if !global && workspace_root.is_some() && inspected.scope == LedgerScope::Global {
+                eprintln!("Opening global skill '{id}' (global)");
             }
             open_file_in_editor(&skill_md)?;
             Ok(0)
@@ -3156,24 +3183,33 @@ fn inspect_skill_resolved(
 }
 
 fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: &Ansi) -> String {
+    use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
     use std::fmt::Write;
 
     let mut out = String::new();
+    let clean_id = sanitize_remote_text(&info.id);
     let heading = match info
         .name
         .as_deref()
-        .map(str::trim)
+        .map(sanitize_remote_text)
         .filter(|n| !n.is_empty())
     {
-        Some(name) if name != info.id => format!("{} ({})", ansi.bold(name), info.id),
-        _ => ansi.bold(&info.id),
+        Some(name) if name != clean_id => format!("{} ({clean_id})", ansi.bold(&name)),
+        _ => ansi.bold(&clean_id),
     };
     let _ = writeln!(out, "Skill:       {heading}");
+
+    if !info.enabled {
+        let _ = writeln!(
+            out,
+            "Status:      disabled (`enabled = false`; run `skm enable {clean_id}` to re-enable)"
+        );
+    }
 
     if let Some(desc) = info
         .description
         .as_deref()
-        .map(str::trim)
+        .map(sanitize_remote_text)
         .filter(|d| !d.is_empty())
     {
         let _ = writeln!(out, "Description: {desc}");
@@ -3187,33 +3223,33 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
 
     let origin_text = match info.origin.as_str() {
         "registry" => match &info.registry {
-            Some(reg) => format!("registry ({reg})"),
+            Some(reg) => format!("registry ({})", sanitize_remote_text(reg)),
             None => "registry".to_string(),
         },
         "preset" => match &info.from_preset {
-            Some(preset) => format!("preset ({preset})"),
+            Some(preset) => format!("preset ({})", sanitize_remote_text(preset)),
             None => "preset".to_string(),
         },
-        other => other.to_string(),
+        other => sanitize_remote_text(other),
     };
     let _ = writeln!(out, "Origin:      {origin_text}");
 
     if let Some(source) = &info.source {
         let readable = if info.origin == "local" {
-            source.clone()
+            sanitize_remote_text(source)
         } else {
-            shorten_source(source)
+            sanitize_remote_text(&shorten_source(source))
         };
         let mut parts = vec![readable];
         if let Some(r) = &info.ref_name {
-            parts.push(format!("ref: {r}"));
+            parts.push(format!("ref: {}", sanitize_remote_text(r)));
         }
         if let Some(sub) = &info.subpath {
-            parts.push(format!("subpath: {sub}"));
+            parts.push(format!("subpath: {}", sanitize_remote_text(sub)));
         }
         if let Some(commit) = &info.locked_commit {
             let short = &commit[..commit.len().min(10)];
-            parts.push(format!("commit: {short}"));
+            parts.push(format!("commit: {}", sanitize_remote_text(short)));
         }
         let _ = writeln!(out, "Source:      {}", parts.join("  "));
     }
@@ -3225,18 +3261,27 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
     let _ = writeln!(out, "Agents:      {agents_text}");
 
     if !info.files.is_empty() {
-        if info.files.len() <= 3 {
-            let _ = writeln!(out, "Files:       {}", info.files.join(", "));
+        let clean_files: Vec<String> = info.files.iter().map(|f| sanitize_remote_text(f)).collect();
+        if clean_files.len() <= 3 && info.files_truncated == 0 {
+            let _ = writeln!(out, "Files:       {}", clean_files.join(", "));
         } else {
-            let _ = writeln!(out, "Files ({}):", info.files.len());
-            for f in &info.files {
+            let total = clean_files.len() + info.files_truncated;
+            let _ = writeln!(out, "Files ({total}):");
+            for f in &clean_files {
                 let _ = writeln!(out, "  - {f}");
+            }
+            if info.files_truncated > 0 {
+                let _ = writeln!(out, "  … and {} more file(s)", info.files_truncated);
             }
         }
     }
 
     if let Some(err) = &info.parse_error {
-        let _ = writeln!(out, "Warning:     frontmatter parse error: {err}");
+        let _ = writeln!(
+            out,
+            "Warning:     frontmatter parse error: {}",
+            sanitize_remote_text(err)
+        );
     }
 
     if include_content {
@@ -3244,8 +3289,9 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
         let _ = writeln!(out, "{}", ansi.dim("--- SKILL.md ---"));
         match &info.skill_md {
             Some(md) => {
-                out.push_str(md);
-                if !md.ends_with('\n') {
+                let sanitized = sanitize_terminal_multiline(md);
+                out.push_str(&sanitized);
+                if !sanitized.ends_with('\n') {
                     out.push('\n');
                 }
             }
@@ -3269,8 +3315,10 @@ fn open_path_in_os(path: &Path) -> Result<()> {
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("explorer");
-        c.arg(path);
+        // `explorer.exe` frequently exits with status 1 even on success; `cmd /C start ""`
+        // opens the directory via the shell association and reports actual launch failures.
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(path);
         c
     };
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -3305,13 +3353,23 @@ fn open_file_in_editor(path: &Path) -> Result<()> {
                     .into(),
             )
         })?;
-    let parts = split_editor_command(&editor_raw);
+    let parts = split_editor_command(&editor_raw)?;
     let Some((prog, args)) = parts.split_first() else {
         return Err(SkmError::InvalidArgument("empty $EDITOR value".into()));
     };
-    let status = std::process::Command::new(prog)
-        .args(args)
-        .arg(path)
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(prog).args(args).arg(path);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = std::process::Command::new(prog);
+        c.args(args).arg(path);
+        c
+    };
+    let status = cmd
         .status()
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch editor '{prog}': {e}")))?;
     if !status.success() {
@@ -3323,7 +3381,7 @@ fn open_file_in_editor(path: &Path) -> Result<()> {
 }
 
 /// Splits an `$EDITOR` string like `code --wait` or `"/path/with spaces/ed" -w` into tokens.
-fn split_editor_command(raw: &str) -> Vec<String> {
+fn split_editor_command(raw: &str) -> Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -3340,10 +3398,15 @@ fn split_editor_command(raw: &str) -> Vec<String> {
             None => cur.push(ch),
         }
     }
+    if let Some(q) = quote {
+        return Err(SkmError::InvalidArgument(format!(
+            "unclosed quote ({q}) in $VISUAL/$EDITOR command"
+        )));
+    }
     if !cur.is_empty() {
         tokens.push(cur);
     }
-    tokens
+    Ok(tokens)
 }
 
 fn dedup_validated_agents(
@@ -3372,6 +3435,29 @@ fn format_agent_selection(selection: &AgentSelection) -> String {
     }
 }
 
+fn warn_if_inactive_agents(engine: &Engine, workspace_root: Option<&Path>, requested: &[String]) {
+    if requested.is_empty() {
+        return;
+    }
+    if let Ok(probed) = probe_agents(&engine.paths, &engine.config, workspace_root) {
+        let inactive: Vec<&str> = requested
+            .iter()
+            .filter(|id| {
+                !probed
+                    .iter()
+                    .any(|a| a.descriptor.id == **id && a.state.included_in_sync())
+            })
+            .map(String::as_str)
+            .collect();
+        if !inactive.is_empty() {
+            eprintln!(
+                "Note: agent(s) not currently active (ignored or not detected): {} — run `skm agents` to inspect or pin them.",
+                inactive.join(", ")
+            );
+        }
+    }
+}
+
 fn print_add_target_agents(
     engine: &Engine,
     workspace_root: Option<&Path>,
@@ -3380,6 +3466,7 @@ fn print_add_target_agents(
     match selection {
         Some(sel) => {
             println!("Target agents: {}", format_agent_selection(sel));
+            warn_if_inactive_agents(engine, workspace_root, sel.referenced_agents());
         }
         None => {
             let active: Vec<String> = probe_agents(&engine.paths, &engine.config, workspace_root)

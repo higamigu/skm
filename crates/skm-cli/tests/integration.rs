@@ -3491,4 +3491,92 @@ ignored = ["agy", "codex", "cursor", "pi"]
             "{opened_path}"
         );
     }
+
+    // B2: `skm show` neutralizes terminal escape sequences in frontmatter and SKILL.md body.
+    let tricky_dir = ws.path().join("skills-src/tricky");
+    std::fs::create_dir_all(&tricky_dir).unwrap();
+    std::fs::write(
+        tricky_dir.join("SKILL.md"),
+        "---\nname: tricky\ndescription: \"Safe \\u001b]0;pwned\\u0007 desc\"\n---\nVisible \x1b[8mHIDDEN-INSTRUCTION\x1b[0m\n",
+    )
+    .unwrap();
+    assert!(
+        env.skm(
+            ws.path(),
+            &["add", "./skills-src/tricky", "--agent", "claude"]
+        )
+        .status
+        .success()
+    );
+    let tricky_show = env.skm(ws.path(), &["show", "tricky"]);
+    assert!(tricky_show.status.success());
+    let tricky_out = String::from_utf8_lossy(&tricky_show.stdout);
+    assert!(
+        !tricky_out.contains('\x1b'),
+        "raw ESC leaked:\n{tricky_out}"
+    );
+    assert!(
+        !tricky_out.contains('\x07'),
+        "raw BEL leaked:\n{tricky_out}"
+    );
+    assert!(tricky_out.contains("HIDDEN-INSTRUCTION"), "{tricky_out}");
+    assert!(tricky_out.contains("\\u{1b}"), "{tricky_out}");
+
+    // `skm add --agent` targeting an ignored agent prints an inactive-agent note on stderr.
+    let ignored_add = env.skm(
+        ws.path(),
+        &["add", "./skills-src/guide", "--agent", "codex", "--replace"],
+    );
+    assert!(ignored_add.status.success());
+    let ignored_err = String::from_utf8_lossy(&ignored_add.stderr);
+    assert!(
+        ignored_err.contains("not currently active") && ignored_err.contains("codex"),
+        "{ignored_err}"
+    );
+
+    // Project -> Global fallback on `skm show`.
+    let global_skill_dir = env.home_dir.join("global-skill");
+    std::fs::create_dir_all(&global_skill_dir).unwrap();
+    std::fs::write(
+        global_skill_dir.join("SKILL.md"),
+        "---\nname: globalskill\ndescription: Lives globally.\n---\n# Global\n",
+    )
+    .unwrap();
+    assert!(
+        env.skm(
+            ws.path(),
+            &["add", global_skill_dir.to_str().unwrap(), "-g"]
+        )
+        .status
+        .success()
+    );
+    let fallback_show = env.skm(ws.path(), &["show", "globalskill"]);
+    assert!(fallback_show.status.success());
+    let fallback_out = String::from_utf8_lossy(&fallback_show.stdout);
+    assert!(fallback_out.contains("global scope"), "{fallback_out}");
+
+    // Remote Git skill: `skm edit` refuses editing the shared store blob without `--force`.
+    let remote_repo = TempDir::new().unwrap();
+    init_git_workspace(remote_repo.path());
+    std::fs::write(
+        remote_repo.path().join("SKILL.md"),
+        "---\nname: remoteone\ndescription: Remote git skill.\n---\n# Remote\n",
+    )
+    .unwrap();
+    git(remote_repo.path(), &["add", "."]);
+    git(remote_repo.path(), &["commit", "-m", "add remoteone"]);
+    let remote_url = format!("file://{}", remote_repo.path().display());
+    assert!(
+        env.skm(ws.path(), &["add", &remote_url, "--agent", "claude"])
+            .status
+            .success()
+    );
+    let refuse_edit = env.skm_with_env(
+        ws.path(),
+        &["edit", "remoteone"],
+        &[("VISUAL", ""), ("EDITOR", "true")],
+    );
+    assert!(!refuse_edit.status.success());
+    let refuse_err = String::from_utf8_lossy(&refuse_edit.stderr);
+    assert!(refuse_err.contains("--force"), "{refuse_err}");
 }
