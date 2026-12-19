@@ -17,7 +17,7 @@ use crate::adapters::patcher::{
 };
 use crate::agents::{AgentState, ResolvedAgent, load_descriptors, probe_agents};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig};
-use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md};
+use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md, parse_skill_md_str};
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
     remove_managed_target,
@@ -403,6 +403,47 @@ impl SkillAddPlan {
     pub fn target_manifest(&self) -> &Path {
         &self.target_manifest
     }
+
+    /// Overrides the target agent selection for every planned skill entry.
+    pub fn with_agents(mut self, selection: AgentSelection) -> Self {
+        for (_, spec) in &mut self.entries {
+            spec.agents = Some(selection.clone());
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillAgentUpdate {
+    EnableAll,
+    EnableAgents(Vec<String>),
+    DisableAll,
+    DisableAgents(Vec<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillInspection {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub scope: LedgerScope,
+    pub workspace_root: Option<PathBuf>,
+    pub origin: String,
+    pub source: Option<String>,
+    pub ref_name: Option<String>,
+    pub subpath: Option<String>,
+    pub registry: Option<String>,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+    pub agents: AgentSelection,
+    pub active_agents: Vec<String>,
+    pub locked_commit: Option<String>,
+    pub content_hash: Option<String>,
+    pub materialized_dir: Option<PathBuf>,
+    pub is_store_copy: bool,
+    pub files: Vec<String>,
+    pub skill_md: Option<String>,
+    pub parse_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3313,6 +3354,200 @@ impl Engine {
             purge_store,
             false,
         )
+    }
+
+    /// Updates the target agent selection for an existing skill in the manifest.
+    pub fn set_skill_agents(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_id: &str,
+        update: SkillAgentUpdate,
+        local_override_file: bool,
+    ) -> Result<AgentSelection> {
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            &local_path
+        } else {
+            &base_path
+        };
+
+        let (resolved, _, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+
+        let (current, was_disabled) = if let Some(entry) = resolved.skills.get(skill_id) {
+            (entry.agents.clone(), false)
+        } else {
+            // Check whether the skill exists in the manifest with `enabled = false`.
+            let base_m = Manifest::load(&base_path)?;
+            let local_m = if local_path.exists() {
+                Some(Manifest::load(&local_path)?)
+            } else {
+                None
+            };
+            let disabled_spec = local_m
+                .as_ref()
+                .and_then(|m| m.skills.get(skill_id))
+                .or_else(|| base_m.skills.get(skill_id))
+                .filter(|s| s.enabled == Some(false));
+            match (disabled_spec, &update) {
+                (Some(spec), SkillAgentUpdate::EnableAll | SkillAgentUpdate::EnableAgents(_)) => (
+                    spec.agents
+                        .clone()
+                        .unwrap_or(AgentSelection::Only(Vec::new())),
+                    true,
+                ),
+                _ => return Err(SkmError::UnknownSkill(skill_id.to_string())),
+            }
+        };
+
+        let next = match update {
+            SkillAgentUpdate::EnableAll => AgentSelection::All,
+            SkillAgentUpdate::EnableAgents(agents) => current.enable_agents(&agents),
+            SkillAgentUpdate::DisableAll => AgentSelection::Only(Vec::new()),
+            SkillAgentUpdate::DisableAgents(agents) => current.disable_agents(&agents),
+        };
+
+        crate::manifest::set_skill_agents_in_manifest(target_manifest, skill_id, &next)?;
+        if was_disabled {
+            crate::manifest::set_skill_enabled_in_manifest(target_manifest, skill_id, true)?;
+        }
+        Ok(next)
+    }
+
+    /// Inspects an installed/configured skill's metadata, supporting files, and `SKILL.md` contents.
+    pub fn inspect_skill(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_id: &str,
+    ) -> Result<SkillInspection> {
+        let (resolved, lockfile, _) =
+            self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        let entry = resolved
+            .skills
+            .get(skill_id)
+            .ok_or_else(|| SkmError::UnknownSkill(skill_id.to_string()))?;
+
+        let probed = probe_agents(&self.paths, &self.config, workspace_root)?;
+        let active_agents: Vec<String> = probed
+            .iter()
+            .filter(|a| a.state.included_in_sync() && entry.agents.matches(&a.descriptor.id))
+            .map(|a| a.descriptor.id.clone())
+            .collect();
+
+        let locked = lockfile.find_skill(skill_id);
+        let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
+        let content_hash = locked.map(|l| l.content_hash.clone());
+        let store_path = locked
+            .map(|l| self.store.blob_path_for_hash(&l.content_hash))
+            .filter(|p| p.is_dir());
+
+        let origin = if entry.spec.path.is_some() {
+            "local"
+        } else if entry.from_preset.is_some() {
+            "preset"
+        } else if entry.spec.registry.is_some() {
+            "registry"
+        } else {
+            "git"
+        }
+        .to_string();
+
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
+        let local_dir = entry
+            .spec
+            .path
+            .as_deref()
+            .map(|raw| resolve_local_path(&base_dir, raw))
+            .filter(|p| p.is_dir());
+        let (materialized_dir, is_store_copy) = if let Some(local) = local_dir {
+            (Some(local), false)
+        } else if let Some(store) = store_path {
+            (Some(store), true)
+        } else {
+            (None, false)
+        };
+
+        let mut files = Vec::new();
+        let mut skill_md = None;
+        let mut name = None;
+        let mut description = None;
+        let mut parse_error = None;
+
+        if let Some(dir) = &materialized_dir {
+            let md_path = dir.join("SKILL.md");
+            if md_path.is_file() {
+                match std::fs::read_to_string(&md_path) {
+                    Ok(raw) => {
+                        match parse_skill_md_str(&raw, &md_path) {
+                            Ok(parsed) => {
+                                name = Some(parsed.frontmatter.name);
+                                description = parsed.frontmatter.description;
+                            }
+                            Err(e) => parse_error = Some(e.to_string()),
+                        }
+                        skill_md = Some(raw);
+                    }
+                    Err(e) => parse_error = Some(e.to_string()),
+                }
+            }
+            for walk_entry in walkdir::WalkDir::new(dir)
+                .into_iter()
+                .filter_entry(|e| e.file_name() != ".git")
+                .flatten()
+            {
+                if !walk_entry.file_type().is_file() {
+                    continue;
+                }
+                if let Ok(rel) = walk_entry.path().strip_prefix(dir) {
+                    let rel_str = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if rel_str != "SKILL.md" && !rel_str.is_empty() {
+                        files.push(rel_str);
+                    }
+                }
+            }
+            files.sort();
+        }
+
+        let source = entry
+            .spec
+            .path
+            .clone()
+            .or_else(|| entry.spec.source.clone());
+
+        Ok(SkillInspection {
+            id: skill_id.to_string(),
+            name,
+            description,
+            scope,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            origin,
+            source,
+            ref_name: entry.spec.ref_name.clone(),
+            subpath: entry.spec.subpath.clone(),
+            registry: entry.spec.registry.clone(),
+            from_preset: entry.from_preset.clone(),
+            is_local_override: entry.is_local_override,
+            agents: entry.agents.clone(),
+            active_agents,
+            locked_commit,
+            content_hash,
+            materialized_dir,
+            is_store_copy,
+            files,
+            skill_md,
+            parse_error,
+        })
     }
 
     pub fn remove_skill_with_force(
@@ -6683,5 +6918,104 @@ agents = ["claude"]
                 .iter()
                 .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3))
         );
+    }
+
+    #[test]
+    fn engine_set_skill_agents_and_inspect_skill() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        let skill_dir = ws.join("local-skills/helper");
+        std::fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: helper\ndescription: Helps with workflows.\n---\n# Helper\nFollow steps.\n",
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+        let plan = engine
+            .plan_add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: "./local-skills/helper",
+                    skill_filter: None,
+                    skill_filters: &[],
+                    all_skills: false,
+                    ref_name: None,
+                    local_override_file: false,
+                    replace: false,
+                },
+            )
+            .unwrap()
+            .with_agents(AgentSelection::Only(vec!["claude".into()]));
+        engine.apply_skill_add_plan(&plan, false).unwrap();
+
+        let inspected = engine
+            .inspect_skill(LedgerScope::Project, Some(&ws), "helper")
+            .unwrap();
+        assert_eq!(inspected.id, "helper");
+        assert_eq!(inspected.name.as_deref(), Some("helper"));
+        assert_eq!(
+            inspected.description.as_deref(),
+            Some("Helps with workflows.")
+        );
+        assert_eq!(inspected.origin, "local");
+        assert!(!inspected.is_store_copy);
+        assert_eq!(
+            inspected.agents,
+            AgentSelection::Only(vec!["claude".into()])
+        );
+        assert_eq!(inspected.files, vec!["scripts/run.sh".to_string()]);
+        assert!(inspected.skill_md.as_deref().unwrap().contains("# Helper"));
+
+        let next = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "helper",
+                SkillAgentUpdate::EnableAgents(vec!["opencode".into()]),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            next,
+            AgentSelection::Only(vec!["claude".into(), "opencode".into()])
+        );
+
+        let next = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "helper",
+                SkillAgentUpdate::DisableAgents(vec!["claude".into()]),
+                false,
+            )
+            .unwrap();
+        assert_eq!(next, AgentSelection::Only(vec!["opencode".into()]));
+
+        let next = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "helper",
+                SkillAgentUpdate::EnableAll,
+                false,
+            )
+            .unwrap();
+        assert_eq!(next, AgentSelection::All);
+
+        let next = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "helper",
+                SkillAgentUpdate::DisableAll,
+                false,
+            )
+            .unwrap();
+        assert_eq!(next, AgentSelection::Only(vec![]));
     }
 }
