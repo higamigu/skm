@@ -2658,6 +2658,54 @@ ignored = ["codex", "cursor"]
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn rtk_doctor_passes_when_only_unmarked_agents_agy_and_pi_are_installed() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["agy", "pi"]
+ignored = ["claude", "codex", "cursor", "opencode"]
+"#,
+    );
+
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+
+    let enable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "rtk", "-g"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        enable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+
+    // `rtk init --show` only reports Claude/OpenCode/Cursor, so none of its `[ok]` patterns match
+    // when only agy and pi are installed; doctor must still pass cleanly.
+    let doc = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &path_env)]);
+    assert!(
+        doc.status.success(),
+        "doctor should pass for agy/pi-only rtk install, got status {:?}: {}",
+        doc.status.code(),
+        String::from_utf8_lossy(&doc.stdout)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(
+        !doc_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "recipe_status_failed"),
+        "agy/pi-only rtk install must not report recipe_status_failed: {doc_json}"
+    );
+}
+
 /// Upgrading from a ledger written before per-agent rtk keys: the single `recipe:rtk` entry
 /// listed every matched agent, but its one `rtk init --global` only set up the Claude hook.
 #[cfg(unix)]
