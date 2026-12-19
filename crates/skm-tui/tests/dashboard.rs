@@ -5,7 +5,7 @@ use skm_core::config::AppPaths;
 use skm_core::engine::plan::SyncOp;
 use skm_core::engine::{CellStatus, ConflictKey, ConflictResolution};
 use skm_core::ledger::LedgerScope;
-use skm_tui::app::{App, CellGlyph, ModalState, Tab};
+use skm_tui::app::{App, CellGlyph, DiscoverFocus, ModalState, Tab};
 use skm_tui::ui;
 use skm_tui::worker::{Command, Event, Worker};
 use std::path::{Path, PathBuf};
@@ -2461,6 +2461,88 @@ monochrome = true
             "ASCII mode leaked non-ASCII glyph {forbidden:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn text_inputs_support_cursor_editing_word_deletion_and_bracketed_paste() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("alpha", "alpha", "Alpha", "# Alpha");
+    env.write_skill("beta", "beta", "Beta", "# Beta");
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let mut app = env.new_app();
+
+    // Matrix filter: navigation, deletion, word deletion, clear, and paste.
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "alpha beta");
+    press(&mut app, KeyCode::Home);
+    type_text(&mut app, ">");
+    assert_eq!(app.filter, ">alpha beta");
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Delete);
+    assert_eq!(app.filter, ">alpha bet");
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.filter, ">alpha be");
+    ctrl(&mut app, 'w');
+    assert_eq!(app.filter, ">alpha ");
+    ctrl(&mut app, 'a');
+    assert_eq!(app.filter_cursor, 0);
+    ctrl(&mut app, 'e');
+    assert_eq!(app.filter_cursor, app.filter.chars().count());
+    app.handle_paste("  gamma\n\t");
+    assert_eq!(app.filter, ">alpha   gamma  ");
+    ctrl(&mut app, 'u');
+    assert_eq!(app.filter, "");
+    assert_eq!(app.filter_cursor, 0);
+    press(&mut app, KeyCode::Enter);
+
+    // Discover search input.
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "hello world");
+    ctrl(&mut app, 'w');
+    assert_eq!(app.discover.query, "hello ");
+    press(&mut app, KeyCode::Home);
+    type_text(&mut app, ">>");
+    assert_eq!(app.discover.query, ">>hello ");
+    ctrl(&mut app, 'k');
+    assert_eq!(app.discover.query, ">>");
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Delete);
+    assert_eq!(app.discover.query, ">");
+    press(&mut app, KeyCode::Right);
+    app.handle_paste("  https://github.com/acme/skills\n");
+    assert_eq!(app.discover.query, ">  https://github.com/acme/skills ");
+    assert!(app.discover.last_edit.is_some());
+
+    // Discover direct-source input.
+    ctrl(&mut app, 'u');
+    assert_eq!(app.discover.focus, DiscoverFocus::Source);
+    type_text(&mut app, "acme/repo");
+    press(&mut app, KeyCode::Home);
+    type_text(&mut app, "github:");
+    assert_eq!(app.discover.source_input, "github:acme/repo");
+    press(&mut app, KeyCode::Delete);
+    assert_eq!(app.discover.source_input, "github:cme/repo");
+    ctrl(&mut app, 'e');
+    app.handle_paste("  @main\n");
+    assert_eq!(app.discover.source_input, "github:cme/repo  @main ");
+
+    // Grapheme clusters move/delete as one unit, and AltGr-like Ctrl+Alt chars insert.
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    type_text(&mut app, "e\u{301}a");
+    assert_eq!(app.discover.query, "e\u{301}a");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Delete);
+    assert_eq!(app.discover.query, "e\u{301}");
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.discover.query, "");
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('@'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(app.discover.query, "@");
 }
 
 #[tokio::test]
