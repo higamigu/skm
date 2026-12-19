@@ -1093,6 +1093,7 @@ ignored = ["agy", "cursor", "pi"]
             "postgres",
             "--command",
             "npx",
+            "--allow-missing-binary",
             "--arg",
             "-y",
             "--arg",
@@ -1122,6 +1123,7 @@ ignored = ["agy", "cursor", "pi"]
             "postgres",
             "--command",
             "npx",
+            "--allow-missing-binary",
             "--arg",
             "-y",
             "--arg",
@@ -1385,7 +1387,16 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     // 4. `skm mcp add` shorthand with `-- <cmd> [args...]` and auto-inferred URL transport
     let mcp_stdio = env.skm(
         ws.path(),
-        &["mcp", "add", "pg", "--", "npx", "-y", "@pkg/server"],
+        &[
+            "mcp",
+            "add",
+            "pg",
+            "--allow-missing-binary",
+            "--",
+            "npx",
+            "-y",
+            "@pkg/server",
+        ],
     );
     assert!(
         mcp_stdio.status.success(),
@@ -1930,7 +1941,17 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(
         env.skm(
             ws.path(),
-            &["mcp", "add", "gmcp", "-g", "--no-sync", "--", "npx", "srv"]
+            &[
+                "mcp",
+                "add",
+                "gmcp",
+                "-g",
+                "--no-sync",
+                "--allow-missing-binary",
+                "--",
+                "npx",
+                "srv"
+            ]
         )
         .status
         .success()
@@ -1965,6 +1986,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
                 "-g",
                 "--local",
                 "--no-sync",
+                "--allow-missing-binary",
                 "--",
                 "npx",
                 "srv"
@@ -4122,7 +4144,15 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 
     let warned = env.skm(
         ws.path(),
-        &["mcp", "add", "pg", "--command", "npx", "--no-sync"],
+        &[
+            "mcp",
+            "add",
+            "pg",
+            "--command",
+            "npx",
+            "--allow-missing-binary",
+            "--no-sync",
+        ],
     );
     assert!(
         warned.status.success(),
@@ -4150,6 +4180,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
             "pg2",
             "--command",
             "npx",
+            "--allow-missing-binary",
             "--no-sync",
             "--global",
         ],
@@ -4271,6 +4302,76 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
             .contains("notool")
     );
 
+    // Env placeholders in URLs stay valid and are preserved; secret-looking URL paths never leak.
+    let env_url = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "--no-sync",
+            "portvar",
+            "http://localhost:${MCP_PORT}/mcp",
+        ],
+    );
+    assert!(
+        env_url.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_url.stderr)
+    );
+    let env_err = String::from_utf8_lossy(&env_url.stderr);
+    assert!(
+        env_err.contains("http://localhost:${MCP_PORT}"),
+        "{env_err}"
+    );
+    assert!(
+        std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("http://localhost:${MCP_PORT}/mcp")
+    );
+
+    let secret_path =
+        "https://actions.example.com/mcp/sk-ak-abcdefghijklmnopqrstuvwxyz0123456789/sse";
+    let redacted = env.skm(ws.path(), &["mcp", "add", "--no-sync", "zap", secret_path]);
+    assert!(
+        redacted.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&redacted.stderr)
+    );
+    let redacted_err = String::from_utf8_lossy(&redacted.stderr);
+    assert!(
+        redacted_err.contains("https://actions.example.com"),
+        "{redacted_err}"
+    );
+    assert!(
+        !redacted_err.contains("sk-ak-"),
+        "URL path token leaked: {redacted_err}"
+    );
+    assert!(
+        !redacted_err.contains("/sse"),
+        "URL path leaked: {redacted_err}"
+    );
+
+    // Unknown agent IDs fail before any preview prompt/output.
+    let bad_agent = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "--no-sync",
+            "--agent",
+            "bogus",
+            "badagent",
+            "https://example.com/mcp",
+        ],
+    );
+    assert_eq!(bad_agent.status.code(), Some(3));
+    let bad_agent_err = String::from_utf8_lossy(&bad_agent.stderr);
+    assert!(bad_agent_err.contains("unknown agent"), "{bad_agent_err}");
+    assert!(
+        !bad_agent_err.contains("Agents will connect to this endpoint"),
+        "{bad_agent_err}"
+    );
+
     let list = env.skm(ws.path(), &["mcp", "list"]);
     assert!(list.status.success());
     let list_out = String::from_utf8_lossy(&list.stdout);
@@ -4295,6 +4396,9 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let ws = TempDir::new().unwrap();
     init_git_workspace(ws.path());
     assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let empty_json = env.skm(ws.path(), &["mcp", "test", "--json", "--yes"]);
+    assert!(empty_json.status.success());
+    assert_eq!(String::from_utf8_lossy(&empty_json.stdout).trim(), "[]");
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -4331,7 +4435,17 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         String::from_utf8_lossy(&remote.stderr)
     );
 
-    let all = env.skm(ws.path(), &["mcp", "test", "--json"]);
+    // Project stdio health checks refuse non-interactive execution without --yes.
+    let refused = env.skm(ws.path(), &["mcp", "test", "--json"]);
+    assert_eq!(refused.status.code(), Some(3));
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("refusing to execute project MCP command"),
+        "{refused_err}"
+    );
+    assert!(refused_err.contains("--yes"), "{refused_err}");
+
+    let all = env.skm(ws.path(), &["mcp", "test", "--json", "--yes"]);
     assert_eq!(all.status.code(), Some(2));
     let reports: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
     let arr = reports.as_array().unwrap();
@@ -4339,13 +4453,17 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         .iter()
         .find(|r| r["mcp_id"] == "localhttp")
         .expect("localhttp report");
-    assert_eq!(local_report["status"], "healthy", "{local_report}");
+    assert_eq!(local_report["status"], "warning", "{local_report}");
     assert!(
         local_report["summary"]
             .as_str()
             .unwrap()
             .contains("TCP connection succeeded"),
         "{local_report}"
+    );
+    assert!(
+        !local_report["summary"].as_str().unwrap().contains("/mcp"),
+        "paths should be redacted: {local_report}"
     );
     let bad_report = arr
         .iter()
@@ -4359,12 +4477,8 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
             .contains("was not found on PATH"),
         "{bad_report}"
     );
-    let one = env.skm(ws.path(), &["mcp", "test", "localhttp", "--json"]);
-    assert!(
-        one.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&one.stderr)
-    );
+    let one = env.skm(ws.path(), &["mcp", "test", "localhttp", "--json", "--yes"]);
+    assert_eq!(one.status.code(), Some(2));
     let one_reports: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
     assert_eq!(one_reports.as_array().unwrap().len(), 1);
 
@@ -4372,13 +4486,58 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert_eq!(unknown.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown MCP server id"));
 
+    // A manually added missing command (without allow_missing_binary) is reported by doctor;
+    // the explicitly allowed `notool` entry is skipped.
+    let mut manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    manifest.push_str("\n[mcp.manualmissing]\ncommand = \"definitely-not-installed-xyz\"\n");
+    std::fs::write(ws.path().join("skm.toml"), manifest).unwrap();
+    // Disabled and global-only IDs get specific hints instead of a bare unknown error.
+    let mut manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    manifest.push_str("\n[mcp.disabledone]\nurl = \"https://example.com/mcp\"\nenabled = false\n");
+    std::fs::write(ws.path().join("skm.toml"), manifest).unwrap();
+    let disabled = env.skm(ws.path(), &["mcp", "test", "disabledone"]);
+    assert_eq!(disabled.status.code(), Some(3));
+    let disabled_err = String::from_utf8_lossy(&disabled.stderr);
+    assert!(
+        disabled_err.contains("disabled in skm.toml"),
+        "{disabled_err}"
+    );
+
+    let global_add = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "-g",
+            "--no-sync",
+            "globalonly",
+            "https://example.com/mcp",
+        ],
+    );
+    assert!(
+        global_add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&global_add.stderr)
+    );
+    let global_only = env.skm(ws.path(), &["mcp", "test", "globalonly"]);
+    assert_eq!(global_only.status.code(), Some(3));
+    let global_err = String::from_utf8_lossy(&global_only.stderr);
+    assert!(
+        global_err.contains("found in Global scope") && global_err.contains("-g globalonly"),
+        "{global_err}"
+    );
+
     let doctor = env.skm(ws.path(), &["doctor"]);
     assert_eq!(doctor.status.code(), Some(2));
     let doctor_out = String::from_utf8_lossy(&doctor.stdout);
     assert!(
         doctor_out.contains(
-            "MCP server 'notool' command 'definitely-not-installed-xyz' was not found on PATH"
+            "MCP server 'manualmissing' command 'definitely-not-installed-xyz' was not found on PATH"
         ),
+        "{doctor_out}"
+    );
+    assert!(
+        !doctor_out.contains("MCP server 'notool' command"),
         "{doctor_out}"
     );
 }
@@ -4433,4 +4592,22 @@ ignored = ["agy", "cursor", "opencode", "pi"]
         "{stdout}"
     );
     assert!(stdout.contains("skm show my-onboard-skill"), "{stdout}");
+
+    // With --no-sync, onboarding reports target paths and a not-yet-deployed note.
+    let skill2 = ws.path().join("my-second-skill");
+    std::fs::create_dir_all(&skill2).unwrap();
+    std::fs::write(
+        skill2.join("SKILL.md"),
+        "---\nname: my-second-skill\ndescription: Second\n---\n# Second\n",
+    )
+    .unwrap();
+    let no_sync = env.skm(ws.path(), &["add", "./my-second-skill", "--no-sync"]);
+    assert!(no_sync.status.success());
+    let no_sync_out = String::from_utf8_lossy(&no_sync.stdout);
+    assert!(no_sync_out.contains("): target "), "{no_sync_out}");
+    assert!(
+        no_sync_out.contains("Deployment is not complete yet"),
+        "{no_sync_out}"
+    );
+    assert!(!no_sync_out.contains("deployed at"), "{no_sync_out}");
 }
