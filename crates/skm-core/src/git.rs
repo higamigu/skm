@@ -1183,7 +1183,9 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
     let map_spawn_err = |e: std::io::Error| map_git_spawn_error(e, cwd, &sanitized_invocation());
 
     if stream_progress {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(map_spawn_err)?;
         let mut child_stdout = child.stdout.take();
         let stdout_thread = std::thread::spawn(move || {
