@@ -3488,7 +3488,7 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: b
         println!();
     }
     println!(
-        "  Note: \"synced\" means the MCP config was written to the agent; \"last test\" is the cached result of the last `skm mcp test` run. Run `skm mcp test` to refresh."
+        "  Note: \"synced\" means the MCP config was written to the agent; it does not verify the server starts or is reachable. \"last test\" is the cached result of the last `skm mcp test` run; run `skm mcp test` to refresh."
     );
 }
 
@@ -4568,7 +4568,6 @@ fn confirm_new_recipe_installs(
             command,
             agent_ids,
             touches,
-            managed_key,
             ..
         } = op
         else {
@@ -4578,9 +4577,7 @@ fn confirm_new_recipe_installs(
             .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
             .into_iter()
             .any(|entry| {
-                entry.strategy == DeployedStrategy::Recipe
-                    && entry.artifact_id == *hook_id
-                    && entry.managed_key.as_deref() == managed_key.as_deref()
+                entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
             });
         if recorded {
             continue;
