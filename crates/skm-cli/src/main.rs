@@ -17,7 +17,7 @@ use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
     PresetSpec, derive_preset_id,
 };
-use skm_core::mcp_health::{McpHealthReport, check_mcp_server_health};
+use skm_core::mcp_health::{McpHealthReport, check_mcp_server_health_in};
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::{RegistryManager, RegistryResolveOutcome, sanitize_terminal_multiline};
 use skm_core::security::{RiskSeverity, SkillInstallPreview};
@@ -632,7 +632,7 @@ enum McpCommands {
         /// Timeout in seconds for process startup / DNS / TCP connection
         #[arg(long, default_value_t = 5)]
         timeout: u64,
-        /// Run project/preset stdio commands without prompting
+        /// Run stdio MCP commands without prompting
         #[arg(short = 'y', long)]
         yes: bool,
         /// Output structured JSON
@@ -2428,36 +2428,38 @@ fn run_sync_command(
                             "'{wanted}'{available_hint}{disabled_hint}"
                         )));
                     }
-                    let project_stdio: Vec<&str> = targets
+                    let stdio_ids: Vec<&str> = targets
                         .iter()
-                        .filter(|(sc, _, spec)| {
-                            *sc == LedgerScope::Project
-                                && spec.transport.unwrap_or(McpTransport::Stdio)
-                                    == McpTransport::Stdio
+                        .filter(|(_, _, spec)| {
+                            spec.transport.unwrap_or(McpTransport::Stdio) == McpTransport::Stdio
                         })
                         .map(|(_, mcp_id, _)| mcp_id.as_str())
                         .collect();
-                    if !project_stdio.is_empty() && !yes {
+                    if !stdio_ids.is_empty() && !yes {
                         let interactive =
                             std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
                         if interactive {
                             eprintln!(
-                                "Testing project MCP server(s) will start these commands: {}",
-                                project_stdio.join(", ")
+                                "Testing MCP server(s) will start these stdio commands: {}",
+                                stdio_ids.join(", ")
                             );
-                            eprint!("Run these project MCP commands? [y/N]: ");
+                            eprint!("Run these MCP commands? [y/N]: ");
                             let _ = std::io::stderr().flush();
                             let mut line = String::new();
                             std::io::stdin().read_line(&mut line)?;
                             let answer = line.trim().to_ascii_lowercase();
                             if answer != "y" && answer != "yes" {
-                                println!("Cancelled.");
+                                if json {
+                                    eprintln!("Cancelled.");
+                                } else {
+                                    println!("Cancelled.");
+                                }
                                 return Ok(0);
                             }
                         } else {
                             return Err(SkmError::InvalidArgument(format!(
-                                "refusing to execute project MCP command(s) ({}) without confirmation; pass `--yes` to run `skm mcp test` non-interactively",
-                                project_stdio.join(", ")
+                                "refusing to execute MCP command(s) ({}) without confirmation; pass `--yes` to run `skm mcp test` non-interactively",
+                                stdio_ids.join(", ")
                             )));
                         }
                     }
@@ -2472,7 +2474,15 @@ fn run_sync_command(
                     let mut results: Vec<(LedgerScope, McpHealthReport)> = targets
                         .into_iter()
                         .map(|(sc, mcp_id, spec)| {
-                            (sc, check_mcp_server_health(&mcp_id, &spec, timeout))
+                            let base = if sc == LedgerScope::Project {
+                                workspace_root.as_deref()
+                            } else {
+                                None
+                            };
+                            (
+                                sc,
+                                check_mcp_server_health_in(&mcp_id, &spec, timeout, base),
+                            )
                         })
                         .collect();
                     if json {
@@ -5094,7 +5104,7 @@ fn print_add_onboarding(
     if !deployed {
         let _ = writeln!(
             out,
-            "  Deployment is not complete yet; run `skm sync` before checking inside your agent."
+            "  Deployment is not complete yet; resolve any sync conflicts shown above, then run `skm sync` before checking inside your agent."
         );
     }
     let example_id = skill_ids
