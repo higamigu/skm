@@ -613,12 +613,24 @@ fn probe_stdio_initialize(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     configure_process_group(&mut command);
-    let mut child = command.spawn().map_err(|err| {
-        format!(
-            "failed to start process: {}",
-            sanitize_remote_text(&err.to_string())
-        )
-    })?;
+    // On Unix a freshly written executable may briefly return ETXTBSY when another thread is
+    // mid-fork; retry a few times before surfacing the error as an unhealthy server.
+    let mut spawn_attempts = 0u8;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(err) if is_executable_file_busy(&err) && spawn_attempts < 4 => {
+                spawn_attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to start process: {}",
+                    sanitize_remote_text(&err.to_string())
+                ));
+            }
+        }
+    };
     let mut stdin = match child.stdin.take() {
         Some(stdin) => stdin,
         None => {
@@ -684,6 +696,18 @@ fn probe_stdio_initialize(
 fn configure_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
+}
+
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 #[cfg(not(unix))]
