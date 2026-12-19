@@ -2294,7 +2294,7 @@ agents = ["claude"]
     let body_pos = screen.find("# PDF Helper").expect("SKILL.md body missing");
     let store_pos = screen.find("store:").expect("store detail missing");
     let lock_pos = screen.find("lock:").expect("lock detail missing");
-    // The preview doesn't scroll, so store/lock sit above the body to stay visible.
+    // Store/lock sit above the (scrollable) body so they stay visible on first render.
     assert!(
         desc_pos < store_pos && store_pos < lock_pos && lock_pos < body_pos,
         "expected description -> store -> lock -> body order:\n{screen}"
@@ -2309,6 +2309,49 @@ agents = ["claude"]
     assert!(
         screen.contains("store:") && screen.contains("lock: (unlocked)"),
         "store/lock should stay visible with a long SKILL.md:\n{screen}"
+    );
+}
+
+#[tokio::test]
+async fn preview_drawer_sanitizes_control_and_bidi_sequences() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let description = "Safe description";
+    let body = "# Title\n\x1b]0;window-title\x07\n\u{202e}hidden\n```\x1b[0m\n";
+    env.write_skill("escape-skill", "escape-skill", description, body);
+    env.write_manifest(
+        r#"schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.escape-skill]
+path = "./escape-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    if let Some(detail) = app.details.get_mut("escape-skill") {
+        detail.source_badge = "reg".to_string();
+        detail.source_hint = Some("github:org/repo\x1b[31m".to_string());
+        detail.registry_id = Some("evil\u{202e}registry".to_string());
+        detail.from_preset = Some("evil\x1b]0;preset\x07".to_string());
+    }
+    let screen = render_text(&app, 140, 35);
+    assert!(!screen.contains('\x1b'), "raw escape leaked:\n{screen}");
+    assert!(
+        !screen.contains('\u{202e}'),
+        "raw bidi override leaked:\n{screen}"
+    );
+    assert!(screen.contains("\\u{1b}"), "escape not visible:\n{screen}");
+    assert!(
+        screen.contains("\\u{202e}"),
+        "bidi override not visible:\n{screen}"
+    );
+    assert!(
+        screen.contains("\\u{7}"),
+        "bell control not visible:\n{screen}"
     );
 }
 
