@@ -163,26 +163,7 @@ impl Drop for ProgressLine {
 }
 
 fn shorten_source(source: &str) -> String {
-    let without_scheme = if let Some(rest) = source
-        .strip_prefix("https://")
-        .or_else(|| source.strip_prefix("http://"))
-        .or_else(|| source.strip_prefix("ssh://"))
-    {
-        // Strip embedded credentials (`user:token@host/...` -> `host/...`)
-        let auth_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            format!("{}{}", &authority[at_pos + 1..], &rest[auth_end..])
-        } else {
-            rest.to_string()
-        }
-    } else {
-        source.to_string()
-    };
-    without_scheme
-        .strip_suffix(".git")
-        .unwrap_or(&without_scheme)
-        .to_string()
+    skm_core::git::strip_url_scheme_and_credentials(source)
 }
 
 fn truncate_progress(msg: &str, max_chars: usize) -> String {
@@ -2810,6 +2791,18 @@ mod tests {
         assert_eq!(
             shorten_source("ssh://token@gitlab.com/org/private.git"),
             "gitlab.com/org/private"
+        );
+        assert_eq!(
+            shorten_source("https://bot:ab/cd@git.example.com/org/repo.git"),
+            "git.example.com/org/repo"
+        );
+        assert_eq!(
+            shorten_source("https://bot:ab?cd#ef@git.example.com/org/repo.git"),
+            "git.example.com/org/repo"
+        );
+        assert_eq!(
+            shorten_source("https://github.com/org/repo@main"),
+            "github.com/org/repo@main"
         );
     }
 
