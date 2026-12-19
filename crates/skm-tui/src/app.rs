@@ -242,6 +242,8 @@ pub struct McpListRow {
     pub is_removed: bool,
     pub from_preset: Option<String>,
     pub agent_selection: Option<AgentSelection>,
+    pub last_test: Option<skm_core::mcp_health::McpHealthReport>,
+    pub last_tested_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1794,6 +1796,8 @@ impl App {
                         is_removed: false,
                         from_preset: row.from_preset.clone(),
                         agent_selection: detail.map(|d| d.agent_selection.clone()),
+                        last_test: row.last_test.clone(),
+                        last_tested_at: row.last_tested_at.map(|t| t.to_rfc3339()),
                     },
                 );
             }
@@ -1818,6 +1822,8 @@ impl App {
                                 is_removed: true,
                                 from_preset: None,
                                 agent_selection: None,
+                                last_test: None,
+                                last_tested_at: None,
                             },
                         );
                     }

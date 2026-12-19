@@ -22,7 +22,7 @@ use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
     PresetSpec, derive_preset_id,
 };
-use skm_core::mcp_health::{McpHealthReport, check_mcp_server_health_in};
+use skm_core::mcp_health::{McpHealthReport, check_mcp_server_health_in, record_mcp_health_result};
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::{RegistryManager, RegistryResolveOutcome, sanitize_terminal_multiline};
 use skm_core::security::{RiskSeverity, SkillInstallPreview};
@@ -2743,6 +2743,14 @@ fn run_sync_command(
                             )
                         })
                         .collect();
+                    for (sc, report) in &results {
+                        let base = if *sc == LedgerScope::Project {
+                            workspace_root.as_deref()
+                        } else {
+                            None
+                        };
+                        record_mcp_health_result(&engine.paths, *sc, base, report)?;
+                    }
                     if json {
                         let items: Vec<serde_json::Value> = results
                             .iter()
@@ -3458,10 +3466,21 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: b
             };
             print!(" {:<10}", glyph);
         }
+        match &row.last_test {
+            Some(test) => {
+                let summary = test.summary.lines().next().unwrap_or("").trim();
+                print!(
+                    "  last test: {} — {}",
+                    test.status.label(),
+                    skm_core::registry::sanitize_remote_text(summary)
+                );
+            }
+            None => print!("  last test: not run (config only)"),
+        }
         println!();
     }
     println!(
-        "  Note: \"synced\" means the MCP config was written to the agent; it does not verify the server starts or is reachable. Run `skm mcp test` to check."
+        "  Note: \"synced\" means the MCP config was written to the agent; \"last test\" is the cached result of the last `skm mcp test` run. Run `skm mcp test` to refresh."
     );
 }
 
