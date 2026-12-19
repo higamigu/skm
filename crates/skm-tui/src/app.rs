@@ -274,7 +274,7 @@ impl McpCellGlyph {
 #[derive(Debug, Clone)]
 pub enum HookListItem {
     Configured {
-        row: HookStatusRow,
+        row: Box<HookStatusRow>,
         is_removed: bool,
         agent_selection: Option<AgentSelection>,
     },
@@ -1907,7 +1907,7 @@ impl App {
                 }
                 let detail = self.hook_details.get(&row.hook_id);
                 items.push(HookListItem::Configured {
-                    row: row.clone(),
+                    row: Box::new(row.clone()),
                     is_removed: false,
                     agent_selection: detail.map(|d| d.agent_selection.clone()),
                 });
@@ -1941,7 +1941,7 @@ impl App {
             }
             for gid in ghost_native {
                 items.push(HookListItem::Configured {
-                    row: HookStatusRow {
+                    row: Box::new(HookStatusRow {
                         hook_id: gid,
                         kind: HookKind::Command,
                         recipe_id: None,
@@ -1956,7 +1956,7 @@ impl App {
                         from_preset: None,
                         is_local_override: false,
                         cells: BTreeMap::new(),
-                    },
+                    }),
                     is_removed: true,
                     agent_selection: None,
                 });
