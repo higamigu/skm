@@ -860,6 +860,7 @@ fn format_readable_source(raw: &str) -> String {
 }
 
 fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
     let block = Block::bordered().title(" Preview (p) ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -874,10 +875,11 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
     // 1. Lead with human-facing name
-    let display_name = detail
+    let display_name_raw = detail
         .and_then(|d| d.frontmatter_name.as_deref())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or(&row.skill_id);
+    let display_name = sanitize_terminal_multiline(display_name_raw).replace(['\n', '\r'], " ");
     let mut title_spans = vec![Span::styled(
         display_name.to_string(),
         Style::default().add_modifier(Modifier::BOLD),
@@ -900,13 +902,15 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(d) = detail {
         if let Some(err) = &d.parse_error {
             lines.push(Line::from(Span::styled(
-                format!("frontmatter error: {err}"),
+                format!("frontmatter error: {}", sanitize_remote_text(err)),
                 Style::default().fg(Color::Red),
             )));
         } else if let Some(desc) = &d.frontmatter_description
             && !desc.trim().is_empty()
         {
-            lines.push(Line::from(desc.clone()));
+            lines.push(Line::from(
+                sanitize_terminal_multiline(desc).replace(['\n', '\r'], " "),
+            ));
         }
     }
 
@@ -917,20 +921,20 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
             let via_preset = d
                 .from_preset
                 .as_deref()
-                .map(|p| format!(" (via preset: {p})"))
+                .map(|p| format!(" (via preset: {})", sanitize_remote_text(p)))
                 .unwrap_or_default();
             match d.source_badge.as_str() {
                 "local" => Some((format!("local skill{via_preset}"), Color::Green)),
                 "preset" => Some((
                     match &d.from_preset {
-                        Some(p) => format!("from preset: {p}"),
+                        Some(p) => format!("from preset: {}", sanitize_remote_text(p)),
                         None => "from preset".to_string(),
                     },
                     Color::Magenta,
                 )),
                 "reg" => Some((
                     match &d.registry_id {
-                        Some(reg) => format!("from registry: {reg}"),
+                        Some(reg) => format!("from registry: {}", sanitize_remote_text(reg)),
                         None => "from registry".to_string(),
                     },
                     Color::Cyan,
@@ -939,10 +943,12 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
         // Without details we only know about a preset for sure; don't guess the rest.
-        None => row
-            .from_preset
-            .as_ref()
-            .map(|p| (format!("from preset: {p}"), Color::Magenta)),
+        None => row.from_preset.as_ref().map(|p| {
+            (
+                format!("from preset: {}", sanitize_remote_text(p)),
+                Color::Magenta,
+            )
+        }),
     };
     if let Some((label, color)) = origin_label {
         lines.push(Line::from(Span::styled(label, Style::default().fg(color))));
@@ -957,7 +963,7 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
                 format_readable_source(origin)
             };
             lines.push(Line::from(Span::styled(
-                format!("source: {readable}"),
+                format!("source: {}", sanitize_remote_text(&readable)),
                 Style::default().fg(Color::Gray),
             )));
         }
@@ -984,7 +990,10 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            format!("target: {}", target.display()),
+            format!(
+                "target: {}",
+                sanitize_remote_text(&target.display().to_string())
+            ),
             Style::default().fg(Color::Red),
         )));
         lines.push(Line::from(Span::styled(
@@ -1000,12 +1009,15 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
 
-    // 5. Store & lock details. Kept above the SKILL.md body because the preview does not
-    // scroll: anything after a long body would be clipped out of view.
+    // 5. Store & lock details. Kept above the SKILL.md body so they stay visible without
+    // scrolling past the (now scrollable) body.
     if let Some(d) = detail {
         if let Some(store) = &d.store_path {
             lines.push(Line::from(Span::styled(
-                format!("store: {}", store.display()),
+                format!(
+                    "store: {}",
+                    sanitize_remote_text(&store.display().to_string())
+                ),
                 Style::default().fg(Color::DarkGray),
             )));
         } else if row.badge == "local" {
@@ -1045,7 +1057,8 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
             if let Some(body) = &d.body
                 && !body.trim().is_empty()
             {
-                for line in body.lines() {
+                let clean_body = sanitize_terminal_multiline(body);
+                for line in clean_body.lines() {
                     if line.starts_with('#') {
                         lines.push(Line::from(Span::styled(
                             line.to_string(),
