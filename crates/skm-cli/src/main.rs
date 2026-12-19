@@ -1,5 +1,8 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use skm_core::adapters::mcp::{
+    collect_mcp_env_refs, mcp_command_on_path, redact_mcp_url, validate_mcp_spec,
+};
 use skm_core::agents::{AgentState, probe_agents};
 use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
@@ -11,16 +14,18 @@ use skm_core::engine::{
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
-    AgentSelection, GitMode, HookEvent, HookKind, HookSpec, McpServerSpec, McpTransport,
+    AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
     PresetSpec, derive_preset_id,
 };
+use skm_core::mcp_health::{McpHealthReport, check_mcp_server_health};
 use skm_core::recipes::{check_recipe_health, probe_recipes};
-use skm_core::registry::{RegistryManager, RegistryResolveOutcome};
+use skm_core::registry::{RegistryManager, RegistryResolveOutcome, sanitize_terminal_multiline};
 use skm_core::security::{RiskSeverity, SkillInstallPreview};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 struct Ansi(bool);
 
@@ -604,9 +609,32 @@ enum McpCommands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
+        /// Skip interactive confirmation on a TTY before writing the server config
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Allow a stdio command that is not currently on PATH (for agents with a different environment)
+        #[arg(long)]
+        allow_missing_binary: bool,
         /// Shorthand: URL (https://...) or stdio command + args (e.g. `-- npx -y @pkg/server`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         target: Vec<String>,
+    },
+    /// Probe configured MCP servers for startup/connectivity and report plain-language results
+    Test {
+        /// MCP server ID to test (default: all enabled servers in scope)
+        id: Option<String>,
+        /// Target scope (default: project if inside one, else global)
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
+        /// Timeout in seconds for process startup / TCP connection
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Remove an MCP server definition from the manifest and agent configs
     #[command(visible_alias = "rm")]
@@ -1190,6 +1218,7 @@ async fn run_add_command(
     } else {
         Some(AgentSelection::Only(selected_agents.clone()))
     };
+    let mut onboard_skill_ids: Vec<String> = Vec::new();
 
     if preset {
         let parsed = skm_core::git::parse_source_shorthand(&source);
@@ -1290,14 +1319,19 @@ async fn run_add_command(
                 let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
                     engine.apply_skill_add_plan(&plan, allow_rep)
                 })? {
-                    Some(ids) => ids.join(", "),
+                    Some(ids) => ids,
                     None => {
                         println!("Cancelled.");
                         return Ok(0);
                     }
                 };
-                println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
+                println!(
+                    "{} 1 skill to {scope_label}: {}",
+                    ansi.green("Added"),
+                    added.join(", ")
+                );
                 print_add_target_agents(&engine, ws, agent_selection.as_ref());
+                onboard_skill_ids = added;
             }
             None if skills.is_empty() && !all && interactive => {
                 let base_dir = match scope {
@@ -1358,6 +1392,7 @@ async fn run_add_command(
                     added.join(", ")
                 );
                 print_add_target_agents(&engine, ws, agent_selection.as_ref());
+                onboard_skill_ids = added.clone();
                 warn_if_external_local_source(scope, local, ws, &source);
             }
             None => {
@@ -1408,19 +1443,29 @@ async fn run_add_command(
                     added.join(", ")
                 );
                 print_add_target_agents(&engine, ws, agent_selection.as_ref());
+                onboard_skill_ids = added.clone();
                 warn_if_external_local_source(scope, local, ws, &source);
             }
         }
     }
 
+    let mut skipped_conflicts = 0;
     if !no_sync {
         let report = run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
         print_sync_human(&report);
-        if report.skipped_conflicts > 0 {
-            return Ok(2);
-        }
+        skipped_conflicts = report.skipped_conflicts;
     }
-    Ok(0)
+    if !onboard_skill_ids.is_empty() {
+        print_add_onboarding(
+            &engine,
+            scope,
+            ws,
+            &onboard_skill_ids,
+            agent_selection.as_ref(),
+            no_sync,
+        );
+    }
+    Ok(if skipped_conflicts > 0 { 2 } else { 0 })
 }
 
 fn run_sync_command(
@@ -2208,6 +2253,8 @@ fn run_sync_command(
                     global,
                     local,
                     no_sync,
+                    yes,
+                    allow_missing_binary,
                     target,
                 } => {
                     let interactive =
@@ -2234,7 +2281,8 @@ fn run_sync_command(
                             && url.is_none()
                             && command.is_none()
                             && (target[0].starts_with("http://")
-                                || target[0].starts_with("https://"))
+                                || target[0].starts_with("https://")
+                                || target[0].contains("://"))
                         {
                             url = Some(target[0].clone());
                         } else if command.is_none() {
@@ -2271,11 +2319,34 @@ fn run_sync_command(
                         } else {
                             Some(env_map)
                         },
-                        agents: Some(selection),
+                        agents: Some(selection.clone()),
                         enabled: None,
                     };
+                    validate_mcp_spec(&id, &spec)?;
+                    if mcp_command_on_path(&spec) == Some(false) && !allow_missing_binary {
+                        let cmd = spec.command.as_deref().unwrap_or_default().trim();
+                        return Err(SkmError::InvalidArgument(format!(
+                            "MCP server '{id}' command '{cmd}' was not found on PATH; install it, or pass `--allow-missing-binary` if agents will run it in a different environment"
+                        )));
+                    }
+                    let preview = format_mcp_add_preview(
+                        &engine,
+                        scope,
+                        ws,
+                        &id,
+                        &spec,
+                        &selection,
+                        allow_missing_binary,
+                    );
+                    if !confirm_mcp_add(&preview, interactive, yes)? {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    }
                     engine.add_mcp(scope, ws, &id, &spec, local)?;
-                    println!("Added MCP server '{id}' to {}", scope_desc(scope, ws));
+                    println!(
+                        "Added MCP server '{id}' to {} (config written; run `skm mcp test {id}` to verify it starts/connects)",
+                        scope_desc(scope, ws)
+                    );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
@@ -2284,6 +2355,99 @@ fn run_sync_command(
                         }
                     }
                     Ok(0)
+                }
+                McpCommands::Test {
+                    id,
+                    scope,
+                    global,
+                    timeout,
+                    json,
+                } => {
+                    let effective_scope = if global {
+                        Some(ScopeArg::Global)
+                    } else {
+                        scope
+                    };
+                    let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
+                    let timeout = Duration::from_secs(timeout.max(1));
+                    let mut results: Vec<(LedgerScope, McpHealthReport)> = Vec::new();
+                    let mut available: Vec<String> = Vec::new();
+                    for sc in scopes {
+                        let ws = if sc == LedgerScope::Project {
+                            workspace_root.as_deref()
+                        } else {
+                            None
+                        };
+                        let specs = engine.resolved_mcp_specs(sc, ws)?;
+                        for (mcp_id, spec) in specs {
+                            available.push(mcp_id.clone());
+                            if let Some(wanted) = &id
+                                && &mcp_id != wanted
+                            {
+                                continue;
+                            }
+                            let report = check_mcp_server_health(&mcp_id, &spec, timeout);
+                            results.push((sc, report));
+                        }
+                    }
+                    if let Some(wanted) = &id
+                        && results.is_empty()
+                    {
+                        available.sort();
+                        available.dedup();
+                        let hint = if available.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (available: {})", available.join(", "))
+                        };
+                        return Err(SkmError::UnknownMcp(format!("'{wanted}'{hint}")));
+                    }
+                    if results.is_empty() {
+                        println!("No MCP servers configured.");
+                        return Ok(0);
+                    }
+                    if json {
+                        let items: Vec<serde_json::Value> = results
+                            .iter()
+                            .map(|(sc, report)| {
+                                serde_json::json!({
+                                    "scope": match sc {
+                                        LedgerScope::Global => "global",
+                                        LedgerScope::Project => "project",
+                                    },
+                                    "mcp_id": report.mcp_id,
+                                    "transport": report.transport.as_str(),
+                                    "status": report.status,
+                                    "summary": report.summary,
+                                })
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&items)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    } else {
+                        println!("{:<24} {:<8} {:<8} DETAIL", "MCP SERVER", "STATUS", "SCOPE");
+                        for (sc, report) in &results {
+                            let scope_name = match sc {
+                                LedgerScope::Global => "global",
+                                LedgerScope::Project => "project",
+                            };
+                            println!(
+                                "{:<24} {:<8} {:<8} {}",
+                                sanitize_terminal_multiline(&report.mcp_id).replace('\n', " "),
+                                report.status.label(),
+                                scope_name,
+                                sanitize_terminal_multiline(&report.summary).replace('\n', " ")
+                            );
+                        }
+                    }
+                    Ok(if results.iter().any(|(_, r)| !r.is_healthy()) {
+                        2
+                    } else {
+                        0
+                    })
                 }
                 McpCommands::Remove {
                     id,
@@ -2949,6 +3113,9 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: b
         }
         println!();
     }
+    println!(
+        "  Note: \"synced\" means the MCP config was written to the agent; it does not verify the server starts or is reachable. Run `skm mcp test` to check."
+    );
 }
 
 fn print_hooks_section(report: &skm_core::engine::StatusReport, show_all_agents: bool) {
@@ -4811,6 +4978,219 @@ fn prompt_init_adoption(preview: &InitProjectPreview, sync_after: bool) -> Resul
     }
 }
 
+fn print_add_onboarding(
+    engine: &Engine,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    skill_ids: &[String],
+    selection: Option<&AgentSelection>,
+    no_sync: bool,
+) {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let selection = selection.cloned().unwrap_or(AgentSelection::All);
+    let agents = probe_agents(&engine.paths, &engine.config, workspace_root).unwrap_or_default();
+    let affected: Vec<_> = agents
+        .into_iter()
+        .filter(|a| a.state.included_in_sync() && selection.matches(a.id()))
+        .collect();
+    if affected.is_empty() {
+        return;
+    }
+    let link_mode = match scope {
+        LedgerScope::Project => {
+            let base_mode = workspace_root
+                .and_then(|ws| Manifest::load(&ws.join("skm.toml")).ok())
+                .and_then(|m| m.project.link_mode);
+            let local_mode = workspace_root
+                .and_then(|ws| {
+                    let p = ws.join("skm.local.toml");
+                    p.is_file().then(|| Manifest::load(&p).ok()).flatten()
+                })
+                .and_then(|m| m.project.link_mode);
+            local_mode
+                .or(base_mode)
+                .unwrap_or(engine.config.deploy.link_mode)
+        }
+        LedgerScope::Global => engine.config.deploy.link_mode,
+    };
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Next steps (filesystem deployment only):");
+    if no_sync {
+        let _ = writeln!(
+            out,
+            "  Sync was skipped; run `skm sync` before checking inside your agent."
+        );
+    }
+    let example_id = skill_ids
+        .first()
+        .map(|s| sanitize_remote_text(s))
+        .unwrap_or_else(|| "<skill-id>".to_string());
+    for agent in affected {
+        let target = agent
+            .target_skills_dir(scope, workspace_root, link_mode)
+            .map(|root| {
+                skill_ids
+                    .iter()
+                    .map(|id| {
+                        let path = root.join(id).join("SKILL.md");
+                        let shown = workspace_root
+                            .and_then(|ws| path.strip_prefix(ws).ok())
+                            .map(|rel| format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+                            .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
+                        sanitize_remote_text(&shown)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_else(|| "configured agent skills folder".to_string());
+        let _ = writeln!(
+            out,
+            "  • {} ({}): deployed at {}",
+            sanitize_remote_text(&agent.descriptor.name),
+            sanitize_remote_text(agent.id()),
+            target
+        );
+        let _ = writeln!(
+            out,
+            "      {} Start a new session if it was already running, then ask it to use the skill by name (e.g. \"Use the {example_id} skill to ...\").",
+            agent_onboarding_hint(agent.id(), &agent.descriptor.name)
+        );
+        let _ = writeln!(
+            out,
+            "      skm cannot verify the running agent loaded it; if it does not appear, run `skm show {example_id}` or `skm doctor`."
+        );
+    }
+    let ansi = Ansi::stdout();
+    print!("{}", ansi.dim(out.trim_end()));
+    println!();
+}
+
+fn agent_onboarding_hint(agent_id: &str, agent_name: &str) -> String {
+    match agent_id {
+        "claude" => "In Claude Code,".to_string(),
+        "codex" => "In Codex,".to_string(),
+        "cursor" => "In Cursor Agent,".to_string(),
+        "opencode" => "In OpenCode,".to_string(),
+        "agy" => "In Antigravity,".to_string(),
+        "pi" => "In Pi,".to_string(),
+        _ => format!("In {agent_name},"),
+    }
+}
+
+fn format_mcp_add_preview(
+    engine: &Engine,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    id: &str,
+    spec: &McpServerSpec,
+    selection: &AgentSelection,
+    allow_missing_binary: bool,
+) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "MCP server '{}' ({}) will be written to {}:",
+        sanitize_remote_text(id),
+        transport.as_str(),
+        scope_desc(scope, workspace_root)
+    );
+    match transport {
+        McpTransport::Stdio => {
+            let cmd = spec.command.as_deref().unwrap_or_default().trim();
+            let mut command_line = vec![cmd.to_string()];
+            if let Some(args) = &spec.args {
+                command_line.extend(args.iter().cloned());
+            }
+            let _ = writeln!(
+                out,
+                "  Agents will execute this command: {}",
+                sanitize_remote_text(&command_line.join(" "))
+            );
+            if mcp_command_on_path(spec) == Some(false) && allow_missing_binary {
+                let _ = writeln!(
+                    out,
+                    "  Warning: command '{}' was not found on PATH (allowed by --allow-missing-binary).",
+                    sanitize_remote_text(cmd)
+                );
+            }
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            let _ = writeln!(
+                out,
+                "  Agents will connect to this endpoint: {}",
+                sanitize_remote_text(&redact_mcp_url(spec.url.as_deref().unwrap_or("")))
+            );
+        }
+    }
+    let affected: Vec<String> = probe_agents(&engine.paths, &engine.config, workspace_root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.state.included_in_sync() && selection.matches(&a.descriptor.id))
+        .map(|a| format!("{} ({})", a.descriptor.name, a.descriptor.id))
+        .collect();
+    if affected.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Affected agents: none detected for this selection (config will still be saved in the manifest)."
+        );
+    } else {
+        let _ = writeln!(out, "  Affected agents: {}", affected.join(", "));
+    }
+    let env_refs = collect_mcp_env_refs(spec);
+    if !env_refs.is_empty() {
+        let listed: Vec<String> = env_refs
+            .iter()
+            .map(|name| {
+                let state = if std::env::var(name).is_ok() {
+                    "set"
+                } else {
+                    "unset"
+                };
+                format!("{name} ({state})")
+            })
+            .collect();
+        let _ = writeln!(out, "  Environment references: {}", listed.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "  Note: this only writes configuration; server startup/connectivity is not verified. Run `skm mcp test {id}` after adding.",
+        id = sanitize_remote_text(id)
+    );
+    out
+}
+
+fn confirm_mcp_add(preview: &str, interactive: bool, yes: bool) -> Result<bool> {
+    let mut input = std::io::stdin().lock();
+    let mut err = std::io::stderr().lock();
+    confirm_mcp_add_io(preview, interactive, yes, &mut input, &mut err)
+}
+
+fn confirm_mcp_add_io<R: std::io::BufRead, W: Write>(
+    preview: &str,
+    interactive: bool,
+    yes: bool,
+    input: &mut R,
+    err: &mut W,
+) -> Result<bool> {
+    write!(err, "{preview}")?;
+    if !interactive || yes {
+        return Ok(true);
+    }
+    write!(err, "Write this MCP config to agent files? [y/N]: ")?;
+    err.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
 /// Resolves the write scope and prevents silent Global-scope writes when the current folder
 /// looks like an uninitialized project (inside Git or containing common project markers).
 fn resolve_write_scope_guarded(
@@ -5694,5 +6074,33 @@ mod tests {
         assert!(!proj_global.join("skm.toml").exists());
         let err = String::from_utf8(err).unwrap();
         assert!(!err.contains("Initialize a project skm.toml"), "{err}");
+    }
+    #[test]
+    fn confirm_mcp_add_io_prompts_unless_yes_or_noninteractive() {
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        assert!(!confirm_mcp_add_io("Preview\n", true, false, &mut input, &mut out).unwrap());
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.contains("Write this MCP config to agent files? [y/N]:"),
+            "{rendered}"
+        );
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        assert!(confirm_mcp_add_io("Preview\n", true, false, &mut input, &mut out).unwrap());
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(Vec::new()); // EOF -> decline
+        assert!(!confirm_mcp_add_io("Preview\n", true, false, &mut input, &mut out).unwrap());
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(Vec::new());
+        assert!(confirm_mcp_add_io("Preview\n", false, false, &mut input, &mut out).unwrap());
+        assert!(String::from_utf8(out).unwrap().contains("Preview"));
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        assert!(confirm_mcp_add_io("Preview\n", true, true, &mut input, &mut out).unwrap());
     }
 }
