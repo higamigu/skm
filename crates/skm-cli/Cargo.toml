@@ -18,6 +18,7 @@ serde_json.workspace = true
 skm-core = { path = "../skm-core" }
 skm-tui = { path = "../skm-tui" }
 tokio.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

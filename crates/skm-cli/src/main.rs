@@ -163,14 +163,16 @@ impl Drop for ProgressLine {
 }
 
 fn detect_terminal_width() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
     if let Ok(cols) = std::env::var("COLUMNS")
         && let Ok(parsed) = cols.trim().parse::<usize>()
         && parsed >= 20
     {
         return Some(parsed);
     }
-    if std::io::stdout().is_terminal()
-        && let Ok((cols, _)) = crossterm::terminal::size()
+    if let Ok((cols, _)) = crossterm::terminal::size()
         && cols >= 20
     {
         return Some(cols as usize);
@@ -178,33 +180,107 @@ fn detect_terminal_width() -> Option<usize> {
     None
 }
 
-fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max_chars {
+fn display_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+fn pad_to_width(s: &str, width: usize, right_align: bool) -> String {
+    let w = display_width(s);
+    if w >= width {
         return s.to_string();
     }
-    if max_chars == 1 {
+    let pad = " ".repeat(width - w);
+    if right_align {
+        format!("{pad}{s}")
+    } else {
+        format!("{s}{pad}")
+    }
+}
+
+fn truncate_ellipsis(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
     out.push('…');
     out
+}
+
+/// Truncates a long skill ID from the middle so the owner prefix and distinguishing leaf survive.
+fn truncate_id_middle(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width <= 6 {
+        return truncate_ellipsis(s, max_width);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let leaf_start = s
+        .rfind('/')
+        .map(|byte_idx| s[..byte_idx].chars().count())
+        .unwrap_or(chars.len().saturating_sub(max_width / 2));
+    let tail_budget = (max_width - 1).saturating_sub(2);
+    let mut tail_rev = Vec::new();
+    let mut tail_w = 0usize;
+    for &ch in chars[leaf_start..].iter().rev() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if tail_w + cw > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_w += cw;
+    }
+    let head_budget = (max_width - 1).saturating_sub(tail_w);
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    for &ch in &chars[..leaf_start] {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if head_w + cw > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_w += cw;
+    }
+    let tail: String = tail_rev.into_iter().rev().collect();
+    format!("{head}…{tail}")
 }
 
 fn format_search_table(
     hits: &[skm_core::registry::RegistrySearchHit],
     term_width: Option<usize>,
 ) -> String {
-    use skm_core::registry::format_install_count;
+    use skm_core::registry::{format_install_count, sanitize_remote_text};
     use std::fmt::Write;
 
     let rows: Vec<(String, String, String, String, String)> = hits
         .iter()
         .map(|hit| {
             let e = &hit.entry;
-            let author = e.display_author().unwrap_or_else(|| "-".to_string());
+            let provider = sanitize_remote_text(&hit.provider_id);
+            let author = e
+                .display_author()
+                .map(|a| sanitize_remote_text(&a))
+                .unwrap_or_else(|| "-".to_string());
+            let id = sanitize_remote_text(&e.id);
             let installs = e
                 .installs
                 .map(format_install_count)
@@ -213,81 +289,116 @@ fn format_search_table(
             let desc = match e
                 .description
                 .as_deref()
-                .map(str::trim)
+                .map(sanitize_remote_text)
                 .filter(|s| !s.is_empty())
             {
-                Some(d) => d.to_string(),
+                Some(d) => d,
                 None if !e.name.trim().is_empty() && !e.name.eq_ignore_ascii_case(leaf) => {
-                    e.name.trim().to_string()
+                    sanitize_remote_text(&e.name)
                 }
                 None => "-".to_string(),
             };
-            (
-                hit.provider_id.clone(),
-                author,
-                e.id.clone(),
-                installs,
-                desc,
-            )
+            (provider, author, id, installs, desc)
         })
         .collect();
 
-    let mut w_provider = "PROVIDER".len();
-    let mut w_author = "AUTHOR".len();
-    let mut w_id = "SKILL ID".len();
-    let mut w_installs = "INSTALLS".len();
+    let mut w_provider = display_width("PROVIDER");
+    let mut w_author = display_width("AUTHOR");
+    let mut w_id = display_width("SKILL ID");
+    let mut w_installs = display_width("INSTALLS");
     for (p, a, id, inst, _) in &rows {
-        w_provider = w_provider.max(p.chars().count());
-        w_author = w_author.max(a.chars().count());
-        w_id = w_id.max(id.chars().count());
-        w_installs = w_installs.max(inst.chars().count());
+        w_provider = w_provider.max(display_width(p));
+        w_author = w_author.max(display_width(a));
+        w_id = w_id.max(display_width(id));
+        w_installs = w_installs.max(display_width(inst));
     }
 
-    // Cap overly wide fixed columns so descriptions still get room.
-    w_provider = w_provider.min(16);
-    w_author = w_author.min(20);
-    w_id = w_id.min(44);
-    w_installs = w_installs.min(10);
-
-    // On known narrow terminals, shrink SKILL ID / AUTHOR before clipping descriptions to nothing.
+    // Never truncate columns when output is piped (`term_width == None`).
+    let mut show_author = true;
     let gap = 2usize;
-    let total_gaps = gap * 4;
-    if let Some(tw) = term_width {
-        let min_desc = 16usize;
-        let fixed_sum = w_provider + w_author + w_id + w_installs + total_gaps;
-        if fixed_sum + min_desc > tw {
-            let mut over = (fixed_sum + min_desc) - tw;
-            let shrink_id = over.min(w_id.saturating_sub(18));
-            w_id -= shrink_id;
-            over -= shrink_id;
-            let shrink_author = over.min(w_author.saturating_sub(10));
-            w_author -= shrink_author;
+    let max_desc = if let Some(tw) = term_width {
+        let min_desc = 18usize;
+        let needed_with_author = w_provider + w_author + w_id + w_installs + gap * 4 + min_desc;
+        if needed_with_author > tw {
+            // Shrink AUTHOR first (community IDs already begin with `<owner>/`).
+            let over = needed_with_author - tw;
+            let author_room = w_author.saturating_sub(display_width("AUTHOR").min(10));
+            if over <= author_room {
+                w_author -= over;
+            } else {
+                // Still too tight: hide AUTHOR to keep SKILL ID whole and DESCRIPTION readable.
+                show_author = false;
+            }
         }
-    }
+        let gaps = if show_author { gap * 4 } else { gap * 3 };
+        let author_part = if show_author { w_author } else { 0 };
+        let fixed_before_desc = w_provider + author_part + w_id + w_installs + gaps;
+        if fixed_before_desc + 6 > tw {
+            // Last resort on very narrow terminals: middle-truncate SKILL ID so leaves stay distinct.
+            let over = (fixed_before_desc + 6) - tw;
+            w_id = w_id.saturating_sub(over).max(16);
+        }
+        let fixed_final = w_provider + author_part + w_id + w_installs + gaps;
+        Some(tw.saturating_sub(fixed_final))
+    } else {
+        None
+    };
 
-    let max_desc = term_width
-        .map(|tw| tw.saturating_sub(w_provider + w_author + w_id + w_installs + total_gaps));
-
+    let show_desc = max_desc.is_none_or(|d| d > 0);
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{:<w_provider$}  {:<w_author$}  {:<w_id$}  {:>w_installs$}  DESCRIPTION",
-        "PROVIDER", "AUTHOR", "SKILL ID", "INSTALLS"
-    );
-    for (p, a, id, inst, desc) in &rows {
-        let p_cell = truncate_ellipsis(p, w_provider);
-        let a_cell = truncate_ellipsis(a, w_author);
-        let id_cell = truncate_ellipsis(id, w_id);
-        let inst_cell = truncate_ellipsis(inst, w_installs);
-        let desc_cell = match max_desc {
-            Some(limit) if limit > 0 => truncate_ellipsis(desc, limit),
-            Some(_) => String::new(),
-            None => desc.clone(),
-        };
+    let header_desc = if show_desc {
+        match max_desc {
+            Some(limit) => format!("  {}", truncate_ellipsis("DESCRIPTION", limit)),
+            None => "  DESCRIPTION".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    if show_author {
         let _ = writeln!(
             out,
-            "{p_cell:<w_provider$}  {a_cell:<w_author$}  {id_cell:<w_id$}  {inst_cell:>w_installs$}  {desc_cell}"
+            "{}  {}  {}  {}{header_desc}",
+            pad_to_width("PROVIDER", w_provider, false),
+            pad_to_width("AUTHOR", w_author, false),
+            pad_to_width("SKILL ID", w_id, false),
+            pad_to_width("INSTALLS", w_installs, true),
         );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}  {}  {}{header_desc}",
+            pad_to_width("PROVIDER", w_provider, false),
+            pad_to_width("SKILL ID", w_id, false),
+            pad_to_width("INSTALLS", w_installs, true),
+        );
+    }
+
+    for (p, a, id, inst, desc) in &rows {
+        let p_cell = pad_to_width(&truncate_ellipsis(p, w_provider), w_provider, false);
+        let id_str = if term_width.is_some() {
+            truncate_id_middle(id, w_id)
+        } else {
+            id.clone()
+        };
+        let id_cell = pad_to_width(&id_str, w_id, false);
+        let inst_cell = pad_to_width(inst, w_installs, true);
+        let desc_suffix = if show_desc {
+            match max_desc {
+                Some(limit) => format!("  {}", truncate_ellipsis(desc, limit)),
+                None => format!("  {desc}"),
+            }
+        } else {
+            String::new()
+        };
+        if show_author {
+            let a_cell = pad_to_width(&truncate_ellipsis(a, w_author), w_author, false);
+            let _ = writeln!(
+                out,
+                "{p_cell}  {a_cell}  {id_cell}  {inst_cell}{desc_suffix}"
+            );
+        } else {
+            let _ = writeln!(out, "{p_cell}  {id_cell}  {inst_cell}{desc_suffix}");
+        }
     }
     out
 }
@@ -3040,30 +3151,79 @@ mod tests {
             },
         ];
 
-        let table = format_search_table(&hits, Some(90));
+        let table = format_search_table(&hits, Some(120));
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3, "{table}");
-        // Header and both rows share the exact same column start for INSTALLS and DESCRIPTION.
-        let desc_col = lines[0]
-            .split("DESCRIPTION")
-            .next()
-            .unwrap()
-            .chars()
-            .count();
+        // Header and both rows share the exact same display column start for DESCRIPTION.
+        let desc_col = display_width(lines[0].split("DESCRIPTION").next().unwrap());
         assert_eq!(
-            lines[1].split("Read,").next().unwrap().chars().count(),
+            display_width(lines[1].split("Read,").next().unwrap()),
             desc_col,
             "{table}"
         );
         assert_eq!(
-            lines[2].split("A really").next().unwrap().chars().count(),
+            display_width(lines[2].split("A really").next().unwrap()),
             desc_col,
             "{table}"
         );
         assert!(lines[1].contains("anthropics"), "{table}");
         assert!(lines[1].contains("254.4k"), "{table}");
-        assert!(lines[2].contains('…'), "{table}");
-        assert!(lines[2].chars().count() <= 90, "{table}");
+
+        // On piped output (`None`), neither the long ID nor description is truncated.
+        let piped = format_search_table(&hits, None);
+        assert!(
+            piped.contains(
+                "very-long-org-name/very-long-repository-name-here/extremely-long-skill-name"
+            ),
+            "{piped}"
+        );
+        assert!(
+            piped.contains(
+                "A really long description that must truncate nicely on narrow terminals."
+            ),
+            "{piped}"
+        );
+        assert!(!piped.contains('…'), "{piped}");
+
+        // Narrow terminal with 3 IDs sharing a prefix hides AUTHOR and keeps IDs distinct.
+        let shared = ["pdf", "docx", "canvas-design"]
+            .into_iter()
+            .map(|leaf| RegistrySearchHit {
+                provider_id: "community".into(),
+                entry: RegistryEntry {
+                    id: format!("anthropics/skills/{leaf}"),
+                    name: leaf.into(),
+                    author: Some("anthropics".into()),
+                    description: Some("中文说明用于测试宽度截断效果".into()),
+                    installs: Some(1000),
+                    tags: vec![],
+                    source: "github:anthropics/skills".into(),
+                    subpath: None,
+                    default_ref: None,
+                },
+            })
+            .collect::<Vec<_>>();
+        let narrow = format_search_table(&shared, Some(60));
+        assert!(narrow.contains("anthropics/skills/pdf"), "{narrow}");
+        assert!(narrow.contains("anthropics/skills/docx"), "{narrow}");
+        assert!(
+            narrow.contains("anthropics/skills/canvas-design"),
+            "{narrow}"
+        );
+        for line in narrow.lines() {
+            assert!(
+                display_width(line) <= 60,
+                "line too wide ({}): {line}",
+                display_width(line)
+            );
+        }
+
+        // Very narrow terminal middle-truncates IDs so distinguishing leaves remain visible.
+        let very_narrow = format_search_table(&shared, Some(48));
+        assert!(very_narrow.contains("pdf"), "{very_narrow}");
+        assert!(very_narrow.contains("docx"), "{very_narrow}");
+        assert!(very_narrow.contains("canvas-design"), "{very_narrow}");
+        assert!(very_narrow.contains('…'), "{very_narrow}");
     }
 
     #[test]
