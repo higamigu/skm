@@ -481,9 +481,10 @@ mod tests {
         let found = discover_skills_following_symlinks(&scan_root).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "linked");
+        let canonical_target = std::fs::canonicalize(&linked_target).unwrap();
         assert_eq!(
             found[0].resolved_dir.as_deref(),
-            Some(linked_target.as_path())
+            Some(canonical_target.as_path())
         );
 
         let symlink_md_dir = scan_root.join("symlink-md");
