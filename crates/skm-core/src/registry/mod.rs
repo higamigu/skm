@@ -109,6 +109,19 @@ pub struct RegistrySearchHit {
 pub struct ResolvedRegistrySkill {
     pub provider_id: String,
     pub entry: RegistryEntry,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub from_bare_id: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum RegistryResolveOutcome {
+    Single(ResolvedRegistrySkill),
+    Ambiguous {
+        query: String,
+        matches: Vec<RegistrySearchHit>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -958,12 +971,34 @@ fn community_entry_match_rank(entry: &RegistryEntry, requested: &str) -> Option<
     }
 }
 
+#[cfg(test)]
 fn select_community_entry(entries: Vec<RegistryEntry>, requested: &str) -> Option<RegistryEntry> {
     entries
         .into_iter()
         .filter_map(|entry| community_entry_match_rank(&entry, requested).map(|rank| (rank, entry)))
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, entry)| entry)
+}
+
+/// Returns all entries that tie at the best match rank for `requested`.
+fn select_community_best_matches(
+    entries: Vec<RegistryEntry>,
+    requested: &str,
+) -> Vec<RegistryEntry> {
+    let ranked: Vec<(u8, RegistryEntry)> = entries
+        .into_iter()
+        .filter_map(|entry| community_entry_match_rank(&entry, requested).map(|rank| (rank, entry)))
+        .collect();
+    let Some(best_rank) = ranked.iter().map(|(r, _)| *r).min() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    ranked
+        .into_iter()
+        .filter(|(r, _)| *r == best_rank)
+        .map(|(_, e)| e)
+        .filter(|e| seen.insert(e.id.to_ascii_lowercase()))
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1273,12 +1308,21 @@ impl CommunityIndexProvider {
     }
 
     pub async fn resolve_entry(&self, skill_id: &str) -> Result<Option<RegistryEntry>> {
+        let mut matches = self.resolve_best_matches(skill_id).await?;
+        Ok(if matches.is_empty() {
+            None
+        } else {
+            Some(matches.remove(0))
+        })
+    }
+
+    pub async fn resolve_best_matches(&self, skill_id: &str) -> Result<Vec<RegistryEntry>> {
         if !self.enabled {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let requested = skill_id.trim();
         if requested.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let leaf = requested.rsplit('/').next().unwrap_or(requested);
         let mut queries = Vec::new();
@@ -1296,11 +1340,12 @@ impl CommunityIndexProvider {
         }
         for query in queries {
             let entries = self.search(&query, 100).await?;
-            if let Some(found) = select_community_entry(entries, requested) {
-                return Ok(Some(found));
+            let matched = select_community_best_matches(entries, requested);
+            if !matched.is_empty() {
+                return Ok(matched);
             }
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 }
 
@@ -1556,10 +1601,13 @@ impl RegistryManager {
                         "registry provider '{provider_id}' is disabled"
                     )));
                 }
+                let is_public = classify_provider_kind(source) == RegistryProviderKind::Community;
                 match self.resolve_in_source(source, &skill_id).await? {
                     Some(entry) => Ok(ResolvedRegistrySkill {
                         provider_id: source.id.clone(),
                         entry,
+                        is_public,
+                        from_bare_id: false,
                     }),
                     None => Err(SkmError::UnknownSkill(skill_id)),
                 }
@@ -1579,11 +1627,15 @@ impl RegistryManager {
                     if !self.source_enabled(source) {
                         continue;
                     }
+                    let is_public =
+                        classify_provider_kind(source) == RegistryProviderKind::Community;
                     match self.resolve_in_source(source, &skill_id).await {
                         Ok(Some(entry)) => {
                             return Ok(ResolvedRegistrySkill {
                                 provider_id: source.id.clone(),
                                 entry,
+                                is_public,
+                                from_bare_id: true,
                             });
                         }
                         Ok(None) => {}
@@ -1606,6 +1658,120 @@ impl RegistryManager {
         match classify_source_reference(raw)? {
             None => Ok(None),
             Some(reference) => Ok(Some(self.resolve_reference(reference).await?)),
+        }
+    }
+
+    /// Resolves a registry source for interactive/CLI `skm add`: detects ambiguous bare matches
+    /// against public registries and enriches descriptions for provenance display.
+    pub async fn resolve_source_detailed(
+        &self,
+        raw: &str,
+    ) -> Result<Option<RegistryResolveOutcome>> {
+        let Some(reference) = classify_source_reference(raw)? else {
+            return Ok(None);
+        };
+        let config_path = self.paths.config_file();
+        match reference {
+            RegistryReference::Explicit {
+                provider_id,
+                skill_id,
+            } => {
+                let mut resolved = self
+                    .resolve_reference(RegistryReference::Explicit {
+                        provider_id: provider_id.clone(),
+                        skill_id,
+                    })
+                    .await?;
+                if resolved.is_public
+                    && let Some(source) =
+                        self.registries.sources.iter().find(|s| s.id == provider_id)
+                {
+                    let provider = self.community_provider(source);
+                    provider
+                        .enrich_descriptions(std::slice::from_mut(&mut resolved.entry), 1)
+                        .await;
+                }
+                Ok(Some(RegistryResolveOutcome::Single(resolved)))
+            }
+            RegistryReference::Bare { skill_id } => {
+                for source in &self.registries.sources {
+                    if source.enabled {
+                        crate::config::validate_registry_provider(
+                            &source.provider,
+                            &source.id,
+                            Some(&config_path),
+                        )?;
+                    }
+                }
+                let mut errors = Vec::new();
+                for source in &self.registries.sources {
+                    if !self.source_enabled(source) {
+                        continue;
+                    }
+                    match classify_provider_kind(source) {
+                        RegistryProviderKind::Static => {
+                            match self.resolve_in_source(source, &skill_id).await {
+                                Ok(Some(entry)) => {
+                                    return Ok(Some(RegistryResolveOutcome::Single(
+                                        ResolvedRegistrySkill {
+                                            provider_id: source.id.clone(),
+                                            entry,
+                                            is_public: false,
+                                            from_bare_id: true,
+                                        },
+                                    )));
+                                }
+                                Ok(None) => {}
+                                Err(e) => errors.push(format!("{}: {e}", source.id)),
+                            }
+                        }
+                        RegistryProviderKind::Community => {
+                            let provider = self.community_provider(source);
+                            match provider.resolve_best_matches(&skill_id).await {
+                                Ok(mut matches) if matches.len() > 1 => {
+                                    matches.truncate(10);
+                                    let n = matches.len();
+                                    provider.enrich_descriptions(&mut matches, n).await;
+                                    let hits = matches
+                                        .into_iter()
+                                        .map(|entry| RegistrySearchHit {
+                                            provider_id: source.id.clone(),
+                                            entry,
+                                        })
+                                        .collect();
+                                    return Ok(Some(RegistryResolveOutcome::Ambiguous {
+                                        query: skill_id,
+                                        matches: hits,
+                                    }));
+                                }
+                                Ok(mut matches) if matches.len() == 1 => {
+                                    let mut entry = matches.remove(0);
+                                    provider
+                                        .enrich_descriptions(std::slice::from_mut(&mut entry), 1)
+                                        .await;
+                                    return Ok(Some(RegistryResolveOutcome::Single(
+                                        ResolvedRegistrySkill {
+                                            provider_id: source.id.clone(),
+                                            entry,
+                                            is_public: true,
+                                            from_bare_id: true,
+                                        },
+                                    )));
+                                }
+                                Ok(_) => {}
+                                Err(e) => errors.push(format!("{}: {e}", source.id)),
+                            }
+                        }
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(SkmError::Registry(format!(
+                        "could not resolve registry skill '{skill_id}': {}",
+                        errors.join("; ")
+                    )));
+                }
+                Err(SkmError::UnknownSkill(skill_id))
+            }
         }
     }
 }
@@ -2410,6 +2576,81 @@ default_ref = "main"
         assert_eq!(second[1].description, None);
         assert_eq!(second[2].description, None);
         assert_eq!(detail_hits.load(Ordering::SeqCst), 4);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_source_detailed_flags_ambiguous_bare_public_matches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body) = if path.starts_with("/api/search") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"skills":[
+                            {"id":"anthropics/skills/pdf","source":"anthropics/skills","skillId":"pdf","name":"pdf","installs":254000},
+                            {"id":"openai/skills/pdf","source":"openai/skills","skillId":"pdf","name":"pdf","installs":14500}
+                        ]}"#,
+                    )
+                } else {
+                    ("404 Not Found", "text/plain", "not found")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mgr = manager(
+            &paths,
+            vec![source("community", "skills_sh", &format!("http://{addr}"))],
+            true,
+        );
+
+        let outcome = mgr.resolve_source_detailed("pdf").await.unwrap().unwrap();
+        match outcome {
+            RegistryResolveOutcome::Ambiguous { query, matches } => {
+                assert_eq!(query, "pdf");
+                assert_eq!(matches.len(), 2);
+            }
+            RegistryResolveOutcome::Single(_) => panic!("expected Ambiguous for bare 'pdf'"),
+        }
+
+        // Qualified ID resolves unambiguously to a single entry.
+        let single = mgr
+            .resolve_source_detailed("registry:community/anthropics/skills/pdf")
+            .await
+            .unwrap()
+            .unwrap();
+        match single {
+            RegistryResolveOutcome::Single(resolved) => {
+                assert_eq!(resolved.entry.id, "anthropics/skills/pdf");
+                assert!(resolved.is_public);
+                assert!(!resolved.from_bare_id);
+            }
+            RegistryResolveOutcome::Ambiguous { .. } => panic!("expected Single"),
+        }
 
         server.abort();
     }
