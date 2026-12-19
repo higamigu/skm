@@ -393,6 +393,11 @@ pub struct SkillUpdateDiff {
     pub skill_md_diff: Option<String>,
     #[serde(default)]
     pub skill_md_diff_truncated: bool,
+    /// Set when local Git diffing failed (for example, the locked commit is no longer in the
+    /// cache or was force-pushed away upstream). When `Some`, `skill_md_diff == None` must NOT
+    /// be displayed as "unchanged".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_diff_error: Option<String>,
     #[serde(default)]
     pub file_changes: Vec<crate::git::FileChange>,
     #[serde(default)]
@@ -2245,12 +2250,22 @@ impl Engine {
                 .cloned()
                 .collect();
 
-            let sub_trimmed = entry
+            let sub_normalized = entry
                 .spec
                 .subpath
                 .as_deref()
-                .map(|s| s.trim().trim_matches('/'))
-                .filter(|s| !s.is_empty() && *s != ".");
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+                .and_then(|s| crate::store::validate_subpath(s).ok())
+                .map(|clean| {
+                    clean
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .filter(|s| !s.is_empty());
+            let sub_trimmed = sub_normalized.as_deref();
             let sub_prefix = sub_trimmed.map(|s| format!("{s}/"));
             let skill_md_repo_path = match sub_trimmed {
                 Some(s) => format!("{s}/SKILL.md"),
@@ -2265,6 +2280,7 @@ impl Engine {
             let mut file_changes_truncated = 0usize;
             let mut skill_md_diff = None;
             let mut skill_md_diff_truncated = false;
+            let mut local_diff_error: Option<String> = None;
             let mut extra_findings: Vec<RiskFinding> = Vec::new();
             let mut supporting_files = Vec::new();
             let mut scanned_scripts: Vec<(String, String)> = Vec::new();
@@ -2413,38 +2429,56 @@ impl Engine {
             }
 
             if let Some(old) = current.as_deref() {
-                if let Ok(raw_changes) = self.git.diff_tree_status(
+                let short_old: String = old.chars().take(10).collect();
+                match self.git.diff_tree_status(
                     &latest.canonical_url,
                     old,
                     &latest.resolved_commit,
                     sub_trimmed,
                 ) {
-                    for ch in raw_changes {
-                        let rel = match &sub_prefix {
-                            Some(p) => match ch.path.strip_prefix(p.as_str()) {
-                                Some(r) => r.to_string(),
-                                None => continue,
-                            },
-                            None => ch.path,
-                        };
-                        if rel == "SKILL.md" || rel.is_empty() {
-                            continue;
+                    Ok(raw_changes) => {
+                        for ch in raw_changes {
+                            let rel = match &sub_prefix {
+                                Some(p) => match ch.path.strip_prefix(p.as_str()) {
+                                    Some(r) => r.to_string(),
+                                    None => continue,
+                                },
+                                None => ch.path,
+                            };
+                            if rel == "SKILL.md" || rel.is_empty() {
+                                continue;
+                            }
+                            file_changes.push(FileChange {
+                                path: rel,
+                                kind: ch.kind,
+                            });
                         }
-                        file_changes.push(FileChange {
-                            path: rel,
-                            kind: ch.kind,
-                        });
+                    }
+                    Err(err) => {
+                        local_diff_error = Some(format!(
+                            "previous commit {short_old} is not available locally ({err})"
+                        ));
                     }
                 }
-                if let Ok((diff_text, truncated)) = self.git.diff_file_between_commits(
+                match self.git.diff_file_between_commits(
                     &latest.canonical_url,
                     old,
                     &latest.resolved_commit,
                     &skill_md_repo_path,
-                ) && !diff_text.is_empty()
-                {
-                    skill_md_diff = Some(diff_text);
-                    skill_md_diff_truncated = truncated;
+                ) {
+                    Ok((diff_text, truncated)) => {
+                        if !diff_text.is_empty() {
+                            skill_md_diff = Some(diff_text);
+                            skill_md_diff_truncated = truncated;
+                        }
+                    }
+                    Err(err) => {
+                        if local_diff_error.is_none() {
+                            local_diff_error = Some(format!(
+                                "previous commit {short_old} is not available locally ({err})"
+                            ));
+                        }
+                    }
                 }
             } else {
                 // First lock (unlocked): treat supporting files as added and show SKILL.md preview.
@@ -2503,6 +2537,7 @@ impl Engine {
                 compare_url,
                 skill_md_diff,
                 skill_md_diff_truncated,
+                local_diff_error,
                 file_changes,
                 file_changes_truncated,
                 risks,
@@ -2558,17 +2593,26 @@ impl Engine {
             let mut file_changes_truncated = 0usize;
             let mut preset_diff = None;
             let mut preset_diff_truncated = false;
+            let mut local_diff_error: Option<String> = None;
             if let Some(old) = current.as_deref() {
-                if let Ok(changes) = self.git.diff_tree_status(
+                let short_old: String = old.chars().take(10).collect();
+                match self.git.diff_tree_status(
                     &latest.canonical_url,
                     old,
                     &latest.resolved_commit,
                     None,
                 ) {
-                    file_changes = changes;
-                    if file_changes.len() > MAX_FILE_CHANGES {
-                        file_changes_truncated = file_changes.len() - MAX_FILE_CHANGES;
-                        file_changes.truncate(MAX_FILE_CHANGES);
+                    Ok(changes) => {
+                        file_changes = changes;
+                        if file_changes.len() > MAX_FILE_CHANGES {
+                            file_changes_truncated = file_changes.len() - MAX_FILE_CHANGES;
+                            file_changes.truncate(MAX_FILE_CHANGES);
+                        }
+                    }
+                    Err(err) => {
+                        local_diff_error = Some(format!(
+                            "previous commit {short_old} is not available locally ({err})"
+                        ));
                     }
                 }
                 let preset_file = if spec.path.trim().is_empty() {
@@ -2576,15 +2620,25 @@ impl Engine {
                 } else {
                     spec.path.as_str()
                 };
-                if let Ok((d, t)) = self.git.diff_file_between_commits(
+                match self.git.diff_file_between_commits(
                     &latest.canonical_url,
                     old,
                     &latest.resolved_commit,
                     preset_file,
-                ) && !d.is_empty()
-                {
-                    preset_diff = Some(d);
-                    preset_diff_truncated = t;
+                ) {
+                    Ok((d, t)) => {
+                        if !d.is_empty() {
+                            preset_diff = Some(d);
+                            preset_diff_truncated = t;
+                        }
+                    }
+                    Err(err) => {
+                        if local_diff_error.is_none() {
+                            local_diff_error = Some(format!(
+                                "previous commit {short_old} is not available locally ({err})"
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -2608,6 +2662,7 @@ impl Engine {
                 compare_url,
                 skill_md_diff: preset_diff,
                 skill_md_diff_truncated: preset_diff_truncated,
+                local_diff_error,
                 file_changes,
                 file_changes_truncated,
                 risks: Vec::new(),
@@ -2703,6 +2758,143 @@ impl Engine {
             touches: all_touches.into_iter().collect(),
             undo_note,
         })
+    }
+
+    /// Computes a read-only preview of the exact external uninstall command(s) and declared
+    /// `touches` for an existing configured hook `hook_id` in `scope`.
+    ///
+    /// Uses deployed ledger metadata (`StoredRecipeMetadata`) when available so inline recipes,
+    /// hook-level overrides, and per-agent deployed subsets match what `skm sync` will actually
+    /// execute. Returns `Ok(None)` for non-recipe hooks (e.g. native command hooks).
+    pub fn preview_hook_recipe_removal(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        hook_id: &str,
+    ) -> Result<Option<RecipeActionPreview>> {
+        use crate::adapters::hooks::{StoredRecipeMetadata, resolve_recipe_for_hook};
+
+        let (resolved, _, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        let hook_entry = resolved.hooks.get(hook_id);
+        let ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+        let deployed_entries: Vec<&LedgerEntry> = ledger
+            .entries
+            .iter()
+            .filter(|e| {
+                e.scope == scope
+                    && e.workspace_root.as_deref() == workspace_root
+                    && e.artifact_kind == ArtifactKind::Hook
+                    && e.artifact_id == hook_id
+                    && e.strategy == DeployedStrategy::Recipe
+            })
+            .collect();
+
+        let is_recipe_in_manifest = hook_entry.is_some_and(|e| {
+            matches!(e.spec.kind, Some(HookKind::Recipe))
+                || e.spec.recipe.is_some()
+                || e.spec.binary.is_some()
+        });
+        if deployed_entries.is_empty() && !is_recipe_in_manifest {
+            return Ok(None);
+        }
+
+        let probed_recipes = crate::recipes::probe_recipes(&self.paths)?;
+        let resolved_desc = hook_entry.and_then(|entry| {
+            resolve_recipe_for_hook(hook_id, &entry.spec, &probed_recipes)
+                .ok()
+                .map(|(d, _)| d)
+        });
+
+        let mut steps = Vec::new();
+        let mut all_touches = std::collections::BTreeSet::new();
+        let mut recipe_id = hook_entry
+            .and_then(|e| e.spec.recipe.clone())
+            .unwrap_or_else(|| hook_id.to_string());
+        let mut display_name = resolved_desc
+            .as_ref()
+            .map(|d| d.display_name().to_string())
+            .unwrap_or_else(|| hook_id.to_string());
+        let mut binary = resolved_desc
+            .as_ref()
+            .map(|d| d.binary.clone())
+            .or_else(|| hook_entry.and_then(|e| e.spec.binary.clone()))
+            .unwrap_or_else(|| recipe_id.clone());
+
+        for entry in &deployed_entries {
+            let meta: Option<StoredRecipeMetadata> = entry
+                .managed_value_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            if let Some(m) = &meta {
+                recipe_id = m.recipe_id.clone();
+                binary = m.binary.clone();
+            }
+            let desc_match = resolved_desc.as_ref().or_else(|| {
+                probed_recipes
+                    .iter()
+                    .find(|r| r.descriptor.id == recipe_id)
+                    .map(|r| &r.descriptor)
+            });
+            if let Some(d) = desc_match {
+                display_name = d.display_name().to_string();
+            }
+            let cmd = meta
+                .as_ref()
+                .map(|m| m.uninstall_cmd.clone())
+                .filter(|c| !c.is_empty())
+                .or_else(|| {
+                    desc_match.map(|d| {
+                        if entry.agent_ids.len() == 1 {
+                            d.uninstall_command_for_agent(scope, &entry.agent_ids[0])
+                        } else {
+                            d.uninstall_command_for(scope)
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            let touches = meta
+                .as_ref()
+                .map(|m| m.touches.clone())
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    desc_match.map(|d| {
+                        if entry.agent_ids.len() == 1 {
+                            d.touches_for_agent(scope, &entry.agent_ids[0])
+                        } else {
+                            d.touches_for(scope)
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            for t in &touches {
+                all_touches.insert(t.clone());
+            }
+            if !cmd.is_empty() {
+                steps.push(RecipeStepPreview {
+                    agent_ids: entry.agent_ids.clone(),
+                    command: cmd,
+                    touches,
+                });
+            }
+        }
+
+        if deployed_entries.is_empty()
+            && let Some(d) = &resolved_desc
+        {
+            display_name = d.display_name().to_string();
+            binary = d.binary.clone();
+        }
+
+        Ok(Some(RecipeActionPreview {
+            recipe_id,
+            display_name,
+            binary,
+            action: RecipeAction::Uninstall,
+            scope,
+            steps,
+            touches: all_touches.into_iter().collect(),
+            undo_note: "Note: this runs the recipe's external uninstall command to remove its changes from agent config.".to_string(),
+        }))
     }
 
     fn any_configured_git_sources(&self, workspace_root: Option<&Path>) -> bool {
@@ -4093,12 +4285,21 @@ impl Engine {
                     &checkout.resolved_commit,
                     spec.subpath.as_deref(),
                 )?;
-                let sub_prefix = spec
+                let sub_normalized = spec
                     .subpath
                     .as_deref()
-                    .map(|s| s.trim().trim_matches('/'))
+                    .map(str::trim)
                     .filter(|s| !s.is_empty() && *s != ".")
-                    .map(|s| format!("{s}/"));
+                    .and_then(|s| crate::store::validate_subpath(s).ok())
+                    .map(|clean| {
+                        clean
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .filter(|s| !s.is_empty());
+                let sub_prefix = sub_normalized.as_deref().map(|s| format!("{s}/"));
 
                 let mut skill_md_tree_path = None;
                 let mut skill_md_flagged = false;
@@ -8841,6 +9042,147 @@ skill_name = "demo"
             d.risks
         );
         assert!(d.recovery_note.contains("skm.toml"), "{}", d.recovery_note);
+        assert!(d.local_diff_error.is_none());
+
+        // B4: When the locked old commit is missing from the cache (e.g. force-pushed upstream
+        // + fresh cache), `local_diff_error` is populated instead of pretending unchanged.
+        let lock_path = ws.join("skm.lock");
+        let lock_str = std::fs::read_to_string(&lock_path).unwrap();
+        let fake_old = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let old_commit = d.current_commit.as_deref().unwrap();
+        std::fs::write(&lock_path, lock_str.replace(old_commit, fake_old)).unwrap();
+        let missing_diffs = engine
+            .preview_updates(LedgerScope::Project, Some(&ws), None)
+            .unwrap();
+        assert_eq!(missing_diffs.len(), 1);
+        assert!(missing_diffs[0].skill_md_diff.is_none());
+        assert!(
+            missing_diffs[0]
+                .local_diff_error
+                .as_deref()
+                .is_some_and(|e| e.contains("deadbeef")),
+            "expected local_diff_error: {:?}",
+            missing_diffs[0].local_diff_error
+        );
+        assert!(missing_diffs[0].has_blocking_risks());
+    }
+
+    #[test]
+    fn preview_updates_normalizes_dot_slash_subpaths() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        let remote = tmp.path().join("sub-repo");
+        std::fs::create_dir_all(remote.join("skills/pdf")).unwrap();
+        std::fs::write(
+            remote.join("skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: v1\n---\n# v1\n",
+        )
+        .unwrap();
+        run_git(&remote, &["init", "-b", "main"]);
+        run_git(&remote, &["add", "."]);
+        run_git(&remote, &["commit", "-m", "v1"]);
+
+        let remote_url = format!("file://{}", remote.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n\n[skills.pdf]\nsource = \"{remote_url}\"\nsubpath = \"./skills/pdf/\"\nagents = [\"claude\"]\n"
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        std::fs::write(
+            remote.join("skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: v2\n---\n# v2\n",
+        )
+        .unwrap();
+        run_git(&remote, &["add", "."]);
+        run_git(&remote, &["commit", "-m", "v2"]);
+
+        let diffs = engine
+            .preview_updates(LedgerScope::Project, Some(&ws), None)
+            .unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert!(
+            diffs[0]
+                .skill_md_diff
+                .as_deref()
+                .is_some_and(|s| s.contains("+# v2")),
+            "{:?}",
+            diffs[0]
+        );
+        assert!(diffs[0].risks.is_empty(), "{:?}", diffs[0].risks);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_hook_recipe_removal_uses_ledger_metadata_for_inline_recipes() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "myhook", 0);
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                r#"
+schema_version = 1
+[hooks.mine]
+kind = "recipe"
+binary = "{tool}"
+install_cmd = ["{tool}", "install-now"]
+uninstall_cmd = ["{tool}", "uninstall-exact"]
+agents = ["claude"]
+"#
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    trust_recipes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let prev = engine
+            .preview_hook_recipe_removal(LedgerScope::Project, Some(&ws), "mine")
+            .unwrap()
+            .expect("inline recipe removal should produce a preview");
+        assert_eq!(prev.action, RecipeAction::Uninstall);
+        assert_eq!(prev.steps.len(), 1);
+        assert_eq!(prev.steps[0].agent_ids, vec!["claude"]);
+        assert_eq!(
+            prev.steps[0].command,
+            vec![tool.to_string(), "uninstall-exact".to_string()]
+        );
     }
 
     #[test]

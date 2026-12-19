@@ -124,15 +124,33 @@ pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) ->
     }
     let parsed = parse_source_shorthand(source);
     let normalized = GitClient::normalize_source_url(&parsed.source);
-    let raw = normalized.trim().trim_end_matches('/');
+    // Strip embedded credentials (`https://user:pass@host/...`) before host matching.
+    let stripped = if let Some(scheme_end) = normalized.find("://") {
+        let after_scheme = &normalized[scheme_end + 3..];
+        let host_slash = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..host_slash];
+        if let Some(at) = authority.rfind('@') {
+            format!(
+                "{}{}",
+                &normalized[..scheme_end + 3],
+                &after_scheme[at + 1..]
+            )
+        } else {
+            normalized
+        }
+    } else {
+        normalized
+    };
+    let raw = stripped.trim().trim_end_matches('/');
 
     // Normalize common GitHub/GitLab forms.
     if let Some(rest) = raw
         .strip_prefix("https://github.com/")
         .or_else(|| raw.strip_prefix("http://github.com/"))
         .or_else(|| raw.strip_prefix("https://www.github.com/"))
+        .or_else(|| raw.strip_prefix("http://www.github.com/"))
         .or_else(|| raw.strip_prefix("git@github.com:"))
-        .or_else(|| raw.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| raw.strip_prefix("ssh://github.com/"))
     {
         let repo = rest.trim_end_matches(".git").trim_matches('/');
         let mut segs = repo.split('/');
@@ -151,10 +169,13 @@ pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) ->
         .strip_prefix("https://gitlab.com/")
         .or_else(|| raw.strip_prefix("http://gitlab.com/"))
         .or_else(|| raw.strip_prefix("https://www.gitlab.com/"))
+        .or_else(|| raw.strip_prefix("http://www.gitlab.com/"))
         .or_else(|| raw.strip_prefix("git@gitlab.com:"))
-        .or_else(|| raw.strip_prefix("ssh://git@gitlab.com/"))
+        .or_else(|| raw.strip_prefix("ssh://gitlab.com/"))
     {
-        let repo = rest.trim_end_matches(".git").trim_matches('/');
+        // Strip GitLab web tree/blob suffixes (`/-/tree/...`, `/-/blob/...`).
+        let base = rest.split_once("/-/").map(|(lhs, _)| lhs).unwrap_or(rest);
+        let repo = base.trim_end_matches(".git").trim_matches('/');
         let segs: Vec<&str> = repo.split('/').collect();
         if segs.len() >= 2 && segs.iter().all(|s| is_valid_repo_segment(s)) {
             return Some(format!("https://gitlab.com/{repo}/-/compare/{old}...{new}"));
@@ -1051,12 +1072,14 @@ impl GitClient {
         }
         let output = Command::new("git")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.quotePath=false"])
             .arg("--git-dir")
             .arg(&bare_dir)
             .args([
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "-U3",
                 old_commit,
                 new_commit,
@@ -2619,6 +2642,29 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
             Some(
                 "https://gitlab.com/grp/sub/skills/-/compare/1111111111111111111111111111111111111111...2222222222222222222222222222222222222222"
             )
+        );
+        assert_eq!(
+            upstream_compare_url(
+                "https://gitlab.com/grp/skills/-/tree/main/skills/pdf",
+                "ABCDEF1",
+                "1234567"
+            )
+            .as_deref(),
+            Some("https://gitlab.com/grp/skills/-/compare/ABCDEF1...1234567")
+        );
+        assert_eq!(
+            upstream_compare_url(
+                "https://alice:secret@www.github.com/acme/skills.git",
+                "aaaa111",
+                "bbbb222"
+            )
+            .as_deref(),
+            Some("https://github.com/acme/skills/compare/aaaa111..bbbb222")
+        );
+        assert_eq!(
+            upstream_compare_url("ssh://git@github.com/acme/skills.git", "aaaa111", "bbbb222")
+                .as_deref(),
+            Some("https://github.com/acme/skills/compare/aaaa111..bbbb222")
         );
         assert_eq!(
             upstream_compare_url("file:///tmp/local-repo", old, new),
