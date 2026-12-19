@@ -2369,24 +2369,43 @@ fn missing_git_gives_plain_language_guidance_in_add_and_doctor() {
         "OS install instruction expected:\n{add_stderr}"
     );
 
-    // 2. `skm doctor` reports `git_missing` in both JSON and plain-language output
+    // 2. With no Git sources configured (local-only / empty), `skm doctor` reports `git_missing`
+    // as Info and exits 0 so local-only health checks don't fail permanently.
     let doc_json = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &empty_path)]);
-    assert_eq!(doc_json.status.code(), Some(2));
+    assert_eq!(doc_json.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&doc_json.stdout).unwrap();
     assert!(
         parsed["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "git_missing"),
-        "expected git_missing diagnostic: {parsed}"
+            .any(|d| d["code"] == "git_missing" && d["severity"] == "info"),
+        "expected info-level git_missing diagnostic for local-only setup: {parsed}"
     );
 
     let doc_human = env.skm_with_env(ws.path(), &["doctor"], &[("PATH", &empty_path)]);
-    assert_eq!(doc_human.status.code(), Some(2));
+    assert_eq!(doc_human.status.code(), Some(0));
     let doc_stdout = String::from_utf8_lossy(&doc_human.stdout);
     assert!(doc_stdout.contains("Git is not installed"), "{doc_stdout}");
     assert!(doc_stdout.contains("Install Git"), "{doc_stdout}");
+
+    // 3. Once a Git-sourced skill is configured, `git_missing` escalates to Warning (exit code 2).
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n[skills.remote]\nsource = \"github:example/repo\"\n",
+    )
+    .unwrap();
+    let doc_git = env.skm_with_env(ws.path(), &["doctor", "--json"], &[("PATH", &empty_path)]);
+    assert_eq!(doc_git.status.code(), Some(2));
+    let parsed_git: serde_json::Value = serde_json::from_slice(&doc_git.stdout).unwrap();
+    assert!(
+        parsed_git["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "git_missing" && d["severity"] == "warning"),
+        "expected warning-level git_missing diagnostic when Git sources exist: {parsed_git}"
+    );
 }
 
 #[test]
