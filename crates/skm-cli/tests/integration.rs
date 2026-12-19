@@ -3704,7 +3704,10 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     .unwrap();
     git(pub_repo.path(), &["add", "."]);
     git(pub_repo.path(), &["commit", "-m", "add unique-pdf"]);
-    let pub_url = format!("file://{}", pub_repo.path().display());
+    let pub_url = format!(
+        "file://{}",
+        pub_repo.path().to_string_lossy().replace('\\', "/")
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3738,9 +3741,16 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
                 (
                     "200 OK",
                     "application/json",
-                    format!(
-                        r#"{{"skills":[{{"id":"acme/tools/unique-pdf","source":"{pub_url_srv}","skillId":"unique-pdf","name":"unique-pdf","installs":1200}}]}}"#
-                    ),
+                    serde_json::json!({
+                        "skills": [{
+                            "id": "acme/tools/unique-pdf",
+                            "source": pub_url_srv,
+                            "skillId": "unique-pdf",
+                            "name": "unique-pdf",
+                            "installs": 1200
+                        }]
+                    })
+                    .to_string(),
                 )
             } else {
                 ("404 Not Found", "text/plain", "not found".to_string())
