@@ -5145,6 +5145,57 @@ impl Engine {
         })
     }
 
+    /// Resolves a preset and builds install previews (provenance, files, and security findings)
+    /// for every enabled skill it expands to, without mutating any manifest or lockfile.
+    pub fn preview_preset_add(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        preset_id: &str,
+        spec: &PresetSpec,
+    ) -> Result<Vec<crate::security::SkillInstallPreview>> {
+        if spec.source.trim().is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "preset '{preset_id}' has an empty source"
+            )));
+        }
+        let checkout =
+            self.git
+                .ensure_commit(&spec.source, spec.ref_name.as_deref(), None, true)?;
+        let raw = self.git.show_file(
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &spec.path,
+        )?;
+        let preset: PresetManifest = toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+            path: PathBuf::from(format!("preset:{preset_id}:{}", spec.path)),
+            message: e.to_string(),
+        })?;
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+        let entries: Vec<(String, SkillSpec)> = preset
+            .skills
+            .into_iter()
+            .filter(|(_, skill)| skill.enabled.unwrap_or(true))
+            .collect();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut plan = SkillAddPlan {
+            target_manifest: base_path,
+            sibling_manifest: local_path,
+            base_dir,
+            entries,
+            pinned_commits: BTreeMap::new(),
+        };
+        self.preview_skill_add_plan(&mut plan, None, false)
+    }
+
     /// Registers a preset (`[presets.<id>]`) in the target manifest without syncing.
     pub fn add_preset(
         &self,
