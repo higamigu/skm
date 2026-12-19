@@ -490,6 +490,25 @@ pub fn resolve_manifest(
     local: Option<&Manifest>,
     expanded_presets: &BTreeMap<String, PresetManifest>,
 ) -> Result<ResolvedManifest> {
+    resolve_manifest_with_disabled(base, local, expanded_presets, false)
+}
+
+/// Like [`resolve_manifest`], but retains entries with `enabled = false` so callers can
+/// inspect disabled preset-provided skills and preserve their preset metadata/agents.
+pub fn resolve_manifest_including_disabled(
+    base: &Manifest,
+    local: Option<&Manifest>,
+    expanded_presets: &BTreeMap<String, PresetManifest>,
+) -> Result<ResolvedManifest> {
+    resolve_manifest_with_disabled(base, local, expanded_presets, true)
+}
+
+fn resolve_manifest_with_disabled(
+    base: &Manifest,
+    local: Option<&Manifest>,
+    expanded_presets: &BTreeMap<String, PresetManifest>,
+    include_disabled: bool,
+) -> Result<ResolvedManifest> {
     let explicit_override_ids: HashSet<&str> = base
         .skills
         .keys()
@@ -545,7 +564,9 @@ pub fn resolve_manifest(
     }
 
     // 4. Filter out explicitly disabled skills
-    merged.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    if !include_disabled {
+        merged.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    }
 
     // 5. Resolve MCP servers (presets -> base -> local, filter enabled=false)
     let mut merged_mcp: BTreeMap<String, ResolvedMcpEntry> = BTreeMap::new();
@@ -571,7 +592,9 @@ pub fn resolve_manifest(
             apply_mcp_overlay(&mut merged_mcp, mcp_id, spec, true);
         }
     }
-    merged_mcp.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    if !include_disabled {
+        merged_mcp.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    }
 
     // 6. Resolve Hooks (presets -> base -> local, filter enabled=false)
     let mut merged_hooks: BTreeMap<String, ResolvedHookEntry> = BTreeMap::new();
@@ -598,7 +621,9 @@ pub fn resolve_manifest(
             apply_hook_overlay(&mut merged_hooks, hook_id, spec, true);
         }
     }
-    merged_hooks.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    if !include_disabled {
+        merged_hooks.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    }
 
     Ok(ResolvedManifest {
         project,

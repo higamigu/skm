@@ -41,8 +41,9 @@ use crate::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, LockedPreset,
     LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
     PresetSpec, ResolvedManifest, SkillSpec, init_manifest_file, merged_preset_specs,
-    remove_hook_from_manifest, remove_mcp_from_manifest, resolve_manifest, upsert_hook_in_manifest,
-    upsert_mcp_in_manifest, upsert_skill_in_manifest,
+    remove_hook_from_manifest, remove_mcp_from_manifest, resolve_manifest,
+    resolve_manifest_including_disabled, upsert_hook_in_manifest, upsert_mcp_in_manifest,
+    upsert_skill_in_manifest,
 };
 use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
@@ -1686,8 +1687,18 @@ impl Engine {
             None
         };
         let lockfile = Lockfile::load(&lock_path)?;
+        let expanded_presets = self.cached_expanded_presets(&base, local.as_ref(), &lockfile);
+        resolve_manifest(&base, local.as_ref(), &expanded_presets)
+    }
+
+    fn cached_expanded_presets(
+        &self,
+        base: &Manifest,
+        local: Option<&Manifest>,
+        lockfile: &Lockfile,
+    ) -> BTreeMap<String, PresetManifest> {
         let mut expanded_presets: BTreeMap<String, PresetManifest> = BTreeMap::new();
-        for (preset_id, preset_spec) in merged_preset_specs(&base, local.as_ref()) {
+        for (preset_id, preset_spec) in merged_preset_specs(base, local) {
             if let Some(locked) = lockfile.find_preset(&preset_id)
                 && let Ok(raw) =
                     self.git
@@ -1697,7 +1708,7 @@ impl Engine {
                 expanded_presets.insert(preset_id.clone(), parsed);
             }
         }
-        resolve_manifest(&base, local.as_ref(), &expanded_presets)
+        expanded_presets
     }
 
     /// Returns the resolved, enabled MCP server specs for a scope (base + local + cached presets).
@@ -5108,7 +5119,7 @@ impl Engine {
         update: SkillAgentUpdate,
         local_override_file: bool,
     ) -> Result<AgentSelection> {
-        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
         let target_manifest = if local_override_file {
             &local_path
         } else {
@@ -5124,7 +5135,13 @@ impl Engine {
         };
         let local_spec = local_m.as_ref().and_then(|m| m.skills.get(skill_id));
         let base_spec = base_m.skills.get(skill_id);
-        let (resolved, _, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        let (resolved, lockfile, _) =
+            self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        let lockfile = if lockfile.presets.is_empty() {
+            Lockfile::load(&lock_path)?
+        } else {
+            lockfile
+        };
 
         let is_enable = matches!(
             update,
@@ -5146,26 +5163,27 @@ impl Engine {
             }
         }
 
-        let effective_enabled = local_spec
-            .and_then(|s| s.enabled)
-            .or_else(|| base_spec.and_then(|s| s.enabled));
-
         let (current, was_disabled) = if let Some(entry) = resolved.skills.get(skill_id) {
             (entry.agents.clone(), false)
-        } else if effective_enabled == Some(false) {
+        } else {
+            let expanded = self.cached_expanded_presets(&base_m, local_m.as_ref(), &lockfile);
+            let unfiltered =
+                resolve_manifest_including_disabled(&base_m, local_m.as_ref(), &expanded)?;
+            let Some(entry) = unfiltered
+                .skills
+                .get(skill_id)
+                .filter(|entry| entry.spec.enabled == Some(false))
+            else {
+                return Err(SkmError::UnknownSkill(skill_id.to_string()));
+            };
             if is_enable {
-                let cur = local_spec
-                    .and_then(|s| s.agents.clone())
-                    .or_else(|| base_spec.and_then(|s| s.agents.clone()))
-                    .unwrap_or_else(|| AgentSelection::Only(Vec::new()));
-                (cur, true)
+                // Preserve preset-provided agents when re-enabling with `--agent`.
+                (entry.agents.clone(), true)
             } else {
                 return Err(SkmError::InvalidArgument(format!(
                     "skill '{skill_id}' is already disabled (`enabled = false`); run `skm enable {skill_id}` to re-enable it"
                 )));
             }
-        } else {
-            return Err(SkmError::UnknownSkill(skill_id.to_string()));
         };
 
         let next = match update {
@@ -5213,39 +5231,23 @@ impl Engine {
                 } else {
                     None
                 };
-                let local_spec = local_m.as_ref().and_then(|m| m.skills.get(skill_id));
-                let base_spec = base_m.skills.get(skill_id);
-                let effective_enabled = local_spec
-                    .and_then(|s| s.enabled)
-                    .or_else(|| base_spec.and_then(|s| s.enabled));
-                if effective_enabled != Some(false) {
+                let expanded = self.cached_expanded_presets(&base_m, local_m.as_ref(), &lockfile);
+                let unfiltered =
+                    resolve_manifest_including_disabled(&base_m, local_m.as_ref(), &expanded)?;
+                let Some(entry) = unfiltered
+                    .skills
+                    .get(skill_id)
+                    .filter(|entry| entry.spec.enabled == Some(false))
+                else {
                     return Err(SkmError::UnknownSkill(skill_id.to_string()));
-                }
-                let mut merged_spec = base_spec.cloned().unwrap_or_default();
-                let mut is_local = false;
-                if let Some(loc) = local_spec {
-                    is_local = true;
-                    if loc.source.is_some() {
-                        merged_spec.source = loc.source.clone();
-                    }
-                    if loc.path.is_some() {
-                        merged_spec.path = loc.path.clone();
-                    }
-                    if loc.ref_name.is_some() {
-                        merged_spec.ref_name = loc.ref_name.clone();
-                    }
-                    if loc.subpath.is_some() {
-                        merged_spec.subpath = loc.subpath.clone();
-                    }
-                    if loc.registry.is_some() {
-                        merged_spec.registry = loc.registry.clone();
-                    }
-                    if loc.agents.is_some() {
-                        merged_spec.agents = loc.agents.clone();
-                    }
-                }
-                let sel = merged_spec.agents.clone().unwrap_or(AgentSelection::All);
-                (merged_spec, sel, None, is_local, false)
+                };
+                (
+                    entry.spec.clone(),
+                    entry.agents.clone(),
+                    entry.from_preset.clone(),
+                    entry.is_local_override,
+                    false,
+                )
             };
 
         let probed = probe_agents(&self.paths, &self.config, workspace_root)?;
@@ -8821,6 +8823,102 @@ agents = ["claude"]
                 .iter()
                 .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3))
         );
+    }
+
+    #[test]
+    fn disabled_preset_skill_preserves_origin_and_agents_when_inspected_or_reenabled() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+
+        let repo = tmp.path().join("team-repo");
+        let skill_dir = repo.join("skills/alpha");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: Preset alpha\n---\n# Alpha\n",
+        )
+        .unwrap();
+        let repo_url = format!("file://{}", repo.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            repo.join("preset.toml"),
+            format!(
+                "schema_version = 1\nname = \"Team\"\n\n[skills.alpha]\nsource = \"{repo_url}\"\nsubpath = \"skills/alpha\"\nagents = [\"claude\", \"codex\"]\n"
+            ),
+        )
+        .unwrap();
+        crate::git::run_git(&["init", "-b", "main"], Some(&repo), &[]).unwrap();
+        crate::git::run_git(&["config", "user.email", "t@example.com"], Some(&repo), &[]).unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&repo), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&repo), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "v1"], Some(&repo), &[]).unwrap();
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let preset_header = format!(
+            "schema_version = 1\n[presets.team]\nsource = \"{repo_url}\"\npath = \"preset.toml\"\n"
+        );
+        let engine = Engine::open(paths).unwrap();
+
+        for (disable_in_local, local_override) in [(false, false), (true, true)] {
+            if disable_in_local {
+                std::fs::write(&ws.join("skm.toml"), &preset_header).unwrap();
+                std::fs::write(
+                    ws.join("skm.local.toml"),
+                    "schema_version = 1\n[skills.alpha]\nenabled = false\n",
+                )
+                .unwrap();
+            } else {
+                let _ = std::fs::remove_file(ws.join("skm.local.toml"));
+                std::fs::write(
+                    ws.join("skm.toml"),
+                    format!("{preset_header}[skills.alpha]\nenabled = false\n"),
+                )
+                .unwrap();
+            }
+
+            let inspected = engine
+                .inspect_skill(LedgerScope::Project, Some(&ws), "alpha")
+                .unwrap();
+            assert!(!inspected.enabled);
+            assert_eq!(inspected.origin, "preset");
+            assert_eq!(inspected.from_preset.as_deref(), Some("team"));
+            assert!(
+                inspected
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("file://")),
+                "{:?}",
+                inspected.source
+            );
+            assert_eq!(
+                inspected.agents,
+                AgentSelection::Only(vec!["claude".into(), "codex".into()])
+            );
+
+            let next = engine
+                .set_skill_agents(
+                    LedgerScope::Project,
+                    Some(&ws),
+                    "alpha",
+                    SkillAgentUpdate::EnableAgents(vec!["claude".into()]),
+                    local_override,
+                )
+                .unwrap();
+            assert_eq!(
+                next,
+                AgentSelection::Only(vec!["claude".into(), "codex".into()])
+            );
+        }
     }
 
     #[test]
