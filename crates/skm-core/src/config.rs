@@ -128,6 +128,12 @@ pub struct TuiConfig {
     pub show_hidden_agents: bool,
     #[serde(default = "default_true")]
     pub preview_pane: bool,
+    /// Replace status glyphs with ASCII fallbacks and use ASCII legends.
+    #[serde(default)]
+    pub ascii_glyphs: bool,
+    /// Render without foreground/background colors, using text modifiers for emphasis.
+    #[serde(default)]
+    pub monochrome: bool,
 }
 
 impl Default for TuiConfig {
@@ -136,6 +142,8 @@ impl Default for TuiConfig {
             instant_apply: true,
             show_hidden_agents: false,
             preview_pane: true,
+            ascii_glyphs: false,
+            monochrome: false,
         }
     }
 }
