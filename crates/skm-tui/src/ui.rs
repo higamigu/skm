@@ -3309,7 +3309,11 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
             let extra = preview.supporting_files.len().saturating_sub(shown.len())
                 + preview.files_truncated;
             let suffix = if extra > 0 {
-                format!(" (+{extra} more)")
+                if preview.files_truncated_lower_bound {
+                    format!(" (+at least {extra} more)")
+                } else {
+                    format!(" (+{extra} more)")
+                }
             } else {
                 String::new()
             };
@@ -3325,6 +3329,10 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
                     RiskSeverity::Medium => ("[WARN]", Color::Yellow),
                     RiskSeverity::Info => ("[INFO]", Color::DarkGray),
                 };
+                let loc = match risk.line {
+                    Some(l) => format!("{}:{l}", sanitize_remote_text(&risk.file)),
+                    None => sanitize_remote_text(&risk.file),
+                };
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("  {badge} "),
@@ -3332,13 +3340,25 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     Span::styled(
                         format!(
-                            "{}: {}",
+                            "{} ({loc}): {}",
                             risk.category.label(),
                             sanitize_remote_text(&risk.summary)
                         ),
                         Style::default().fg(color),
                     ),
                 ]));
+                if let Some(snip) = &risk.snippet {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {}", sanitize_remote_text(snip)),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+            if preview.risks_truncated > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("  … +{} more finding(s) omitted", preview.risks_truncated),
+                    Style::default().fg(Color::DarkGray),
+                )));
             }
         }
         if (pending.previews.len() == 1 || preview.has_blocking_risks())
@@ -3355,13 +3375,26 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(""));
     }
 
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
-        chunks[0],
-    );
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let content_width = chunks[0].width.max(1);
+    let visible_height = chunks[0].height as usize;
+    let total_lines = paragraph.line_count(content_width);
+    let max_scroll = total_lines
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
+    pending.max_scroll.set(Some(max_scroll));
+    pending.page_height.set(chunks[0].height.max(1));
+    let scroll = pending.scroll.min(max_scroll);
+
+    frame.render_widget(paragraph.scroll((scroll, 0)), chunks[0]);
+    let hint = if max_scroll > 0 {
+        "[↑/↓] Scroll    [y] Install    [n / Enter / Esc] Cancel"
+    } else {
+        "[y] Install    [n / Enter / Esc] Cancel"
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "[y] Install    [n / Enter / Esc] Cancel",
+            hint,
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),

@@ -58,8 +58,12 @@ pub enum ModalState {
 #[derive(Debug, Clone)]
 pub struct PendingInstall {
     pub scope: LedgerScope,
+    pub from_registry: bool,
     pub previews: Vec<skm_core::security::SkillInstallPreview>,
     pub plan: Box<skm_core::engine::SkillAddPlan>,
+    pub scroll: u16,
+    pub max_scroll: Cell<Option<u16>>,
+    pub page_height: Cell<u16>,
 }
 
 /// A skill add that was refused because its IDs already exist from another source,
@@ -1081,12 +1085,21 @@ impl App {
                 self.pending_replace = Some(PendingReplace { conflicts, plan });
                 self.modal = Some(ModalState::ReplaceConfirm);
             }
-            crate::worker::AddError::ConfirmInstall { previews, plan } => {
+            crate::worker::AddError::ConfirmInstall {
+                scope,
+                from_registry,
+                previews,
+                plan,
+            } => {
                 self.source_picker = None;
                 self.pending_install = Some(PendingInstall {
-                    scope: self.scope,
+                    scope,
+                    from_registry,
                     previews,
                     plan,
+                    scroll: 0,
+                    max_scroll: Cell::new(None),
+                    page_height: Cell::new(10),
                 });
                 self.modal = Some(ModalState::InstallConfirm);
             }
@@ -1108,6 +1121,7 @@ impl App {
         self.commands.push_back(Command::ConfirmInstallSkills {
             request_id: id,
             scope: pending.scope,
+            from_registry: pending.from_registry,
             workspace_root: self.workspace_root.clone(),
             plan: pending.plan,
         });
@@ -2351,6 +2365,36 @@ impl App {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.cancel_pending_install();
                 }
+                KeyCode::Char('j') | KeyCode::Down => self.scroll_install_confirm(1),
+                KeyCode::Char('k') | KeyCode::Up => self.scroll_install_confirm(-1),
+                KeyCode::PageDown => {
+                    let step = self
+                        .pending_install
+                        .as_ref()
+                        .map(|p| p.page_height.get().saturating_sub(1).max(1))
+                        .unwrap_or(5) as isize;
+                    self.scroll_install_confirm(step);
+                }
+                KeyCode::PageUp => {
+                    let step = self
+                        .pending_install
+                        .as_ref()
+                        .map(|p| p.page_height.get().saturating_sub(1).max(1))
+                        .unwrap_or(5) as isize;
+                    self.scroll_install_confirm(-step);
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    if let Some(p) = &mut self.pending_install {
+                        p.scroll = 0;
+                    }
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    if let Some(p) = &mut self.pending_install
+                        && let Some(max) = p.max_scroll.get()
+                    {
+                        p.scroll = max;
+                    }
+                }
                 _ => {}
             },
             ModalState::InitProject => match key.code {
@@ -2364,6 +2408,21 @@ impl App {
                 _ => {}
             },
         }
+    }
+
+    fn scroll_install_confirm(&mut self, delta: isize) {
+        let Some(pending) = &mut self.pending_install else {
+            return;
+        };
+        let next = if delta >= 0 {
+            pending.scroll.saturating_add(delta as u16)
+        } else {
+            pending.scroll.saturating_sub(delta.unsigned_abs() as u16)
+        };
+        pending.scroll = match pending.max_scroll.get() {
+            Some(max) => next.min(max),
+            None => next,
+        };
     }
 
     fn scroll_help(&mut self, delta: isize) {

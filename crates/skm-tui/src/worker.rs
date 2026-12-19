@@ -112,8 +112,11 @@ pub enum AddError {
         plan: Box<SkillAddPlan>,
     },
     /// Planned skill(s) require explicit user review before installing (public registry or
-    /// security risk warnings). Carries the preview and plan so confirmation writes exact entries.
+    /// security risk warnings). Carries the request scope, origin kind, preview, and plan so
+    /// confirmation writes exact entries to the intended scope.
     ConfirmInstall {
+        scope: LedgerScope,
+        from_registry: bool,
         previews: Vec<skm_core::security::SkillInstallPreview>,
         plan: Box<SkillAddPlan>,
     },
@@ -238,6 +241,7 @@ pub enum Command {
     ConfirmInstallSkills {
         request_id: u64,
         scope: LedgerScope,
+        from_registry: bool,
         workspace_root: Option<PathBuf>,
         plan: Box<SkillAddPlan>,
     },
@@ -657,6 +661,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                     .map_err(|e| e.to_string())?;
                 if previews.iter().any(|p| p.has_blocking_risks()) {
                     return Err(AddError::ConfirmInstall {
+                        scope,
+                        from_registry: false,
                         previews,
                         plan: Box::new(plan),
                     });
@@ -700,6 +706,8 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                     .map_err(|e| e.to_string())?;
                 if is_public || previews.iter().any(|p| p.has_blocking_risks()) {
                     return Err(AddError::ConfirmInstall {
+                        scope,
+                        from_registry: true,
                         previews,
                         plan: Box::new(plan),
                     });
@@ -712,6 +720,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
         Command::ConfirmInstallSkills {
             request_id,
             scope,
+            from_registry,
             workspace_root,
             plan,
         } => {
@@ -721,7 +730,11 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 apply_add_plan_and_sync(&engine, &paths, scope, workspace_root, *plan, false)
             })
             .await;
-            vec![Event::SourceSkillsAdded { request_id, result }]
+            if from_registry {
+                vec![Event::RegistrySkillAdded { request_id, result }]
+            } else {
+                vec![Event::SourceSkillsAdded { request_id, result }]
+            }
         }
         Command::ReplaceSkills {
             request_id,
