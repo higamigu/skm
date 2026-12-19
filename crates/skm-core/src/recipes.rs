@@ -25,6 +25,15 @@ pub struct RecipeAgentCommands {
     /// Substring expected in `status_cmd` output when this agent's hook is installed.
     #[serde(default)]
     pub status_ok_contains: Option<String>,
+    /// Files or config paths this recipe may create or modify for this agent (scope-agnostic).
+    #[serde(default)]
+    pub touches: Vec<String>,
+    /// Files or config paths modified in global scope; falls back to `touches`.
+    #[serde(default)]
+    pub global_touches: Option<Vec<String>>,
+    /// Files or config paths modified in project scope; falls back to `touches`.
+    #[serde(default)]
+    pub project_touches: Option<Vec<String>>,
     /// Display label (`statusMessage`) patched onto matching command hook handlers in
     /// `.codex/hooks.json` when the recipe installer omits it.
     ///
@@ -68,6 +77,21 @@ impl RecipeAgentCommands {
                 .clone()
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| self.uninstall_cmd.clone()),
+        }
+    }
+
+    pub fn touches_for(&self, scope: LedgerScope) -> Vec<String> {
+        match scope {
+            LedgerScope::Global => self
+                .global_touches
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| self.touches.clone()),
+            LedgerScope::Project => self
+                .project_touches
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| self.touches.clone()),
         }
     }
 }
@@ -124,6 +148,15 @@ pub struct RecipeDescriptor {
     pub status_fail_patterns: Vec<String>,
     #[serde(default)]
     pub supported_agents: Vec<String>,
+    /// Plain-language list of files/configs this recipe may create or edit (scope-agnostic).
+    #[serde(default)]
+    pub touches: Vec<String>,
+    /// Files/configs modified in global scope; falls back to `touches`.
+    #[serde(default)]
+    pub global_touches: Option<Vec<String>>,
+    /// Files/configs modified in project scope; falls back to `touches`.
+    #[serde(default)]
+    pub project_touches: Option<Vec<String>>,
     /// Optional per-agent command overrides keyed by agent ID.
     #[serde(default)]
     pub agents: BTreeMap<String, RecipeAgentCommands>,
@@ -215,6 +248,31 @@ impl RecipeDescriptor {
             .clone()
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| self.status_cmd.clone())
+    }
+
+    pub fn touches_for(&self, scope: LedgerScope) -> Vec<String> {
+        match scope {
+            LedgerScope::Global => self
+                .global_touches
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| self.touches.clone()),
+            LedgerScope::Project => self
+                .project_touches
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| self.touches.clone()),
+        }
+    }
+
+    pub fn touches_for_agent(&self, scope: LedgerScope, agent_id: &str) -> Vec<String> {
+        if let Some(cfg) = self.agents.get(agent_id) {
+            let t = cfg.touches_for(scope);
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        self.touches_for(scope)
     }
 }
 

@@ -238,6 +238,8 @@ pub enum SyncOp {
         hook_status_message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook_command_prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        touches: Vec<String>,
     },
     Notice {
         artifact_kind: ArtifactKind,

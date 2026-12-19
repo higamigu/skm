@@ -2,6 +2,7 @@ use crate::config::atomic_write;
 use crate::error::{Result, SkmError};
 use crate::manifest::GitMode;
 use crate::store::validate_subpath;
+use serde::{Deserialize, Serialize};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,6 +94,75 @@ impl TreeEntry {
     pub fn is_regular_blob(&self) -> bool {
         self.entry_type == "blob" && self.mode != "120000"
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub kind: FileChangeKind,
+}
+
+/// Derives a web comparison URL (GitHub or GitLab) between two commits when `source` refers
+/// to a supported hosted repository. Returns `None` for local paths, `file://`, or custom hosts.
+pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) -> Option<String> {
+    let old = old_commit.trim();
+    let new = new_commit.trim();
+    if old.is_empty()
+        || new.is_empty()
+        || !old.chars().all(|c| c.is_ascii_hexdigit())
+        || !new.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let parsed = parse_source_shorthand(source);
+    let normalized = GitClient::normalize_source_url(&parsed.source);
+    let raw = normalized.trim().trim_end_matches('/');
+
+    // Normalize common GitHub/GitLab forms.
+    if let Some(rest) = raw
+        .strip_prefix("https://github.com/")
+        .or_else(|| raw.strip_prefix("http://github.com/"))
+        .or_else(|| raw.strip_prefix("https://www.github.com/"))
+        .or_else(|| raw.strip_prefix("git@github.com:"))
+        .or_else(|| raw.strip_prefix("ssh://git@github.com/"))
+    {
+        let repo = rest.trim_end_matches(".git").trim_matches('/');
+        let mut segs = repo.split('/');
+        let (Some(owner), Some(name), None) = (segs.next(), segs.next(), segs.next()) else {
+            return None;
+        };
+        if is_valid_repo_segment(owner) && is_valid_repo_segment(name) {
+            return Some(format!(
+                "https://github.com/{owner}/{name}/compare/{old}..{new}"
+            ));
+        }
+        return None;
+    }
+
+    if let Some(rest) = raw
+        .strip_prefix("https://gitlab.com/")
+        .or_else(|| raw.strip_prefix("http://gitlab.com/"))
+        .or_else(|| raw.strip_prefix("https://www.gitlab.com/"))
+        .or_else(|| raw.strip_prefix("git@gitlab.com:"))
+        .or_else(|| raw.strip_prefix("ssh://git@gitlab.com/"))
+    {
+        let repo = rest.trim_end_matches(".git").trim_matches('/');
+        let segs: Vec<&str> = repo.split('/').collect();
+        if segs.len() >= 2 && segs.iter().all(|s| is_valid_repo_segment(s)) {
+            return Some(format!("https://gitlab.com/{repo}/-/compare/{old}...{new}"));
+        }
+        return None;
+    }
+
+    None
 }
 
 fn is_valid_repo_segment(seg: &str) -> bool {
@@ -876,6 +946,178 @@ impl GitClient {
             .into_iter()
             .map(|e| e.path)
             .collect())
+    }
+
+    /// Computes added, modified, and removed file paths between `old_commit` and `new_commit`
+    /// under `subpath` (or the repository root) using `git diff-tree -r -z --no-renames --name-status`.
+    pub fn diff_tree_status(
+        &self,
+        canonical_url: &str,
+        old_commit: &str,
+        new_commit: &str,
+        subpath: Option<&str>,
+    ) -> Result<Vec<FileChange>> {
+        validate_git_ref(old_commit)?;
+        validate_git_ref(new_commit)?;
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args([
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--name-status",
+                old_commit,
+                new_commit,
+            ]);
+        if let Some(sub) = subpath
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            let clean = validate_subpath(sub)?;
+            let rel_slash = clean
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_slash.is_empty() {
+                cmd.arg("--").arg(rel_slash);
+            }
+        }
+        let output = cmd.output().map_err(|e| {
+            map_git_spawn_error(e, None, "diff-tree -r -z --no-renames --name-status")
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SkmError::Git(format_git_failure(
+                &["diff-tree", "-r", "-z", "--no-renames", "--name-status"],
+                output.status,
+                &stderr,
+            )));
+        }
+
+        let mut tokens = output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+        let mut changes = Vec::new();
+        while let (Some(status_bytes), Some(path_bytes)) = (tokens.next(), tokens.next()) {
+            let status = status_bytes.first().copied().unwrap_or(b'M');
+            let kind = match status {
+                b'A' => FileChangeKind::Added,
+                b'D' => FileChangeKind::Removed,
+                _ => FileChangeKind::Modified,
+            };
+            let path = String::from_utf8_lossy(path_bytes).into_owned();
+            changes.push(FileChange { path, kind });
+        }
+        Ok(changes)
+    }
+
+    /// Computes a bounded unified diff (`-U3 --no-color`) for a single `file_path` between
+    /// `old_commit` and `new_commit`, returning `(diff_text, was_truncated)`.
+    pub fn diff_file_between_commits(
+        &self,
+        canonical_url: &str,
+        old_commit: &str,
+        new_commit: &str,
+        file_path: &str,
+    ) -> Result<(String, bool)> {
+        const MAX_DIFF_LINES: usize = 80;
+        const MAX_DIFF_CHARS: usize = 8_000;
+
+        validate_git_ref(old_commit)?;
+        validate_git_ref(new_commit)?;
+        let clean = validate_subpath(file_path)?;
+        let rel_slash = clean
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_slash.is_empty() {
+            return Ok((String::new(), false));
+        }
+
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        let output = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args([
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "-U3",
+                old_commit,
+                new_commit,
+                "--",
+                &rel_slash,
+            ])
+            .output()
+            .map_err(|e| map_git_spawn_error(e, None, "diff --no-color -U3"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SkmError::Git(format_git_failure(
+                &["diff", "--no-color", "-U3"],
+                output.status,
+                &stderr,
+            )));
+        }
+
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let mut out = String::new();
+        let mut line_count = 0usize;
+        let mut char_count = 0usize;
+        let mut truncated = false;
+
+        for line in raw.lines() {
+            // Skip verbose header metadata lines that add clutter in terminal/TUI modals.
+            if line.starts_with("diff --git ")
+                || line.starts_with("index ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+            {
+                continue;
+            }
+            if line_count >= MAX_DIFF_LINES {
+                truncated = true;
+                break;
+            }
+            let sep = usize::from(!out.is_empty());
+            let lchars = line.chars().count();
+            if char_count + sep + lchars > MAX_DIFF_CHARS {
+                let rem = MAX_DIFF_CHARS.saturating_sub(char_count + sep);
+                if rem > 0 {
+                    if sep > 0 {
+                        out.push('\n');
+                    }
+                    let clipped: String = line.chars().take(rem).collect();
+                    out.push_str(&clipped);
+                }
+                truncated = true;
+                break;
+            }
+            if sep > 0 {
+                out.push('\n');
+                char_count += 1;
+            }
+            out.push_str(line);
+            char_count += lchars;
+            line_count += 1;
+        }
+        Ok((out, truncated))
     }
 
     /// Reads a single file (e.g. `preset.toml`) at `commit:file_path` from the shared bare cache.
@@ -2348,5 +2590,43 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
             "{msg}"
         );
         assert!(msg.contains("private repositories"), "{msg}");
+    }
+
+    #[test]
+    fn upstream_compare_url_supports_github_and_gitlab_and_skips_local_sources() {
+        let old = "1111111111111111111111111111111111111111";
+        let new = "2222222222222222222222222222222222222222";
+        assert_eq!(
+            upstream_compare_url("github:acme/skills", old, new).as_deref(),
+            Some(
+                "https://github.com/acme/skills/compare/1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url("acme/skills@main", old, new).as_deref(),
+            Some(
+                "https://github.com/acme/skills/compare/1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url("git@github.com:acme/skills.git", old, new).as_deref(),
+            Some(
+                "https://github.com/acme/skills/compare/1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url("gitlab:grp/sub/skills", old, new).as_deref(),
+            Some(
+                "https://gitlab.com/grp/sub/skills/-/compare/1111111111111111111111111111111111111111...2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url("file:///tmp/local-repo", old, new),
+            None
+        );
+        assert_eq!(
+            upstream_compare_url("https://git.internal.corp/team/skills.git", old, new),
+            None
+        );
     }
 }
