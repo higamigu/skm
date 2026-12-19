@@ -138,6 +138,8 @@ pub fn resolve_recipe_for_hook(
         category: None,
         provides: Vec::new(),
         binary: binary.clone(),
+        homepage: None,
+        install_hint: None,
         min_version: spec.min_version.clone(),
         version_args: vec!["--version".into()],
         install_cmd,
