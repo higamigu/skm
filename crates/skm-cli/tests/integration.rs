@@ -4728,7 +4728,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(dry_out.contains(".claude/settings.json"), "{dry_out}");
     assert!(dry_out.contains("old-skill"), "{dry_out}");
     assert!(dry_out.contains("postgres"), "{dry_out}");
-    assert!(dry_out.contains("imported-hook-1"), "{dry_out}");
+    assert!(dry_out.contains("imported-pre-tool-use-"), "{dry_out}");
     assert!(dry_out.contains("raw secret"), "{dry_out}");
     assert!(!env.config_dir.join("skm.toml").exists());
 
@@ -4737,7 +4737,10 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(filtered.status.success());
     let filtered_out = String::from_utf8_lossy(&filtered.stdout);
     assert!(filtered_out.contains("old-skill"), "{filtered_out}");
-    assert!(!filtered_out.contains("imported-hook-1"), "{filtered_out}");
+    assert!(
+        !filtered_out.contains("imported-pre-tool-use-"),
+        "{filtered_out}"
+    );
     let unknown = env.skm(cwd.path(), &["import", "--dry-run", "--skill", "nope"]);
     assert_eq!(unknown.status.code(), Some(3));
     assert!(
@@ -4765,7 +4768,10 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let manifest = std::fs::read_to_string(env.config_dir.join("skm.toml")).unwrap();
     assert!(manifest.contains("[skills.old-skill]"), "{manifest}");
     assert!(manifest.contains("[mcp.postgres]"), "{manifest}");
-    assert!(manifest.contains("[hooks.imported-hook-1]"), "{manifest}");
+    assert!(
+        manifest.contains("[hooks.imported-pre-tool-use-"),
+        "{manifest}"
+    );
     assert!(!manifest.contains("secretone"), "{manifest}");
     assert!(
         String::from_utf8_lossy(&applied.stdout)
@@ -4773,4 +4779,25 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{}",
         String::from_utf8_lossy(&applied.stdout)
     );
+    // The post-import sync must not duplicate the imported hook group on disk.
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.home_dir.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    let groups = settings["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "hook duplicated: {settings}");
+    assert!(settings["hooks"].get("Stop").is_none(), "{settings}");
+
+    // In an uninitialized project directory, import requires init or explicit --global.
+    let project = TempDir::new().unwrap();
+    init_git_workspace(project.path());
+    let blocked = env.skm(project.path(), &["import"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        blocked_err.contains("looks like a project"),
+        "{blocked_err}"
+    );
+    assert!(blocked_err.contains("skm init"), "{blocked_err}");
+    assert!(blocked_err.contains("--global"), "{blocked_err}");
 }
