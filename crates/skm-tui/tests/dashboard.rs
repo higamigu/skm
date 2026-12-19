@@ -2995,6 +2995,67 @@ async fn mouse_interactions_and_scrollable_previews_work() {
 }
 
 #[tokio::test]
+async fn tui_mcp_tab_add_form_validates_secrets_and_adds_server() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('m'));
+    press(&mut app, KeyCode::Char('5'));
+    let empty = render_text(&app, 140, 35);
+    assert!(empty.contains("Press + (or n)"), "{empty}");
+
+    press(&mut app, KeyCode::Char('n'));
+    let form_screen = render_text(&app, 140, 35);
+    assert!(form_screen.contains("Add MCP Server"), "{form_screen}");
+    app.handle_paste("web");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Right); // command (stdio) -> HTTP (URL)
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "https://example.com/mcp");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Authorization=Bearer ghp_1234567890abcdef");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.modal, Some(ModalState::McpAdd));
+    let error_screen = render_text(&app, 140, 35);
+    assert!(error_screen.contains("Error:"), "{error_screen}");
+    assert!(error_screen.contains("${"), "{error_screen}");
+
+    // Clear the invalid value and use an env reference instead.
+    ctrl(&mut app, 'u');
+    type_text(&mut app, "Authorization=${AUTH_HEADER}");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "claude");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[mcp.web]"), "{manifest}");
+    assert!(manifest.contains("transport = \"http\""), "{manifest}");
+    assert!(
+        manifest.contains("url = \"https://example.com/mcp\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("AUTH_HEADER"), "{manifest}");
+    assert!(
+        !app.plan.ops.is_empty(),
+        "staged add should produce a sync plan"
+    );
+
+    // Duplicate IDs are refused with inline guidance instead of silently replacing.
+    press(&mut app, KeyCode::Char('n'));
+    type_text(&mut app, "web");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.modal, Some(ModalState::McpAdd));
+    let duplicate = render_text(&app, 140, 35);
+    assert!(duplicate.contains("already exists"), "{duplicate}");
+    press(&mut app, KeyCode::Esc);
+}
+
+#[tokio::test]
 async fn conflict_modal_explains_reason_and_consequences_in_plain_language() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Canonical Body");
