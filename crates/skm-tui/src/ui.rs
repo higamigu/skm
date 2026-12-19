@@ -12,7 +12,7 @@ use skm_core::engine::{
     ConflictKey, ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus,
 };
 use skm_core::ledger::LedgerScope;
-use skm_core::manifest::HookKind;
+use skm_core::manifest::{HookKind, McpTransport};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -2466,6 +2466,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::InstallConfirm => render_install_confirm_modal(frame, app, area),
         ModalState::UpdateReview => render_update_review_modal(frame, app, area),
         ModalState::RecipeConfirm => render_recipe_confirm_modal(frame, app, area),
+        ModalState::ImportPreview => render_import_preview_modal(frame, app, area),
     }
 }
 
@@ -2539,7 +2540,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  Agents: j/k        Move across detected and undetected agents"),
         Line::from("  Agents: p / i      Pin or unpin / ignore or unignore selected agent"),
         Line::from("  Agents: o / a      Open agent TOML / show or hide undetected agents"),
-        Line::from("  Doctor: j/k / f    Move across diagnostics / repair safe diagnostics"),
+        Line::from(
+            "  Doctor: j/k / f / i  Move diagnostics / repair safe / import existing agent configs",
+        ),
         Line::from(""),
         section("MCP (5) & Hooks (6)"),
         Line::from("  MCP: h/j/k/l       Navigate MCP servers and agent columns"),
@@ -3336,6 +3339,175 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
         footer_area,
     );
 }
+fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::registry::sanitize_remote_text;
+
+    let rect = centered_rect(80, 76, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(" Import Existing Agent Configs ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body_area = chunks[0];
+    let footer_area = chunks[1];
+    let max_w = inner.width.saturating_sub(1) as usize;
+    let scope_label = match app.scope {
+        LedgerScope::Global => "Global scope".to_string(),
+        LedgerScope::Project => match app.workspace_root.as_deref() {
+            Some(ws) => format!("Project ({})", ws.display()),
+            None => "Project scope".to_string(),
+        },
+    };
+    let loaded = !app.import_preview_loading();
+    let mut lines = vec![Line::from(truncate_end_ellipsis(
+        &format!(
+            "Import existing unmanaged agent configs into {}?",
+            sanitize_remote_text(&scope_label)
+        ),
+        max_w,
+    ))];
+    let mut detail: Vec<String> = Vec::new();
+    let mut footer = "[n / Esc] Close";
+    if !loaded {
+        lines.push(Line::from(Span::styled(
+            "Scanning existing agent files...",
+            Style::default().fg(Color::Gray),
+        )));
+        footer = "[n / Esc] Cancel";
+    } else if let Some(err) = &app.import_preview_error {
+        lines.push(Line::from(Span::styled(
+            truncate_end_ellipsis(
+                &format!(
+                    "Could not scan existing configs: {}",
+                    sanitize_remote_text(err)
+                ),
+                max_w,
+            ),
+            Style::default().fg(Color::Red),
+        )));
+    } else if let Some(preview) = &app.import_preview {
+        if preview.total_items() == 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "No existing unmanaged items found (skipped {}).",
+                    preview.skipped.len()
+                ),
+                Style::default().fg(Color::Gray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                truncate_end_ellipsis(
+                    &format!(
+                        "Found {} skill(s), {} MCP server(s), {} hook(s) to import ({} skipped)",
+                        preview.skills.len(),
+                        preview.mcp.len(),
+                        preview.hooks.len(),
+                        preview.skipped.len()
+                    ),
+                    max_w,
+                ),
+                Style::default().fg(Color::Yellow),
+            )));
+            footer = "[y / Enter] Import all    [n / Esc] Cancel";
+        }
+        detail.push("Scanned files:".to_string());
+        for source in &preview.scanned {
+            detail.push(format!(
+                "  - {} {}: {}",
+                sanitize_remote_text(&source.agent_id),
+                source.kind.as_str(),
+                sanitize_remote_text(&source.path.to_string_lossy())
+            ));
+        }
+        if !preview.skills.is_empty() {
+            detail.push(format!("Skills to import ({}):", preview.skills.len()));
+            for skill in &preview.skills {
+                detail.push(format!(
+                    "  - {} (agents: {})",
+                    sanitize_remote_text(&skill.id),
+                    sanitize_remote_text(&skill.agents.join(", "))
+                ));
+            }
+        }
+        if !preview.mcp.is_empty() {
+            detail.push(format!("MCP servers to import ({}):", preview.mcp.len()));
+            for server in &preview.mcp {
+                let transport = server.spec.transport.unwrap_or(McpTransport::Stdio);
+                detail.push(format!(
+                    "  - {} [{}] (agents: {})",
+                    sanitize_remote_text(&server.id),
+                    transport.as_str(),
+                    sanitize_remote_text(&server.agents.join(", "))
+                ));
+            }
+        }
+        if !preview.hooks.is_empty() {
+            detail.push(format!("Hooks to import ({}):", preview.hooks.len()));
+            for hook in &preview.hooks {
+                detail.push(format!(
+                    "  - {} [{}] (agents: {})",
+                    sanitize_remote_text(&hook.id),
+                    hook.spec.event.map(|e| e.as_str()).unwrap_or("?"),
+                    sanitize_remote_text(&hook.agents.join(", "))
+                ));
+            }
+        }
+        if !preview.skipped.is_empty() {
+            detail.push(format!("Skipped ({}):", preview.skipped.len()));
+            for skip in &preview.skipped {
+                detail.push(format!(
+                    "  - [{}] {}: {}",
+                    skip.kind.as_str(),
+                    sanitize_remote_text(skip.id.as_deref().unwrap_or("?")),
+                    sanitize_remote_text(&skip.reason)
+                ));
+            }
+        }
+    }
+    let remaining = (body_area.height as usize).saturating_sub(lines.len());
+    if remaining > 0 && !detail.is_empty() {
+        if detail.len() <= remaining {
+            for row in detail {
+                lines.push(Line::from(truncate_end_ellipsis(&row, max_w)));
+            }
+        } else {
+            let show = remaining.saturating_sub(1);
+            let total = detail.len();
+            for row in detail.into_iter().take(show) {
+                lines.push(Line::from(truncate_end_ellipsis(&row, max_w)));
+            }
+            if show < total && lines.len() < body_area.height as usize {
+                lines.push(Line::from(Span::styled(
+                    truncate_end_ellipsis(
+                        &format!(
+                            "… and {} more line(s) (run `skm import --dry-run` for full details)",
+                            total - show
+                        ),
+                        max_w,
+                    ),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+    }
+    lines.truncate(body_area.height as usize);
+    frame.render_widget(Paragraph::new(Text::from(lines)), body_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_end_ellipsis(footer, max_w),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        footer_area,
+    );
+}
+
 fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
     use skm_core::registry::{
         format_install_count, sanitize_remote_text, sanitize_terminal_multiline,
