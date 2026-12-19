@@ -1746,7 +1746,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         println!("No hook recipes found.");
                     } else {
                         println!(
-                            "{:<14} {:<12} {:<10} {:<12} DESCRIPTION",
+                            "{:<14} {:<20} {:<10} {:<12} DESCRIPTION",
                             "RECIPE", "BINARY", "STATUS", "VERSION"
                         );
                         for (r, h) in recipes.iter().zip(health.iter()) {
@@ -1759,12 +1759,23 @@ async fn run(cli: Cli) -> Result<i32> {
                             } else {
                                 "ready"
                             };
+                            // BINARY carries the runtime's version; VERSION the tool's own when
+                            // the recipe says how to read it (e.g. `node` running `agy-fast`).
+                            let binary = match &h.detected_version {
+                                Some(v) => format!("{} {v}", r.descriptor.binary),
+                                None => r.descriptor.binary.clone(),
+                            };
+                            let version = h
+                                .tool_version
+                                .as_deref()
+                                .or(h.detected_version.as_deref())
+                                .unwrap_or("-");
                             println!(
-                                "{:<14} {:<12} {:<10} {:<12} {}",
+                                "{:<14} {:<20} {:<10} {:<12} {}",
                                 r.descriptor.id,
-                                r.descriptor.binary,
+                                binary,
                                 st,
-                                h.detected_version.as_deref().unwrap_or("-"),
+                                version,
                                 r.descriptor.description.as_deref().unwrap_or("")
                             );
                         }

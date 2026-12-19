@@ -94,6 +94,15 @@ pub struct RecipeDescriptor {
     /// `status_cmd` when unset or empty.
     #[serde(default)]
     pub project_status_cmd: Option<Vec<String>>,
+    /// Optional command whose output reports the tool's own version, for tools run through a
+    /// runtime (`binary = "node"`). Display only: `min_version` still applies to `binary`.
+    #[serde(default)]
+    pub tool_version_cmd: Option<Vec<String>>,
+    /// Optional text marking the output line that holds the tool's version: the first version
+    /// on the first line containing it is used. Without `tool_version_cmd`, skm reads it from
+    /// the status command's output, so no extra process runs.
+    #[serde(default)]
+    pub tool_version_marker: Option<String>,
     /// Optional substrings where at least one must appear in `status_cmd` output for health to pass.
     #[serde(default)]
     pub status_ok_patterns: Vec<String>,
@@ -208,7 +217,11 @@ pub struct RecipeHealth {
     pub recipe_id: String,
     pub binary_found: bool,
     pub binary_path: Option<PathBuf>,
+    /// Version of `binary` (the runtime for tools like `node`), checked against `min_version`.
     pub detected_version: Option<String>,
+    /// The tool's own version from `tool_version_cmd` / `tool_version_marker`, when configured.
+    #[serde(default)]
+    pub tool_version: Option<String>,
     pub version_ok: bool,
     pub status_ok: Option<bool>,
     pub status_output: Option<String>,
@@ -286,6 +299,7 @@ pub fn check_recipe_health_for_agents(
             binary_found: false,
             binary_path: None,
             detected_version: None,
+            tool_version: None,
             version_ok: false,
             status_ok: None,
             status_output: None,
@@ -304,13 +318,30 @@ pub fn check_recipe_health_for_agents(
 
     let desc = &recipe.descriptor;
     let status_cmd = desc.status_command_for(scope);
+    let mut raw_status_output = None;
     let (status_ok, status_output) = if status_cmd.is_empty() {
         (None, None)
     } else {
         match run_recipe_command(&status_cmd, working_dir) {
-            Ok(out) => evaluate_recipe_status_output(desc, installed_agents, out),
+            Ok(out) => {
+                raw_status_output = Some(out.clone());
+                evaluate_recipe_status_output(desc, installed_agents, out)
+            }
             Err(err) => (Some(false), Some(err.to_string())),
         }
+    };
+
+    let marker = desc
+        .tool_version_marker
+        .as_deref()
+        .filter(|m| !m.is_empty());
+    let tool_version = match desc.tool_version_cmd.as_deref().filter(|c| !c.is_empty()) {
+        Some(cmd) => run_recipe_command(cmd, working_dir)
+            .ok()
+            .and_then(|out| extract_tool_version(&out, marker)),
+        None => marker
+            .zip(raw_status_output.as_deref())
+            .and_then(|(m, out)| extract_tool_version(out, Some(m))),
     };
 
     RecipeHealth {
@@ -318,6 +349,7 @@ pub fn check_recipe_health_for_agents(
         binary_found: true,
         binary_path: recipe.binary_path.clone(),
         detected_version,
+        tool_version,
         version_ok,
         status_ok,
         status_output,
@@ -450,6 +482,18 @@ pub fn run_recipe_command(cmd: &[String], working_dir: Option<&Path>) -> Result<
     })
 }
 
+/// Extracts a tool version from command output: with a marker, from the first line containing
+/// it; otherwise the first version anywhere in the output.
+pub fn extract_tool_version(text: &str, marker: Option<&str>) -> Option<String> {
+    match marker.filter(|m| !m.is_empty()) {
+        Some(m) => text
+            .lines()
+            .find(|line| line.contains(m))
+            .and_then(extract_semver),
+        None => extract_semver(text),
+    }
+}
+
 /// Extracts the first `MAJOR.MINOR.PATCH` (or `MAJOR.MINOR`) version token from output text.
 pub fn extract_semver(text: &str) -> Option<String> {
     for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-') {
@@ -571,6 +615,65 @@ global_status_cmd = []
             desc.status_command_for(LedgerScope::Global),
             vec!["tool", "status"]
         );
+    }
+
+    #[test]
+    fn extract_tool_version_uses_first_line_with_marker() {
+        let text =
+            "agy-fast health check:\n  - Node.js     : v26.14.0 (OK)\n  - Version     : v0.4.0\n";
+        assert_eq!(
+            extract_tool_version(text, Some("- Version")),
+            Some("0.4.0".into())
+        );
+        let json = "{\n  \"nodeVersion\": \"26.14.0\",\n  \"version\": \"0.4.0\",\n}";
+        assert_eq!(
+            extract_tool_version(json, Some("\"version\":")),
+            Some("0.4.0".into())
+        );
+        assert_eq!(extract_tool_version(json, None), Some("26.14.0".into()));
+        assert_eq!(extract_tool_version(text, Some("no such line")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_reads_tool_version_from_status_output_with_marker() {
+        let rec = sh_recipe(
+            r#"
+status_cmd = ["sh", "-c", "printf 'Node : v26.1.0\n- Version : v0.4.0\n'"]
+tool_version_marker = "- Version"
+"#,
+        );
+        let h = check_recipe_health(&rec, LedgerScope::Global, None);
+        assert_eq!(h.detected_version.as_deref(), Some("26.1.0"));
+        assert_eq!(h.tool_version.as_deref(), Some("0.4.0"));
+        assert_eq!(h.status_ok, Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_reads_tool_version_from_tool_version_cmd() {
+        let rec = sh_recipe(
+            r#"
+tool_version_cmd = ["sh", "-c", "echo '{\"nodeVersion\": \"26.1.0\",'; echo '\"version\": \"0.4.0\"}'"]
+tool_version_marker = "\"version\":"
+"#,
+        );
+        let h = check_recipe_health(&rec, LedgerScope::Global, None);
+        assert_eq!(h.tool_version.as_deref(), Some("0.4.0"));
+        assert_eq!(h.status_ok, None);
+
+        let no_marker = sh_recipe(r#"tool_version_cmd = ["sh", "-c", "echo tool 1.2.3"]"#);
+        let h = check_recipe_health(&no_marker, LedgerScope::Global, None);
+        assert_eq!(h.tool_version.as_deref(), Some("1.2.3"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_has_no_tool_version_without_tool_version_fields() {
+        let rec = sh_recipe(r#"status_cmd = ["sh", "-c", "echo tool 9.9.9"]"#);
+        let h = check_recipe_health(&rec, LedgerScope::Global, None);
+        assert_eq!(h.detected_version.as_deref(), Some("26.1.0"));
+        assert_eq!(h.tool_version, None);
     }
 
     #[cfg(unix)]

@@ -2999,12 +2999,12 @@ supported_agents = ["claude", "opencode"]
     assert_eq!(guard_agents(), None);
 }
 
-/// A tool whose status command checks one scope at a time (agy-fast: `status` vs
-/// `status --project .`): project-scope health runs `project_status_cmd` instead of the global
-/// `status_cmd`.
+/// A tool run through a runtime (agy-fast via `node`): VERSION shows the tool's own version read
+/// from status output, and project-scope health runs `project_status_cmd` instead of the
+/// global `status_cmd`.
 #[cfg(unix)]
 #[test]
-fn recipe_checks_status_per_scope() {
+fn recipe_reports_tool_version_and_checks_status_per_scope() {
     use std::os::unix::fs::PermissionsExt;
 
     let env = TestEnv::new();
@@ -3030,6 +3030,7 @@ project_install_cmd = ["fakenode", "install", "--project"]
 uninstall_cmd = ["fakenode", "uninstall"]
 status_cmd = ["fakenode", "status"]
 project_status_cmd = ["fakenode", "status", "--project"]
+tool_version_marker = "- Version"
 supported_agents = ["claude"]
 "#,
     )
@@ -3097,14 +3098,23 @@ esac
         "{h}"
     );
     assert_eq!(h["detected_version"], "26.1.0", "{h}");
+    assert_eq!(h["tool_version"], serde_json::Value::Null, "{h}");
 
     // `--project` needs a workspace.
     assert!(!skm(&["hooks", "recipes", "--project"]).status.success());
 
-    // Global install passes the global check.
+    // Global install: VERSION is the tool's, BINARY carries the runtime's.
     assert!(skm(&["hooks", "enable", "tool", "-g"]).status.success());
     let h = tool_health(&["hooks", "recipes", "--json"]);
     assert_eq!(h["status_ok"], true, "{h}");
+    assert_eq!(h["tool_version"], "0.4.0", "{h}");
+    let table = skm(&["hooks", "recipes"]);
+    let table = String::from_utf8_lossy(&table.stdout);
+    let row = table.lines().find(|l| l.starts_with("tool ")).unwrap();
+    assert!(
+        row.contains("fakenode 26.1.0") && row.contains("0.4.0"),
+        "{table}"
+    );
 
     // In a project without a project install, the project-scope check fails.
     std::fs::write(ws.path().join("skm.toml"), "schema_version = 1\n").unwrap();

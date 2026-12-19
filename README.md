@@ -201,7 +201,7 @@ agents = "all"
 * **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
 * **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code and Antigravity, `${env:VAR}` for Cursor, `{env:VAR}` for OpenCode). Codex does not interpolate values, so `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`; anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex. An invalid server is skipped on its own and never blocks the rest of the sync.
 * **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
-* **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`; for a tool run through a runtime, that is the runtime. Status checks can differ per scope, like install and uninstall commands:
+* **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`. For a tool run through a runtime, that is the runtime, and two optional fields read the tool's own version for `skm hooks recipes`. Status checks can differ per scope, like install and uninstall commands:
 
   ```toml
   id = "agy-fast"
@@ -213,6 +213,8 @@ agents = "all"
   project_uninstall_cmd = ["npx", "-y", "agy-fast", "uninstall", "--project", "."]
   status_cmd = ["npx", "-y", "agy-fast", "status"]  # fallback for both scopes
   project_status_cmd = ["npx", "-y", "agy-fast", "status", "--project", "."]
+  tool_version_marker = "- Version"                 # version = first one on the first line containing this
+  # tool_version_cmd = [...]                        # optional: read the version from this command instead of status output
   supported_agents = ["agy"]
   ```
 
