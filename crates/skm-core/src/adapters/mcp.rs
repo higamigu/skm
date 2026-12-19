@@ -220,7 +220,20 @@ pub fn validate_mcp_spec(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
 /// Validates that a remote MCP endpoint URL is a well-formed http(s) URL with a host.
 /// `${VAR}` placeholders are substituted with syntactically valid stand-ins before parsing.
 pub fn validate_mcp_url(mcp_id: &str, transport: McpTransport, url: &str) -> Result<()> {
-    let candidate = safe_url_placeholders(url.trim());
+    let trimmed = url.trim();
+    let expanded;
+    let source = if trimmed.starts_with("${") {
+        expanded = expand_env_refs(trimmed);
+        if expanded.trim().starts_with("${") {
+            // The whole URL/base comes from an unset env var: defer shape validation until
+            // the variable is available in the agent's environment.
+            return Ok(());
+        }
+        expanded.trim()
+    } else {
+        trimmed
+    };
+    let candidate = safe_url_placeholders(source);
     let parsed = reqwest::Url::parse(&candidate).map_err(|e| {
         SkmError::InvalidArgument(format!(
             "MCP server '{mcp_id}' has invalid URL for transport '{}': {e}",
@@ -245,6 +258,18 @@ pub fn validate_mcp_url(mcp_id: &str, transport: McpTransport, url: &str) -> Res
 /// Userinfo, path, query, and fragment are dropped so provider tokens in URLs never leak.
 pub fn redact_mcp_url(raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.starts_with("${") {
+        let expanded = expand_env_refs(trimmed);
+        if expanded.trim().starts_with("${") {
+            let end = trimmed.find('}').map(|i| i + 1).unwrap_or(trimmed.len());
+            return trimmed[..end].to_string();
+        }
+        return redact_mcp_url_inner(expanded.trim());
+    }
+    redact_mcp_url_inner(trimmed)
+}
+
+fn redact_mcp_url_inner(trimmed: &str) -> String {
     let candidate = safe_url_placeholders(trimmed);
     let Ok(parsed) = reqwest::Url::parse(&candidate) else {
         return "<invalid URL>".to_string();
@@ -253,7 +278,10 @@ pub fn redact_mcp_url(raw: &str) -> String {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or("");
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
     let host_port = authority
         .rsplit_once('@')
         .map(|(_, h)| h)
