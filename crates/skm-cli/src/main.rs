@@ -1026,7 +1026,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    match run(cli).await {
+    match Box::pin(run(cli)).await {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             if matches!(err, SkmError::SelectionRequired(_)) {
@@ -1054,25 +1054,284 @@ async fn run(cli: Cli) -> Result<i32> {
                     ScopeArg::Project => "project",
                     ScopeArg::All => "all",
                 });
-                skm_tui::run_tui(&paths, scope_str).await?;
+                Box::pin(skm_tui::run_tui(&paths, scope_str)).await?;
                 Ok(0)
             } else {
                 let engine = Engine::open(paths)?;
                 cmd_status(&engine, cli.scope, workspace_root.as_deref(), false, false)
             }
         }
-        Some(Commands::Completions { shell }) => {
+        Some(cmd @ Commands::Add { .. }) => {
+            Box::pin(run_add_command(cmd, paths, cwd, workspace_root)).await
+        }
+        Some(Commands::Search { query, limit, json }) => {
+            Box::pin(run_search_command(paths, query, limit, json)).await
+        }
+        Some(cmd) => run_sync_command(cmd, paths, cwd, workspace_root, verbose),
+    }
+}
+
+async fn run_search_command(
+    paths: AppPaths,
+    query: String,
+    limit: usize,
+    json: bool,
+) -> Result<i32> {
+    let engine = Engine::open(paths)?;
+    let mut progress = ProgressLine::stderr(!json);
+    progress.update(&format!("Searching registries for '{query}'..."));
+    let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
+    let hits = manager.search(&query, limit).await?;
+    progress.clear();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&hits).map_err(|e| SkmError::Other(e.into()))?
+        );
+    } else if hits.is_empty() {
+        println!("No matching skills found.");
+    } else {
+        let term_width = detect_terminal_width();
+        print!("{}", format_search_table(&hits, term_width));
+    }
+    Ok(0)
+}
+
+async fn run_add_command(
+    command: Commands,
+    paths: AppPaths,
+    cwd: std::path::PathBuf,
+    workspace_root: Option<std::path::PathBuf>,
+) -> Result<i32> {
+    let Commands::Add {
+        source,
+        skills,
+        all,
+        ref_name,
+        preset,
+        preset_path,
+        global,
+        local,
+        no_sync,
+        agents,
+        replace,
+    } = command
+    else {
+        unreachable!("run_add_command called with non-Add command");
+    };
+
+    let engine = Engine::open(paths)?;
+    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+    let scope_label = scope_desc(scope, ws);
+    let ansi = Ansi::stdout();
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+
+    let selected_agents = dedup_validated_agents(&engine, ws, &agents)?;
+    let agent_selection = if selected_agents.is_empty() {
+        None
+    } else {
+        Some(AgentSelection::Only(selected_agents.clone()))
+    };
+
+    if preset {
+        let parsed = skm_core::git::parse_source_shorthand(&source);
+        let effective_source = parsed.source;
+        let effective_ref = ref_name.or(parsed.ref_name);
+        let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
+        let target_manifest = if local { local_path } else { base_path };
+        let preset_id = skills
+            .first()
+            .cloned()
+            .unwrap_or_else(|| derive_preset_id(&effective_source));
+        engine.add_preset(
+            scope,
+            ws,
+            &preset_id,
+            &PresetSpec {
+                source: effective_source,
+                ref_name: effective_ref,
+                path: preset_path,
+            },
+            local,
+        )?;
+        println!(
+            "{} preset '{}' to {} ({})",
+            ansi.green("Added"),
+            preset_id,
+            scope_label,
+            target_manifest.display()
+        );
+    } else {
+        let mut progress = ProgressLine::stderr(true);
+        let display_source = shorten_source(&source);
+        progress.update(&format!("Resolving {display_source}..."));
+        let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
+        if let Some(mut resolved) = manager.resolve_source(&source).await? {
+            if let Some(requested) = skills.first().map(String::as_str)
+                && !requested.eq_ignore_ascii_case(&resolved.entry.id)
+                && !resolved
+                    .entry
+                    .id
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
+            {
+                progress.clear();
+                return Err(SkmError::UnknownSkill(requested.to_string()));
+            }
+            if let Some(override_ref) = &ref_name {
+                resolved.entry.default_ref = Some(override_ref.clone());
+            }
+            progress.update(&format!(
+                "Fetching {}...",
+                shorten_source(&resolved.entry.source)
+            ));
+            let mut plan = engine.plan_add_registry_skill(
+                scope,
+                ws,
+                &resolved.provider_id,
+                &resolved.entry,
+                local,
+            )?;
+            if let Some(sel) = &agent_selection {
+                plan = plan.with_agents(sel.clone());
+            }
+            progress.clear();
+            let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                engine.apply_skill_add_plan(&plan, allow_rep)
+            })? {
+                Some(ids) => ids.join(", "),
+                None => {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+            };
+            println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
+            print_add_target_agents(&engine, ws, agent_selection.as_ref());
+        } else if skills.is_empty() && !all && interactive {
+            let base_dir = match scope {
+                LedgerScope::Project => ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone()),
+                LedgerScope::Global => engine.paths.config_dir.clone(),
+            };
+            progress.update(&format!("Fetching {display_source}..."));
+            let candidates = engine.discover_source(&base_dir, &source, ref_name.as_deref())?;
+            progress.clear();
+            if candidates.is_empty() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no SKILL.md found in {source}"
+                )));
+            }
+            let chosen = if candidates.len() == 1 {
+                candidates
+            } else {
+                match prompt_select_skills(&source, &candidates)? {
+                    Some(sel) => sel,
+                    None => {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    }
+                }
+            };
+            let mut plan = engine.plan_add_source_candidates(
+                scope,
+                ws,
+                &source,
+                ref_name.as_deref(),
+                &chosen,
+                local,
+            )?;
+            if let Some(sel) = &agent_selection {
+                plan = plan.with_agents(sel.clone());
+            }
+            let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                engine.apply_skill_add_plan(&plan, allow_rep)
+            })? {
+                Some(ids) => ids,
+                None => {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+            };
+            println!(
+                "{} {} skill(s) to {scope_label}: {}",
+                ansi.green("Added"),
+                added.len(),
+                added.join(", ")
+            );
+            print_add_target_agents(&engine, ws, agent_selection.as_ref());
+            warn_if_external_local_source(scope, local, ws, &source);
+        } else {
+            progress.update(&format!("Fetching {display_source}..."));
+            let mut plan = engine.plan_add_source(
+                scope,
+                ws,
+                &AddSourceOptions {
+                    source: &source,
+                    skill_filter: None,
+                    skill_filters: &skills,
+                    all_skills: all,
+                    ref_name: ref_name.as_deref(),
+                    local_override_file: local,
+                    replace,
+                },
+            )?;
+            if let Some(sel) = &agent_selection {
+                plan = plan.with_agents(sel.clone());
+            }
+            progress.clear();
+            let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                engine.apply_skill_add_plan(&plan, allow_rep)
+            })? {
+                Some(ids) => ids,
+                None => {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+            };
+            println!(
+                "{} {} skill(s) to {scope_label}: {}",
+                ansi.green("Added"),
+                added.len(),
+                added.join(", ")
+            );
+            print_add_target_agents(&engine, ws, agent_selection.as_ref());
+            warn_if_external_local_source(scope, local, ws, &source);
+        }
+    }
+
+    if !no_sync {
+        let report = run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+        print_sync_human(&report);
+        if report.skipped_conflicts > 0 {
+            return Ok(2);
+        }
+    }
+    Ok(0)
+}
+
+fn run_sync_command(
+    command: Commands,
+    paths: AppPaths,
+    cwd: std::path::PathBuf,
+    workspace_root: Option<std::path::PathBuf>,
+    verbose: bool,
+) -> Result<i32> {
+    match command {
+        Commands::Add { .. } | Commands::Search { .. } => {
+            unreachable!("async commands are dispatched in run()")
+        }
+        Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "skm", &mut std::io::stdout());
             Ok(0)
         }
-        Some(Commands::Init {
+        Commands::Init {
             from_existing,
             empty,
             git_mode,
             no_sync,
             nested,
-        }) => {
+        } => {
             if let Some(parent) = workspace_root.as_deref()
                 && !same_dir(parent, &cwd)
                 && !nested
@@ -1179,221 +1438,14 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Commands::Add {
-            source,
-            skills,
-            all,
-            ref_name,
-            preset,
-            preset_path,
-            global,
-            local,
-            no_sync,
-            agents,
-            replace,
-        }) => {
-            let engine = Engine::open(paths)?;
-            let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
-            let scope_label = scope_desc(scope, ws);
-            let ansi = Ansi::stdout();
-            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-
-            let selected_agents = dedup_validated_agents(&engine, ws, &agents)?;
-            let agent_selection = if selected_agents.is_empty() {
-                None
-            } else {
-                Some(AgentSelection::Only(selected_agents.clone()))
-            };
-
-            if preset {
-                let parsed = skm_core::git::parse_source_shorthand(&source);
-                let effective_source = parsed.source;
-                let effective_ref = ref_name.or(parsed.ref_name);
-                let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
-                let target_manifest = if local { local_path } else { base_path };
-                let preset_id = skills
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| derive_preset_id(&effective_source));
-                engine.add_preset(
-                    scope,
-                    ws,
-                    &preset_id,
-                    &PresetSpec {
-                        source: effective_source,
-                        ref_name: effective_ref,
-                        path: preset_path,
-                    },
-                    local,
-                )?;
-                println!(
-                    "{} preset '{}' to {} ({})",
-                    ansi.green("Added"),
-                    preset_id,
-                    scope_label,
-                    target_manifest.display()
-                );
-            } else {
-                let mut progress = ProgressLine::stderr(true);
-                let display_source = shorten_source(&source);
-                progress.update(&format!("Resolving {display_source}..."));
-                let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
-                if let Some(mut resolved) = manager.resolve_source(&source).await? {
-                    if let Some(requested) = skills.first().map(String::as_str)
-                        && !requested.eq_ignore_ascii_case(&resolved.entry.id)
-                        && !resolved
-                            .entry
-                            .id
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
-                    {
-                        progress.clear();
-                        return Err(SkmError::UnknownSkill(requested.to_string()));
-                    }
-                    if let Some(override_ref) = &ref_name {
-                        resolved.entry.default_ref = Some(override_ref.clone());
-                    }
-                    progress.update(&format!(
-                        "Fetching {}...",
-                        shorten_source(&resolved.entry.source)
-                    ));
-                    let mut plan = engine.plan_add_registry_skill(
-                        scope,
-                        ws,
-                        &resolved.provider_id,
-                        &resolved.entry,
-                        local,
-                    )?;
-                    if let Some(sel) = &agent_selection {
-                        plan = plan.with_agents(sel.clone());
-                    }
-                    progress.clear();
-                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                        engine.apply_skill_add_plan(&plan, allow_rep)
-                    })? {
-                        Some(ids) => ids.join(", "),
-                        None => {
-                            println!("Cancelled.");
-                            return Ok(0);
-                        }
-                    };
-                    println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
-                    print_add_target_agents(&engine, ws, agent_selection.as_ref());
-                } else if skills.is_empty() && !all && interactive {
-                    let base_dir = match scope {
-                        LedgerScope::Project => {
-                            ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
-                        }
-                        LedgerScope::Global => engine.paths.config_dir.clone(),
-                    };
-                    progress.update(&format!("Fetching {display_source}..."));
-                    let candidates =
-                        engine.discover_source(&base_dir, &source, ref_name.as_deref())?;
-                    progress.clear();
-                    if candidates.is_empty() {
-                        return Err(SkmError::InvalidArgument(format!(
-                            "no SKILL.md found in {source}"
-                        )));
-                    }
-                    let chosen = if candidates.len() == 1 {
-                        candidates
-                    } else {
-                        match prompt_select_skills(&source, &candidates)? {
-                            Some(sel) => sel,
-                            None => {
-                                println!("Cancelled.");
-                                return Ok(0);
-                            }
-                        }
-                    };
-                    let mut plan = engine.plan_add_source_candidates(
-                        scope,
-                        ws,
-                        &source,
-                        ref_name.as_deref(),
-                        &chosen,
-                        local,
-                    )?;
-                    if let Some(sel) = &agent_selection {
-                        plan = plan.with_agents(sel.clone());
-                    }
-                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                        engine.apply_skill_add_plan(&plan, allow_rep)
-                    })? {
-                        Some(ids) => ids,
-                        None => {
-                            println!("Cancelled.");
-                            return Ok(0);
-                        }
-                    };
-                    println!(
-                        "{} {} skill(s) to {scope_label}: {}",
-                        ansi.green("Added"),
-                        added.len(),
-                        added.join(", ")
-                    );
-                    print_add_target_agents(&engine, ws, agent_selection.as_ref());
-                    warn_if_external_local_source(scope, local, ws, &source);
-                } else {
-                    // Resolve (and for Git sources, fetch) once: confirming a replacement
-                    // writes exactly the entries listed in the prompt.
-                    progress.update(&format!("Fetching {display_source}..."));
-                    let mut plan = engine.plan_add_source(
-                        scope,
-                        ws,
-                        &AddSourceOptions {
-                            source: &source,
-                            skill_filter: None,
-                            skill_filters: &skills,
-                            all_skills: all,
-                            ref_name: ref_name.as_deref(),
-                            local_override_file: local,
-                            replace,
-                        },
-                    )?;
-                    if let Some(sel) = &agent_selection {
-                        plan = plan.with_agents(sel.clone());
-                    }
-                    progress.clear();
-                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                        engine.apply_skill_add_plan(&plan, allow_rep)
-                    })? {
-                        Some(ids) => ids,
-                        None => {
-                            println!("Cancelled.");
-                            return Ok(0);
-                        }
-                    };
-                    println!(
-                        "{} {} skill(s) to {scope_label}: {}",
-                        ansi.green("Added"),
-                        added.len(),
-                        added.join(", ")
-                    );
-                    print_add_target_agents(&engine, ws, agent_selection.as_ref());
-                    warn_if_external_local_source(scope, local, ws, &source);
-                }
-            }
-
-            if !no_sync {
-                let report =
-                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
-                print_sync_human(&report);
-                if report.skipped_conflicts > 0 {
-                    return Ok(2);
-                }
-            }
-            Ok(0)
-        }
-        Some(Commands::Enable {
+        Commands::Enable {
             id,
             agents,
             all: _,
             global,
             local,
             no_sync,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
@@ -1432,14 +1484,14 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Commands::Disable {
+        Commands::Disable {
             id,
             agents,
             all: _,
             global,
             local,
             no_sync,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
@@ -1484,13 +1536,13 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Commands::Remove {
+        Commands::Remove {
             id,
             global,
             local,
             purge_store,
             force,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
@@ -1520,12 +1572,12 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             Ok(0)
         }
-        Some(Commands::Show {
+        Commands::Show {
             id,
             global,
             no_content,
             json,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
@@ -1544,7 +1596,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Commands::Open { id, global }) => {
+        Commands::Open { id, global } => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
@@ -1563,7 +1615,7 @@ async fn run(cli: Cli) -> Result<i32> {
             println!("Opened {}{fallback_note}", dir.display());
             Ok(0)
         }
-        Some(Commands::Edit { id, global, force }) => {
+        Commands::Edit { id, global, force } => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
@@ -1597,7 +1649,7 @@ async fn run(cli: Cli) -> Result<i32> {
             open_file_in_editor(&skill_md)?;
             Ok(0)
         }
-        Some(Commands::Sync {
+        Commands::Sync {
             scope,
             global,
             dry_run,
@@ -1607,7 +1659,7 @@ async fn run(cli: Cli) -> Result<i32> {
             force,
             trust_recipes,
             json,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let effective_scope = if all {
                 Some(ScopeArg::All)
@@ -1669,14 +1721,14 @@ async fn run(cli: Cli) -> Result<i32> {
 
             Ok(if has_conflicts { 2 } else { 0 })
         }
-        Some(Commands::Update {
+        Commands::Update {
             id,
             scope,
             global,
             check,
             dry_run,
             json,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let effective_scope = if global {
                 Some(ScopeArg::Global)
@@ -1821,12 +1873,12 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(if has_conflicts { 2 } else { 0 })
         }
-        Some(Commands::Status {
+        Commands::Status {
             scope,
             global,
             all,
             json,
-        }) => {
+        } => {
             let engine = Engine::open(paths)?;
             let effective_scope = if global {
                 Some(ScopeArg::Global)
@@ -1841,33 +1893,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 json,
             )
         }
-        Some(Commands::Search { query, limit, json }) => {
-            let engine = Engine::open(paths)?;
-            let mut progress = ProgressLine::stderr(!json);
-            progress.update(&format!("Searching registries for '{query}'..."));
-            let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
-            let hits = manager.search(&query, limit).await?;
-            progress.clear();
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&hits).map_err(|e| SkmError::Other(e.into()))?
-                );
-            } else if hits.is_empty() {
-                println!("No matching skills found.");
-            } else {
-                let term_width = detect_terminal_width();
-                print!("{}", format_search_table(&hits, term_width));
-            }
-            Ok(0)
-        }
-        Some(Commands::Agents {
+        Commands::Agents {
             all,
             pin,
             ignore,
             reset,
             json,
-        }) => {
+        } => {
             let mut config = GlobalConfig::load(&paths)?;
             let mut config_changed = false;
 
@@ -1967,7 +1999,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Commands::Doctor { fix, json }) => {
+        Commands::Doctor { fix, json } => {
             let engine = Engine::open(paths)?;
             let report = engine.doctor(workspace_root.as_deref(), fix)?;
             if json {
@@ -2012,7 +2044,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(if report.has_issues() { 2 } else { 0 })
         }
-        Some(Commands::Gc { dry_run, json }) => {
+        Commands::Gc { dry_run, json } => {
             let engine = Engine::open(paths)?;
             let report = engine.gc(dry_run)?;
             if json {
@@ -2034,7 +2066,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Commands::Mcp { action }) => {
+        Commands::Mcp { action } => {
             let engine = Engine::open(paths)?;
             match action {
                 McpCommands::List {
@@ -2184,7 +2216,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Some(Commands::Hooks { action }) => {
+        Commands::Hooks { action } => {
             let engine = Engine::open(paths)?;
             match action {
                 HookCommands::List {
@@ -3888,5 +3920,18 @@ mod tests {
         }
         let cmd = Cli::command();
         check_command(&cmd, "skm");
+    }
+
+    #[test]
+    fn run_future_stays_small_for_windows_stack() {
+        let cli = Cli {
+            scope: None,
+            verbose: false,
+            command: None,
+        };
+        let fut = run(cli);
+        let size = std::mem::size_of_val(&fut);
+        // Windows default main-thread stack is 1 MiB; keep the top-level Future tiny.
+        assert!(size <= 16 * 1024, "run() future is too large: {size} bytes");
     }
 }
