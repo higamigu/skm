@@ -615,7 +615,7 @@ impl GitClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| SkmError::Git(format!("failed to invoke system git (cat-file): {e}")))?;
+            .map_err(|e| map_git_spawn_error(e, None, "cat-file --batch"))?;
 
         let input: String = paths.iter().map(|p| format!("{commit}:{p}\n")).collect();
         let mut stdin = child
@@ -630,10 +630,11 @@ impl GitClient {
             .map_err(|e| SkmError::Git(format!("failed to read git cat-file output: {e}")))?;
         let _ = writer.join();
         if !output.status.success() {
-            return Err(SkmError::Git(format!(
-                "git cat-file exited with {}: {}",
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SkmError::Git(format_git_failure(
+                &["cat-file", "--batch"],
                 output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                &stderr,
             )));
         }
 
@@ -731,34 +732,32 @@ fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str]) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
 
+    let bare_str = bare_dir.to_string_lossy();
+    let args = [
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "fetch.negotiationAlgorithm=noop",
+        "--git-dir",
+        bare_str.as_ref(),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--stdin",
+        "--",
+        "origin",
+    ];
     for chunk in oids.chunks(2000) {
         let mut child = Command::new("git")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args([
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "fetch.negotiationAlgorithm=noop",
-                "--git-dir",
-            ])
-            .arg(bare_dir)
-            .args([
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--recurse-submodules=no",
-                "--stdin",
-                "--",
-                "origin",
-            ])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| {
-                SkmError::Git(format!("failed to invoke system git (fetch --stdin): {e}"))
-            })?;
+            .map_err(|e| map_git_spawn_error(e, None, "fetch --stdin"))?;
 
         let mut input = String::with_capacity(chunk.len() * 41);
         for oid in chunk {
@@ -777,10 +776,11 @@ fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str]) -> Result<()> {
             .map_err(|e| SkmError::Git(format!("failed to wait for git fetch --stdin: {e}")))?;
         let _ = writer.join();
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(SkmError::Git(format!(
-                "git fetch --stdin exited with {}: {}",
-                output.status, stderr
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SkmError::Git(format_git_failure(
+                &args,
+                output.status,
+                &stderr,
             )));
         }
     }
@@ -1813,5 +1813,63 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         let msg = err.to_string();
         assert!(!msg.contains("not installed"), "{msg}");
         assert!(msg.contains("does not exist"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_oids_via_stdin_redacts_remote_url_credentials_in_errors() {
+        let tmp = TempDir::new().unwrap();
+        let remote = tmp.path().join("remote.git");
+        let bare = tmp.path().join("bare.git");
+        run_git(
+            &["init", "--bare", "--quiet", "--", remote.to_str().unwrap()],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &["init", "--bare", "--quiet", "--", bare.to_str().unwrap()],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "remote",
+                "add",
+                "origin",
+                remote.to_str().unwrap(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "remote.origin.uploadpack",
+                "sh -c 'echo \"fatal: Authentication failed for https://alice:ghp_secret_prefetch@github.com/org/private.git\" >&2; exit 128'",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let err =
+            fetch_oids_via_stdin(&bare, &["0123456789abcdef0123456789abcdef01234567"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("ghp_secret_prefetch"),
+            "prefetch error leaked URL credentials:\n{msg}"
+        );
+        assert!(
+            msg.contains("https://***@github.com/org/private.git"),
+            "{msg}"
+        );
+        assert!(msg.contains("private repositories"), "{msg}");
     }
 }
