@@ -7,7 +7,8 @@ use skm_core::agents::{AgentState, ResolvedAgent};
 use skm_core::config::{AppPaths, GlobalConfig, atomic_write};
 use skm_core::engine::plan::{ConflictKey, ConflictReason, RecipeAction, SyncOp, SyncPlan};
 use skm_core::engine::{
-    CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, McpCellStatus,
+    CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, InitProjectPreview,
+    McpCellStatus,
 };
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
@@ -343,6 +344,8 @@ pub struct App {
     pub pending_install: Option<PendingInstall>,
     pub pending_update_review: Option<PendingUpdateReview>,
     pub pending_recipe_action: Option<PendingRecipeAction>,
+    pub init_preview: Option<InitProjectPreview>,
+    pub init_preview_error: Option<String>,
     pub filter: String,
     pub filter_editing: bool,
     pub selected_skill: usize,
@@ -372,6 +375,7 @@ pub struct App {
     preview_updates_request: Option<u64>,
     preview_recipe_request: Option<u64>,
     apply_updates_request: Option<u64>,
+    init_preview_request: Option<u64>,
     init_request: Option<u64>,
     doctor_fix_request: Option<u64>,
     override_request: Option<u64>,
@@ -442,6 +446,8 @@ impl App {
             pending_install: None,
             pending_update_review: None,
             pending_recipe_action: None,
+            init_preview: None,
+            init_preview_error: None,
             filter: String::new(),
             filter_editing: false,
             selected_skill: 0,
@@ -469,6 +475,7 @@ impl App {
             preview_updates_request: None,
             preview_recipe_request: None,
             apply_updates_request: None,
+            init_preview_request: None,
             init_request: None,
             doctor_fix_request: None,
             override_request: None,
@@ -577,7 +584,25 @@ impl App {
         });
     }
 
-    fn request_init_project(&mut self) {
+    fn request_init_preview(&mut self) {
+        if self.init_preview_request.is_some() {
+            return;
+        }
+        let id = self.next_id();
+        self.init_preview_request = Some(id);
+        self.init_preview = None;
+        self.init_preview_error = None;
+        self.commands.push_back(Command::PreviewInitProject {
+            request_id: id,
+            dir: self.cwd.clone(),
+        });
+    }
+
+    pub fn init_preview_loading(&self) -> bool {
+        self.init_preview_request.is_some()
+    }
+
+    fn request_init_project(&mut self, adopt: bool) {
         if self.initializing {
             return;
         }
@@ -587,6 +612,7 @@ impl App {
         self.commands.push_back(Command::InitProject {
             request_id: id,
             dir: self.cwd.clone(),
+            adopt,
         });
     }
 
@@ -943,6 +969,22 @@ impl App {
                     }
                 }
             }
+            Event::InitProjectPreviewed { request_id, result } => {
+                if self.init_preview_request != Some(request_id) {
+                    return;
+                }
+                self.init_preview_request = None;
+                match result {
+                    Ok(preview) => {
+                        self.init_preview = Some(preview);
+                        self.init_preview_error = None;
+                    }
+                    Err(err) => {
+                        self.init_preview = None;
+                        self.init_preview_error = Some(err);
+                    }
+                }
+            }
             Event::ProjectInitialized { request_id, result } => {
                 if self.init_request.is_some_and(|id| id != request_id) {
                     return;
@@ -950,6 +992,8 @@ impl App {
                 self.initializing = false;
                 match result {
                     Ok(outcome) => {
+                        self.init_preview = None;
+                        self.init_preview_error = None;
                         self.workspace_root = Some(outcome.workspace_root);
                         self.apply_refresh(outcome.refresh);
                         self.tab = Tab::Matrix;
@@ -2261,6 +2305,10 @@ impl App {
     fn toggle_scope(&mut self) {
         if self.workspace_root.is_none() {
             self.modal = Some(ModalState::InitProject);
+            self.init_preview = None;
+            self.init_preview_error = None;
+            self.init_preview_request = None;
+            self.request_init_preview();
             return;
         }
         self.scope = match self.scope {
@@ -2618,12 +2666,20 @@ impl App {
                 _ => {}
             },
             ModalState::InitProject => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter
+                    if !self.init_preview_loading() =>
+                {
                     self.modal = None;
-                    self.request_init_project();
+                    self.request_init_project(true);
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') if !self.init_preview_loading() => {
+                    self.modal = None;
+                    self.request_init_project(false);
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.modal = None;
+                    self.init_preview = None;
+                    self.init_preview_error = None;
                 }
                 _ => {}
             },
