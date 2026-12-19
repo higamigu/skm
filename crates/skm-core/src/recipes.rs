@@ -345,6 +345,17 @@ fn evaluate_recipe_status_output(
     {
         return (Some(false), if out.is_empty() { None } else { Some(out) });
     }
+    let has_per_agent_markers = desc.agents.values().any(|cfg| {
+        cfg.status_ok_contains
+            .as_deref()
+            .is_some_and(|m| !m.is_empty())
+    });
+    if !installed_agents.is_empty() && has_per_agent_markers {
+        // Installed agents all omit `status_ok_contains` on a recipe whose `status_cmd` only
+        // emits markers for a subset of agents (e.g. `rtk init --show` does not report agy/pi).
+        // Avoid failing against other agents' `status_ok_patterns`.
+        return (None, if out.is_empty() { None } else { Some(out) });
+    }
     if !desc.status_ok_patterns.is_empty()
         && !desc
             .status_ok_patterns
@@ -598,5 +609,21 @@ status_cmd = ["custom-tool", "status"]
                 .to_string();
         let (ok_good, _) = evaluate_recipe_status_output(&rtk, &["claude".into()], healthy_claude);
         assert_eq!(ok_good, Some(true));
+
+        // Agents without per-agent `status_ok_contains` markers (agy, pi, codex) are not reported
+        // by `rtk init --show`, so doctor must not fail them against Claude/OpenCode/Cursor
+        // `status_ok_patterns` when only those agents are installed.
+        let no_claude_out =
+            "[--] Hook: not found\n[--] OpenCode: plugin not found\n[--] Cursor hook: not found\n"
+                .to_string();
+        let (ok_agy_pi, _) = evaluate_recipe_status_output(
+            &rtk,
+            &["agy".into(), "pi".into()],
+            no_claude_out.clone(),
+        );
+        assert_eq!(ok_agy_pi, None);
+        let (ok_codex, _) =
+            evaluate_recipe_status_output(&rtk, &["codex".into()], no_claude_out);
+        assert_eq!(ok_codex, None);
     }
 }
