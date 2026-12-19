@@ -4165,3 +4165,272 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{explicit_stderr}"
     );
 }
+
+#[test]
+fn mcp_add_validates_urls_and_missing_commands_with_override() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let bad_url = env.skm(
+        ws.path(),
+        &["mcp", "add", "--no-sync", "badurl", "https://"],
+    );
+    assert_eq!(bad_url.status.code(), Some(3));
+    let bad_url_err = String::from_utf8_lossy(&bad_url.stderr);
+    assert!(bad_url_err.contains("invalid URL"), "{bad_url_err}");
+    let ftp_url = env.skm(
+        ws.path(),
+        &["mcp", "add", "--no-sync", "ftpurl", "ftp://example.com/mcp"],
+    );
+    assert_eq!(ftp_url.status.code(), Some(3));
+    let manifest_after_bad = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(
+        !manifest_after_bad.contains("badurl"),
+        "{manifest_after_bad}"
+    );
+    assert!(
+        !manifest_after_bad.contains("ftpurl"),
+        "{manifest_after_bad}"
+    );
+
+    let missing = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "notool",
+            "--no-sync",
+            "--",
+            "definitely-not-installed-xyz",
+            "--flag",
+        ],
+    );
+    assert_eq!(missing.status.code(), Some(3));
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_err.contains("was not found on PATH"),
+        "{missing_err}"
+    );
+    assert!(
+        missing_err.contains("--allow-missing-binary"),
+        "{missing_err}"
+    );
+    assert!(
+        !std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("notool")
+    );
+
+    let allowed = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "notool",
+            "--no-sync",
+            "--allow-missing-binary",
+            "--",
+            "definitely-not-installed-xyz",
+            "--flag",
+        ],
+    );
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let allowed_err = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        allowed_err
+            .contains("Agents will execute this command: definitely-not-installed-xyz --flag"),
+        "{allowed_err}"
+    );
+    assert!(
+        allowed_err.contains("Affected agents: Claude Code (claude)"),
+        "{allowed_err}"
+    );
+    assert!(allowed_err.contains("not verified"), "{allowed_err}");
+    assert!(
+        String::from_utf8_lossy(&allowed.stdout).contains("skm mcp test notool"),
+        "stdout: {}",
+        String::from_utf8_lossy(&allowed.stdout)
+    );
+    assert!(
+        std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("notool")
+    );
+
+    let list = env.skm(ws.path(), &["mcp", "list"]);
+    assert!(list.status.success());
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("does not verify the server starts or is reachable"),
+        "{list_out}"
+    );
+    assert!(list_out.contains("skm mcp test"), "{list_out}");
+}
+
+#[test]
+fn mcp_test_reports_unhealthy_and_reachable_servers_with_exit_codes() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let _accept_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if listener.accept().is_err() {
+                break;
+            }
+        }
+    });
+
+    let local = env.skm(ws.path(), &["mcp", "add", "--no-sync", "localhttp", &url]);
+    assert!(
+        local.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&local.stderr)
+    );
+    let remote = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "notool",
+            "--no-sync",
+            "--allow-missing-binary",
+            "--",
+            "definitely-not-installed-xyz",
+        ],
+    );
+    assert!(
+        remote.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&remote.stderr)
+    );
+
+    let all = env.skm(ws.path(), &["mcp", "test", "--json"]);
+    assert_eq!(all.status.code(), Some(2));
+    let reports: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    let arr = reports.as_array().unwrap();
+    let local_report = arr
+        .iter()
+        .find(|r| r["mcp_id"] == "localhttp")
+        .expect("localhttp report");
+    assert_eq!(local_report["status"], "healthy", "{local_report}");
+    assert!(
+        local_report["summary"]
+            .as_str()
+            .unwrap()
+            .contains("TCP connection succeeded"),
+        "{local_report}"
+    );
+    let bad_report = arr
+        .iter()
+        .find(|r| r["mcp_id"] == "notool")
+        .expect("notool report");
+    assert_eq!(bad_report["status"], "unhealthy", "{bad_report}");
+    assert!(
+        bad_report["summary"]
+            .as_str()
+            .unwrap()
+            .contains("was not found on PATH"),
+        "{bad_report}"
+    );
+    let one = env.skm(ws.path(), &["mcp", "test", "localhttp", "--json"]);
+    assert!(
+        one.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&one.stderr)
+    );
+    let one_reports: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
+    assert_eq!(one_reports.as_array().unwrap().len(), 1);
+
+    let unknown = env.skm(ws.path(), &["mcp", "test", "nope"]);
+    assert_eq!(unknown.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown MCP server id"));
+
+    let doctor = env.skm(ws.path(), &["doctor"]);
+    assert_eq!(doctor.status.code(), Some(2));
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor_out.contains(
+            "MCP server 'notool' command 'definitely-not-installed-xyz' was not found on PATH"
+        ),
+        "{doctor_out}"
+    );
+}
+
+#[test]
+fn add_prints_agent_specific_onboarding_next_steps() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex"]
+ignored = ["agy", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let skill = ws.path().join("my-onboard-skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: my-onboard-skill\ndescription: Onboarding test\n---\n# Onboard\n",
+    )
+    .unwrap();
+
+    let out = env.skm(ws.path(), &["add", "./my-onboard-skill"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Next steps (filesystem deployment only):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "Claude Code (claude): deployed at ./.claude/skills/my-onboard-skill/SKILL.md"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("In Claude Code,"), "{stdout}");
+    assert!(
+        stdout.contains("Codex CLI (codex): deployed at ./.codex/skills/my-onboard-skill/SKILL.md"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("In Codex,"), "{stdout}");
+    assert!(
+        stdout.contains("skm cannot verify the running agent loaded it"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("skm show my-onboard-skill"), "{stdout}");
+}
