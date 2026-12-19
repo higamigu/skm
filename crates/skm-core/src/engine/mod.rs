@@ -691,6 +691,13 @@ pub struct SkillInspection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkSkillResult {
+    pub skill_id: String,
+    pub destination: PathBuf,
+    pub manifest_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSkillCandidate {
     pub name: String,
     pub description: Option<String>,
@@ -5274,6 +5281,103 @@ impl Engine {
         Ok(next)
     }
 
+    /// Copies a managed (remote/store) skill into a local directory and switches its manifest
+    /// entry to that local path, ready for local editing.
+    pub fn fork_skill(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_id: &str,
+        destination: Option<&Path>,
+        local_override_file: bool,
+    ) -> Result<ForkSkillResult> {
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
+        let inspected = self.inspect_skill(scope, workspace_root, skill_id)?;
+        if inspected.origin == "local" {
+            return Err(SkmError::InvalidArgument(format!(
+                "skill '{skill_id}' is already local ({}); edit it directly with `skm edit {skill_id}`",
+                inspected.source.as_deref().unwrap_or("<local path>")
+            )));
+        }
+        let source_dir = inspected.materialized_dir.ok_or_else(|| {
+            SkmError::InvalidArgument(format!(
+                "skill '{skill_id}' is not materialized on disk yet — run `skm sync` first"
+            ))
+        })?;
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .ok_or_else(|| {
+                    SkmError::InvalidArgument(
+                        "project scope requested outside a workspace with skm.toml".into(),
+                    )
+                })?
+                .to_path_buf(),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+        let destination = match destination {
+            Some(dest) if dest.is_absolute() => dest.to_path_buf(),
+            Some(dest) => base_dir.join(dest),
+            None => base_dir
+                .join(if scope == LedgerScope::Project {
+                    "skills"
+                } else {
+                    "local-skills"
+                })
+                .join(skill_id),
+        };
+        if destination.exists() {
+            return Err(SkmError::InvalidArgument(format!(
+                "fork destination already exists: {}",
+                destination.display()
+            )));
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::store::copy_dir_recursive(&source_dir, &destination)?;
+        let manifest_path = destination
+            .strip_prefix(&base_dir)
+            .ok()
+            .map(|rel| {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let rel = rel.trim_matches('/');
+                if rel.is_empty() || rel == "." {
+                    ".".to_string()
+                } else {
+                    format!("./{rel}")
+                }
+            })
+            .unwrap_or_else(|| destination.to_string_lossy().replace('\\', "/"));
+
+        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        upsert_skill_in_manifest(
+            &target_manifest,
+            skill_id,
+            &SkillSpec {
+                path: Some(manifest_path.clone()),
+                link_mode: Some(LocalLinkMode::Direct),
+                agents: Some(inspected.agents.clone()),
+                ..Default::default()
+            },
+        )?;
+        let mut lockfile = Lockfile::load(&lock_path)?;
+        let before = lockfile.skills.len();
+        lockfile.remove_skill(skill_id);
+        if lockfile.skills.len() != before {
+            lockfile.save_atomic(&lock_path)?;
+        }
+        Ok(ForkSkillResult {
+            skill_id: skill_id.to_string(),
+            destination,
+            manifest_path,
+        })
+    }
+
     /// Inspects an installed/configured skill's metadata, supporting files, and `SKILL.md` contents.
     pub fn inspect_skill(
         &self,
@@ -9632,6 +9736,105 @@ skill_name = "demo"
         let locked = &parsed_lock.skills[0];
         assert!(locked.registry.is_none());
         assert!(locked.author.is_none());
+    }
+
+    #[test]
+    fn fork_skill_copies_remote_blob_locally_and_switches_manifest() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let repo = tmp.path().join("upstream");
+        std::fs::create_dir_all(repo.join("skills/forkable")).unwrap();
+        std::fs::write(
+            repo.join("skills/forkable/SKILL.md"),
+            "---\nname: forkable\ndescription: Fork me\n---\n# Forkable\n",
+        )
+        .unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v1"]);
+        let repo_url = format!("file://{}", repo.to_string_lossy().replace('\\', "/"));
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: &repo_url,
+                    skill_filter: None,
+                    skill_filters: &[],
+                    all_skills: true,
+                    ref_name: Some("main"),
+                    local_override_file: false,
+                    replace: false,
+                },
+            )
+            .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(ws.join("skm.lock").exists());
+        assert!(
+            engine
+                .inspect_skill(LedgerScope::Project, Some(&ws), "forkable")
+                .unwrap()
+                .is_store_copy
+        );
+
+        let result = engine
+            .fork_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "forkable",
+                Some(Path::new("my-fork")),
+                false,
+            )
+            .unwrap();
+        assert_eq!(result.destination, ws.join("my-fork"));
+        assert_eq!(result.manifest_path, "./my-fork");
+        assert!(ws.join("my-fork/SKILL.md").is_file());
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest.skills["forkable"].path.as_deref(),
+            Some("./my-fork")
+        );
+        assert!(manifest.skills["forkable"].source.is_none());
+        let lock = std::fs::read_to_string(ws.join("skm.lock")).unwrap();
+        assert!(
+            !lock.contains("forkable"),
+            "stale lock entry remains:\n{lock}"
+        );
+        let inspected = engine
+            .inspect_skill(LedgerScope::Project, Some(&ws), "forkable")
+            .unwrap();
+        assert_eq!(inspected.origin, "local");
+        assert!(!inspected.is_store_copy);
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/skills/forkable/SKILL.md");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            std::fs::read_to_string(ws.join("my-fork/SKILL.md")).unwrap()
+        );
     }
 
     #[test]

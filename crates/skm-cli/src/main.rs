@@ -917,6 +917,24 @@ struct EditArgs {
     force: bool,
 }
 
+#[derive(clap::Args, Debug)]
+struct ForkArgs {
+    /// Skill ID to copy into a local editable folder
+    id: String,
+    /// Fork in global scope instead of the current project
+    #[arg(short, long)]
+    global: bool,
+    /// Destination directory (default: ./skills/<id> in a project, local-skills/<id> globally)
+    #[arg(long)]
+    to: Option<std::path::PathBuf>,
+    /// Write the manifest override to skm.local.toml
+    #[arg(long)]
+    local: bool,
+    /// Update the manifest and copy files without syncing
+    #[arg(long)]
+    no_sync: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Initialize a project skm.toml (previews existing agent skills before adopting them)
@@ -1005,6 +1023,8 @@ enum Commands {
     Open(OpenArgs),
     /// Open a skill's SKILL.md in $VISUAL or $EDITOR
     Edit(EditArgs),
+    /// Copy a remote skill into a local folder and switch its manifest entry to that path
+    Fork(ForkArgs),
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
         /// Target scope (default: project if inside one, else global)
@@ -2083,7 +2103,7 @@ fn run_sync_command(
             if inspected.is_store_copy {
                 if !force {
                     return Err(SkmError::InvalidArgument(format!(
-                        "skill '{id}' is stored in skm's shared content cache ({}); editing it in place affects every project sharing this blob and breaks its content hash. Copy it to a local directory and add that path, or re-run with `--force` to edit the cached copy anyway.",
+                        "skill '{id}' is stored in skm's shared content cache ({}); editing it in place affects every project sharing this blob and breaks its content hash. Copy it to a local directory with `skm fork {id}` and edit that copy, or re-run with `--force` to edit the cached copy anyway.",
                         dir.display()
                     )));
                 }
@@ -2096,6 +2116,61 @@ fn run_sync_command(
                 eprintln!("Opening global skill '{id}' (global)");
             }
             open_file_in_editor(&skill_md)?;
+            Ok(0)
+        }
+        Commands::Fork(ForkArgs {
+            id,
+            global,
+            to,
+            local,
+            no_sync,
+        }) => {
+            let engine = Engine::open(paths)?;
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let Some((scope, ws)) = resolve_write_scope_guarded(
+                &engine,
+                global,
+                workspace_root.as_deref(),
+                &cwd,
+                interactive,
+                false,
+                false,
+            )?
+            else {
+                println!("Cancelled.");
+                return Ok(0);
+            };
+            let ws = ws.as_deref();
+            let result = match engine.fork_skill(scope, ws, &id, to.as_deref(), local) {
+                Ok(result) => result,
+                Err(err) => {
+                    return Err(enrich_global_scope_miss(
+                        &engine,
+                        err,
+                        ArtifactKind::Skill,
+                        &id,
+                        scope,
+                        ws.or(workspace_root.as_deref()),
+                        "skm fork",
+                    ));
+                }
+            };
+            let ansi = Ansi::stdout();
+            println!(
+                "{} skill '{}' to {} ({})",
+                ansi.green("Forked"),
+                result.skill_id,
+                result.destination.display(),
+                result.manifest_path
+            );
+            if !no_sync {
+                let report =
+                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                print_sync_human(&report);
+                if report.skipped_conflicts > 0 {
+                    return Ok(2);
+                }
+            }
             Ok(0)
         }
         Commands::Sync {
