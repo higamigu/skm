@@ -4458,7 +4458,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         String::from_utf8_lossy(&remote.stderr)
     );
 
-    // Project stdio health checks refuse non-interactive execution without --yes.
+    // Stdio health checks refuse non-interactive execution without --yes.
     let refused = env.skm(ws.path(), &["mcp", "test", "--json"]);
     assert_eq!(refused.status.code(), Some(3));
     let refused_err = String::from_utf8_lossy(&refused.stderr);
@@ -4548,6 +4548,34 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(
         global_err.contains("found in Global scope") && global_err.contains("-g globalonly"),
         "{global_err}"
+    );
+
+    // Global stdio checks also require confirmation non-interactively.
+    let global_stdio_add = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "-g",
+            "--no-sync",
+            "--allow-missing-binary",
+            "globalstdio",
+            "--",
+            "definitely-not-installed-xyz",
+        ],
+    );
+    assert!(
+        global_stdio_add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&global_stdio_add.stderr)
+    );
+    let global_stdio_refused = env.skm(ws.path(), &["mcp", "test", "-g", "globalstdio"]);
+    assert_eq!(global_stdio_refused.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&global_stdio_refused.stderr)
+            .contains("refusing to execute MCP command"),
+        "{}",
+        String::from_utf8_lossy(&global_stdio_refused.stderr)
     );
 
     let doctor = env.skm(ws.path(), &["doctor"]);
