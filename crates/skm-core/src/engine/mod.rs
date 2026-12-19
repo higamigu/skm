@@ -3852,6 +3852,16 @@ impl Engine {
             .filter(|a| a.state.included_in_sync())
             .collect();
 
+        let ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+        let managed_skill_targets: HashSet<PathBuf> = ledger
+            .entries_for_scope(
+                LedgerScope::Project,
+                Some(workspace_root),
+                ArtifactKind::Skill,
+            )
+            .into_iter()
+            .map(|entry| canonical_or_lexical(&entry.target_path))
+            .collect();
         let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
         let mut invalid_skill_ids: BTreeSet<String> = BTreeSet::new();
         for agent in &agents {
@@ -3876,6 +3886,9 @@ impl Engine {
                         continue;
                     }
                     if declared_set.contains(&skill_id) {
+                        continue;
+                    }
+                    if managed_skill_targets.contains(&canonical_or_lexical(&skill.leaf_dir)) {
                         continue;
                     }
                     discovered_by_id
@@ -9880,6 +9893,57 @@ agents = ["claude"]
         assert_eq!(shared.len(), 1, "{:?}", preview.planned_ops);
         assert_eq!(shared[0].target_path, "./.agents/skills/alpha");
         assert_eq!(shared[0].agent_ids, vec!["codex", "pi"]);
+    }
+
+    #[test]
+    fn init_preview_skips_managed_deploy_targets_and_prefers_unmanaged_sources() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[deploy]\ndefault_strategy = \"copy\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        let source = ws.join("skills/alpha");
+        std::fs::create_dir_all(&source).unwrap();
+        let skill_md = "---\nname: alpha\ndescription: Alpha\n---\n# Alpha\n";
+        std::fs::write(source.join("SKILL.md"), skill_md).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[skills.alpha]\npath = \"./skills/alpha\"\nlink_mode = \"direct\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(ws.join(".claude/skills/alpha/SKILL.md").is_file());
+
+        // Remove the declaration while the managed deploy target remains on disk.
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert!(
+            preview.discovered_skills.is_empty(),
+            "managed target must be skipped: {:?}",
+            preview.discovered_skills
+        );
+
+        // When an unmanaged original also exists, prefer it over the managed deploy target.
+        let unmanaged = ws.join(".codex/skills/alpha");
+        std::fs::create_dir_all(&unmanaged).unwrap();
+        std::fs::write(unmanaged.join("SKILL.md"), skill_md).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert_eq!(
+            preview.discovered_skills.len(),
+            1,
+            "{:?}",
+            preview.discovered_skills
+        );
+        let skill = &preview.discovered_skills[0];
+        assert_eq!(skill.skill_id, "alpha");
+        assert_eq!(skill.rel_path, "./.codex/skills/alpha");
+        assert_eq!(skill.found_in_agents, vec!["codex"]);
     }
 
     #[test]
