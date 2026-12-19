@@ -885,6 +885,9 @@ impl App {
                 {
                     return;
                 }
+                if self.modal.is_some() {
+                    return;
+                }
                 match result {
                     Ok(preview) => {
                         self.pending_recipe_action = Some(PendingRecipeAction {

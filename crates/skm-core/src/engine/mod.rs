@@ -2778,15 +2778,9 @@ impl Engine {
         let hook_entry = resolved.hooks.get(hook_id);
         let ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
         let deployed_entries: Vec<&LedgerEntry> = ledger
-            .entries
-            .iter()
-            .filter(|e| {
-                e.scope == scope
-                    && e.workspace_root.as_deref() == workspace_root
-                    && e.artifact_kind == ArtifactKind::Hook
-                    && e.artifact_id == hook_id
-                    && e.strategy == DeployedStrategy::Recipe
-            })
+            .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
+            .into_iter()
+            .filter(|e| e.artifact_id == hook_id && e.strategy == DeployedStrategy::Recipe)
             .collect();
 
         let is_recipe_in_manifest = hook_entry.is_some_and(|e| {
@@ -9182,6 +9176,45 @@ agents = ["claude"]
         assert_eq!(
             prev.steps[0].command,
             vec![tool.to_string(), "uninstall-exact".to_string()]
+        );
+
+        // Global scope: deploy with `Some(&ws)` (like the TUI does) and preview removal with
+        // `None` (like the CLI does) — must still find the deployed ledger entry and uninstall_cmd.
+        std::fs::write(
+            engine.paths.global_manifest_file(),
+            format!(
+                r#"
+schema_version = 1
+[hooks.global-mine]
+kind = "recipe"
+binary = "{tool}"
+install_cmd = ["{tool}", "install-global"]
+uninstall_cmd = ["{tool}", "uninstall-global"]
+agents = ["claude"]
+"#
+            ),
+        )
+        .unwrap();
+        engine
+            .sync(
+                LedgerScope::Global,
+                Some(&ws),
+                &SyncOptions {
+                    trust_recipes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let global_prev = engine
+            .preview_hook_recipe_removal(LedgerScope::Global, None, "global-mine")
+            .unwrap()
+            .expect(
+                "global recipe deployed with Some(ws) must still be found when previewed with None",
+            );
+        assert_eq!(global_prev.steps.len(), 1);
+        assert_eq!(
+            global_prev.steps[0].command,
+            vec![tool.to_string(), "uninstall-global".to_string()]
         );
     }
 
