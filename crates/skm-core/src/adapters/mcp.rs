@@ -348,6 +348,12 @@ fn detect_url_embedded_secret(url: &str) -> Option<String> {
     None
 }
 
+/// Checks a single command/argument value for high-confidence raw secret literals
+/// (tokens, embedded URL credentials, JWTs) without requiring a key context.
+pub fn detect_raw_secret_in_value(value: &str) -> Option<String> {
+    detect_secret_literal("", value)
+}
+
 fn detect_secret_literal(key: &str, value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {

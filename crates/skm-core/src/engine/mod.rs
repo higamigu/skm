@@ -1589,12 +1589,12 @@ impl Engine {
         })
     }
 
-    /// Returns the resolved, enabled MCP server specs for a scope (base + local + cached presets).
-    pub fn resolved_mcp_specs(
+    /// Resolves the manifest for `scope` using base + local manifests and best-effort cached presets.
+    pub fn resolved_manifest_cached(
         &self,
         scope: LedgerScope,
         workspace_root: Option<&Path>,
-    ) -> Result<BTreeMap<String, McpServerSpec>> {
+    ) -> Result<ResolvedManifest> {
         let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
         let base = Manifest::load(&base_path)?;
         let local = if local_path.exists() {
@@ -1614,7 +1614,16 @@ impl Engine {
                 expanded_presets.insert(preset_id.clone(), parsed);
             }
         }
-        let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
+        resolve_manifest(&base, local.as_ref(), &expanded_presets)
+    }
+
+    /// Returns the resolved, enabled MCP server specs for a scope (base + local + cached presets).
+    pub fn resolved_mcp_specs(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Result<BTreeMap<String, McpServerSpec>> {
+        let resolved = self.resolved_manifest_cached(scope, workspace_root)?;
         Ok(resolved
             .mcp
             .into_iter()
