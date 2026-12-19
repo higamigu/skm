@@ -13,10 +13,11 @@ use skm_core::engine::{
 use skm_core::import::ImportPreview;
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
-    AgentSelection, HookKind, HookSpec, Manifest, McpTransport, remove_hook_from_manifest,
-    remove_mcp_from_manifest, remove_skill_from_manifest, set_hook_agents_in_manifest,
-    set_hook_enabled_in_manifest, set_mcp_agents_in_manifest, set_mcp_enabled_in_manifest,
-    set_skill_agents_in_manifest, set_skill_enabled_in_manifest, upsert_hook_in_manifest,
+    AgentSelection, HookKind, HookSpec, Manifest, McpTransport, PresetSpec,
+    remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
+    set_hook_agents_in_manifest, set_hook_enabled_in_manifest, set_mcp_agents_in_manifest,
+    set_mcp_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
+    upsert_hook_in_manifest,
 };
 use skm_core::recipes::ResolvedRecipe;
 use std::cell::Cell;
@@ -88,13 +89,25 @@ pub struct PendingRecipeAction {
     pub page_height: Cell<u16>,
 }
 
-/// A skill add awaiting explicit user confirmation after previewing provenance and risks.
+/// The write action awaiting install-confirmation.
+#[derive(Debug, Clone)]
+pub enum PendingInstallAction {
+    Skill {
+        from_registry: bool,
+        plan: Box<skm_core::engine::SkillAddPlan>,
+    },
+    Preset {
+        preset_id: String,
+        spec: PresetSpec,
+    },
+}
+
+/// A skill or preset add awaiting explicit user confirmation after previewing provenance/risks.
 #[derive(Debug, Clone)]
 pub struct PendingInstall {
     pub scope: LedgerScope,
-    pub from_registry: bool,
+    pub action: PendingInstallAction,
     pub previews: Vec<skm_core::security::SkillInstallPreview>,
-    pub plan: Box<skm_core::engine::SkillAddPlan>,
     pub scroll: u16,
     pub max_scroll: Cell<Option<u16>>,
     pub page_height: Cell<u16>,
@@ -1314,10 +1327,7 @@ impl App {
                             ));
                         }
                     }
-                    Err(e) => {
-                        self.toast_error(format!("Add preset failed: {e}"));
-                        self.request_refresh();
-                    }
+                    Err(e) => self.handle_add_error(e),
                 }
             }
         }
@@ -1423,9 +1433,28 @@ impl App {
                 self.source_picker = None;
                 self.pending_install = Some(PendingInstall {
                     scope,
-                    from_registry,
+                    action: PendingInstallAction::Skill {
+                        from_registry,
+                        plan,
+                    },
                     previews,
-                    plan,
+                    scroll: 0,
+                    max_scroll: Cell::new(None),
+                    page_height: Cell::new(10),
+                });
+                self.modal = Some(ModalState::InstallConfirm);
+            }
+            crate::worker::AddError::ConfirmPreset {
+                scope,
+                preset_id,
+                spec,
+                previews,
+            } => {
+                self.source_picker = None;
+                self.pending_install = Some(PendingInstall {
+                    scope,
+                    action: PendingInstallAction::Preset { preset_id, spec },
+                    previews,
                     scroll: 0,
                     max_scroll: Cell::new(None),
                     page_height: Cell::new(10),
@@ -1447,13 +1476,27 @@ impl App {
         let id = self.next_id();
         self.discover.add_request = Some(id);
         self.discover.add_loading = true;
-        self.commands.push_back(Command::ConfirmInstallSkills {
-            request_id: id,
-            scope: pending.scope,
-            from_registry: pending.from_registry,
-            workspace_root: self.workspace_root.clone(),
-            plan: pending.plan,
-        });
+        match pending.action {
+            PendingInstallAction::Skill {
+                from_registry,
+                plan,
+            } => self.commands.push_back(Command::ConfirmInstallSkills {
+                request_id: id,
+                scope: pending.scope,
+                from_registry,
+                workspace_root: self.workspace_root.clone(),
+                plan,
+            }),
+            PendingInstallAction::Preset { preset_id, spec } => {
+                self.commands.push_back(Command::ConfirmAddPreset {
+                    request_id: id,
+                    scope: pending.scope,
+                    workspace_root: self.workspace_root.clone(),
+                    preset_id,
+                    spec,
+                });
+            }
+        }
     }
 
     fn cancel_pending_install(&mut self) {

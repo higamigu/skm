@@ -1041,6 +1041,89 @@ agents = "all"
 }
 
 #[tokio::test]
+async fn discover_preset_with_multiple_skills_requires_confirmation() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "remote-one");
+    let second = work.join("skills/remote-two");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(
+        second.join("SKILL.md"),
+        "---\nname: remote-two\ndescription: Second\n---\n# Two\n",
+    )
+    .unwrap();
+    git_success(&work, &["add", "."]);
+    git_success(&work, &["commit", "-m", "second skill"]);
+    let bare_arg = toml_path(&bare);
+    git_success(&work, &["push", &bare_arg, "main"]);
+    let preset = format!(
+        r#"schema_version = 1
+name = "Team Bundle"
+
+[skills.remote-one]
+source = "{bare_arg}"
+subpath = "skills/remote-one"
+ref = "main"
+agents = "all"
+
+[skills.remote-two]
+source = "{bare_arg}"
+subpath = "skills/remote-two"
+ref = "main"
+agents = "all"
+"#
+    );
+    std::fs::write(work.join("preset.toml"), preset).unwrap();
+    git_success(&work, &["add", "preset.toml"]);
+    git_success(&work, &["commit", "-m", "preset"]);
+    git_success(&work, &["push", &bare_arg, "main"]);
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, &format!("preset:{bare_arg}"));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    assert_eq!(app.modal, Some(ModalState::InstallConfirm));
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("remote-one"), "{screen}");
+    assert!(screen.contains("remote-two"), "{screen}");
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[presets."),
+        "preset must not be written before confirmation"
+    );
+
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.modal.is_none());
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[presets.")
+    );
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, &format!("preset:{bare_arg}"));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::InstallConfirm));
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[presets.upstream]"), "{manifest}");
+    assert!(env.ws.join(".claude/skills/remote-one/SKILL.md").is_file());
+    assert!(env.ws.join(".claude/skills/remote-two/SKILL.md").is_file());
+}
+
+#[tokio::test]
 async fn scope_toggle_g_switches_global_and_project() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Scope");

@@ -1284,17 +1284,30 @@ async fn run_add_command(
             .first()
             .cloned()
             .unwrap_or_else(|| derive_preset_id(&effective_source));
-        engine.add_preset(
-            scope,
-            ws,
-            &preset_id,
-            &PresetSpec {
-                source: effective_source,
-                ref_name: effective_ref,
-                path: preset_path,
-            },
-            local,
-        )?;
+        let preset_spec = PresetSpec {
+            source: effective_source,
+            ref_name: effective_ref,
+            path: preset_path,
+        };
+        let mut progress = ProgressLine::stderr(true);
+        progress.update(&format!(
+            "Previewing preset '{preset_id}' from {}...",
+            shorten_source(&preset_spec.source)
+        ));
+        let previews = engine.preview_preset_add(scope, ws, &preset_id, &preset_spec)?;
+        progress.clear();
+        if !confirm_skill_install(
+            &previews,
+            &scope_label,
+            interactive,
+            yes,
+            false,
+            previews.len() > 1,
+        )? {
+            println!("Cancelled.");
+            return Ok(0);
+        }
+        engine.add_preset(scope, ws, &preset_id, &preset_spec, local)?;
         println!(
             "{} preset '{}' to {} ({})",
             ansi.green("Added"),
