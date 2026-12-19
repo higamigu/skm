@@ -2559,8 +2559,24 @@ async fn doctor_tab_import_preview_shows_existing_configs_and_applies() {
     assert!(screen.contains("Import Existing Agent Configs"), "{screen}");
     assert!(screen.contains("old-skill"), "{screen}");
     assert!(screen.contains("Scanned files:"), "{screen}");
-    assert!(screen.contains("[y / Enter] Import all"), "{screen}");
+    assert!(screen.contains("[y / Enter] Import selected"), "{screen}");
+    assert!(screen.contains("[x] skill old-skill"), "{screen}");
 
+    // Deselecting the only item blocks applying and shows a validation toast.
+    press(&mut app, KeyCode::Char(' '));
+    assert!(!app.import_selected.contains("skill:old-skill"));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.modal, Some(ModalState::ImportPreview));
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("Select at least one item")),
+        "toast: {:?}",
+        app.toast
+    );
+    // Select again and confirm.
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.import_selected.contains("skill:old-skill"));
     press(&mut app, KeyCode::Char('y'));
     pump(&mut app, &mut worker).await;
     assert_ne!(app.modal, Some(ModalState::ImportPreview));

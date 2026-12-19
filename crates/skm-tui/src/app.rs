@@ -350,6 +350,8 @@ pub struct App {
     pub init_preview_error: Option<String>,
     pub import_preview: Option<ImportPreview>,
     pub import_preview_error: Option<String>,
+    pub import_selected: BTreeSet<String>,
+    pub import_cursor: usize,
     pub filter: String,
     pub filter_editing: bool,
     pub selected_skill: usize,
@@ -456,6 +458,8 @@ impl App {
             init_preview_error: None,
             import_preview: None,
             import_preview_error: None,
+            import_selected: BTreeSet::new(),
+            import_cursor: 0,
             filter: String::new(),
             filter_editing: false,
             selected_skill: 0,
@@ -631,6 +635,31 @@ impl App {
         self.import_preview_request.is_some()
     }
 
+    pub fn selected_import_count(&self) -> usize {
+        self.import_item_keys()
+            .iter()
+            .filter(|k| self.import_selected.contains(*k))
+            .count()
+    }
+
+    pub fn import_item_keys(&self) -> Vec<String> {
+        let Some(preview) = &self.import_preview else {
+            return Vec::new();
+        };
+        preview
+            .skills
+            .iter()
+            .map(|s| format!("skill:{}", s.id))
+            .chain(preview.mcp.iter().map(|m| format!("mcp:{}", m.id)))
+            .chain(preview.hooks.iter().map(|h| format!("hook:{}", h.id)))
+            .collect()
+    }
+
+    fn reset_import_selection(&mut self) {
+        self.import_selected = self.import_item_keys().into_iter().collect();
+        self.import_cursor = 0;
+    }
+
     fn request_apply_import(&mut self) {
         if self.import_apply_request.is_some() {
             return;
@@ -638,13 +667,28 @@ impl App {
         let Some(preview) = self.import_preview.clone() else {
             return;
         };
+        let mut filtered = preview;
+        let selected = &self.import_selected;
+        filtered
+            .skills
+            .retain(|s| selected.contains(&format!("skill:{}", s.id)));
+        filtered
+            .mcp
+            .retain(|m| selected.contains(&format!("mcp:{}", m.id)));
+        filtered
+            .hooks
+            .retain(|h| selected.contains(&format!("hook:{}", h.id)));
+        if filtered.total_items() == 0 {
+            self.toast_error("Select at least one item to import");
+            return;
+        }
         let id = self.next_id();
         self.import_apply_request = Some(id);
         self.commands.push_back(Command::ApplyImport {
             request_id: id,
             scope: self.scope,
             workspace_root: self.workspace_root.clone(),
-            preview: Box::new(preview),
+            preview: Box::new(filtered),
         });
     }
 
@@ -1040,6 +1084,7 @@ impl App {
                     Ok(preview) => {
                         self.import_preview = Some(preview);
                         self.import_preview_error = None;
+                        self.reset_import_selection();
                     }
                     Err(err) => {
                         self.import_preview = None;
@@ -1054,11 +1099,19 @@ impl App {
                 self.import_apply_request = None;
                 match result {
                     Ok(outcome) => {
+                        self.import_selected.clear();
+                        self.import_cursor = 0;
                         let report = outcome.report;
                         let conflicts = outcome.skipped_conflicts;
+                        let sync_error = outcome.sync_error;
                         self.apply_refresh(outcome.refresh);
                         if report.total() == 0 {
                             self.toast_info("Nothing to import");
+                        } else if let Some(err) = sync_error {
+                            self.toast_error(format!(
+                                "Imported {} item(s) into skm.toml, but sync failed: {err}",
+                                report.total()
+                            ));
                         } else if conflicts > 0 {
                             self.toast_error(format!(
                                 "Imported {} item(s); {conflicts} conflict(s) need review",
@@ -2788,6 +2841,30 @@ impl App {
                 _ => {}
             },
             ModalState::ImportPreview => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    let len = self.import_item_keys().len();
+                    if len > 0 {
+                        self.import_cursor = (self.import_cursor + 1).min(len - 1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.import_cursor = self.import_cursor.saturating_sub(1);
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(key) = self.import_item_keys().get(self.import_cursor).cloned()
+                        && !self.import_selected.remove(&key)
+                    {
+                        self.import_selected.insert(key);
+                    }
+                }
+                KeyCode::Char('a') => {
+                    let keys = self.import_item_keys();
+                    if keys.iter().all(|k| self.import_selected.contains(k)) {
+                        self.import_selected.clear();
+                    } else {
+                        self.import_selected.extend(keys);
+                    }
+                }
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter
                     if !self.import_preview_loading() =>
                 {
@@ -2795,6 +2872,8 @@ impl App {
                         if preview.total_items() == 0 {
                             self.modal = None;
                             self.toast_info("Nothing to import");
+                        } else if self.selected_import_count() == 0 {
+                            self.toast_error("Select at least one item to import");
                         } else if self.import_apply_request.is_none() {
                             self.modal = None;
                             self.request_apply_import();
@@ -2806,6 +2885,8 @@ impl App {
                     self.import_preview = None;
                     self.import_preview_error = None;
                     self.import_preview_request = None;
+                    self.import_selected.clear();
+                    self.import_cursor = 0;
                 }
                 _ => {}
             },
@@ -3273,6 +3354,8 @@ impl App {
             KeyCode::Char('i') => {
                 self.modal = Some(ModalState::ImportPreview);
                 self.import_preview_request = None;
+                self.import_selected.clear();
+                self.import_cursor = 0;
                 self.request_import_preview();
             }
             _ => {}
