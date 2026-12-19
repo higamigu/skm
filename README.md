@@ -1,8 +1,25 @@
 # skm
 
-`skm` is an agent-agnostic skills manager for AI coding agents. It keeps skills in one canonical, content-addressed store and projects them into each agent's skill directories using declarative manifests, a reproducible lockfile, and a staged **Plan → Preview → Apply** workflow.
+`skm` manages reusable **skills** (plus MCP servers and hooks) for AI coding agents — including Claude Code, Cursor, Codex CLI, OpenCode, Google Antigravity, and Pi — from one interactive terminal dashboard or a few simple commands.
 
-Run `skm` in a terminal for the Ratatui **Skills × Agents** dashboard, or drive the same `skm-core` planner from scriptable CLI commands.
+## In 60 seconds
+
+A **skill** is a small folder with a `SKILL.md` file that teaches your AI coding agent a repeatable workflow (code review checklists, framework guides, deployment runbooks, and more). Instead of manually copying folders into `~/.claude/skills` or `.cursor/skills` and losing track of updates across tools and machines, `skm` keeps one clean copy of each skill, syncs it to every agent you have installed, updates everything with one command, and never overwrites folders you created yourself without asking.
+
+`skm` only touches agents it detects on your machine (run `skm agents` anytime to see the list). By default, skills end up in each agent's standard folder — `~/.claude/skills`, `~/.cursor/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`, and `~/.pi/agent/skills` for global skills, or `.claude/skills`, `.cursor/skills`, `.codex/skills`, `.opencode/skills`, `.agents/skills`, and `.pi/skills` inside a project.
+
+```bash
+# 1. Open the interactive dashboard to browse, toggle, and preview skills
+skm
+
+# 2. Add a skill (from GitHub, a local folder, or a registry)
+skm add addyosmani/agent-skills --skill spec-driven-development
+
+# 3. Undo: remove a skill and clean up every agent folder it was synced to
+skm remove spec-driven-development
+```
+
+Under the hood, `skm` uses a content-addressed store, declarative manifests (`skm.toml` + `skm.lock`), and a **Plan → Preview → Apply** engine shared by both the TUI dashboard and the CLI. See [Uninstall](#uninstall) to cleanly remove skills or uninstall `skm`, and the [Glossary](#glossary) for any unfamiliar terms.
 
 ## Features
 
@@ -43,10 +60,6 @@ Requires a recent stable Rust toolchain (edition 2024) and the system `git` bina
 cargo build --release --locked --bin skm
 ./target/release/skm --help
 ```
-
-Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.3.0`) builds Linux `x86_64` / `aarch64` and Windows `x86_64` archives, publishes them immediately with checksums and automatically generated release notes, then builds both macOS `aarch64` / `x86_64` archives sequentially in one `macos-latest` job and uploads them in a second wave with a complete `SHA256SUMS`. While the latest release lacks a compatible archive or checksum entry, `install.sh` falls back to the newest published release that has one. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
-
-To prepare a release locally, run `scripts/release.sh <version>` from a clean working tree. It bumps the workspace version in `Cargo.toml`, updates `Cargo.lock` and the version references in this README, commits `chore: release v<version>`, and creates the annotated tag `v<version>`; add `--push` to push the current branch and tag to `origin`.
 
 ### Shell completions
 
@@ -316,6 +329,54 @@ Exit codes:
 * `3` — invalid CLI arguments or unknown agent/skill/provider ID
 * `4` — `skm add` refused because a skill ID is already defined from a different source (nothing was written; re-run with `--replace` to use the new source)
 
+## Uninstall
+
+### 1. Remove one skill
+
+```bash
+skm remove <skill-id>       # in a project
+skm remove -g <skill-id>    # in global scope
+```
+
+This removes the skill from `skm.toml` and unlinks it from every agent directory `skm` deployed it to.
+
+### 2. Unlink everything `skm` deployed
+
+To undo every link and managed copy `skm` created without touching skills you installed manually, clear the `[skills]`, `[mcp]`, `[hooks]`, and `[presets]` sections in your `skm.toml` (and `skm.local.toml`, if used), leaving `schema_version = 1`, and run:
+
+```bash
+skm sync        # unlink project-scope deployments
+skm sync -g     # unlink global-scope deployments
+```
+
+`skm` only removes paths and config entries tracked in its ownership ledger (`state.json`).
+
+### 3. Remove the `skm` binary
+
+* **Linux & macOS** (`install.sh` default): `rm -f ~/.local/bin/skm` (or `$SKM_INSTALL_DIR/skm` if you customized the install directory).
+* **Windows** (`install.ps1` default): `Remove-Item "$env:LOCALAPPDATA\Programs\skm\bin\skm.exe"` (and delete `%LOCALAPPDATA%\Programs\skm` if empty).
+
+### 4. Remove `skm` config, data, and cache directories
+
+Unless overridden via `SKM_CONFIG_DIR`, `SKM_DATA_DIR`, or `SKM_CACHE_DIR`, `skm` stores its own files in:
+
+| OS | Config (`SKM_CONFIG_DIR`) | Data (`SKM_DATA_DIR`) | Cache (`SKM_CACHE_DIR`) |
+|---|---|---|---|
+| **Linux** | `~/.config/skm` | `~/.local/share/skm` | `~/.cache/skm` |
+| **macOS** | `~/Library/Application Support/skm` (or `$XDG_CONFIG_HOME/skm` if set) | `~/Library/Application Support/skm` | `~/Library/Caches/skm` |
+| **Windows** | `%APPDATA%\skm\config` | `%LOCALAPPDATA%\skm\data` | `%LOCALAPPDATA%\skm\cache` |
+
+Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `skm.local.toml` files in your repositories) to remove `skm` completely.
+
+## Glossary
+
+* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`).
+* **Preset:** A shareable bundle (`preset.toml` in a Git repo) declaring a curated set of skills, MCP servers, or hooks so a team can install and update the same setup together.
+* **Registry:** A searchable catalog of skills (such as the public community index on `skills.sh` or a private `catalog.json` / `catalog.toml`) so you can search and install by name instead of full Git URLs.
+* **Linked / Copy / Shared (`●` / `◐` / `⫘`):** How a skill is placed into an agent's directory. **Linked** (`●`) creates a symlink (or Windows directory junction) to `skm`'s central store. **Copy** (`◐`) writes a managed copy of the files (used in `vendored` projects or when symlinks aren't supported). **Shared** (`⫘`) means an agent automatically sees a skill placed in a shared project folder (like `.agents/skills`) by another agent.
+* **Drift:** A managed copy or config entry was edited or removed outside of `skm`, so the files on disk no longer match your manifest and lockfile.
+* **Adopt:** Bring an existing unmanaged skill directory or config entry under `skm` management — either during `skm init` (recording your existing project skills in `skm.toml`) or when resolving a sync conflict (taking ownership by syncing `skm`'s definition so future syncs keep it up to date, whereas **Skip** leaves existing files untouched and **Replace** overwrites them).
+
 ## Development
 
 ```bash
@@ -337,6 +398,12 @@ docs/           # DESIGN.md and DESIGN-rev1.md architecture specifications
 ```
 
 CI runs the workspace test suite plus clippy with warnings denied ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Ubuntu and Windows run on every push and pull request. Because GitHub's macOS runners often have long queues, macOS runs on pushes to `main`, on manual runs (`gh workflow run ci.yml --ref <branch>`), and on pull requests labelled `ci:macos`.
+
+### Releasing
+
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.3.0`) builds Linux `x86_64` / `aarch64` and Windows `x86_64` archives, publishes them immediately with checksums and automatically generated release notes, then builds both macOS `aarch64` / `x86_64` archives sequentially in one `macos-latest` job and uploads them in a second wave with a complete `SHA256SUMS`. While the latest release lacks a compatible archive or checksum entry, `install.sh` falls back to the newest published release that has one. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
+
+To prepare a release locally, run `scripts/release.sh <version>` from a clean working tree. It bumps the workspace version in `Cargo.toml`, updates `Cargo.lock` and the version references in this README, commits `chore: release v<version>`, and creates the annotated tag `v<version>`; add `--push` to push the current branch and tag to `origin`.
 
 Architecture details are documented in [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md).
 
