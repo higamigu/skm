@@ -428,6 +428,7 @@ pub struct SkillInspection {
     pub description: Option<String>,
     pub scope: LedgerScope,
     pub workspace_root: Option<PathBuf>,
+    pub enabled: bool,
     pub origin: String,
     pub source: Option<String>,
     pub ref_name: Option<String>,
@@ -442,6 +443,8 @@ pub struct SkillInspection {
     pub materialized_dir: Option<PathBuf>,
     pub is_store_copy: bool,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub files_truncated: usize,
     pub skill_md: Option<String>,
     pub parse_error: Option<String>,
 }
@@ -3372,32 +3375,55 @@ impl Engine {
             &base_path
         };
 
+        let base_m = Manifest::load(&base_path)?;
+        let local_m = if local_path.exists() {
+            Some(Manifest::load(&local_path)?)
+        } else {
+            None
+        };
+        let local_spec = local_m.as_ref().and_then(|m| m.skills.get(skill_id));
+        let base_spec = base_m.skills.get(skill_id);
         let (resolved, _, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+
+        let is_enable = matches!(
+            update,
+            SkillAgentUpdate::EnableAll | SkillAgentUpdate::EnableAgents(_)
+        );
+
+        // If `skm.local.toml` shadows `agents` (or `enabled = false` when enabling) and the
+        // caller did not pass `--local`, refuse to silently write to `skm.toml` where the change
+        // would have no effect.
+        if !local_override_file {
+            let local_shadows_agents = local_spec.and_then(|s| s.agents.as_ref()).is_some();
+            let local_disables = is_enable && local_spec.and_then(|s| s.enabled) == Some(false);
+            if local_shadows_agents || local_disables {
+                return Err(SkmError::InvalidArgument(format!(
+                    "skill '{skill_id}' is overridden in {} — pass --local to update the local override",
+                    local_path.display()
+                )));
+            }
+        }
+
+        let effective_enabled = local_spec
+            .and_then(|s| s.enabled)
+            .or_else(|| base_spec.and_then(|s| s.enabled));
 
         let (current, was_disabled) = if let Some(entry) = resolved.skills.get(skill_id) {
             (entry.agents.clone(), false)
-        } else {
-            // Check whether the skill exists in the manifest with `enabled = false`.
-            let base_m = Manifest::load(&base_path)?;
-            let local_m = if local_path.exists() {
-                Some(Manifest::load(&local_path)?)
+        } else if effective_enabled == Some(false) {
+            if is_enable {
+                let cur = local_spec
+                    .and_then(|s| s.agents.clone())
+                    .or_else(|| base_spec.and_then(|s| s.agents.clone()))
+                    .unwrap_or_else(|| AgentSelection::Only(Vec::new()));
+                (cur, true)
             } else {
-                None
-            };
-            let disabled_spec = local_m
-                .as_ref()
-                .and_then(|m| m.skills.get(skill_id))
-                .or_else(|| base_m.skills.get(skill_id))
-                .filter(|s| s.enabled == Some(false));
-            match (disabled_spec, &update) {
-                (Some(spec), SkillAgentUpdate::EnableAll | SkillAgentUpdate::EnableAgents(_)) => (
-                    spec.agents
-                        .clone()
-                        .unwrap_or(AgentSelection::Only(Vec::new())),
-                    true,
-                ),
-                _ => return Err(SkmError::UnknownSkill(skill_id.to_string())),
+                return Err(SkmError::InvalidArgument(format!(
+                    "skill '{skill_id}' is already disabled (`enabled = false`); run `skm enable {skill_id}` to re-enable it"
+                )));
             }
+        } else {
+            return Err(SkmError::UnknownSkill(skill_id.to_string()));
         };
 
         let next = match update {
@@ -3409,6 +3435,7 @@ impl Engine {
 
         crate::manifest::set_skill_agents_in_manifest(target_manifest, skill_id, &next)?;
         if was_disabled {
+            // Re-enable in the layer that actually set `enabled = false` (or target_manifest when `--local`).
             crate::manifest::set_skill_enabled_in_manifest(target_manifest, skill_id, true)?;
         }
         Ok(next)
@@ -3421,19 +3448,74 @@ impl Engine {
         workspace_root: Option<&Path>,
         skill_id: &str,
     ) -> Result<SkillInspection> {
+        const MAX_INSPECT_SKILL_MD_BYTES: u64 = 512 * 1024;
+        const MAX_INSPECT_FILES: usize = 200;
+
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
         let (resolved, lockfile, _) =
             self.load_and_resolve_manifest(scope, workspace_root, false)?;
-        let entry = resolved
-            .skills
-            .get(skill_id)
-            .ok_or_else(|| SkmError::UnknownSkill(skill_id.to_string()))?;
+
+        let (spec, agents, from_preset, is_local_override, enabled) =
+            if let Some(entry) = resolved.skills.get(skill_id) {
+                (
+                    entry.spec.clone(),
+                    entry.agents.clone(),
+                    entry.from_preset.clone(),
+                    entry.is_local_override,
+                    true,
+                )
+            } else {
+                let base_m = Manifest::load(&base_path)?;
+                let local_m = if local_path.exists() {
+                    Some(Manifest::load(&local_path)?)
+                } else {
+                    None
+                };
+                let local_spec = local_m.as_ref().and_then(|m| m.skills.get(skill_id));
+                let base_spec = base_m.skills.get(skill_id);
+                let effective_enabled = local_spec
+                    .and_then(|s| s.enabled)
+                    .or_else(|| base_spec.and_then(|s| s.enabled));
+                if effective_enabled != Some(false) {
+                    return Err(SkmError::UnknownSkill(skill_id.to_string()));
+                }
+                let mut merged_spec = base_spec.cloned().unwrap_or_default();
+                let mut is_local = false;
+                if let Some(loc) = local_spec {
+                    is_local = true;
+                    if loc.source.is_some() {
+                        merged_spec.source = loc.source.clone();
+                    }
+                    if loc.path.is_some() {
+                        merged_spec.path = loc.path.clone();
+                    }
+                    if loc.ref_name.is_some() {
+                        merged_spec.ref_name = loc.ref_name.clone();
+                    }
+                    if loc.subpath.is_some() {
+                        merged_spec.subpath = loc.subpath.clone();
+                    }
+                    if loc.registry.is_some() {
+                        merged_spec.registry = loc.registry.clone();
+                    }
+                    if loc.agents.is_some() {
+                        merged_spec.agents = loc.agents.clone();
+                    }
+                }
+                let sel = merged_spec.agents.clone().unwrap_or(AgentSelection::All);
+                (merged_spec, sel, None, is_local, false)
+            };
 
         let probed = probe_agents(&self.paths, &self.config, workspace_root)?;
-        let active_agents: Vec<String> = probed
-            .iter()
-            .filter(|a| a.state.included_in_sync() && entry.agents.matches(&a.descriptor.id))
-            .map(|a| a.descriptor.id.clone())
-            .collect();
+        let active_agents: Vec<String> = if enabled {
+            probed
+                .iter()
+                .filter(|a| a.state.included_in_sync() && agents.matches(&a.descriptor.id))
+                .map(|a| a.descriptor.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let locked = lockfile.find_skill(skill_id);
         let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
@@ -3442,11 +3524,11 @@ impl Engine {
             .map(|l| self.store.blob_path_for_hash(&l.content_hash))
             .filter(|p| p.is_dir());
 
-        let origin = if entry.spec.path.is_some() {
+        let origin = if spec.path.is_some() {
             "local"
-        } else if entry.from_preset.is_some() {
+        } else if from_preset.is_some() {
             "preset"
-        } else if entry.spec.registry.is_some() {
+        } else if spec.registry.is_some() {
             "registry"
         } else {
             "git"
@@ -3460,11 +3542,10 @@ impl Engine {
             LedgerScope::Global => self.paths.config_dir.clone(),
         };
 
-        let local_dir = entry
-            .spec
+        let local_dir = spec
             .path
             .as_deref()
-            .map(|raw| resolve_local_path(&base_dir, raw))
+            .map(|raw| normalize_lexical_path(&resolve_local_path(&base_dir, raw)))
             .filter(|p| p.is_dir());
         let (materialized_dir, is_store_copy) = if let Some(local) = local_dir {
             (Some(local), false)
@@ -3475,6 +3556,7 @@ impl Engine {
         };
 
         let mut files = Vec::new();
+        let mut files_truncated = 0usize;
         let mut skill_md = None;
         let mut name = None;
         let mut description = None;
@@ -3483,26 +3565,47 @@ impl Engine {
         if let Some(dir) = &materialized_dir {
             let md_path = dir.join("SKILL.md");
             if md_path.is_file() {
-                match std::fs::read_to_string(&md_path) {
-                    Ok(raw) => {
-                        match parse_skill_md_str(&raw, &md_path) {
-                            Ok(parsed) => {
-                                name = Some(parsed.frontmatter.name);
-                                description = parsed.frontmatter.description;
+                use std::io::Read;
+                match std::fs::File::open(&md_path) {
+                    Ok(file) => {
+                        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                        let mut limited = String::new();
+                        let read_res = file
+                            .take(MAX_INSPECT_SKILL_MD_BYTES)
+                            .read_to_string(&mut limited);
+                        match read_res {
+                            Ok(_) => {
+                                match parse_skill_md_str(&limited, &md_path) {
+                                    Ok(parsed) => {
+                                        name = Some(parsed.frontmatter.name);
+                                        description = parsed.frontmatter.description;
+                                    }
+                                    Err(e) => parse_error = Some(e.to_string()),
+                                }
+                                if file_len > MAX_INSPECT_SKILL_MD_BYTES {
+                                    limited.push_str("\n… (truncated at 512 KiB)\n");
+                                }
+                                skill_md = Some(limited);
                             }
                             Err(e) => parse_error = Some(e.to_string()),
                         }
-                        skill_md = Some(raw);
                     }
                     Err(e) => parse_error = Some(e.to_string()),
                 }
+            } else {
+                parse_error = Some("SKILL.md not found in skill directory".to_string());
             }
-            for walk_entry in walkdir::WalkDir::new(dir)
-                .into_iter()
-                .filter_entry(|e| e.file_name() != ".git")
-                .flatten()
-            {
-                if !walk_entry.file_type().is_file() {
+
+            let mut all_entries = Vec::new();
+            for walk_res in walkdir::WalkDir::new(dir).into_iter().filter_entry(|e| {
+                let fname = e.file_name();
+                fname != ".git" && fname != "node_modules"
+            }) {
+                let Ok(walk_entry) = walk_res else {
+                    continue;
+                };
+                let ft = walk_entry.file_type();
+                if !ft.is_file() && !ft.is_symlink() {
                     continue;
                 }
                 if let Ok(rel) = walk_entry.path().strip_prefix(dir) {
@@ -3511,19 +3614,28 @@ impl Engine {
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
                         .join("/");
-                    if rel_str != "SKILL.md" && !rel_str.is_empty() {
-                        files.push(rel_str);
+                    if rel_str == "SKILL.md" || rel_str.is_empty() {
+                        continue;
+                    }
+                    if ft.is_symlink() {
+                        let target = std::fs::read_link(walk_entry.path())
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "?".to_string());
+                        all_entries.push(format!("{rel_str} -> {target}"));
+                    } else {
+                        all_entries.push(rel_str);
                     }
                 }
             }
-            files.sort();
+            all_entries.sort();
+            if all_entries.len() > MAX_INSPECT_FILES {
+                files_truncated = all_entries.len() - MAX_INSPECT_FILES;
+                all_entries.truncate(MAX_INSPECT_FILES);
+            }
+            files = all_entries;
         }
 
-        let source = entry
-            .spec
-            .path
-            .clone()
-            .or_else(|| entry.spec.source.clone());
+        let source = spec.path.clone().or_else(|| spec.source.clone());
 
         Ok(SkillInspection {
             id: skill_id.to_string(),
@@ -3531,20 +3643,22 @@ impl Engine {
             description,
             scope,
             workspace_root: workspace_root.map(Path::to_path_buf),
+            enabled,
             origin,
             source,
-            ref_name: entry.spec.ref_name.clone(),
-            subpath: entry.spec.subpath.clone(),
-            registry: entry.spec.registry.clone(),
-            from_preset: entry.from_preset.clone(),
-            is_local_override: entry.is_local_override,
-            agents: entry.agents.clone(),
+            ref_name: spec.ref_name,
+            subpath: spec.subpath,
+            registry: spec.registry,
+            from_preset,
+            is_local_override,
+            agents,
             active_agents,
             locked_commit,
             content_hash,
             materialized_dir,
             is_store_copy,
             files,
+            files_truncated,
             skill_md,
             parse_error,
         })
@@ -4172,6 +4286,21 @@ fn validate_missing_local_path(source: &str, candidate_local: &Path) -> Result<(
         )));
     }
     Ok(())
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn resolve_local_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -7017,5 +7146,128 @@ agents = ["claude"]
             )
             .unwrap();
         assert_eq!(next, AgentSelection::Only(vec![]));
+    }
+
+    #[test]
+    fn engine_set_skill_agents_respects_local_overrides_and_disabled_layers() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        let skill_dir = ws.join("local-skills/solo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: solo\ndescription: Solo skill.\n---\n# Solo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n\n[skills.solo]\npath = \"./local-skills/solo\"\nagents = \"all\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n\n[skills.solo]\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+
+        // Repro 1: skm.local.toml overrides agents; base edit without --local must fail with hint.
+        let err = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::DisableAgents(vec!["claude".into()]),
+                false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--local"), "{err}");
+
+        // With --local, it updates skm.local.toml and takes effect.
+        let next = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::DisableAgents(vec!["claude".into()]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(next, AgentSelection::Only(vec![]));
+
+        // Repro 2: skm.local.toml sets enabled = false; base enable fails with --local hint,
+        // --local re-enables it, and inspect_skill surfaces disabled skills cleanly.
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n\n[skills.solo]\nenabled = false\n",
+        )
+        .unwrap();
+        let disabled_info = engine
+            .inspect_skill(LedgerScope::Project, Some(&ws), "solo")
+            .unwrap();
+        assert!(!disabled_info.enabled);
+        let err2 = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::EnableAll,
+                false,
+            )
+            .unwrap_err();
+        assert!(err2.to_string().contains("--local"), "{err2}");
+        engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::EnableAll,
+                true,
+            )
+            .unwrap();
+        assert!(
+            engine
+                .inspect_skill(LedgerScope::Project, Some(&ws), "solo")
+                .unwrap()
+                .enabled
+        );
+
+        // Repro 3: skm.toml has enabled = false while skm.local.toml sets only agents.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n\n[skills.solo]\npath = \"./local-skills/solo\"\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n\n[skills.solo]\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        assert!(
+            !engine
+                .inspect_skill(LedgerScope::Project, Some(&ws), "solo")
+                .unwrap()
+                .enabled
+        );
+        let reenabled = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::EnableAgents(vec!["opencode".into()]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            reenabled,
+            AgentSelection::Only(vec!["claude".into(), "opencode".into()])
+        );
+        assert!(
+            engine
+                .inspect_skill(LedgerScope::Project, Some(&ws), "solo")
+                .unwrap()
+                .enabled
+        );
     }
 }
