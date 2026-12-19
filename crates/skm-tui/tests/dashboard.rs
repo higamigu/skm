@@ -2534,3 +2534,43 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
         "Enter on risky UpdateReview must cancel, not apply"
     );
 }
+
+#[tokio::test]
+async fn doctor_tab_import_preview_shows_existing_configs_and_applies() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill(
+        ".claude/skills/old-skill",
+        "old-skill",
+        "Existing skill",
+        "# Old",
+    );
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('4'));
+    assert_eq!(app.tab, Tab::Doctor);
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(app.modal, Some(ModalState::ImportPreview));
+    pump(&mut app, &mut worker).await;
+
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Import Existing Agent Configs"), "{screen}");
+    assert!(screen.contains("old-skill"), "{screen}");
+    assert!(screen.contains("Scanned files:"), "{screen}");
+    assert!(screen.contains("[y / Enter] Import all"), "{screen}");
+
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    assert_ne!(app.modal, Some(ModalState::ImportPreview));
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[skills.old-skill]"), "{manifest}");
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("Imported 1 skill(s)")),
+        "toast: {:?}",
+        app.toast
+    );
+}

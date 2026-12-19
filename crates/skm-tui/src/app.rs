@@ -10,6 +10,7 @@ use skm_core::engine::{
     CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, InitProjectPreview,
     McpCellStatus,
 };
+use skm_core::import::ImportPreview;
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
     AgentSelection, HookKind, HookSpec, Manifest, McpTransport, remove_hook_from_manifest,
@@ -55,6 +56,7 @@ pub enum ModalState {
     InstallConfirm,
     UpdateReview,
     RecipeConfirm,
+    ImportPreview,
 }
 
 /// Readable upstream skill update diffs awaiting confirmation before applying.
@@ -346,6 +348,8 @@ pub struct App {
     pub pending_recipe_action: Option<PendingRecipeAction>,
     pub init_preview: Option<InitProjectPreview>,
     pub init_preview_error: Option<String>,
+    pub import_preview: Option<ImportPreview>,
+    pub import_preview_error: Option<String>,
     pub filter: String,
     pub filter_editing: bool,
     pub selected_skill: usize,
@@ -377,6 +381,8 @@ pub struct App {
     apply_updates_request: Option<u64>,
     init_preview_request: Option<u64>,
     init_request: Option<u64>,
+    import_preview_request: Option<u64>,
+    import_apply_request: Option<u64>,
     doctor_fix_request: Option<u64>,
     override_request: Option<u64>,
 }
@@ -448,6 +454,8 @@ impl App {
             pending_recipe_action: None,
             init_preview: None,
             init_preview_error: None,
+            import_preview: None,
+            import_preview_error: None,
             filter: String::new(),
             filter_editing: false,
             selected_skill: 0,
@@ -477,6 +485,8 @@ impl App {
             apply_updates_request: None,
             init_preview_request: None,
             init_request: None,
+            import_preview_request: None,
+            import_apply_request: None,
             doctor_fix_request: None,
             override_request: None,
         };
@@ -600,6 +610,42 @@ impl App {
 
     pub fn init_preview_loading(&self) -> bool {
         self.init_preview_request.is_some()
+    }
+
+    fn request_import_preview(&mut self) {
+        if self.import_preview_request.is_some() {
+            return;
+        }
+        let id = self.next_id();
+        self.import_preview_request = Some(id);
+        self.import_preview = None;
+        self.import_preview_error = None;
+        self.commands.push_back(Command::PreviewImport {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+        });
+    }
+
+    pub fn import_preview_loading(&self) -> bool {
+        self.import_preview_request.is_some()
+    }
+
+    fn request_apply_import(&mut self) {
+        if self.import_apply_request.is_some() {
+            return;
+        }
+        let Some(preview) = self.import_preview.clone() else {
+            return;
+        };
+        let id = self.next_id();
+        self.import_apply_request = Some(id);
+        self.commands.push_back(Command::ApplyImport {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+            preview: Box::new(preview),
+        });
     }
 
     fn request_init_project(&mut self, selected_skills: Option<Vec<String>>) {
@@ -983,6 +1029,54 @@ impl App {
                         self.init_preview = None;
                         self.init_preview_error = Some(err);
                     }
+                }
+            }
+            Event::ImportPreviewed { request_id, result } => {
+                if self.import_preview_request != Some(request_id) {
+                    return;
+                }
+                self.import_preview_request = None;
+                match result {
+                    Ok(preview) => {
+                        self.import_preview = Some(preview);
+                        self.import_preview_error = None;
+                    }
+                    Err(err) => {
+                        self.import_preview = None;
+                        self.import_preview_error = Some(err);
+                    }
+                }
+            }
+            Event::ImportApplied { request_id, result } => {
+                if self.import_apply_request != Some(request_id) {
+                    return;
+                }
+                self.import_apply_request = None;
+                match result {
+                    Ok(outcome) => {
+                        let report = outcome.report;
+                        let conflicts = outcome.skipped_conflicts;
+                        self.apply_refresh(outcome.refresh);
+                        if report.total() == 0 {
+                            self.toast_info("Nothing to import");
+                        } else if conflicts > 0 {
+                            self.toast_error(format!(
+                                "Imported {} item(s); {conflicts} conflict(s) need review",
+                                report.total()
+                            ));
+                            if self.modal.is_none() {
+                                self.open_diff_modal();
+                            }
+                        } else {
+                            self.toast_info(format!(
+                                "Imported {} skill(s), {} MCP server(s), {} hook(s)",
+                                report.skills.len(),
+                                report.mcp.len(),
+                                report.hooks.len()
+                            ));
+                        }
+                    }
+                    Err(err) => self.toast_error(format!("Import failed: {err}")),
                 }
             }
             Event::ProjectInitialized { request_id, result } => {
@@ -2693,6 +2787,28 @@ impl App {
                 }
                 _ => {}
             },
+            ModalState::ImportPreview => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter
+                    if !self.import_preview_loading() =>
+                {
+                    if let Some(preview) = &self.import_preview {
+                        if preview.total_items() == 0 {
+                            self.modal = None;
+                            self.toast_info("Nothing to import");
+                        } else if self.import_apply_request.is_none() {
+                            self.modal = None;
+                            self.request_apply_import();
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.modal = None;
+                    self.import_preview = None;
+                    self.import_preview_error = None;
+                    self.import_preview_request = None;
+                }
+                _ => {}
+            },
         }
     }
 
@@ -3154,6 +3270,11 @@ impl App {
                 self.doctor_selected = self.doctor_selected.saturating_sub(1);
             }
             KeyCode::Char('f') => self.request_doctor_fix(),
+            KeyCode::Char('i') => {
+                self.modal = Some(ModalState::ImportPreview);
+                self.import_preview_request = None;
+                self.request_import_preview();
+            }
             _ => {}
         }
     }

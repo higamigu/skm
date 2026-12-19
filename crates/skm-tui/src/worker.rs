@@ -8,6 +8,9 @@ use skm_core::engine::{
     SourceSkillCandidate, StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
 use skm_core::error::{SkillSourceConflict, SkmError};
+use skm_core::import::{
+    ImportPreview, ImportReport, ImportSelection, apply_import, preview_import,
+};
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, Lockfile, McpTransport, PresetSpec,
@@ -162,6 +165,13 @@ pub struct InitOutcome {
     pub refresh: RefreshPayload,
 }
 
+#[derive(Debug, Clone)]
+pub struct ImportOutcome {
+    pub report: ImportReport,
+    pub skipped_conflicts: usize,
+    pub refresh: RefreshPayload,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideAction {
     Pin,
@@ -216,6 +226,17 @@ pub enum Command {
         request_id: u64,
         dir: PathBuf,
         selected_skills: Option<Vec<String>>,
+    },
+    PreviewImport {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+    },
+    ApplyImport {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        preview: Box<ImportPreview>,
     },
     DoctorFix {
         request_id: u64,
@@ -317,6 +338,14 @@ pub enum Event {
     ProjectInitialized {
         request_id: u64,
         result: Result<InitOutcome, String>,
+    },
+    ImportPreviewed {
+        request_id: u64,
+        result: Result<ImportPreview, String>,
+    },
+    ImportApplied {
+        request_id: u64,
+        result: Result<ImportOutcome, String>,
     },
     DoctorFixed {
         request_id: u64,
@@ -641,6 +670,61 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             })
             .await;
             vec![Event::ProjectInitialized { request_id, result }]
+        }
+        Command::PreviewImport {
+            request_id,
+            scope,
+            workspace_root,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths).map_err(|e| e.to_string())?;
+                preview_import(&engine, scope, workspace_root.as_deref()).map_err(|e| e.to_string())
+            })
+            .await;
+            vec![Event::ImportPreviewed { request_id, result }]
+        }
+        Command::ApplyImport {
+            request_id,
+            scope,
+            workspace_root,
+            preview,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let report = apply_import(
+                    &engine,
+                    scope,
+                    workspace_root.as_deref(),
+                    &preview,
+                    &ImportSelection::all(),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut skipped_conflicts = 0;
+                if report.total() > 0 {
+                    let sync_report = engine
+                        .sync(
+                            scope,
+                            workspace_root.as_deref(),
+                            &SyncOptions {
+                                adopt: true,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    skipped_conflicts = sync_report.skipped_conflicts;
+                }
+                let refresh =
+                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
+                Ok(ImportOutcome {
+                    report,
+                    skipped_conflicts,
+                    refresh,
+                })
+            })
+            .await;
+            vec![Event::ImportApplied { request_id, result }]
         }
         Command::DoctorFix {
             request_id,
