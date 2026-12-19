@@ -536,10 +536,9 @@ fn detect_uninitialized_project_dir_in(
     if workspace_root.is_some() {
         return None;
     }
-    if let Some(git_root) = crate::config::find_git_root(cwd) {
-        if is_home_or_fs_root(&git_root, home) {
-            return None;
-        }
+    if let Some(git_root) = crate::config::find_git_root(cwd)
+        && !is_home_or_fs_root(&git_root, home)
+    {
         return Some(git_root);
     }
     if is_home_or_fs_root(cwd, home) {
@@ -9833,6 +9832,27 @@ agents = ["claude"]
         let dotfiles_sub = home.join("notes");
         std::fs::create_dir_all(&dotfiles_sub).unwrap();
         assert!(detect_uninitialized_project_dir_in(&dotfiles_sub, None, Some(&home)).is_none());
+        // Nested project markers under a home-rooted dotfiles Git repo are still guarded.
+        let nested_proj = home.join("code/foo");
+        std::fs::create_dir_all(&nested_proj).unwrap();
+        std::fs::write(
+            nested_proj.join("Cargo.toml"),
+            "[package]\nname = \"foo\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_uninitialized_project_dir_in(&nested_proj, None, Some(&home)),
+            Some(nested_proj.clone())
+        );
+        // The home directory itself is never treated as a project, even with markers.
+        std::fs::write(home.join("Cargo.toml"), "[package]\nname = \"home\"\n").unwrap();
+        assert!(detect_uninitialized_project_dir_in(&home, None, Some(&home)).is_none());
+        // The filesystem root is never treated as a project.
+        let fs_root = Path::new(std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(
+            detect_uninitialized_project_dir_in(fs_root, None, Some(&home)),
+            None
+        );
         // Non-home folder with an agent marker still counts when no Git root is found.
         let claude_proj = tmp.path().join("unrelated").join("proj");
         std::fs::create_dir_all(claude_proj.join(".claude")).unwrap();
