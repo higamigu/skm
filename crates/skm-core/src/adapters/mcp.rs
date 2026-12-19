@@ -247,13 +247,16 @@ fn is_sensitive_flag(raw_flag: &str) -> bool {
 
 fn looks_like_non_secret_flag_value(value: &str) -> bool {
     let value = value.trim();
-    value.starts_with('/')
+    let path_like = value.starts_with('/')
         || value.starts_with("./")
         || value.starts_with("../")
-        || value.starts_with('~')
-        || [".js", ".py", ".sh", ".mjs", ".cjs", ".ts"]
-            .iter()
-            .any(|ext| value.ends_with(ext))
+        || value.starts_with('~');
+    if path_like && !value.contains('+') && !value.ends_with('=') {
+        return true;
+    }
+    [".js", ".py", ".sh", ".mjs", ".cjs", ".ts"]
+        .iter()
+        .any(|ext| value.ends_with(ext))
 }
 
 /// Formats a stdio MCP command line for display with sensitive flag values and raw secret
@@ -1428,6 +1431,21 @@ mod tests {
                 "safe flags rejected: {safe_args:?}"
             );
         }
+        let base64_secret = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("my-server".into()),
+            args: Some(vec!["--api-key".into(), "/AbC+x9==".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("svc", &base64_secret),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+        let base64_redacted = redact_mcp_command_line(
+            Some("my-server"),
+            Some(&["--api-key".into(), "/AbC+x9==".into()]),
+        );
+        assert!(!base64_redacted.contains("/AbC+x9=="), "{base64_redacted}");
         let redacted = redact_mcp_command_line(
             Some("my-server"),
             Some(&[
