@@ -8,8 +8,8 @@ use crate::adapters::hooks::{
     untrusted_recipe_source,
 };
 use crate::adapters::mcp::{
-    McpAdapter, collect_mcp_env_refs, hash_json_value, render_mcp_entry, validate_mcp_secrets,
-    validate_mcp_spec,
+    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path, render_mcp_entry,
+    validate_mcp_secrets, validate_mcp_spec, validate_mcp_url,
 };
 use crate::adapters::patcher::{
     ConfigFormat, JsoncConfigPatcher, TomlConfigPatcher, encode_key_path, patcher_for_format,
@@ -44,6 +44,7 @@ use crate::manifest::{
 use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
 };
+use crate::registry::sanitize_remote_text;
 use crate::store::{ContentStore, hash_directory, validate_leaf_tree_no_escape, validate_skill_id};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -253,6 +254,8 @@ impl Diagnostic {
             "unknown_agent" => "Unknown agent ID in config",
             "mcp_secret_literal" => "Raw secret found in MCP config",
             "mcp_missing_env" => "Missing environment variable for MCP server",
+            "mcp_invalid_url" => "Invalid MCP server URL",
+            "mcp_missing_command" => "MCP server command not found on PATH",
             "recipe_inline_untrusted" => "Untrusted inline hook recipe commands",
             "recipe_binary_missing" => "Required hook tool is not installed",
             "recipe_version_too_low" => "Hook tool version is too old",
@@ -303,6 +306,12 @@ impl Diagnostic {
             ),
             "mcp_missing_env" => Some(
                 "Export the variable in your shell profile (for example ~/.zshrc) and restart your agent.",
+            ),
+            "mcp_invalid_url" => {
+                Some("Use a well-formed http:// or https:// URL without embedded credentials.")
+            }
+            "mcp_missing_command" => Some(
+                "Install the command on PATH (or verify the PATH your agents use), then run `skm mcp test <id>`.",
             ),
             "recipe_inline_untrusted" => Some(
                 "Review the commands in skm.toml, then run `skm sync --trust-recipes` if you trust them.",
@@ -1578,6 +1587,40 @@ impl Engine {
             project_visible_agents,
             recipe_outputs,
         })
+    }
+
+    /// Returns the resolved, enabled MCP server specs for a scope (base + local + cached presets).
+    pub fn resolved_mcp_specs(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Result<BTreeMap<String, McpServerSpec>> {
+        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        let base = Manifest::load(&base_path)?;
+        let local = if local_path.exists() {
+            Some(Manifest::load(&local_path)?)
+        } else {
+            None
+        };
+        let lockfile = Lockfile::load(&lock_path)?;
+        let mut expanded_presets: BTreeMap<String, PresetManifest> = BTreeMap::new();
+        for (preset_id, preset_spec) in merged_preset_specs(&base, local.as_ref()) {
+            if let Some(locked) = lockfile.find_preset(&preset_id)
+                && let Ok(raw) =
+                    self.git
+                        .show_file(&locked.source, &locked.resolved_commit, &preset_spec.path)
+                && let Ok(parsed) = toml::from_str::<PresetManifest>(&raw)
+            {
+                expanded_presets.insert(preset_id.clone(), parsed);
+            }
+        }
+        let resolved = resolve_manifest(&base, local.as_ref(), &expanded_presets)?;
+        Ok(resolved
+            .mcp
+            .into_iter()
+            .filter(|(_, entry)| entry.spec.enabled.unwrap_or(true))
+            .map(|(id, entry)| (id, entry.spec))
+            .collect())
     }
 
     /// Computes the Skills x Agents status matrix for `skm status` and the TUI.
@@ -3424,6 +3467,42 @@ impl Engine {
                             .next()
                             .unwrap_or_default()
                             .to_string(),
+                        path: Some(mpath.clone()),
+                        fixed: false,
+                    });
+                }
+                let transport = spec.transport.unwrap_or_else(|| {
+                    if spec.url.is_some() && spec.command.is_none() {
+                        McpTransport::Http
+                    } else {
+                        McpTransport::Stdio
+                    }
+                });
+                if let Some(url) = spec.url.as_deref()
+                    && let Err(err) = validate_mcp_url(mcp_id, transport, url)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "mcp_invalid_url".into(),
+                        message: err
+                            .to_string()
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                        path: Some(mpath.clone()),
+                        fixed: false,
+                    });
+                }
+                if mcp_command_on_path(spec) == Some(false) {
+                    let cmd = spec.command.as_deref().unwrap_or_default().trim();
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "mcp_missing_command".into(),
+                        message: format!(
+                            "MCP server '{mcp_id}' command '{}' was not found on PATH; agents using this server may fail to launch it (install the command or run `skm mcp test {mcp_id}`)",
+                            sanitize_remote_text(cmd)
+                        ),
                         path: Some(mpath.clone()),
                         fixed: false,
                     });

@@ -141,16 +141,72 @@ pub fn validate_mcp_spec(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
             }
         }
         McpTransport::Http | McpTransport::Sse => {
-            if spec.url.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            let Some(url) = spec.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
                 return Err(SkmError::InvalidArgument(format!(
                     "MCP server '{mcp_id}' with transport '{}' requires a non-empty 'url'",
                     transport.as_str()
                 )));
-            }
+            };
+            validate_mcp_secrets(mcp_id, spec)?;
+            validate_mcp_url(mcp_id, transport, url)?;
+            return Ok(());
         }
     }
     validate_mcp_secrets(mcp_id, spec)?;
     Ok(())
+}
+
+/// Validates that a remote MCP endpoint URL is a well-formed http(s) URL with a host.
+pub fn validate_mcp_url(mcp_id: &str, transport: McpTransport, url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|e| {
+        SkmError::InvalidArgument(format!(
+            "MCP server '{mcp_id}' has invalid URL for transport '{}': {e}",
+            transport.as_str()
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(SkmError::InvalidArgument(format!(
+            "MCP server '{mcp_id}' URL must start with http:// or https:// (got '{}')",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(SkmError::InvalidArgument(format!(
+            "MCP server '{mcp_id}' URL is missing a host"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns a safe display form of a remote MCP URL without userinfo, query, or fragment.
+pub fn redact_mcp_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(url) => {
+            let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or("<host>"));
+            if let Some(port) = url.port() {
+                out.push_str(&format!(":{port}"));
+            }
+            if url.path() != "/" && !url.path().is_empty() {
+                out.push_str(url.path());
+            }
+            out
+        }
+        Err(_) => "<invalid URL>".to_string(),
+    }
+}
+
+/// Whether a stdio MCP spec's command is found on `PATH`.
+///
+/// Returns `None` for non-stdio transports or a missing/blank command.
+pub fn mcp_command_on_path(spec: &McpServerSpec) -> Option<bool> {
+    if spec.transport.unwrap_or(McpTransport::Stdio) != McpTransport::Stdio {
+        return None;
+    }
+    let cmd = spec.command.as_deref()?.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    Some(which::which(cmd).is_ok())
 }
 
 fn detect_url_embedded_secret(url: &str) -> Option<String> {

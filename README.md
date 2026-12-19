@@ -98,6 +98,8 @@ skm update
 skm doctor --fix
 ```
 
+After a successful install, `skm add` prints agent-specific next steps with the deployed `SKILL.md` paths, a suggested way to ask that agent to use the skill, and troubleshooting commands. This confirms **filesystem deployment** — `skm` cannot verify that an already-running agent has loaded the skill, so start a new session if needed and check with `skm show <id>` or `skm doctor` if it does not appear.
+
 Run `skm` with no subcommand inside an interactive terminal to open the TUI. Outside a TTY it falls back to `skm status`.
 
 ## TUI dashboard
@@ -200,6 +202,7 @@ agents = "all"
 * **`skm.local.toml`** is a gitignored personal override file merged on top of `skm.toml`; it can override skills, MCP servers, hooks, and local presets.
 * **`skm.lock`** pins preset commits and skill Git commits plus `blake3` content hashes. Sync verifies pinned content before deploying.
 * **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
+* **MCP safety & verification:** `skm mcp add` validates http/https URL shapes, rejects a stdio command that is not on `PATH` unless `--allow-missing-binary` is passed (for agents with a different environment), previews the command/endpoint and affected agents before writing (prompting in a TTY; `--yes` skips), and notes that config was written without runtime verification. Run `skm mcp test [id]` to probe stdio servers with an MCP `initialize` handshake or remote endpoints with a TCP connection; results use plain-language `ok`/`warn`/`error` and a non-zero exit code when issues are found. `skm mcp list`/`skm status` label `synced` as configuration written, not a running-server check, and `skm doctor` reports missing commands and invalid URLs.
 * **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code and Antigravity, `${env:VAR}` for Cursor, `{env:VAR}` for OpenCode). Codex does not interpolate values, so `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`; anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex. An invalid server is skipped on its own and never blocks the rest of the sync.
 * **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
 * **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`. For a tool run through a runtime, that is the runtime, and two optional fields read the tool's own version for `skm hooks recipes`. Status checks can differ per scope, like install and uninstall commands:
@@ -332,7 +335,7 @@ Layout summary:
 | `skm agents` | List agents, detection status, and paths, and manage overrides; `--all`, `-v`/`--verbose` (show matched probes), `--pin`, `--ignore`, `--reset`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
-| `skm mcp <list\|add\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`) |
+| `skm mcp <list\|add\|test\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--json`) |
 | `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`); `skm hooks recipes` checks global status, `--project` checks the current workspace |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
@@ -342,7 +345,7 @@ Exit codes:
 
 * `0` — success / in sync
 * `1` — runtime, I/O, Git, registry, or integrity error
-* `2` — sync completed with unresolved conflicts, or `doctor` / `update --check` found issues
+* `2` — sync completed with unresolved conflicts, or `doctor` / `update --check` / `mcp test` found issues
 * `3` — invalid CLI arguments or unknown agent/skill/provider ID
 * `4` — `skm add` refused because a skill ID is already defined from a different source (nothing was written; re-run with `--replace` to use the new source)
 
