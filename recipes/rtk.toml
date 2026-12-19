@@ -5,11 +5,39 @@ description = "Condenses CLI command output for AI coding agents via rtk's nativ
 binary = "rtk"
 min_version = "0.1.0"
 version_args = ["--version"]
-install_cmd = ["rtk", "init"]
-global_install_cmd = ["rtk", "init", "--global"]
-project_install_cmd = ["rtk", "init"]
+install_cmd = ["rtk", "init", "--auto-patch"]
+global_install_cmd = ["rtk", "init", "--global", "--auto-patch"]
+project_install_cmd = ["rtk", "init", "--auto-patch"]
 uninstall_cmd = ["rtk", "init", "--uninstall"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--uninstall"]
 status_cmd = ["rtk", "init", "--show"]
-supported_agents = ["agy", "claude", "codex", "cursor", "opencode"]
+status_ok_patterns = ["[ok] Hook:", "[ok] OpenCode:", "[ok] Cursor hook:", "[ok] Codex"]
+supported_agents = ["claude", "codex", "cursor", "opencode"]
+
+[agents.claude]
+global_install_cmd = ["rtk", "init", "--global", "--auto-patch"]
+project_install_cmd = ["rtk", "init", "--auto-patch"]
+global_uninstall_cmd = ["rtk", "init", "--global", "--uninstall"]
+project_uninstall_cmd = ["rtk", "init", "--uninstall"]
+status_ok_contains = "[ok] Hook:"
+
+[agents.codex]
+global_install_cmd = ["rtk", "init", "--global", "--codex", "--auto-patch"]
+project_install_cmd = ["rtk", "init", "--codex", "--auto-patch"]
+global_uninstall_cmd = ["rtk", "init", "--global", "--codex", "--uninstall"]
+project_uninstall_cmd = ["rtk", "init", "--codex", "--uninstall"]
+
+[agents.cursor]
+global_install_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--auto-patch"]
+project_install_cmd = ["rtk", "init", "--agent", "cursor", "--auto-patch"]
+global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--uninstall"]
+project_uninstall_cmd = ["rtk", "init", "--agent", "cursor", "--uninstall"]
+status_ok_contains = "[ok] Cursor hook:"
+
+[agents.opencode]
+global_install_cmd = ["rtk", "init", "--global", "--opencode", "--auto-patch"]
+project_install_cmd = ["rtk", "init", "--opencode", "--auto-patch"]
+global_uninstall_cmd = ["rtk", "init", "--global", "--opencode", "--uninstall"]
+project_uninstall_cmd = ["rtk", "init", "--opencode", "--uninstall"]
+status_ok_contains = "[ok] OpenCode:"

@@ -231,6 +231,8 @@ pub enum SyncOp {
         agent_ids: Vec<String>,
         content_hash: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         uninstall_metadata_json: Option<String>,
     },
     Notice {

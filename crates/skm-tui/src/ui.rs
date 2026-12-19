@@ -1849,6 +1849,19 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                             "pending install"
                         }
                     )));
+                    if let Some(output) = app.last_recipe_outputs.get(&row.hook_id) {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            "Last recipe output:",
+                            Style::default().fg(Color::Yellow),
+                        )));
+                        for line in output.lines().take(8) {
+                            lines.push(Line::from(Span::styled(
+                                format!("  {line}"),
+                                Style::default().fg(Color::Gray),
+                            )));
+                        }
+                    }
                     lines.push(Line::from(Span::styled(
                         "Space / d disables and stages uninstall",
                         Style::default().fg(Color::DarkGray),
@@ -2342,6 +2355,7 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                         hook_id,
                         recipe_id,
                         action,
+                        agent_ids,
                         command,
                         ..
                     } => {
@@ -2349,9 +2363,14 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                             RecipeAction::Install => ("install", Color::Green),
                             RecipeAction::Uninstall => ("uninstall", Color::Red),
                         };
+                        let agent_tag = if agent_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", agent_ids.join(","))
+                        };
                         spans.push(Span::styled(
                             format!(
-                                "  > recipe   {verb} {hook_id} ({recipe_id}): {}",
+                                "  > recipe   {verb} {hook_id} ({recipe_id}){agent_tag}: {}",
                                 command.join(" ")
                             ),
                             Style::default().fg(color),

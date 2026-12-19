@@ -57,6 +57,10 @@ pub fn recipe_managed_key(hook_id: &str) -> String {
     format!("recipe:{hook_id}")
 }
 
+pub fn recipe_agent_managed_key(hook_id: &str, agent_id: &str) -> String {
+    format!("recipe:{hook_id}:{agent_id}")
+}
+
 /// Resolves a recipe descriptor from `ctx.recipes` merged with any inline fields in `HookSpec`.
 pub fn resolve_recipe_for_hook(
     hook_id: &str,
@@ -76,11 +80,13 @@ pub fn resolve_recipe_for_hook(
             desc.install_cmd = cmd.clone();
             desc.global_install_cmd = None;
             desc.project_install_cmd = None;
+            desc.agents.clear();
         }
         if let Some(cmd) = &spec.uninstall_cmd {
             desc.uninstall_cmd = cmd.clone();
             desc.global_uninstall_cmd = None;
             desc.project_uninstall_cmd = None;
+            desc.agents.clear();
         }
         if let Some(cmd) = &spec.status_cmd {
             desc.status_cmd = cmd.clone();
@@ -120,7 +126,10 @@ pub fn resolve_recipe_for_hook(
         global_uninstall_cmd: None,
         project_uninstall_cmd: None,
         status_cmd: spec.status_cmd.clone().unwrap_or_default(),
+        status_ok_patterns: Vec::new(),
+        status_fail_patterns: Vec::new(),
         supported_agents: Vec::new(),
+        agents: BTreeMap::new(),
     };
     let binary_path = which::which(&binary).ok();
     Ok((desc, binary_path))
@@ -157,10 +166,24 @@ pub fn untrusted_recipe_source(
 
 /// Hash identifying what a recipe install would run; a change triggers a re-install.
 pub fn recipe_content_hash(desc: &RecipeDescriptor, scope: LedgerScope) -> String {
+    recipe_content_hash_for_agent(desc, scope, None)
+}
+
+/// Hash identifying what a recipe install would run for a specific agent (or whole recipe if `None`).
+pub fn recipe_content_hash_for_agent(
+    desc: &RecipeDescriptor,
+    scope: LedgerScope,
+    agent_id: Option<&str>,
+) -> String {
+    let install_cmd = match agent_id {
+        Some(aid) => desc.install_command_for_agent(scope, aid),
+        None => desc.install_command_for(scope),
+    };
     hash_json_value(&json!({
         "recipe_id": desc.id,
         "binary": desc.binary,
-        "install_cmd": desc.install_command_for(scope),
+        "agent": agent_id,
+        "install_cmd": install_cmd,
         "scope": scope,
     }))
 }
@@ -296,6 +319,7 @@ impl ArtifactAdapter for HookAdapter {
 
         let mut ops = Vec::new();
         let mut desired_recipes: BTreeSet<String> = BTreeSet::new();
+        let mut desired_recipe_keys: BTreeSet<(PathBuf, String)> = BTreeSet::new();
         let mut desired_native: BTreeMap<(PathBuf, String), DesiredNativeHookBucket> =
             BTreeMap::new();
 
@@ -330,8 +354,20 @@ impl ArtifactAdapter for HookAdapter {
                         untrusted_recipe_source(entry, ctx.scope, ctx.trust_recipes)
                     {
                         // Do not resolve or probe anything: even `binary --version` would run
-                        // an executable chosen by an untrusted manifest. The hook stays in
-                        // `desired_recipes`, so an earlier install is kept, not uninstalled.
+                        // an executable chosen by an untrusted manifest. Preserve existing ledger
+                        // keys so an earlier install is kept, not uninstalled.
+                        for e in ledger.entries_for_scope(
+                            ctx.scope,
+                            ctx.workspace_root.as_deref(),
+                            ArtifactKind::Hook,
+                        ) {
+                            if e.strategy == DeployedStrategy::Recipe
+                                && e.artifact_id == *hook_id
+                                && let Some(mk) = &e.managed_key
+                            {
+                                desired_recipe_keys.insert((e.target_path.clone(), mk.clone()));
+                            }
+                        }
                         ops.push(SyncOp::SkipConflict {
                             artifact_id: hook_id.clone(),
                             agent_ids: matched_agents,
@@ -343,12 +379,39 @@ impl ArtifactAdapter for HookAdapter {
 
                     let (desc, binary_path) =
                         resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
-                    let mkey = recipe_managed_key(hook_id);
+
+                    let mut supported_agents: Vec<String> = matched_agents
+                        .iter()
+                        .filter(|id| desc.supports_agent(id))
+                        .cloned()
+                        .collect();
+                    if let Some(filter) = &ctx.agent_filter {
+                        supported_agents.retain(|id| filter.iter().any(|f| f == id));
+                    }
+
+                    // Keep existing keys alive if the binary is missing / version too low so
+                    // sync reports a conflict rather than uninstalling a prior install.
+                    let preserve_existing_keys =
+                        |desired_keys: &mut BTreeSet<(PathBuf, String)>| {
+                            for e in ledger.entries_for_scope(
+                                ctx.scope,
+                                ctx.workspace_root.as_deref(),
+                                ArtifactKind::Hook,
+                            ) {
+                                if e.strategy == DeployedStrategy::Recipe
+                                    && e.artifact_id == *hook_id
+                                    && let Some(mk) = &e.managed_key
+                                {
+                                    desired_keys.insert((e.target_path.clone(), mk.clone()));
+                                }
+                            }
+                        };
 
                     if binary_path.is_none() {
+                        preserve_existing_keys(&mut desired_recipe_keys);
                         ops.push(SyncOp::SkipConflict {
                             artifact_id: hook_id.clone(),
-                            agent_ids: matched_agents,
+                            agent_ids: supported_agents,
                             target,
                             reason: ConflictReason::MissingRecipeBinary {
                                 binary: desc.binary.clone(),
@@ -362,9 +425,10 @@ impl ArtifactAdapter for HookAdapter {
                             probe_binary_version(&desc.binary, &desc.version_args)
                         && compare_semver(&found_ver, min_ver) == Some(std::cmp::Ordering::Less)
                     {
+                        preserve_existing_keys(&mut desired_recipe_keys);
                         ops.push(SyncOp::SkipConflict {
                             artifact_id: hook_id.clone(),
-                            agent_ids: matched_agents,
+                            agent_ids: supported_agents,
                             target,
                             reason: ConflictReason::RecipeVersionTooLow {
                                 binary: desc.binary.clone(),
@@ -375,45 +439,101 @@ impl ArtifactAdapter for HookAdapter {
                         continue;
                     }
 
-                    let install_cmd = desc.install_command_for(ctx.scope);
-                    if install_cmd.is_empty() {
-                        return Err(SkmError::InvalidArgument(format!(
-                            "recipe '{}' defines no install command for scope {:?}",
-                            desc.id, ctx.scope
-                        )));
-                    }
-                    let uninstall_cmd = desc.uninstall_command_for(ctx.scope);
                     let working_dir = if ctx.scope == LedgerScope::Project {
                         ctx.workspace_root.clone()
                     } else {
                         None
                     };
-                    let meta = StoredRecipeMetadata {
-                        recipe_id: desc.id.clone(),
-                        binary: desc.binary.clone(),
-                        uninstall_cmd,
-                        working_dir: working_dir.clone(),
-                    };
-                    let meta_json = serde_json::to_string(&meta).unwrap_or_default();
-                    let content_hash = recipe_content_hash(&desc, ctx.scope);
 
-                    let existing = ledger.find_by_target_and_key(&target, &mkey);
-                    let needs_run = match existing {
-                        None => true,
-                        Some(e) => e.content_hash != content_hash,
-                    };
-                    if needs_run {
-                        ops.push(SyncOp::RunHookRecipe {
-                            hook_id: hook_id.clone(),
-                            recipe_id: desc.id,
-                            action: RecipeAction::Install,
-                            binary: desc.binary,
-                            command: install_cmd,
-                            working_dir,
-                            agent_ids: matched_agents,
-                            content_hash,
-                            uninstall_metadata_json: Some(meta_json),
-                        });
+                    if desc.uses_per_agent_commands() {
+                        // Emit one RunHookRecipe per supported active agent so each agent runs
+                        // its own flags (e.g. `--opencode`, `--agent cursor`, `--codex`) and is
+                        // tracked independently in the ledger.
+                        for agent_id in &supported_agents {
+                            let mkey = recipe_agent_managed_key(hook_id, agent_id);
+                            desired_recipe_keys.insert((target.clone(), mkey.clone()));
+                            let install_cmd = desc.install_command_for_agent(ctx.scope, agent_id);
+                            if install_cmd.is_empty() {
+                                return Err(SkmError::InvalidArgument(format!(
+                                    "recipe '{}' defines no install command for agent '{agent_id}' in scope {:?}",
+                                    desc.id, ctx.scope
+                                )));
+                            }
+                            let uninstall_cmd =
+                                desc.uninstall_command_for_agent(ctx.scope, agent_id);
+                            let meta = StoredRecipeMetadata {
+                                recipe_id: desc.id.clone(),
+                                binary: desc.binary.clone(),
+                                uninstall_cmd,
+                                working_dir: working_dir.clone(),
+                            };
+                            let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                            let content_hash =
+                                recipe_content_hash_for_agent(&desc, ctx.scope, Some(agent_id));
+                            let existing = ledger.find_by_target_and_key(&target, &mkey);
+                            let needs_run = match existing {
+                                None => true,
+                                Some(e) => e.content_hash != content_hash,
+                            };
+                            if needs_run {
+                                ops.push(SyncOp::RunHookRecipe {
+                                    hook_id: hook_id.clone(),
+                                    recipe_id: desc.id.clone(),
+                                    action: RecipeAction::Install,
+                                    binary: desc.binary.clone(),
+                                    command: install_cmd,
+                                    working_dir: working_dir.clone(),
+                                    agent_ids: vec![agent_id.clone()],
+                                    content_hash,
+                                    managed_key: Some(mkey),
+                                    uninstall_metadata_json: Some(meta_json),
+                                });
+                            }
+                        }
+                    } else {
+                        if !desc.supported_agents.is_empty() && supported_agents.is_empty() {
+                            continue;
+                        }
+                        let mkey = recipe_managed_key(hook_id);
+                        desired_recipe_keys.insert((target.clone(), mkey.clone()));
+                        let install_cmd = desc.install_command_for(ctx.scope);
+                        if install_cmd.is_empty() {
+                            return Err(SkmError::InvalidArgument(format!(
+                                "recipe '{}' defines no install command for scope {:?}",
+                                desc.id, ctx.scope
+                            )));
+                        }
+                        let uninstall_cmd = desc.uninstall_command_for(ctx.scope);
+                        let meta = StoredRecipeMetadata {
+                            recipe_id: desc.id.clone(),
+                            binary: desc.binary.clone(),
+                            uninstall_cmd,
+                            working_dir: working_dir.clone(),
+                        };
+                        let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                        let content_hash = recipe_content_hash_for_agent(&desc, ctx.scope, None);
+
+                        let existing = ledger.find_by_target_and_key(&target, &mkey);
+                        let needs_run = match existing {
+                            None => true,
+                            Some(e) => {
+                                e.content_hash != content_hash || e.agent_ids != supported_agents
+                            }
+                        };
+                        if needs_run {
+                            ops.push(SyncOp::RunHookRecipe {
+                                hook_id: hook_id.clone(),
+                                recipe_id: desc.id,
+                                action: RecipeAction::Install,
+                                binary: desc.binary,
+                                command: install_cmd,
+                                working_dir,
+                                agent_ids: supported_agents,
+                                content_hash,
+                                managed_key: Some(mkey),
+                                uninstall_metadata_json: Some(meta_json),
+                            });
+                        }
                     }
                 }
                 HookKind::Command => {
@@ -796,8 +916,20 @@ impl ArtifactAdapter for HookAdapter {
             };
             match entry.strategy {
                 DeployedStrategy::Recipe => {
-                    if desired_recipes.contains(&entry.artifact_id) {
+                    if desired_recipe_keys
+                        .contains(&(entry.target_path.clone(), managed_key.clone()))
+                    {
                         continue;
+                    }
+                    if let Some(filter) = &ctx.agent_filter {
+                        let all_in_filter = !entry.agent_ids.is_empty()
+                            && entry
+                                .agent_ids
+                                .iter()
+                                .all(|id| filter.iter().any(|f| f == id));
+                        if !all_in_filter {
+                            continue;
+                        }
                     }
                     let meta: Option<StoredRecipeMetadata> = entry
                         .managed_value_json
@@ -817,17 +949,34 @@ impl ArtifactAdapter for HookAdapter {
                                 .map(|r| r.descriptor.binary.clone())
                         })
                         .unwrap_or_else(|| recipe_id.clone());
-                    let uninstall_cmd = meta
-                        .as_ref()
-                        .map(|m| m.uninstall_cmd.clone())
-                        .filter(|c| !c.is_empty())
-                        .or_else(|| {
-                            ctx.recipes
-                                .iter()
-                                .find(|r| r.descriptor.id == recipe_id)
-                                .map(|r| r.descriptor.uninstall_command_for(ctx.scope))
-                        })
-                        .unwrap_or_default();
+                    // When upgrading an older single-key recipe entry (`recipe:<id>`) to per-agent
+                    // keys while the hook is still enabled, drop the legacy ledger key without
+                    // running an uninstall command that would undo the new per-agent install.
+                    let migrating_legacy_key = desired_recipes.contains(&entry.artifact_id)
+                        && *managed_key == recipe_managed_key(&entry.artifact_id);
+                    let uninstall_cmd = if migrating_legacy_key {
+                        Vec::new()
+                    } else {
+                        meta.as_ref()
+                            .map(|m| m.uninstall_cmd.clone())
+                            .filter(|c| !c.is_empty())
+                            .or_else(|| {
+                                ctx.recipes
+                                    .iter()
+                                    .find(|r| r.descriptor.id == recipe_id)
+                                    .map(|r| {
+                                        if entry.agent_ids.len() == 1 {
+                                            r.descriptor.uninstall_command_for_agent(
+                                                ctx.scope,
+                                                &entry.agent_ids[0],
+                                            )
+                                        } else {
+                                            r.descriptor.uninstall_command_for(ctx.scope)
+                                        }
+                                    })
+                            })
+                            .unwrap_or_default()
+                    };
                     let working_dir = meta.and_then(|m| m.working_dir).or_else(|| {
                         if ctx.scope == LedgerScope::Project {
                             ctx.workspace_root.clone()
@@ -844,6 +993,7 @@ impl ArtifactAdapter for HookAdapter {
                         working_dir,
                         agent_ids: entry.agent_ids.clone(),
                         content_hash: entry.content_hash.clone(),
+                        managed_key: Some(managed_key.clone()),
                         uninstall_metadata_json: None,
                     });
                 }
