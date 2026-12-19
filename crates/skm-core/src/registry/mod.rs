@@ -1729,6 +1729,12 @@ impl RegistryManager {
                             let provider = self.community_provider(source);
                             match provider.resolve_best_matches(&skill_id).await {
                                 Ok(mut matches) if matches.len() > 1 => {
+                                    matches.sort_by(|a, b| {
+                                        b.installs
+                                            .unwrap_or(0)
+                                            .cmp(&a.installs.unwrap_or(0))
+                                            .then_with(|| a.id.cmp(&b.id))
+                                    });
                                     matches.truncate(10);
                                     let n = matches.len();
                                     provider.enrich_descriptions(&mut matches, n).await;
