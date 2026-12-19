@@ -143,6 +143,8 @@ Common keys:
 | `Tab` / `Shift+Tab` / `1`–`6` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
 | Text inputs | `←/→`, `Home`/`End`, `Delete`, `Ctrl+A`/`Ctrl+E`, `Ctrl+W`, `Ctrl+K`; `Ctrl+U` clears the Matrix filter; bracketed paste inserts cleanly (on legacy Windows consoles paste may arrive as individual keystrokes) |
+| Preview scrolling | `PgUp`/`PgDn`, `J`/`K`, `Ctrl+d`/`Ctrl+u`, or mouse wheel; the title shows `[first-last/total]` when content overflows |
+| Mouse / trackpad | Click tabs to switch, rows/cells to focus (clicking the focused cell toggles it), and scroll with the wheel over lists, modals, and previews. Hold `Shift` while dragging for native terminal text selection, or set `tui.mouse = false` in `config.toml` to disable mouse capture entirely |
 
 Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Ctrl+R` re-scans without losing your choices, `Enter` applies, `Esc` cancels.
 

@@ -2173,6 +2173,149 @@ async fn discover_keeps_digits_in_input_and_switches_tabs_with_alt_digits() {
 }
 
 #[tokio::test]
+async fn discover_click_maps_scrolled_rows_to_real_result_indices() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use skm_tui::ui::HitAction;
+
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let catalog = root.join("catalog.json");
+    let skills: Vec<serde_json::Value> = (0..12)
+        .map(|idx| {
+            serde_json::json!({
+                "id": format!("skill-{idx}"),
+                "name": format!("Skill {idx}"),
+                "description": format!("Result {idx}"),
+                "source": format!("github:org/skill-{idx}")
+            })
+        })
+        .collect();
+    std::fs::write(
+        &catalog,
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "Long Catalog",
+            "skills": skills
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+[tui]
+auto_check_updates = false
+preview_pane = false
+[registries]
+enable_public = false
+[[registries.sources]]
+id = "testcat"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+            toml_path(&catalog)
+        ),
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "skill");
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.discover.results.len(), 12);
+
+    app.discover.selected_result = 10;
+    let _ = render_text(&app, 80, 16);
+    let click_target = {
+        let map = app.hit_map.borrow();
+        let rows: Vec<(Rect, usize)> = map
+            .regions
+            .iter()
+            .filter_map(|r| match r.action {
+                HitAction::DiscoverResult(idx) => Some((r.rect, idx)),
+                _ => None,
+            })
+            .collect();
+        assert!(!rows.is_empty(), "no Discover result hit regions");
+        assert!(
+            rows.iter().any(|(_, idx)| *idx >= 7),
+            "list should be scrolled before clicking: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|(_, idx)| *idx == 0),
+            "row zero is off screen: {rows:?}"
+        );
+        rows[0]
+    };
+    use ratatui::layout::Rect;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: click_target.0.x + 1,
+        row: click_target.0.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.discover.selected_result, click_target.1);
+}
+
+#[tokio::test]
+async fn narrow_grid_cell_clicks_and_agent_row_clicks_focus_the_right_item() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use skm_tui::ui::HitAction;
+
+    let env = TuiEnv::all_ignored_except(&["claude", "codex"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Demo");
+    env.write_manifest(&demo_manifest("[\"claude\", \"codex\"]", "vendored"));
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    let _ = render_text(&app, 60, 14);
+    let cell = app
+        .hit_map
+        .borrow()
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::MatrixCell(0, 1))
+        .map(|r| r.rect)
+        .expect("second agent cell region at narrow width");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cell.x + cell.width.saturating_sub(1),
+        row: cell.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_agent, 1);
+
+    app.set_tab(Tab::Agents);
+    let _ = render_text(&app, 100, 30);
+    let row = app
+        .hit_map
+        .borrow()
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::AgentRow(1))
+        .map(|r| r.rect)
+        .expect("second agent row hit region");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row.x + 1,
+        row: row.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.agents_selected, 1);
+}
+
+#[tokio::test]
 async fn matrix_empty_state_names_supported_agents_when_none_detected() {
     let env = TuiEnv::all_ignored_except(&[]);
     env.write_manifest("schema_version = 1\n");
@@ -2543,6 +2686,115 @@ async fn text_inputs_support_cursor_editing_word_deletion_and_bracketed_paste() 
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     assert_eq!(app.discover.query, "@");
+}
+
+#[tokio::test]
+async fn mouse_interactions_and_scrollable_previews_work() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use skm_tui::ui::HitAction;
+
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let long_body = (0..60)
+        .map(|idx| format!("Line {idx} of a long skill body"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    env.write_skill("demo-skill", "demo-skill", "Long preview", &long_body);
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    let _ = render_text(&app, 140, 35);
+    let preview_rect = app
+        .hit_map
+        .borrow()
+        .preview
+        .expect("preview region recorded");
+
+    // Keyboard preview scrolling.
+    press(&mut app, KeyCode::PageDown);
+    assert!(app.preview_scroll > 0, "long SKILL.md should be scrollable");
+    let paged = app.preview_scroll;
+    ctrl(&mut app, 'd');
+    assert!(app.preview_scroll > paged);
+    let after_ctrl_d = app.preview_scroll;
+    press(&mut app, KeyCode::PageUp);
+    assert!(app.preview_scroll < after_ctrl_d);
+    let scrolled_screen = render_text(&app, 140, 35);
+    assert!(
+        scrolled_screen.contains("Preview (p) ["),
+        "scroll indicator missing:\n{scrolled_screen}"
+    );
+
+    // Mouse wheel inside the preview pane scrolls it.
+    let before = app.preview_scroll;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: preview_rect.x + 1,
+        row: preview_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.preview_scroll > before);
+
+    // When preview content shrinks, rendering clears the indicator and further scrolls clamp.
+    if let Some(detail) = app.details.get_mut("demo-skill") {
+        detail.body = Some("Short body".to_string());
+    }
+    let shrunk = render_text(&app, 140, 35);
+    assert!(!shrunk.contains("Preview (p) ["), "{shrunk}");
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.preview_scroll, 0);
+
+    // Clicking a tab switches tabs.
+    let _ = render_text(&app, 140, 35);
+    let discover_rect = app
+        .hit_map
+        .borrow()
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::Tab(Tab::Discover))
+        .map(|r| r.rect)
+        .expect("Discover tab hit region");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: discover_rect.x + 1,
+        row: discover_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.tab, Tab::Discover);
+
+    // Clicking a focused Matrix cell toggles it; clicking another cell focuses it.
+    app.set_tab(Tab::Matrix);
+    let _ = render_text(&app, 140, 35);
+    let cell_rect = app
+        .hit_map
+        .borrow()
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::MatrixCell(0, 0))
+        .map(|r| r.rect)
+        .expect("Matrix cell hit region");
+    let undo_before = app.undo_stack.len();
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cell_rect.x + 1,
+        row: cell_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.undo_stack.len(), undo_before + 1);
+    pump(&mut app, &mut worker).await;
+
+    // Mouse wheel scrolls an open modal.
+    press(&mut app, KeyCode::Char('?'));
+    let _ = render_text(&app, 100, 30);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 10,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.help_scroll > 0);
 }
 
 #[tokio::test]
