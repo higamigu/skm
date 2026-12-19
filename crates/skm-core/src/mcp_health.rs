@@ -350,13 +350,11 @@ async fn http_initialize_request(
         }
     }
     let response = builder.send().await.map_err(|e| {
-        let message = sanitize_remote_text(&e.to_string());
-        let message = if e.is_timeout() {
+        if e.is_timeout() {
             format!("timed out after {}s", timeout.as_secs().max(1))
         } else {
-            message
-        };
-        message
+            sanitize_remote_text(&e.to_string())
+        }
     })?;
     let status = response.status();
     let content_type = response

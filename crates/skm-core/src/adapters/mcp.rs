@@ -244,11 +244,11 @@ pub fn redact_mcp_command_line(command: Option<&str>, args: Option<&[String]>) -
                 continue;
             }
         }
-        if let Some((flag, value)) = arg.split_once('=') {
-            if is_sensitive_flag(flag) {
-                out.push(format!("{flag}={}", redact_arg_value(value, true)));
-                continue;
-            }
+        if let Some((flag, value)) = arg.split_once('=')
+            && is_sensitive_flag(flag)
+        {
+            out.push(format!("{flag}={}", redact_arg_value(value, true)));
+            continue;
         }
         if is_sensitive_flag(arg) {
             redact_next = true;
