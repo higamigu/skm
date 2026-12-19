@@ -1792,8 +1792,8 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
     let mcp_legend = pick_fitting_str(
         chunks[1].width as usize,
         &[
-            "● synced  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
-            "● sync  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
+            "● synced (config only)  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
+            "● cfg  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
         ],
     );
     frame.render_widget(
@@ -1884,6 +1884,10 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
             ))),
         }
     }
+    lines.push(Line::from(Span::styled(
+        "Note: synced means the config was written; run `skm mcp test` in a shell to verify startup/connectivity.",
+        Style::default().fg(Color::DarkGray),
+    )));
     frame.render_widget(
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
         inner,
