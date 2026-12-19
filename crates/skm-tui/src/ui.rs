@@ -1147,17 +1147,17 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|hit| {
                 let e = &hit.entry;
-                let leaf = e.id.rsplit('/').next().unwrap_or(&e.id);
+                let provider = skm_core::registry::sanitize_remote_text(&hit.provider_id);
+                let id = skm_core::registry::sanitize_remote_text(&e.id);
+                let name = skm_core::registry::sanitize_remote_text(&e.name);
+                let leaf = id.rsplit('/').next().unwrap_or(&id);
                 let mut spans = vec![
-                    Span::styled(
-                        format!("{} ", hit.provider_id),
-                        Style::default().fg(Color::Magenta),
-                    ),
-                    Span::styled(e.id.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("{provider} "), Style::default().fg(Color::Magenta)),
+                    Span::styled(id.clone(), Style::default().add_modifier(Modifier::BOLD)),
                 ];
-                if !e.name.is_empty() && !e.name.eq_ignore_ascii_case(leaf) && e.name != e.id {
+                if !name.is_empty() && !name.eq_ignore_ascii_case(leaf) && name != id {
                     spans.push(Span::styled(
-                        format!(" — {}", e.name),
+                        format!(" — {name}"),
                         Style::default().fg(Color::Cyan),
                     ));
                 }
@@ -1170,7 +1170,7 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
                 if let Some(desc) = e
                     .description
                     .as_deref()
-                    .map(str::trim)
+                    .map(skm_core::registry::sanitize_remote_text)
                     .filter(|d| !d.is_empty())
                 {
                     spans.push(Span::styled(
