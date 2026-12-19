@@ -235,6 +235,26 @@ impl CellGlyph {
         }
     }
 
+    pub fn ascii_symbol(self) -> &'static str {
+        match self {
+            CellGlyph::Linked => "*",
+            CellGlyph::Copied => "~",
+            CellGlyph::InheritedShared => "+",
+            CellGlyph::StagedAdd => ">",
+            CellGlyph::StagedRemove => "x",
+            CellGlyph::Conflict => "!",
+            CellGlyph::Off => "-",
+        }
+    }
+
+    pub fn symbol_for(self, ascii: bool) -> &'static str {
+        if ascii {
+            self.ascii_symbol()
+        } else {
+            self.symbol()
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             CellGlyph::Linked => "linked",
@@ -283,6 +303,36 @@ impl McpCellGlyph {
             McpCellGlyph::Off => "○",
         }
     }
+
+    pub fn ascii_symbol(self) -> &'static str {
+        match self {
+            McpCellGlyph::Synced => "*",
+            McpCellGlyph::StagedAdd => ">",
+            McpCellGlyph::StagedRemove => "x",
+            McpCellGlyph::Conflict => "!",
+            McpCellGlyph::Unsupported => "?",
+            McpCellGlyph::Off => "-",
+        }
+    }
+
+    pub fn symbol_for(self, ascii: bool) -> &'static str {
+        if ascii {
+            self.ascii_symbol()
+        } else {
+            self.symbol()
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            McpCellGlyph::Synced => "synced (config only)",
+            McpCellGlyph::StagedAdd => "staged add",
+            McpCellGlyph::StagedRemove => "staged remove",
+            McpCellGlyph::Conflict => "conflict",
+            McpCellGlyph::Unsupported => "unsupported by agent",
+            McpCellGlyph::Off => "off",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +376,36 @@ impl HookCellGlyph {
             HookCellGlyph::Conflict => "⚠",
             HookCellGlyph::UnsupportedDriver => "⊘",
             HookCellGlyph::Off => "○",
+        }
+    }
+
+    pub fn ascii_symbol(self) -> &'static str {
+        match self {
+            HookCellGlyph::Synced => "*",
+            HookCellGlyph::StagedAdd => ">",
+            HookCellGlyph::StagedRemove => "x",
+            HookCellGlyph::Conflict => "!",
+            HookCellGlyph::UnsupportedDriver => "?",
+            HookCellGlyph::Off => "-",
+        }
+    }
+
+    pub fn symbol_for(self, ascii: bool) -> &'static str {
+        if ascii {
+            self.ascii_symbol()
+        } else {
+            self.symbol()
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HookCellGlyph::Synced => "synced",
+            HookCellGlyph::StagedAdd => "staged add",
+            HookCellGlyph::StagedRemove => "staged remove",
+            HookCellGlyph::Conflict => "conflict",
+            HookCellGlyph::UnsupportedDriver => "unsupported by agent",
+            HookCellGlyph::Off => "off",
         }
     }
 }
@@ -394,6 +474,8 @@ pub struct App {
     pub selected_hook: usize,
     pub selected_hook_agent: usize,
     pub preview_visible: bool,
+    pub ascii_glyphs: bool,
+    pub monochrome: bool,
     pub undo_stack: Vec<UndoEntry>,
     pending_add_undo: Option<UndoEntry>,
     pub update_available: HashSet<String>,
@@ -503,6 +585,8 @@ impl App {
             selected_hook: 0,
             selected_hook_agent: 0,
             preview_visible: config.tui.preview_pane,
+            ascii_glyphs: config.tui.ascii_glyphs,
+            monochrome: config.tui.monochrome,
             undo_stack: Vec::new(),
             pending_add_undo: None,
             update_available: HashSet::new(),

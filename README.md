@@ -152,6 +152,7 @@ Other tab keys:
 * **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `i` previews existing unmanaged agent skills, MCP servers, and native command hooks, then lets you toggle items (`j/k`, `Space`, `a`) before importing the selected set; `r` re-runs checks.
 * **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
 * **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall.
+* **Accessibility:** set `tui.ascii_glyphs = true` in `config.toml` to replace status glyphs with ASCII fallbacks (`* ~ + > x ! ? -`) and ASCII legends, and `tui.monochrome = true` to drop all colors while preserving emphasis with bold/reverse text and bold+underline for the focused cell. The preview drawers spell out the focused cell state in plain language, and `skm status --json` is the screen-reader-friendly plain-text equivalent.
 
 ## Manifest & lockfile
 

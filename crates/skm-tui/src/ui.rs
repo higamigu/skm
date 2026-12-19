@@ -15,6 +15,7 @@ use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{HookKind, McpTransport};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ASCII_SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
 pub const MIN_TERMINAL_WIDTH: u16 = 60;
 pub const MIN_TERMINAL_HEIGHT: u16 = 14;
@@ -22,8 +23,13 @@ const SIDE_BY_SIDE_MIN_WIDTH: u16 = 100;
 const STACKED_PREVIEW_MIN_BODY_HEIGHT: u16 = 16;
 
 fn spinner(app: &App) -> &'static str {
-    let idx = ((app.tick / 4) as usize) % SPINNER_FRAMES.len();
-    SPINNER_FRAMES[idx]
+    let frames = if app.ascii_glyphs {
+        ASCII_SPINNER_FRAMES
+    } else {
+        SPINNER_FRAMES
+    };
+    let idx = ((app.tick / 4) as usize) % frames.len();
+    frames[idx]
 }
 
 fn display_width(text: &str) -> usize {
@@ -226,6 +232,68 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if let Some(modal) = app.modal {
         render_modal(frame, app, modal, area);
+    }
+    if app.monochrome {
+        apply_monochrome(frame);
+    }
+    if app.ascii_glyphs {
+        apply_ascii_buffer(frame);
+    }
+}
+
+/// Replaces leftover UI symbols/box-drawing characters with ASCII fallbacks in ASCII mode.
+fn apply_ascii_buffer(frame: &mut Frame) {
+    for cell in &mut frame.buffer_mut().content {
+        let sym = cell.symbol();
+        let mapped = match sym {
+            "●" => "*",
+            "◐" => "~",
+            "⫘" => "+",
+            "◇" => ">",
+            "×" => "x",
+            "⚠" => "!",
+            "⊘" => "?",
+            "○" => "-",
+            "—" | "–" | "─" | "│" | "═" => "-",
+            "┌" | "┐" | "└" | "┘" | "├" | "┤" | "┬" | "┴" | "┼" => "+",
+            "▶" => ">",
+            "◀" => "<",
+            "•" => "*",
+            "…" => ".",
+            "↑" => "^",
+            "↓" => "v",
+            "→" => ">",
+            "←" => "<",
+            "▌" => "|",
+            "·" => "-",
+            s if SPINNER_FRAMES.contains(&s) => "|",
+            _ => continue,
+        };
+        cell.set_symbol(mapped);
+    }
+}
+
+/// Removes color from the rendered buffer when monochrome mode is enabled, preserving
+/// state emphasis via text modifiers instead of hue.
+fn apply_monochrome(frame: &mut Frame) {
+    for cell in &mut frame.buffer_mut().content {
+        let had_bg = !matches!(cell.bg, Color::Reset | Color::Black);
+        let had_emphasis = !matches!(
+            cell.fg,
+            Color::Reset | Color::Black | Color::White | Color::Gray | Color::DarkGray
+        );
+        let originally_reversed = cell.modifier.contains(Modifier::REVERSED);
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+        if originally_reversed {
+            cell.modifier.remove(Modifier::REVERSED);
+            cell.modifier.insert(Modifier::BOLD | Modifier::UNDERLINED);
+        } else if had_bg {
+            cell.modifier.insert(Modifier::REVERSED);
+        }
+        if had_emphasis {
+            cell.modifier.insert(Modifier::BOLD);
+        }
     }
 }
 
@@ -585,6 +653,28 @@ fn badge_style(badge: &str) -> Style {
     }
 }
 
+fn matrix_legend_text(app: &App, width: usize) -> &'static str {
+    if app.ascii_glyphs {
+        pick_fitting_str(
+            width,
+            &[
+                "* linked  ~ copied  + shared  > pending  x remove  ! conflict  - off",
+                "* link  ~ copy  + shared  > pend  x del  ! conf  - off",
+                "* L ~ C + S > P x R ! X - off",
+            ],
+        )
+    } else {
+        pick_fitting_str(
+            width,
+            &[
+                "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
+                "● link  ◐ copy  ⫘ shared  ◇ pend  × del  ⚠ conf  ○ off",
+                "● link ◐ copy ⫘ shr ◇ + × - ⚠ ! ○ off",
+            ],
+        )
+    }
+}
+
 fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
     let rows_data = app.filtered_skill_rows();
     let total = app.matrix_skill_rows().len();
@@ -718,14 +808,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 .wrap(Wrap { trim: true }),
             empty_chunks[1],
         );
-        let legend_text = pick_fitting_str(
-            chunks[2].width as usize,
-            &[
-                "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
-                "● link  ◐ copy  ⫘ shared  ◇ pend  × del  ⚠ conf  ○ off",
-                "● link ◐ copy ⫘ shr ◇ + × - ⚠ ! ○ off",
-            ],
-        );
+        let legend_text = matrix_legend_text(app, chunks[2].width as usize);
         let legend = Line::from(vec![Span::styled(
             legend_text,
             Style::default().fg(Color::DarkGray),
@@ -785,7 +868,11 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 style = style.add_modifier(Modifier::REVERSED);
             }
             cells.push(ratatui::widgets::Cell::from(
-                Line::from(Span::styled(glyph.symbol().to_string(), style)).centered(),
+                Line::from(Span::styled(
+                    glyph.symbol_for(app.ascii_glyphs).to_string(),
+                    style,
+                ))
+                .centered(),
             ));
         }
         let mut table_row = Row::new(cells);
@@ -800,14 +887,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         .column_spacing(1);
     frame.render_widget(table, chunks[1]);
 
-    let legend_text = pick_fitting_str(
-        chunks[2].width as usize,
-        &[
-            "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
-            "● link  ◐ copy  ⫘ shared  ◇ pend  × del  ⚠ conf  ○ off",
-            "● link ◐ copy ⫘ shr ◇ + × - ⚠ ! ○ off",
-        ],
-    );
+    let legend_text = matrix_legend_text(app, chunks[2].width as usize);
     let legend = Line::from(vec![Span::styled(
         legend_text,
         Style::default().fg(Color::DarkGray),
@@ -912,6 +992,18 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
                 sanitize_terminal_multiline(desc).replace(['\n', '\r'], " "),
             ));
         }
+    }
+
+    if let Some(agent_id) = app.selected_agent_id() {
+        let glyph = app.display_cell(&row.skill_id, &agent_id);
+        lines.push(Line::from(Span::styled(
+            format!(
+                "selected cell ({agent_id}): {} {}",
+                glyph.symbol_for(app.ascii_glyphs),
+                glyph.label()
+            ),
+            Style::default().fg(Color::Gray),
+        )));
     }
 
     // 3. Plain-language origin + readable source. Follows the same precedence as the
@@ -1986,7 +2078,11 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
                 cells.push(ratatui::widgets::Cell::from(
-                    Line::from(Span::styled(glyph.symbol().to_string(), style)).centered(),
+                    Line::from(Span::styled(
+                        glyph.symbol_for(app.ascii_glyphs).to_string(),
+                        style,
+                    ))
+                    .centered(),
                 ));
             }
             let mut r = Row::new(cells);
@@ -2005,13 +2101,23 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, chunks[0]);
-    let mcp_legend = pick_fitting_str(
-        chunks[1].width as usize,
-        &[
-            "● synced (config only)  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
-            "● sync  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
-        ],
-    );
+    let mcp_legend = if app.ascii_glyphs {
+        pick_fitting_str(
+            chunks[1].width as usize,
+            &[
+                "* synced (config only)  > pending  x remove  ! conflict  ? unsupported  - off",
+                "* sync  > pend  x del  ! conf  ? unsup  - off",
+            ],
+        )
+    } else {
+        pick_fitting_str(
+            chunks[1].width as usize,
+            &[
+                "● synced (config only)  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
+                "● sync  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
+            ],
+        )
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             mcp_legend,
@@ -2049,6 +2155,23 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Gray),
         )),
     ];
+    if let Some(agent) = app.visible_agents().get(app.selected_mcp_agent) {
+        let base = row
+            .cells
+            .get(agent.id())
+            .copied()
+            .unwrap_or(McpCellStatus::Off);
+        let glyph = app.mcp_cell_glyph(&row.mcp_id, agent.id(), base);
+        lines.push(Line::from(Span::styled(
+            format!(
+                "selected cell ({}): {} {}",
+                agent.id(),
+                glyph.symbol_for(app.ascii_glyphs),
+                glyph.label()
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+    }
     match &row.last_test {
         Some(test) => {
             let when = row.last_tested_at.as_deref().unwrap_or("unknown time");
@@ -2253,7 +2376,11 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                         style = style.add_modifier(Modifier::REVERSED);
                     }
                     cells.push(ratatui::widgets::Cell::from(
-                        Line::from(Span::styled(glyph.symbol().to_string(), style)).centered(),
+                        Line::from(Span::styled(
+                            glyph.symbol_for(app.ascii_glyphs).to_string(),
+                            style,
+                        ))
+                        .centered(),
                     ));
                 }
                 let mut r = Row::new(cells);
@@ -2293,9 +2420,9 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                 let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
                 for (col_idx, _) in visible.iter().enumerate() {
                     let (sym, color) = if *staged_uninstall {
-                        ("×", Color::Red)
+                        (if app.ascii_glyphs { "x" } else { "×" }, Color::Red)
                     } else {
-                        ("○", Color::DarkGray)
+                        (if app.ascii_glyphs { "-" } else { "○" }, Color::DarkGray)
                     };
                     let mut style = Style::default().fg(color);
                     if idx == app.selected_hook && col_idx == app.selected_hook_agent {
@@ -2322,13 +2449,23 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, chunks[0]);
-    let hooks_legend = pick_fitting_str(
-        chunks[1].width as usize,
-        &[
-            "● synced  ◇ pending  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
-            "● sync  ◇ pend  × del  ⚠ conf  ⊘ plugin  ○ off",
-        ],
-    );
+    let hooks_legend = if app.ascii_glyphs {
+        pick_fitting_str(
+            chunks[1].width as usize,
+            &[
+                "* synced  > pending  x remove  ! conflict  ? plugin-only  - off",
+                "* sync  > pend  x del  ! conf  ? plugin  - off",
+            ],
+        )
+    } else {
+        pick_fitting_str(
+            chunks[1].width as usize,
+            &[
+                "● synced  ◇ pending  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
+                "● sync  ◇ pend  × del  ⚠ conf  ⊘ plugin  ○ off",
+            ],
+        )
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             hooks_legend,
@@ -2441,6 +2578,23 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                     }),
                 ),
             ]));
+            if let Some(agent) = app.visible_agents().get(app.selected_hook_agent) {
+                let base = row
+                    .cells
+                    .get(agent.id())
+                    .copied()
+                    .unwrap_or(HookCellStatus::Off);
+                let glyph = app.hook_cell_glyph(&row.hook_id, agent.id(), base);
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "selected cell ({}): {} {}",
+                        agent.id(),
+                        glyph.symbol_for(app.ascii_glyphs),
+                        glyph.label()
+                    ),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
             match row.kind {
                 HookKind::Recipe => {
                     if let Some(rid) = &row.recipe_id {
@@ -2837,6 +2991,18 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(
             "  ⚠ conflict  ⊘ hooks unsupported  — MCP unsupported  ○ off",
             Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            "  ASCII: * linked  ~ copied  + shared  > pending  x remove  ! conflict  ? unsupported  - off",
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(Span::styled(
+            "  Accessibility: set tui.ascii_glyphs = true and tui.monochrome = true in config.toml",
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(Span::styled(
+            "  Plain-text/screen reader equivalent: run `skm status --json` in a shell",
+            Style::default().fg(Color::Gray),
         )),
     ];
 
