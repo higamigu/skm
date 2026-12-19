@@ -220,6 +220,10 @@ impl McpTransport {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct McpServerSpec {
     #[serde(default)]
@@ -238,6 +242,8 @@ pub struct McpServerSpec {
     pub agents: Option<AgentSelection>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_missing_binary: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1264,6 +1270,11 @@ pub fn upsert_mcp_in_manifest(path: &Path, id: &str, spec: &McpServerSpec) -> Re
     }
     if let Some(enabled) = spec.enabled {
         entry["enabled"] = toml_edit::value(enabled);
+    }
+    if spec.allow_missing_binary {
+        entry["allow_missing_binary"] = toml_edit::value(true);
+    } else {
+        entry.remove("allow_missing_binary");
     }
     atomic_write(path, doc.to_string().as_bytes())
 }

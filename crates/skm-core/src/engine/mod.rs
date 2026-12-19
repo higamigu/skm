@@ -8,7 +8,7 @@ use crate::adapters::hooks::{
     untrusted_recipe_source,
 };
 use crate::adapters::mcp::{
-    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path, render_mcp_entry,
+    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path_in, render_mcp_entry,
     validate_mcp_secrets, validate_mcp_spec, validate_mcp_url,
 };
 use crate::adapters::patcher::{
@@ -3415,6 +3415,21 @@ impl Engine {
 
         // Check global and (if present) project manifests for MCP secret literals, missing env vars,
         // recipe health, and unsupported native hook drivers.
+        let disabled_mcp_ids = |path: &Path| -> HashSet<String> {
+            Manifest::load(path)
+                .map(|m| {
+                    m.mcp
+                        .into_iter()
+                        .filter(|(_, spec)| spec.enabled == Some(false))
+                        .map(|(id, _)| id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let global_local_disabled_mcp = disabled_mcp_ids(&self.paths.global_local_manifest_file());
+        let project_local_disabled_mcp = workspace_root
+            .map(|ws| disabled_mcp_ids(&ws.join("skm.local.toml")))
+            .unwrap_or_default();
         let mut manifests_to_check: Vec<(LedgerScope, Option<&Path>, PathBuf)> =
             vec![(LedgerScope::Global, None, self.paths.global_manifest_file())];
         if self.paths.global_local_manifest_file().is_file() {
@@ -3453,6 +3468,11 @@ impl Engine {
             }
             for (mcp_id, spec) in &m.mcp {
                 if spec.enabled == Some(false) {
+                    continue;
+                }
+                if (sc == LedgerScope::Global && global_local_disabled_mcp.contains(mcp_id))
+                    || (sc == LedgerScope::Project && project_local_disabled_mcp.contains(mcp_id))
+                {
                     continue;
                 }
                 if let Err(err) = validate_mcp_secrets(mcp_id, spec) {
@@ -3494,14 +3514,17 @@ impl Engine {
                         fixed: false,
                     });
                 }
-                if mcp_command_on_path(spec) == Some(false) {
-                    let cmd = spec.command.as_deref().unwrap_or_default().trim();
+                let raw_cmd = spec.command.as_deref().unwrap_or_default().trim();
+                if !spec.allow_missing_binary
+                    && !raw_cmd.contains("${")
+                    && mcp_command_on_path_in(spec, workspace_root) == Some(false)
+                {
                     diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
                         code: "mcp_missing_command".into(),
                         message: format!(
-                            "MCP server '{mcp_id}' command '{}' was not found on PATH; agents using this server may fail to launch it (install the command or run `skm mcp test {mcp_id}`)",
-                            sanitize_remote_text(cmd)
+                            "MCP server '{mcp_id}' command '{}' was not found on PATH; agents using this server may fail to launch it (install the command, pass `skm mcp add --allow-missing-binary`, or run `skm mcp test {mcp_id}`)",
+                            sanitize_remote_text(raw_cmd)
                         ),
                         path: Some(mpath.clone()),
                         fixed: false,
