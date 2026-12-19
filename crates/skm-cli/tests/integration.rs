@@ -2797,7 +2797,6 @@ exit 0
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 #[test]
 fn generic_recipe_metadata_is_surfaced_in_recipes_and_hook_listings() {
     let env = TestEnv::new();
@@ -2887,6 +2886,7 @@ supported_agents = ["claude"]
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sync_prompts_before_running_newly_configured_recipe_install() {
     let env = TestEnv::new();
@@ -2942,6 +2942,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn rtk_recipe_runs_per_agent_install_uninstall_and_checks_status_output() {
     let env = TestEnv::new();
