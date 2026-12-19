@@ -3382,3 +3382,113 @@ ignored = ["agy", "codex", "cursor", "pi"]
     assert!(ws.path().join(".claude/skills/solo/SKILL.md").exists());
     assert!(ws.path().join(".opencode/skills/solo/SKILL.md").exists());
 }
+
+#[test]
+fn cli_show_info_and_edit_inspect_skill_contents() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "opencode"]
+ignored = ["agy", "codex", "cursor", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let skill_dir = ws.path().join("skills-src/guide");
+    std::fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: guide\ndescription: Step-by-step instructions.\n---\n# Guide\nDo the thing.\n",
+    )
+    .unwrap();
+    std::fs::write(skill_dir.join("scripts/check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+
+    assert!(
+        env.skm(
+            ws.path(),
+            &["add", "./skills-src/guide", "--agent", "claude"]
+        )
+        .status
+        .success()
+    );
+
+    // Human `skm show` displays name, description, source, agents, files, and SKILL.md.
+    let show = env.skm(ws.path(), &["show", "guide"]);
+    assert!(
+        show.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(stdout.contains("Skill:       guide"), "{stdout}");
+    assert!(stdout.contains("Step-by-step instructions."), "{stdout}");
+    assert!(stdout.contains("scripts/check.sh"), "{stdout}");
+    assert!(stdout.contains("--- SKILL.md ---"), "{stdout}");
+    assert!(stdout.contains("Do the thing."), "{stdout}");
+
+    // `skm info --no-content` alias omits SKILL.md body.
+    let info = env.skm(ws.path(), &["info", "guide", "--no-content"]);
+    assert!(info.status.success());
+    let info_out = String::from_utf8_lossy(&info.stdout);
+    assert!(info_out.contains("Skill:       guide"), "{info_out}");
+    assert!(!info_out.contains("Do the thing."), "{info_out}");
+
+    // `skm show --json` emits structured SkillInspection JSON.
+    let show_json = env.skm(ws.path(), &["show", "guide", "--json"]);
+    assert!(show_json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(parsed["id"], "guide");
+    assert_eq!(parsed["name"], "guide");
+    assert_eq!(parsed["description"], "Step-by-step instructions.");
+    assert_eq!(parsed["origin"], "local");
+    assert_eq!(parsed["files"], serde_json::json!(["scripts/check.sh"]));
+    assert!(
+        parsed["skill_md"]
+            .as_str()
+            .unwrap()
+            .contains("Do the thing.")
+    );
+
+    // `skm edit` launches $EDITOR with SKILL.md path (and errors when unset).
+    let no_editor = env.skm_with_env(
+        ws.path(),
+        &["edit", "guide"],
+        &[("VISUAL", ""), ("EDITOR", "")],
+    );
+    assert!(!no_editor.status.success());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_ed = ws.path().join("fake-editor.sh");
+        let marker = ws.path().join("edited-path.txt");
+        std::fs::write(
+            &fake_ed,
+            format!("#!/bin/sh\necho \"$1\" > \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ed).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ed, perms).unwrap();
+
+        let edited = env.skm_with_env(
+            ws.path(),
+            &["edit", "guide"],
+            &[("VISUAL", ""), ("EDITOR", fake_ed.to_str().unwrap())],
+        );
+        assert!(
+            edited.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&edited.stderr)
+        );
+        let opened_path = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            opened_path.trim().ends_with("skills-src/guide/SKILL.md"),
+            "{opened_path}"
+        );
+    }
+}
