@@ -135,6 +135,8 @@ pub fn resolve_recipe_for_hook(
         id: recipe_id.to_string(),
         name: Some(hook_id.to_string()),
         description: None,
+        category: None,
+        provides: Vec::new(),
         binary: binary.clone(),
         min_version: spec.min_version.clone(),
         version_args: vec!["--version".into()],

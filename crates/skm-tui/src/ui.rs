@@ -2151,16 +2151,28 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             recipe,
             staged_uninstall,
         } => {
+            let kind = recipe.descriptor.kind_label();
+            let badge = if matches!(kind.as_str(), "hook" | "hook recipe") {
+                "[recipe]".to_string()
+            } else {
+                format!("[{kind}]")
+            };
             lines.push(Line::from(vec![
                 Span::styled(
                     recipe.descriptor.display_name().to_string(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
-                Span::styled("[recipe]", Style::default().fg(Color::Magenta)),
+                Span::styled(badge, Style::default().fg(Color::Magenta)),
             ]));
             if let Some(desc) = &recipe.descriptor.description {
                 lines.push(Line::from(desc.clone()));
+            }
+            if !recipe.descriptor.provides.is_empty() {
+                lines.push(Line::from(format!(
+                    "provides: {}",
+                    recipe.descriptor.provides.join(", ")
+                )));
             }
             let bin_line = match &recipe.binary_path {
                 Some(p) => format!(
@@ -2227,6 +2239,17 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                 HookKind::Recipe => {
                     if let Some(rid) = &row.recipe_id {
                         lines.push(Line::from(format!("recipe: {rid}")));
+                    }
+                    let kind = skm_core::recipes::recipe_kind_label(
+                        row.recipe_category.as_deref(),
+                        &row.recipe_provides,
+                    );
+                    lines.push(Line::from(format!("kind: {kind}")));
+                    if !row.recipe_provides.is_empty() {
+                        lines.push(Line::from(format!(
+                            "provides: {}",
+                            row.recipe_provides.join(", ")
+                        )));
                     }
                     if let Some(bin) = &row.binary {
                         let st = if row.binary_found { "found" } else { "MISSING" };
@@ -4078,7 +4101,15 @@ fn render_recipe_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
         RecipeAction::Install => "Enable",
         RecipeAction::Uninstall => "Disable / Uninstall",
     };
-    let title = format!(" Confirm External Hook Recipe ({verb}) ");
+    let kind = skm_core::recipes::recipe_kind_label(pending.category.as_deref(), &pending.provides);
+    let noun = if matches!(kind.as_str(), "hook" | "hook recipe") {
+        "Hook Recipe"
+    } else if kind == "integration" {
+        "Integration"
+    } else {
+        "Recipe"
+    };
+    let title = format!(" Confirm External {noun} ({verb}) ");
     let block = Block::bordered()
         .title(title)
         .border_style(Style::default().fg(Color::Yellow));

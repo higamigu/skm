@@ -111,6 +111,13 @@ pub struct RecipeDescriptor {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Human category (e.g. "hook", "integration"). Preserves compatibility: recipes are
+    /// still stored under `[hooks]`, but non-hook integrations can be labeled accurately.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Artifact kinds or capabilities this recipe installs (e.g. ["mcp", "plugin", "hooks"]).
+    #[serde(default)]
+    pub provides: Vec<String>,
     pub binary: String,
     #[serde(default)]
     pub min_version: Option<String>,
@@ -180,9 +187,32 @@ fn default_version_args() -> Vec<String> {
     vec!["--version".to_string()]
 }
 
+/// Plain display label for a recipe based on optional category/provides metadata.
+pub fn recipe_kind_label(category: Option<&str>, provides: &[String]) -> String {
+    if let Some(category) = category.map(str::trim).filter(|c| !c.is_empty()) {
+        return category.to_ascii_lowercase();
+    }
+    if provides
+        .iter()
+        .any(|p| !matches!(p.to_ascii_lowercase().as_str(), "hook" | "hooks"))
+    {
+        "integration".to_string()
+    } else {
+        "hook recipe".to_string()
+    }
+}
+
 impl RecipeDescriptor {
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn kind_label(&self) -> String {
+        recipe_kind_label(self.category.as_deref(), &self.provides)
+    }
+
+    pub fn is_non_hook_integration(&self) -> bool {
+        self.kind_label() != "hook recipe" && self.kind_label() != "hook"
     }
 
     pub fn supports_agent(&self, agent_id: &str) -> bool {
@@ -318,6 +348,10 @@ pub struct ResolvedRecipe {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecipeHealth {
     pub recipe_id: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub provides: Vec<String>,
     pub binary_found: bool,
     pub binary_path: Option<PathBuf>,
     /// Version of `binary` (the runtime for tools like `node`), checked against `min_version`.
@@ -399,6 +433,8 @@ pub fn check_recipe_health_for_agents(
     if !binary_found {
         return RecipeHealth {
             recipe_id: recipe.descriptor.id.clone(),
+            category: recipe.descriptor.category.clone(),
+            provides: recipe.descriptor.provides.clone(),
             binary_found: false,
             binary_path: None,
             detected_version: None,
@@ -449,6 +485,8 @@ pub fn check_recipe_health_for_agents(
 
     RecipeHealth {
         recipe_id: recipe.descriptor.id.clone(),
+        category: recipe.descriptor.category.clone(),
+        provides: recipe.descriptor.provides.clone(),
         binary_found: true,
         binary_path: recipe.binary_path.clone(),
         detected_version,
@@ -857,6 +895,20 @@ install_cmd = ["sh", "-c", "true"]
             descriptor,
             is_custom: true,
         }
+    }
+
+    #[test]
+    fn recipe_kind_metadata_distinguishes_hooks_and_generic_integrations() {
+        assert_eq!(
+            recipe_kind_label(Some("integration"), &["mcp".into(), "plugin".into()]),
+            "integration"
+        );
+        assert_eq!(
+            recipe_kind_label(None, &["mcp".into(), "plugin".into(), "hooks".into()]),
+            "integration"
+        );
+        assert_eq!(recipe_kind_label(None, &["hooks".into()]), "hook recipe");
+        assert_eq!(recipe_kind_label(Some("hook"), &[]), "hook");
     }
 
     #[test]
