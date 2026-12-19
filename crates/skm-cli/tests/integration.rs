@@ -1300,7 +1300,38 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     )
     .unwrap();
 
-    let init_out = env.skm(ws.path(), &["init"]);
+    // Non-interactive plain `skm init` refuses to silently adopt existing skills.
+    let blocked_init = env.skm(ws.path(), &["init"]);
+    assert_eq!(blocked_init.status.code(), Some(3));
+    let blocked_err = String::from_utf8_lossy(&blocked_init.stderr);
+    assert!(
+        blocked_err.contains("confirmation is required"),
+        "{blocked_err}"
+    );
+    assert!(blocked_err.contains("--yes"), "{blocked_err}");
+    assert!(blocked_err.contains("--dry-run"), "{blocked_err}");
+    assert!(!ws.path().join("skm.toml").exists());
+
+    // `--dry-run` previews discovery, source paths, and planned sync operations without writing.
+    let preview_out = env.skm(ws.path(), &["init", "--dry-run"]);
+    assert!(
+        preview_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview_out.stderr)
+    );
+    let preview_stdout = String::from_utf8_lossy(&preview_out.stdout);
+    assert!(preview_stdout.contains("preexisting"), "{preview_stdout}");
+    assert!(
+        preview_stdout.contains(".claude/skills/preexisting"),
+        "{preview_stdout}"
+    );
+    assert!(
+        preview_stdout.contains("Planned sync operations"),
+        "{preview_stdout}"
+    );
+    assert!(!ws.path().join("skm.toml").exists());
+
+    let init_out = env.skm(ws.path(), &["init", "--yes"]);
     assert!(
         init_out.status.success(),
         "{}",
@@ -3953,4 +3984,92 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let installed_md =
         std::fs::read_to_string(ws.path().join(".claude/skills/updater/SKILL.md")).unwrap();
     assert!(installed_md.contains("v2 skill"), "{installed_md}");
+}
+#[test]
+fn init_preview_selective_skill_empty_and_explicit_from_existing() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex"]
+ignored = ["agy", "cursor", "opencode", "pi"]
+"#,
+    );
+
+    let make_skill = |ws: &Path, id: &str| {
+        let dir = ws.join(".claude/skills").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: {id} skill\n---\n# {id}\n"),
+        )
+        .unwrap();
+    };
+
+    // 1. Selective adoption via --skill only writes and syncs the chosen skill.
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    make_skill(ws.path(), "alpha");
+    make_skill(ws.path(), "beta");
+    let out = env.skm(ws.path(), &["init", "--skill", "alpha"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Project init preview:"), "{stdout}");
+    assert!(stdout.contains("Planned sync operations:"), "{stdout}");
+    assert!(stdout.contains("+ install beta [codex]"), "{stdout}");
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[skills.alpha]"), "{manifest}");
+    assert!(!manifest.contains("[skills.beta]"), "{manifest}");
+    assert!(
+        ws.path().join(".codex/skills/alpha/SKILL.md").is_file(),
+        "selected skill should sync to codex"
+    );
+    assert!(
+        !ws.path().join(".codex/skills/beta").exists(),
+        "unselected skill must not sync"
+    );
+
+    // Unknown --skill IDs fail before writing anything.
+    let bad = env.skm(ws.path(), &["init", "--skill", "does-not-exist"]);
+    assert_eq!(bad.status.code(), Some(3));
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("unknown skill"), "{bad_err}");
+
+    // 2. `--empty` skips adoption but creates the manifest.
+    let ws_empty = TempDir::new().unwrap();
+    init_git_workspace(ws_empty.path());
+    make_skill(ws_empty.path(), "alpha");
+    let empty = env.skm(ws_empty.path(), &["init", "--empty"]);
+    assert!(
+        empty.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    let manifest_empty = std::fs::read_to_string(ws_empty.path().join("skm.toml")).unwrap();
+    assert!(
+        !manifest_empty.contains("[skills.alpha]"),
+        "{manifest_empty}"
+    );
+    assert!(ws_empty.path().join("skm.toml").is_file());
+
+    // 3. `--from-existing adopt` is an explicit opt-in for non-interactive use.
+    let ws_explicit = TempDir::new().unwrap();
+    init_git_workspace(ws_explicit.path());
+    make_skill(ws_explicit.path(), "alpha");
+    let explicit = env.skm(ws_explicit.path(), &["init", "--from-existing", "adopt"]);
+    assert!(
+        explicit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let manifest_explicit = std::fs::read_to_string(ws_explicit.path().join("skm.toml")).unwrap();
+    assert!(
+        manifest_explicit.contains("[skills.alpha]"),
+        "{manifest_explicit}"
+    );
 }
