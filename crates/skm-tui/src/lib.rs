@@ -51,7 +51,8 @@ async fn run_event_loop(
 
     loop {
         flush_commands(app, worker);
-        terminal.draw(|frame| ui::render(frame, app))?;
+        let completed = terminal.draw(|frame| ui::render(frame, app))?;
+        app.terminal_too_small = ui::is_too_small(completed.area);
 
         tokio::select! {
             maybe_event = events.next() => {

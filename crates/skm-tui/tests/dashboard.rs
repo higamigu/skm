@@ -2077,3 +2077,68 @@ async fn compact_above_minimum_hides_stacked_preview_and_shortens_labels_cleanly
         "footer must always keep '? help' at 60x14: {footer:?}"
     );
 }
+
+#[tokio::test]
+async fn narrow_agents_tab_keeps_builtin_names_and_statuses_whole() {
+    let env = TuiEnv::all_ignored_except(&["claude", "agy"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.tab, Tab::Agents);
+    let screen = render_text(&app, 60, 24);
+    let agy_row = screen
+        .lines()
+        .find(|line| line.starts_with("│agy "))
+        .unwrap_or_else(|| panic!("agy row missing:\n{screen}"));
+    // Whole name, then the compact status label (not a clipped long one).
+    assert!(
+        agy_row.contains("Google Antigravity Pinned "),
+        "built-in name and status should not be cut at 60 cols:\n{screen}"
+    );
+}
+
+#[tokio::test]
+async fn narrow_top_bar_shortens_plan_error_badge() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    app.plan_error = Some("manifest parse failed at line 12: unexpected key".into());
+    let wide = render_text(&app, 150, 24);
+    let wide_top = wide.lines().next().unwrap_or_default();
+    assert!(wide_top.contains("⚠ plan error: "), "{wide_top}");
+
+    let narrow = render_text(&app, 60, 24);
+    let top = narrow.lines().next().unwrap_or_default();
+    assert!(top.contains("⚠ plan error"), "{top}");
+    assert!(
+        !top.contains("plan error:"),
+        "60-col top bar should use the compact badge: {top}"
+    );
+}
+
+#[tokio::test]
+async fn short_terminal_explains_hidden_preview() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Demo body");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    app.preview_visible = true;
+    let screen = render_text(&app, 80, 18);
+    assert!(
+        screen.contains("Preview hidden"),
+        "expected a hint when the preview cannot fit:\n{screen}"
+    );
+
+    app.preview_visible = false;
+    let screen = render_text(&app, 80, 18);
+    assert!(!screen.contains("Preview hidden"), "{screen}");
+}

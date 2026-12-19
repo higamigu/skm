@@ -314,6 +314,9 @@ pub struct App {
     pub discover: DiscoverState,
     pub instant_apply: bool,
     pub should_quit: bool,
+    /// Set by the event loop after each draw: true when the last frame was
+    /// below the minimum size and only the "too small" notice was shown.
+    pub terminal_too_small: bool,
     commands: VecDeque<Command>,
     next_id: u64,
     refresh_request: Option<u64>,
@@ -405,6 +408,7 @@ impl App {
             discover: DiscoverState::default(),
             instant_apply: config.tui.instant_apply,
             should_quit: false,
+            terminal_too_small: false,
             commands: VecDeque::new(),
             next_id: 1,
             refresh_request: None,
@@ -1659,6 +1663,18 @@ impl App {
         format!("{} staged", parts.join(" "))
     }
 
+    /// Shorter form of [`Self::staged_badge_text`] for narrow top bars: drops
+    /// the plan-error detail, which otherwise needs ~42 columns on its own.
+    pub fn staged_badge_text_compact(&self) -> String {
+        if self.plan_error.is_some()
+            && !self.applying
+            && !(self.refreshing && self.status.is_none())
+        {
+            return "⚠ plan error".into();
+        }
+        self.staged_badge_text()
+    }
+
     pub fn has_pending_changes(&self) -> bool {
         self.plan
             .ops
@@ -2090,6 +2106,15 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Char('c') && ctrl {
             self.should_quit = true;
+            return;
+        }
+        if self.terminal_too_small {
+            // Nothing but the "too small" notice is visible, so ignore every
+            // key except the quit key it advertises. With unapplied changes the
+            // notice asks for Ctrl+C instead, so q cannot silently discard them.
+            if key.code == KeyCode::Char('q') && !ctrl && !alt && !self.has_pending_changes() {
+                self.should_quit = true;
+            }
             return;
         }
         if self.modal.is_some() {
@@ -3237,5 +3262,73 @@ mod tests {
             vec!["Installs", "Removals", "Conflicts", "Git Exclude"]
         );
         assert_eq!(ordered_plan_ops(&plan), vec![2, 0, 3, 1]);
+    }
+
+    fn test_app(tmp: &tempfile::TempDir) -> App {
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        App::with_cwd(paths, tmp.path().to_path_buf(), None, None)
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn stage_one_change(app: &mut App) {
+        let target = PathBuf::from("/tmp/x");
+        app.plan.ops.push(SyncOp::SkipConflict {
+            artifact_id: "c".into(),
+            agent_ids: vec!["codex".into()],
+            target,
+            reason: skm_core::engine::ConflictReason::UnmanagedExisting,
+        });
+        assert!(app.has_pending_changes());
+    }
+
+    #[test]
+    fn too_small_terminal_q_quits_and_other_keys_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(&tmp);
+        app.terminal_too_small = true;
+        app.tab = Tab::Discover;
+        let query_before = app.discover.query.clone();
+
+        app.handle_key(press(KeyCode::Char('x')));
+        app.handle_key(press(KeyCode::Char('2')));
+        assert_eq!(app.tab, Tab::Discover);
+        assert_eq!(app.discover.query, query_before);
+        assert!(app.modal.is_none());
+        assert!(!app.should_quit);
+
+        app.handle_key(press(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn too_small_terminal_q_keeps_unapplied_changes_but_ctrl_c_quits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(&tmp);
+        stage_one_change(&mut app);
+        app.terminal_too_small = true;
+
+        app.handle_key(press(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(app.modal.is_none(), "no invisible quit-confirm modal");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn compact_badge_drops_plan_error_detail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(&tmp);
+        app.refreshing = false;
+        app.plan_error = Some("manifest parse failed at line 12: unexpected key".into());
+        assert!(app.staged_badge_text().starts_with("⚠ plan error: "));
+        assert_eq!(app.staged_badge_text_compact(), "⚠ plan error");
     }
 }
