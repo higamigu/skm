@@ -847,7 +847,11 @@ fn claude_project_mcp_servers(
     };
     let workspace_keys = workspace_path_variants(workspace_root);
     for (project_path, project_value) in projects {
-        if !workspace_keys.contains(&normalize_workspace_key(&project_path)) {
+        let key_matches = workspace_keys.contains(&normalize_workspace_key(&project_path))
+            || std::fs::canonicalize(&project_path).is_ok_and(|canonical| {
+                workspace_keys.contains(&normalize_workspace_key(&canonical.to_string_lossy()))
+            });
+        if !key_matches {
             continue;
         }
         let Some(JsonValue::Object(servers)) = project_value.get("mcpServers") else {
@@ -2188,6 +2192,13 @@ agents = ["claude"]
             let entries = claude_project_mcp_servers(&file, Some(&link))
                 .unwrap()
                 .expect("canonical key should match symlinked workspace");
+            assert!(entries.contains_key("srv"), "{entries:?}");
+
+            // The reverse also works: a symlink key matches a canonical workspace path.
+            write(&link.to_string_lossy());
+            let entries = claude_project_mcp_servers(&file, Some(&canonical))
+                .unwrap()
+                .expect("symlink key should match canonical workspace");
             assert!(entries.contains_key("srv"), "{entries:?}");
         }
     }
