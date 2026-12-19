@@ -6,7 +6,7 @@ use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill, Engine, HookCellStatus,
     InitProjectPreview, McpCellStatus, SkillAgentUpdate, SkillInspection, SyncOptions,
-    SyncProgress,
+    SyncProgress, detect_uninitialized_project_dir,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
@@ -1166,10 +1166,21 @@ async fn run_add_command(
     } = args;
 
     let engine = Engine::open(paths)?;
-    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let Some((scope, ws)) = resolve_write_scope_guarded(
+        &engine,
+        global,
+        workspace_root.as_deref(),
+        &cwd,
+        interactive,
+    )?
+    else {
+        println!("Cancelled.");
+        return Ok(0);
+    };
+    let ws = ws.as_deref();
     let scope_label = scope_desc(scope, ws);
     let ansi = Ansi::stdout();
-    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
     let selected_agents = dedup_validated_agents(&engine, ws, &agents)?;
     let agent_selection = if selected_agents.is_empty() {
@@ -1653,7 +1664,19 @@ fn run_sync_command(
             no_sync,
         }) => {
             let engine = Engine::open(paths)?;
-            let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let Some((scope, ws)) = resolve_write_scope_guarded(
+                &engine,
+                global,
+                workspace_root.as_deref(),
+                &cwd,
+                interactive,
+            )?
+            else {
+                println!("Cancelled.");
+                return Ok(0);
+            };
+            let ws = ws.as_deref();
             let scope_label = scope_desc(scope, ws);
             let validated = dedup_validated_agents(&engine, ws, &agents)?;
             let update = if validated.is_empty() {
@@ -1670,7 +1693,7 @@ fn run_sync_command(
                         ArtifactKind::Skill,
                         &id,
                         scope,
-                        workspace_root.as_deref(),
+                        ws.or(workspace_root.as_deref()),
                         "skm enable",
                     ));
                 }
@@ -1699,7 +1722,19 @@ fn run_sync_command(
             no_sync,
         }) => {
             let engine = Engine::open(paths)?;
-            let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let Some((scope, ws)) = resolve_write_scope_guarded(
+                &engine,
+                global,
+                workspace_root.as_deref(),
+                &cwd,
+                interactive,
+            )?
+            else {
+                println!("Cancelled.");
+                return Ok(0);
+            };
+            let ws = ws.as_deref();
             let scope_label = scope_desc(scope, ws);
             let validated = dedup_validated_agents(&engine, ws, &agents)?;
             let disable_all = validated.is_empty();
@@ -1717,7 +1752,7 @@ fn run_sync_command(
                         ArtifactKind::Skill,
                         &id,
                         scope,
-                        workspace_root.as_deref(),
+                        ws.or(workspace_root.as_deref()),
                         "skm disable",
                     ));
                 }
@@ -1750,7 +1785,19 @@ fn run_sync_command(
             force,
         } => {
             let engine = Engine::open(paths)?;
-            let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let Some((scope, ws)) = resolve_write_scope_guarded(
+                &engine,
+                global,
+                workspace_root.as_deref(),
+                &cwd,
+                interactive,
+            )?
+            else {
+                println!("Cancelled.");
+                return Ok(0);
+            };
+            let ws = ws.as_deref();
             let scope_label = scope_desc(scope, ws);
             let unlinked =
                 match engine.remove_skill_with_force(scope, ws, &id, local, purge_store, force) {
@@ -1762,7 +1809,7 @@ fn run_sync_command(
                             ArtifactKind::Skill,
                             &id,
                             scope,
-                            workspace_root.as_deref(),
+                            ws.or(workspace_root.as_deref()),
                             "skm remove",
                         ));
                     }
@@ -1773,7 +1820,7 @@ fn run_sync_command(
                 ArtifactKind::Skill,
                 &id,
                 scope,
-                workspace_root.as_deref(),
+                ws.or(workspace_root.as_deref()),
                 "skm remove",
             );
             Ok(0)
@@ -2173,7 +2220,20 @@ fn run_sync_command(
                     no_sync,
                     target,
                 } => {
-                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
                     let env_map = parse_kv_pairs(&env, "--env")?;
                     let header_map = parse_kv_pairs(&headers, "--header")?;
 
@@ -2239,7 +2299,20 @@ fn run_sync_command(
                     local,
                     no_sync,
                 } => {
-                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
                     if let Err(err) = engine.remove_mcp(scope, ws, &id, local) {
                         return Err(enrich_global_scope_miss(
                             &engine,
@@ -2247,7 +2320,7 @@ fn run_sync_command(
                             ArtifactKind::Mcp,
                             &id,
                             scope,
-                            workspace_root.as_deref(),
+                            ws.or(workspace_root.as_deref()),
                             "skm mcp remove",
                         ));
                     }
@@ -2257,7 +2330,7 @@ fn run_sync_command(
                         ArtifactKind::Mcp,
                         &id,
                         scope,
-                        workspace_root.as_deref(),
+                        ws.or(workspace_root.as_deref()),
                         "skm mcp remove",
                     );
                     if !no_sync {
@@ -2379,10 +2452,21 @@ fn run_sync_command(
                     no_sync,
                     yes,
                 } => {
-                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
-                    let hook_id = id.unwrap_or_else(|| recipe.clone());
                     let interactive =
                         std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
+                    let hook_id = id.unwrap_or_else(|| recipe.clone());
                     if !no_sync {
                         let preview = engine.preview_recipe_action(
                             scope,
@@ -2437,7 +2521,20 @@ fn run_sync_command(
                             ));
                         }
                     };
-                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
                     let selection = if agents.is_empty() {
                         AgentSelection::All
                     } else {
@@ -2470,9 +2567,20 @@ fn run_sync_command(
                     no_sync,
                     yes,
                 } => {
-                    let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
                     let interactive =
                         std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
                     if !no_sync
                         && let Some(preview) = engine.preview_hook_recipe_removal(scope, ws, &id)?
                         && !confirm_recipe_action(&preview, interactive, yes)?
@@ -2487,7 +2595,7 @@ fn run_sync_command(
                             ArtifactKind::Hook,
                             &id,
                             scope,
-                            workspace_root.as_deref(),
+                            ws.or(workspace_root.as_deref()),
                             "skm hooks remove",
                         ));
                     }
@@ -2497,7 +2605,7 @@ fn run_sync_command(
                         ArtifactKind::Hook,
                         &id,
                         scope,
-                        workspace_root.as_deref(),
+                        ws.or(workspace_root.as_deref()),
                         "skm hooks remove",
                     );
                     if !no_sync {
@@ -4680,17 +4788,62 @@ fn prompt_init_adoption(preview: &InitProjectPreview) -> Result<InitAdoption> {
     }
 }
 
-fn resolve_write_scope(
+/// Resolves the write scope and prevents silent Global-scope writes when the current folder
+/// looks like an uninitialized project (inside Git or containing common project markers).
+fn resolve_write_scope_guarded(
+    engine: &Engine,
     global: bool,
     workspace_root: Option<&Path>,
-) -> Result<(LedgerScope, Option<&Path>)> {
+    cwd: &Path,
+    interactive: bool,
+) -> Result<Option<(LedgerScope, Option<std::path::PathBuf>)>> {
     if global {
-        Ok((LedgerScope::Global, None))
-    } else if let Some(ws) = workspace_root {
-        Ok((LedgerScope::Project, Some(ws)))
-    } else {
-        Ok((LedgerScope::Global, None))
+        return Ok(Some((LedgerScope::Global, None)));
     }
+    if let Some(ws) = workspace_root {
+        return Ok(Some((LedgerScope::Project, Some(ws.to_path_buf()))));
+    }
+    let Some(project_root) = detect_uninitialized_project_dir(cwd, workspace_root) else {
+        return Ok(Some((LedgerScope::Global, None)));
+    };
+    if interactive {
+        let mut err = std::io::stderr();
+        writeln!(
+            err,
+            "No skm.toml found, but {} looks like a project.",
+            project_root.display()
+        )?;
+        write!(
+            err,
+            "Initialize a project skm.toml at {} and use Project scope? [y/N]: ",
+            project_root.join("skm.toml").display()
+        )?;
+        err.flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            engine.init_project(&project_root, GitMode::LocalExclude, None)?;
+            writeln!(
+                err,
+                "Initialized {}",
+                project_root.join("skm.toml").display()
+            )?;
+            return Ok(Some((LedgerScope::Project, Some(project_root))));
+        }
+        write!(err, "Continue with Global scope instead? [y/N]: ")?;
+        err.flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(Some((LedgerScope::Global, None)));
+        }
+        return Ok(None);
+    }
+    eprintln!(
+        "Warning: no skm.toml found, but {} looks like a project; writing to Global scope instead. Run `skm init` to manage this project, or pass `--global` to acknowledge Global scope.",
+        project_root.display()
+    );
+    Ok(Some((LedgerScope::Global, None)))
 }
 
 fn validate_known_agent(

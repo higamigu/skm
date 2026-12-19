@@ -3985,6 +3985,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         std::fs::read_to_string(ws.path().join(".claude/skills/updater/SKILL.md")).unwrap();
     assert!(installed_md.contains("v2 skill"), "{installed_md}");
 }
+
 #[test]
 fn init_preview_selective_skill_empty_and_explicit_from_existing() {
     let env = TestEnv::new();
@@ -4071,5 +4072,65 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     assert!(
         manifest_explicit.contains("[skills.alpha]"),
         "{manifest_explicit}"
+    );
+}
+
+#[test]
+fn write_commands_warn_before_silently_writing_global_in_uninitialized_project() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+
+    let warned = env.skm(
+        ws.path(),
+        &["mcp", "add", "pg", "--command", "npx", "--no-sync"],
+    );
+    assert!(
+        warned.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&warned.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&warned.stderr);
+    assert!(stderr.contains("looks like a project"), "{stderr}");
+    assert!(stderr.contains("Global scope"), "{stderr}");
+    assert!(stderr.contains("--global"), "{stderr}");
+    assert!(!ws.path().join("skm.toml").exists());
+    let global_manifest = env.config_dir.join("skm.toml");
+    assert!(
+        std::fs::read_to_string(&global_manifest)
+            .unwrap()
+            .contains("pg"),
+        "global manifest should still be written after warning"
+    );
+
+    let explicit_global = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "pg2",
+            "--command",
+            "npx",
+            "--no-sync",
+            "--global",
+        ],
+    );
+    assert!(
+        explicit_global.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit_global.stderr)
+    );
+    let explicit_stderr = String::from_utf8_lossy(&explicit_global.stderr);
+    assert!(
+        !explicit_stderr.contains("looks like a project"),
+        "{explicit_stderr}"
     );
 }
