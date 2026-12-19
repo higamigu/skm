@@ -2356,6 +2356,114 @@ agents = ["claude"]
 }
 
 #[tokio::test]
+async fn ascii_glyphs_monochrome_and_preview_labels_support_accessibility() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill(
+        "demo-skill",
+        "demo-skill",
+        "Accessible demo",
+        "# Accessible",
+    );
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+    std::fs::write(
+        env.paths.config_file(),
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+[tui]
+ascii_glyphs = true
+monochrome = true
+"#,
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(app.ascii_glyphs);
+    assert!(app.monochrome);
+    let glyph = app.display_cell("demo-skill", "claude");
+    assert_eq!(glyph.symbol_for(true), glyph.ascii_symbol());
+    assert!(glyph.ascii_symbol().is_ascii());
+    assert_eq!(glyph.symbol_for(false), glyph.symbol());
+    let expected_cell = format!(
+        "selected cell (claude): {} {}",
+        glyph.symbol_for(true),
+        glyph.label()
+    );
+
+    let backend = TestBackend::new(140, 35);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| ui::render(frame, &app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert!(
+        buffer
+            .content
+            .iter()
+            .all(|cell| cell.fg == ratatui::style::Color::Reset
+                && cell.bg == ratatui::style::Color::Reset),
+        "monochrome mode should not emit colors"
+    );
+    let focused = app
+        .hit_map
+        .borrow()
+        .regions
+        .iter()
+        .find(|r| r.action == skm_tui::ui::HitAction::MatrixCell(0, 0))
+        .map(|r| r.rect)
+        .expect("focused cell region");
+    let focused_cell = (focused.x..focused.x + focused.width)
+        .map(|x| &buffer[(x, focused.y)])
+        .find(|cell| !cell.symbol().trim().is_empty())
+        .expect("focused cell glyph");
+    assert!(
+        focused_cell
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED),
+        "focused cell should be underlined in monochrome mode: {:?}",
+        focused_cell.modifier
+    );
+    assert!(
+        !focused_cell
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED),
+        "focused cell should not look like its selected-row neighbours"
+    );
+
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains(&expected_cell),
+        "preview should spell out the selected cell state:\n{screen}"
+    );
+    assert!(!screen.contains('●'), "{screen}");
+    assert!(!screen.contains('⫘'), "{screen}");
+    assert!(screen.contains("* linked  ~ copied"), "{screen}");
+
+    press(&mut app, KeyCode::Char('?'));
+    for _ in 0..6 {
+        press(&mut app, KeyCode::PageDown);
+    }
+    let help = render_text(&app, 100, 40);
+    assert!(help.contains("skm status --json"), "{help}");
+    assert!(help.contains("tui.ascii_glyphs"), "{help}");
+    assert!(help.contains("ASCII: * linked"), "{help}");
+    for forbidden in [
+        '●', '◐', '⫘', '◇', '×', '⚠', '⊘', '○', '…', '—', '─', '↑', '↓', '▌', '⠋', '│', '┌', '┐',
+        '└', '┘', '▶', '•',
+    ] {
+        assert!(
+            !screen.contains(forbidden) && !help.contains(forbidden),
+            "ASCII mode leaked non-ASCII glyph {forbidden:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn conflict_modal_explains_reason_and_consequences_in_plain_language() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Canonical Body");
