@@ -15,11 +15,11 @@ use skm_core::engine::{
 use skm_core::import::ImportPreview;
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
-    AgentSelection, HookKind, HookSpec, Manifest, McpTransport, PresetSpec,
-    remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
+    AgentSelection, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
+    PresetSpec, remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
     set_hook_agents_in_manifest, set_hook_enabled_in_manifest, set_mcp_agents_in_manifest,
     set_mcp_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
-    upsert_hook_in_manifest,
+    upsert_hook_in_manifest, upsert_mcp_in_manifest,
 };
 use skm_core::recipes::ResolvedRecipe;
 use std::cell::Cell;
@@ -61,6 +61,76 @@ pub enum ModalState {
     UpdateReview,
     RecipeConfirm,
     ImportPreview,
+    McpAdd,
+    HookAdd,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpAddForm {
+    pub id: String,
+    pub id_cursor: usize,
+    pub transport: McpTransport,
+    pub target: String,
+    pub target_cursor: usize,
+    pub key_values: String,
+    pub key_values_cursor: usize,
+    pub agents: String,
+    pub agents_cursor: usize,
+    pub allow_missing_binary: bool,
+    pub focus: usize,
+    pub error: Option<String>,
+}
+
+impl Default for McpAddForm {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            id_cursor: 0,
+            transport: McpTransport::Stdio,
+            target: String::new(),
+            target_cursor: 0,
+            key_values: String::new(),
+            key_values_cursor: 0,
+            agents: String::new(),
+            agents_cursor: 0,
+            allow_missing_binary: false,
+            focus: 0,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HookAddForm {
+    pub id: String,
+    pub id_cursor: usize,
+    pub event: HookEvent,
+    pub matcher: String,
+    pub matcher_cursor: usize,
+    pub command: String,
+    pub command_cursor: usize,
+    pub agents: String,
+    pub agents_cursor: usize,
+    pub focus: usize,
+    pub error: Option<String>,
+}
+
+impl Default for HookAddForm {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            id_cursor: 0,
+            event: HookEvent::PreToolUse,
+            matcher: String::new(),
+            matcher_cursor: 0,
+            command: String::new(),
+            command_cursor: 0,
+            agents: String::new(),
+            agents_cursor: 0,
+            focus: 0,
+            error: None,
+        }
+    }
 }
 
 /// Readable upstream skill update diffs awaiting confirmation before applying.
@@ -466,6 +536,8 @@ pub struct App {
     pub pending_install: Option<PendingInstall>,
     pub pending_update_review: Option<PendingUpdateReview>,
     pub pending_recipe_action: Option<PendingRecipeAction>,
+    pub mcp_add: Option<McpAddForm>,
+    pub hook_add: Option<HookAddForm>,
     pub init_preview: Option<InitProjectPreview>,
     pub init_preview_error: Option<String>,
     pub import_preview: Option<ImportPreview>,
@@ -589,6 +661,8 @@ impl App {
             pending_install: None,
             pending_update_review: None,
             pending_recipe_action: None,
+            mcp_add: None,
+            hook_add: None,
             init_preview: None,
             init_preview_error: None,
             import_preview: None,
@@ -2904,11 +2978,65 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, raw: &str) {
-        if self.terminal_too_small || self.modal.is_some() {
+        if self.terminal_too_small {
             return;
         }
         let paste = sanitize_pasted_input(raw);
         if paste.is_empty() {
+            return;
+        }
+        if self.modal.is_some() {
+            match self.modal {
+                Some(ModalState::McpAdd) => {
+                    if let Some(form) = self.mcp_add.as_mut() {
+                        match form.focus {
+                            0 => insert_text_at_cursor(&mut form.id, &mut form.id_cursor, &paste),
+                            2 => insert_text_at_cursor(
+                                &mut form.target,
+                                &mut form.target_cursor,
+                                &paste,
+                            ),
+                            3 => insert_text_at_cursor(
+                                &mut form.key_values,
+                                &mut form.key_values_cursor,
+                                &paste,
+                            ),
+                            4 => insert_text_at_cursor(
+                                &mut form.agents,
+                                &mut form.agents_cursor,
+                                &paste,
+                            ),
+                            _ => return,
+                        }
+                        form.error = None;
+                    }
+                }
+                Some(ModalState::HookAdd) => {
+                    if let Some(form) = self.hook_add.as_mut() {
+                        match form.focus {
+                            0 => insert_text_at_cursor(&mut form.id, &mut form.id_cursor, &paste),
+                            2 => insert_text_at_cursor(
+                                &mut form.matcher,
+                                &mut form.matcher_cursor,
+                                &paste,
+                            ),
+                            3 => insert_text_at_cursor(
+                                &mut form.command,
+                                &mut form.command_cursor,
+                                &paste,
+                            ),
+                            4 => insert_text_at_cursor(
+                                &mut form.agents,
+                                &mut form.agents_cursor,
+                                &paste,
+                            ),
+                            _ => return,
+                        }
+                        form.error = None;
+                    }
+                }
+                _ => {}
+            }
             return;
         }
         if self.tab == Tab::Matrix && self.filter_editing {
@@ -2964,7 +3092,11 @@ impl App {
 
     fn handle_mouse_scroll(&mut self, column: u16, row: u16, delta: isize) {
         if self.modal.is_some() {
-            let steps = delta.unsigned_abs().max(1);
+            let steps = if matches!(self.modal, Some(ModalState::McpAdd | ModalState::HookAdd)) {
+                1
+            } else {
+                delta.unsigned_abs().max(1)
+            };
             let code = if delta < 0 {
                 KeyCode::Up
             } else {
@@ -3506,6 +3638,8 @@ impl App {
                 }
                 _ => {}
             },
+            ModalState::McpAdd => self.handle_mcp_add_key(key),
+            ModalState::HookAdd => self.handle_hook_add_key(key),
             ModalState::ImportPreview => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
                     let len = self.import_item_keys().len();
@@ -3837,6 +3971,304 @@ impl App {
         }
     }
 
+    fn open_mcp_add_form(&mut self) {
+        self.mcp_add = Some(McpAddForm::default());
+        self.modal = Some(ModalState::McpAdd);
+    }
+
+    fn open_hook_add_form(&mut self) {
+        self.hook_add = Some(HookAddForm::default());
+        self.modal = Some(ModalState::HookAdd);
+    }
+
+    fn handle_mcp_add_key(&mut self, key: KeyEvent) {
+        let Some(mut form) = self.mcp_add.take() else {
+            self.modal = None;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+                return;
+            }
+            KeyCode::Enter => {
+                self.mcp_add = Some(form);
+                self.submit_mcp_add();
+                return;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                form.focus = (form.focus + 1) % 6;
+                form.error = None;
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.focus = (form.focus + 5) % 6;
+                form.error = None;
+            }
+            _ if form.focus == 5 => match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+                    form.allow_missing_binary = !form.allow_missing_binary;
+                    form.error = None;
+                }
+                _ => {}
+            },
+            _ if form.focus == 1 => match key.code {
+                KeyCode::Left => {
+                    form.transport = cycle_mcp_transport(form.transport, false);
+                    form.error = None;
+                }
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    form.transport = cycle_mcp_transport(form.transport, true);
+                    form.error = None;
+                }
+                _ => {}
+            },
+            _ => {
+                let changed = match form.focus {
+                    0 => edit_text_input(&mut form.id, &mut form.id_cursor, &key, true),
+                    2 => edit_text_input(&mut form.target, &mut form.target_cursor, &key, true),
+                    3 => edit_text_input(
+                        &mut form.key_values,
+                        &mut form.key_values_cursor,
+                        &key,
+                        true,
+                    ),
+                    4 => edit_text_input(&mut form.agents, &mut form.agents_cursor, &key, true),
+                    _ => None,
+                };
+                if let Some(true) = changed {
+                    form.error = None;
+                }
+            }
+        }
+        self.mcp_add = Some(form);
+    }
+
+    fn handle_hook_add_key(&mut self, key: KeyEvent) {
+        let Some(mut form) = self.hook_add.take() else {
+            self.modal = None;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+                return;
+            }
+            KeyCode::Enter => {
+                self.hook_add = Some(form);
+                self.submit_hook_add();
+                return;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                form.focus = (form.focus + 1) % 5;
+                form.error = None;
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.focus = (form.focus + 4) % 5;
+                form.error = None;
+            }
+            _ if form.focus == 1 => match key.code {
+                KeyCode::Left => {
+                    let idx = HookEvent::ALL
+                        .iter()
+                        .position(|e| *e == form.event)
+                        .unwrap_or(0);
+                    form.event =
+                        HookEvent::ALL[(idx + HookEvent::ALL.len() - 1) % HookEvent::ALL.len()];
+                    form.error = None;
+                }
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    let idx = HookEvent::ALL
+                        .iter()
+                        .position(|e| *e == form.event)
+                        .unwrap_or(0);
+                    form.event = HookEvent::ALL[(idx + 1) % HookEvent::ALL.len()];
+                    form.error = None;
+                }
+                _ => {}
+            },
+            _ => {
+                let changed = match form.focus {
+                    0 => edit_text_input(&mut form.id, &mut form.id_cursor, &key, true),
+                    2 => edit_text_input(&mut form.matcher, &mut form.matcher_cursor, &key, true),
+                    3 => edit_text_input(&mut form.command, &mut form.command_cursor, &key, true),
+                    4 => edit_text_input(&mut form.agents, &mut form.agents_cursor, &key, true),
+                    _ => None,
+                };
+                if let Some(true) = changed {
+                    form.error = None;
+                }
+            }
+        }
+        self.hook_add = Some(form);
+    }
+
+    fn submit_mcp_add(&mut self) {
+        let Some(form) = self.mcp_add.clone() else {
+            return;
+        };
+        let parsed = (|| -> Result<(String, McpServerSpec), String> {
+            let id = form.id.trim().to_string();
+            let exists = self
+                .status
+                .as_ref()
+                .map(|status| status.mcp_rows.iter().any(|row| row.mcp_id == id))
+                .unwrap_or_else(|| {
+                    self.base_manifest_path()
+                        .and_then(|path| Manifest::load(&path).ok())
+                        .is_some_and(|manifest| manifest.mcp.contains_key(&id))
+                });
+            if exists {
+                return Err(format!(
+                    "MCP server '{id}' already exists; choose a different ID or remove it first"
+                ));
+            }
+            let kv = parse_kv_pairs_input(&form.key_values)?;
+            let selection = parse_agent_selection_input(&form.agents, &self.all_agents)?;
+            let (command, args, url, env, headers) = match form.transport {
+                McpTransport::Stdio => {
+                    let mut parts = parse_command_line(&form.target)?;
+                    if parts.is_empty() {
+                        return Err("command is required for a stdio MCP server".to_string());
+                    }
+                    let command = parts.remove(0);
+                    let env = if kv.is_empty() { None } else { Some(kv) };
+                    (
+                        Some(command),
+                        if parts.is_empty() { None } else { Some(parts) },
+                        None,
+                        env,
+                        None,
+                    )
+                }
+                McpTransport::Http | McpTransport::Sse => {
+                    let url = form.target.trim().to_string();
+                    if url.is_empty() {
+                        return Err("URL is required for an HTTP/SSE MCP server".to_string());
+                    }
+                    let headers = if kv.is_empty() { None } else { Some(kv) };
+                    (None, None, Some(url), None, headers)
+                }
+            };
+            let spec = McpServerSpec {
+                transport: Some(form.transport),
+                command,
+                args,
+                url,
+                headers,
+                env,
+                agents: Some(selection),
+                enabled: None,
+                allow_missing_binary: form.allow_missing_binary,
+            };
+            skm_core::adapters::mcp::validate_mcp_spec(&id, &spec).map_err(|e| e.to_string())?;
+            if form.transport == McpTransport::Stdio
+                && !form.allow_missing_binary
+                && let Some(command) = spec.command.as_deref()
+                && !command.contains("${")
+                && skm_core::adapters::mcp::mcp_command_on_path_in(
+                    &spec,
+                    self.workspace_root.as_deref().or(Some(self.cwd.as_path())),
+                ) == Some(false)
+            {
+                return Err(format!(
+                    "command '{command}' was not found on PATH; install it first or use a command available to agents"
+                ));
+            }
+            Ok((id, spec))
+        })();
+        match parsed {
+            Ok((id, spec)) => {
+                let Some(path) = self.base_manifest_path() else {
+                    if let Some(form) = self.mcp_add.as_mut() {
+                        form.error = Some("No manifest available for the current scope".into());
+                    }
+                    return;
+                };
+                self.push_undo_snapshot(&path);
+                if let Err(e) = upsert_mcp_in_manifest(&path, &id, &spec) {
+                    self.undo_stack.pop();
+                    if let Some(form) = self.mcp_add.as_mut() {
+                        form.error = Some(e.to_string());
+                    }
+                    return;
+                }
+                let _ = skm_core::mcp_health::clear_cached_mcp_health(
+                    &self.paths,
+                    self.scope,
+                    self.workspace_root.as_deref(),
+                    &id,
+                );
+                self.modal = None;
+                self.mcp_add = None;
+                self.after_manifest_edit();
+                self.toast_info(format!("Added MCP server '{id}'"));
+            }
+            Err(e) => {
+                if let Some(form) = self.mcp_add.as_mut() {
+                    form.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn submit_hook_add(&mut self) {
+        let Some(form) = self.hook_add.clone() else {
+            return;
+        };
+        let parsed = (|| -> Result<(String, HookSpec), String> {
+            let id = form.id.trim().to_string();
+            skm_core::store::validate_skill_id(&id).map_err(|e| e.to_string())?;
+            let command = form.command.trim().to_string();
+            if command.is_empty() {
+                return Err("command is required for a native hook".to_string());
+            }
+            if skm_core::adapters::mcp::detect_raw_secret_in_value(&command).is_some() {
+                return Err(
+                    "command appears to contain a raw secret token; use an ${ENV_VAR} environment reference instead"
+                        .to_string(),
+                );
+            }
+            let selection = parse_agent_selection_input(&form.agents, &self.all_agents)?;
+            let matcher = form.matcher.trim();
+            let spec = HookSpec {
+                kind: Some(HookKind::Command),
+                event: Some(form.event),
+                matcher: (!matcher.is_empty()).then(|| matcher.to_string()),
+                command: Some(command),
+                agents: Some(selection),
+                ..Default::default()
+            };
+            Ok((id, spec))
+        })();
+        match parsed {
+            Ok((id, spec)) => {
+                let Some(path) = self.base_manifest_path() else {
+                    if let Some(form) = self.hook_add.as_mut() {
+                        form.error = Some("No manifest available for the current scope".into());
+                    }
+                    return;
+                };
+                self.push_undo_snapshot(&path);
+                if let Err(e) = upsert_hook_in_manifest(&path, &id, &spec) {
+                    self.undo_stack.pop();
+                    if let Some(form) = self.hook_add.as_mut() {
+                        form.error = Some(e.to_string());
+                    }
+                    return;
+                }
+                self.modal = None;
+                self.hook_add = None;
+                self.after_manifest_edit();
+                self.toast_info(format!("Added native hook '{id}'"));
+            }
+            Err(e) => {
+                if let Some(form) = self.hook_add.as_mut() {
+                    form.error = Some(e);
+                }
+            }
+        }
+    }
+
     fn handle_matrix_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('d') {
@@ -4073,6 +4505,13 @@ impl App {
     }
 
     fn handle_mcp_key(&mut self, key: KeyEvent) {
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('+') | KeyCode::Char('n'))
+        {
+            self.open_mcp_add_form();
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('d') {
             self.scroll_preview(10);
@@ -4800,6 +5239,149 @@ fn summarize_applied_ops(plan: &SyncPlan) -> Option<String> {
     Some(out)
 }
 
+fn cycle_mcp_transport(current: McpTransport, forward: bool) -> McpTransport {
+    const ORDER: [McpTransport; 3] = [McpTransport::Stdio, McpTransport::Http, McpTransport::Sse];
+    let idx = ORDER.iter().position(|t| *t == current).unwrap_or(0);
+    if forward {
+        ORDER[(idx + 1) % ORDER.len()]
+    } else {
+        ORDER[(idx + ORDER.len() - 1) % ORDER.len()]
+    }
+}
+
+fn parse_kv_pairs_input(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    let mut starts = Vec::new();
+    for i in 0..chars.len() {
+        let prev = i
+            .checked_sub(1)
+            .and_then(|idx| chars.get(idx))
+            .map(|(_, c)| *c);
+        let boundary = i == 0 || prev.is_some_and(|c| matches!(c, ',' | ';') || c.is_whitespace());
+        if !boundary {
+            continue;
+        }
+        // A new pair starts only when a key-like token is followed by '='; values may then
+        // contain commas, semicolons, and spaces (e.g. PATH lists or Accept headers).
+        let mut j = i;
+        while j < chars.len() {
+            let c = chars[j].1;
+            if matches!(c, '=' | ',' | ';') || c.is_whitespace() {
+                break;
+            }
+            j += 1;
+        }
+        if j == i {
+            continue;
+        }
+        let mut k = j;
+        while k < chars.len() && chars[k].1 == ' ' {
+            k += 1;
+        }
+        if k < chars.len() && chars[k].1 == '=' {
+            starts.push(chars[i].0);
+        }
+    }
+    if starts.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        return Err(format!(
+            "expected KEY=value pairs separated by commas, semicolons, or spaces (got '{trimmed}')"
+        ));
+    }
+    let mut map = BTreeMap::new();
+    for (idx, start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(raw.len());
+        let segment = raw[*start..end]
+            .trim()
+            .trim_end_matches([',', ';'])
+            .trim_end();
+        let Some((key, value)) = segment.split_once('=') else {
+            return Err(format!("expected KEY=value pair (got '{segment}')"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("environment/header name cannot be empty".to_string());
+        }
+        map.insert(key.to_string(), value.trim().to_string());
+    }
+    Ok(map)
+}
+
+fn parse_command_line(raw: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\\' => match chars.peek().copied() {
+                Some(next)
+                    if next == '\\' || next == '\'' || next == '"' || next.is_whitespace() =>
+                {
+                    chars.next();
+                    current.push(next);
+                }
+                _ => current.push('\\'),
+            },
+            None if c.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in command".to_string());
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+fn parse_agent_selection_input(
+    raw: &str,
+    all_agents: &[ResolvedAgent],
+) -> Result<AgentSelection, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(AgentSelection::All);
+    }
+    let mut ids = Vec::new();
+    for part in trimmed.split(',') {
+        let id = part.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id.eq_ignore_ascii_case("all") {
+            return Ok(AgentSelection::All);
+        }
+        if !all_agents.iter().any(|a| a.id() == id) {
+            let known = all_agents
+                .iter()
+                .map(|a| a.id())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("unknown agent '{id}'; known agents: {known}"));
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty() {
+        Ok(AgentSelection::All)
+    } else {
+        Ok(AgentSelection::Only(ids))
+    }
+}
+
 pub fn toggle_agent_in_selection(selection: &AgentSelection, agent_id: &str) -> AgentSelection {
     match selection {
         AgentSelection::All => AgentSelection::Exclude(vec![agent_id.to_string()]),
@@ -5118,6 +5700,36 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn parse_command_line_preserves_windows_paths() {
+        assert_eq!(
+            parse_command_line("npx -y pkg C:\\Users\\me\\proj").unwrap(),
+            vec!["npx", "-y", "pkg", "C:\\Users\\me\\proj"]
+        );
+        assert_eq!(
+            parse_command_line("\"C:\\Program Files\\tool.exe\" --flag").unwrap(),
+            vec!["C:\\Program Files\\tool.exe", "--flag"]
+        );
+        assert_eq!(
+            parse_command_line("cmd arg\\ with\\ spaces").unwrap(),
+            vec!["cmd", "arg with spaces"]
+        );
+    }
+
+    #[test]
+    fn parse_kv_pairs_preserves_values_with_punctuation_and_handles_pasted_lines() {
+        let pairs = parse_kv_pairs_input(
+            "PATH=/usr/bin;/usr/local/bin, Accept=application/json, text/event-stream",
+        )
+        .unwrap();
+        assert_eq!(pairs["PATH"], "/usr/bin;/usr/local/bin");
+        assert_eq!(pairs["Accept"], "application/json, text/event-stream");
+        let pasted = parse_kv_pairs_input("TOKEN=a, OTHER=b C=d").unwrap();
+        assert_eq!(pasted["TOKEN"], "a");
+        assert_eq!(pasted["OTHER"], "b");
+        assert_eq!(pasted["C"], "d");
     }
 
     #[test]
