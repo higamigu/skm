@@ -180,7 +180,7 @@ fn default_preset_path() -> String {
     "preset.toml".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SkillSpec {
     #[serde(default)]
     pub source: Option<String>,
