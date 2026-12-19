@@ -2210,7 +2210,7 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
     if rows_data.is_empty() {
         frame.render_widget(
             Paragraph::new(
-                "No MCP servers configured.\nRun `skm mcp add <id> -- <cmd> [args...]` or `skm mcp add <id> https://...`.",
+                "No MCP servers configured.\nPress + (or n) to add one here, or run `skm mcp add <id> -- <cmd> [args...]` / `skm mcp add <id> https://...`.",
             )
             .style(Style::default().fg(Color::DarkGray))
             .wrap(Wrap { trim: true }),
@@ -3038,6 +3038,7 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
         ),
         Tab::Mcp => (
             &[
+                "+ add",
                 "Space toggle",
                 "a all",
                 "d remove",
@@ -3176,6 +3177,8 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::UpdateReview => render_update_review_modal(frame, app, area),
         ModalState::RecipeConfirm => render_recipe_confirm_modal(frame, app, area),
         ModalState::ImportPreview => render_import_preview_modal(frame, app, area),
+        ModalState::McpAdd => render_mcp_add_modal(frame, app, area),
+        ModalState::HookAdd => render_hook_add_modal(frame, app, area),
     }
 }
 
@@ -3272,6 +3275,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         section("MCP (5) & Hooks (6)"),
         Line::from("  MCP: h/j/k/l       Navigate MCP servers and agent columns"),
         Line::from("  MCP: Space / a     Toggle server for focused agent / all MCP agents"),
+        Line::from("  MCP: + / n         Open the Add MCP Server form"),
         Line::from("  MCP: d / Enter,p   Remove focused MCP server / toggle preview"),
         Line::from("  Hooks: h/j/k/l     Navigate hooks/recipes and agent columns"),
         Line::from("  Hooks: Space / a   Toggle hook for agent (or enable recipe) / all agents"),
@@ -3884,6 +3888,245 @@ fn render_source_picker(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Yellow),
         ))),
         chunks[1],
+    );
+}
+
+fn mcp_transport_label(transport: McpTransport) -> &'static str {
+    match transport {
+        McpTransport::Stdio => "command (stdio)",
+        McpTransport::Http => "HTTP (URL)",
+        McpTransport::Sse => "SSE (URL)",
+    }
+}
+
+fn form_input_line(label: &str, text: &str, cursor: usize, focused: bool) -> Line<'static> {
+    let (before, after) = input_cursor_parts(text, cursor);
+    let label_style = if focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let mut spans = vec![
+        Span::styled(if focused { "> " } else { "  " }, label_style),
+        Span::styled(format!("{label}: "), label_style),
+        Span::raw(before),
+    ];
+    if focused {
+        spans.push(Span::styled("▌", Style::default().fg(Color::Yellow)));
+    }
+    spans.push(Span::raw(after));
+    Line::from(spans)
+}
+
+fn form_scope_line(app: &App) -> Line<'static> {
+    let scope_label = match app.scope {
+        LedgerScope::Global => "Global".to_string(),
+        LedgerScope::Project => match app.workspace_root.as_deref() {
+            Some(ws) => format!("Project ({})", ws.display()),
+            None => "Project".to_string(),
+        },
+    };
+    Line::from(vec![
+        Span::styled("Scope: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            scope_label,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+fn render_mcp_add_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.mcp_add else {
+        return;
+    };
+    let rect = centered_rect(76, 72, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered().title(" Add MCP Server ");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut lines = vec![form_scope_line(app), Line::from("")];
+    lines.push(form_input_line(
+        "ID",
+        &form.id,
+        form.id_cursor,
+        form.focus == 0,
+    ));
+    let type_focused = form.focus == 1;
+    let type_style = if type_focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if type_focused { "> " } else { "  " }, type_style),
+        Span::styled("Type: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "{}  (Left/Right or Space changes)",
+                mcp_transport_label(form.transport)
+            ),
+            type_style,
+        ),
+    ]));
+    let target_label = if form.transport == McpTransport::Stdio {
+        "Command + args"
+    } else {
+        "URL"
+    };
+    lines.push(form_input_line(
+        target_label,
+        &form.target,
+        form.target_cursor,
+        form.focus == 2,
+    ));
+    let kv_label = if form.transport == McpTransport::Stdio {
+        "Env vars (KEY=value, ...)"
+    } else {
+        "Headers (Key=value, ...)"
+    };
+    lines.push(form_input_line(
+        kv_label,
+        &form.key_values,
+        form.key_values_cursor,
+        form.focus == 3,
+    ));
+    lines.push(Line::from(Span::styled(
+        "  Reference secrets as ${ENV_VAR}; raw token literals are rejected. Separate pairs with commas.",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(form_input_line(
+        "Agents (blank = all)",
+        &form.agents,
+        form.agents_cursor,
+        form.focus == 4,
+    ));
+    let allow_focused = form.focus == 5;
+    let allow_style = if allow_focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if allow_focused { "> " } else { "  " }, allow_style),
+        Span::styled(
+            "Allow missing command binary: ",
+            Style::default().fg(Color::Gray),
+        ),
+        Span::styled(
+            format!(
+                "{}  (Left/Right or Space changes)",
+                if form.allow_missing_binary {
+                    "yes"
+                } else {
+                    "no"
+                }
+            ),
+            allow_style,
+        ),
+    ]));
+    if let Some(err) = &form.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Tab/Up/Down: move fields · Left/Right: cursor or change type · Enter: save · Esc: cancel",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn render_hook_add_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.hook_add else {
+        return;
+    };
+    let rect = centered_rect(76, 74, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered().title(" Add Native Command Hook ");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut lines = vec![form_scope_line(app), Line::from("")];
+    lines.push(form_input_line(
+        "ID",
+        &form.id,
+        form.id_cursor,
+        form.focus == 0,
+    ));
+    let event_focused = form.focus == 1;
+    let event_style = if event_focused {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if event_focused { "> " } else { "  " }, event_style),
+        Span::styled("Event: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!("{}  (Left/Right or Space changes)", form.event.as_str()),
+            event_style,
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", form.event.description()),
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(form_input_line(
+        "Matcher (optional)",
+        &form.matcher,
+        form.matcher_cursor,
+        form.focus == 2,
+    ));
+    lines.push(form_input_line(
+        "Command",
+        &form.command,
+        form.command_cursor,
+        form.focus == 3,
+    ));
+    lines.push(Line::from(Span::styled(
+        "  Use ${ENV_VAR} references for secrets in commands.",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(form_input_line(
+        "Agents (blank = all)",
+        &form.agents,
+        form.agents_cursor,
+        form.focus == 4,
+    ));
+    if let Some(err) = &form.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Tab/Up/Down: move fields · Left/Right: cursor or change event · Enter: save · Esc: cancel",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
     );
 }
 
