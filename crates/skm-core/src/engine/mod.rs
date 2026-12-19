@@ -671,6 +671,45 @@ impl Engine {
         })
     }
 
+    fn operation_lock_path(&self, scope: LedgerScope, workspace_root: Option<&Path>) -> PathBuf {
+        let key = match scope {
+            LedgerScope::Global => "global".to_string(),
+            LedgerScope::Project => {
+                let raw = workspace_root.unwrap_or_else(|| Path::new("."));
+                let normalized = std::fs::canonicalize(raw)
+                    .unwrap_or_else(|_| crate::config::normalize_lexical_path(raw));
+                let digest = blake3::hash(normalized.to_string_lossy().as_bytes()).to_hex();
+                format!("project-{}", &digest[..16])
+            }
+        };
+        self.paths
+            .data_dir
+            .join("locks")
+            .join(format!("{key}.lock"))
+    }
+
+    /// Acquires the engine-level operation lock for a scope/workspace so concurrent
+    /// sync/import/manifest writes serialize instead of racing each other.
+    pub(crate) fn acquire_operation_lock(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Result<StateLock> {
+        StateLock::acquire(&self.operation_lock_path(scope, workspace_root))
+    }
+
+    fn acquire_operation_lock_for_manifest(&self, target_manifest: &Path) -> Result<StateLock> {
+        if target_manifest == self.paths.global_manifest_file()
+            || target_manifest == self.paths.global_local_manifest_file()
+        {
+            return self.acquire_operation_lock(LedgerScope::Global, None);
+        }
+        let workspace_root = target_manifest
+            .parent()
+            .ok_or_else(|| SkmError::InvalidArgument("manifest path has no parent".into()))?;
+        self.acquire_operation_lock(LedgerScope::Project, Some(workspace_root))
+    }
+
     pub fn manifest_paths(
         &self,
         scope: LedgerScope,
@@ -1190,6 +1229,11 @@ impl Engine {
     where
         F: FnMut(SyncProgress),
     {
+        let _operation_lock = if !opts.dry_run {
+            Some(self.acquire_operation_lock(scope, workspace_root)?)
+        } else {
+            None
+        };
         let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
         self.validate_config_agent_overrides(&agents)?;
         if let Some(filter) = &opts.agent_filter {
@@ -4001,6 +4045,8 @@ impl Engine {
         from_existing: Option<&str>,
         selected_skill_ids: Option<&[String]>,
     ) -> Result<Vec<String>> {
+        let _operation_lock =
+            self.acquire_operation_lock(LedgerScope::Project, Some(workspace_root))?;
         let manifest_path = workspace_root.join("skm.toml");
         let mode = match from_existing {
             Some(mode) if mode == "adopt" || mode == "import" => mode,
@@ -4877,6 +4923,7 @@ impl Engine {
     /// [`SkmError::SkillIdConflict`] (writing nothing) when a planned ID already exists
     /// from a different origin in either manifest file of the scope.
     pub fn apply_skill_add_plan(&self, plan: &SkillAddPlan, replace: bool) -> Result<Vec<String>> {
+        let _operation_lock = self.acquire_operation_lock_for_manifest(&plan.target_manifest)?;
         check_skill_source_conflicts(
             &plan.target_manifest,
             &plan.sibling_manifest,
@@ -4969,6 +5016,7 @@ impl Engine {
         } else {
             base_path
         };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         crate::manifest::upsert_preset_in_manifest(&target_manifest, preset_id, spec)?;
         Ok(preset_id.to_string())
     }
@@ -5008,6 +5056,7 @@ impl Engine {
             &base_path
         };
 
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         let base_m = Manifest::load(&base_path)?;
         let local_m = if local_path.exists() {
             Some(Manifest::load(&local_path)?)
@@ -5341,6 +5390,7 @@ impl Engine {
             &base_path
         };
 
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         let _lock = StateLock::acquire(&self.paths.ledger_lock_file())?;
         let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
 
@@ -5509,6 +5559,7 @@ impl Engine {
         } else {
             base_path
         };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         upsert_mcp_in_manifest(&target_manifest, mcp_id, spec)
     }
 
@@ -5526,6 +5577,7 @@ impl Engine {
         } else {
             base_path
         };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         let removed = remove_mcp_from_manifest(&target_manifest, mcp_id)?;
         if !removed {
             let m = Manifest::load(&target_manifest)?;
@@ -5598,6 +5650,7 @@ impl Engine {
         } else {
             base_path
         };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         upsert_hook_in_manifest(&target_manifest, hook_id, spec)
     }
 
@@ -5615,6 +5668,7 @@ impl Engine {
         } else {
             base_path
         };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         let removed = remove_hook_from_manifest(&target_manifest, hook_id)?;
         if !removed {
             let m = Manifest::load(&target_manifest)?;
@@ -9944,6 +9998,79 @@ agents = ["claude"]
         assert_eq!(skill.skill_id, "alpha");
         assert_eq!(skill.rel_path, "./.codex/skills/alpha");
         assert_eq!(skill.found_in_agents, vec!["codex"]);
+    }
+
+    #[test]
+    fn sync_waits_for_engine_operation_lock() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let held = engine
+            .acquire_operation_lock(LedgerScope::Project, Some(&ws))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paths2 = paths.clone();
+        let ws2 = ws.clone();
+        let handle = std::thread::spawn(move || {
+            let engine = Engine::open(paths2).unwrap();
+            let result = engine
+                .sync(LedgerScope::Project, Some(&ws2), &SyncOptions::default())
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "sync must wait while the engine operation lock is held"
+        );
+        drop(held);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("sync did not finish after releasing the operation lock");
+        assert!(result.is_ok(), "{result:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn import_apply_waits_for_engine_operation_lock() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let preview =
+            crate::import::preview_import(&engine, LedgerScope::Project, Some(&ws)).unwrap();
+        let held = engine
+            .acquire_operation_lock(LedgerScope::Project, Some(&ws))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paths2 = paths.clone();
+        let ws2 = ws.clone();
+        let handle = std::thread::spawn(move || {
+            let engine = Engine::open(paths2).unwrap();
+            let result = crate::import::apply_import(
+                &engine,
+                LedgerScope::Project,
+                Some(&ws2),
+                &preview,
+                &crate::import::ImportSelection::all(),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "import apply must wait while the engine operation lock is held"
+        );
+        drop(held);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("import apply did not finish after releasing the operation lock");
+        assert!(result.is_ok(), "{result:?}");
+        handle.join().unwrap();
     }
 
     #[test]
