@@ -3221,6 +3221,12 @@ fn cmd_status(
                     "Legend: ● linked (live link — symlink or junction) · ◐ copy (managed copy) · ⫘ shared (via .agents/skills) · ◇ pending · ⚠ conflict · ○ off"
                 )
             );
+            println!(
+                "{}",
+                ansi.dim(
+                    "Tip: run `skm show <id>` for full provenance, files, and SKILL.md contents."
+                )
+            );
             if any_copied {
                 if !no_symlink_copy_agents.is_empty() {
                     let (verb, neg) = if no_symlink_copy_agents.len() == 1 {
@@ -3680,6 +3686,13 @@ fn format_status_provenance(row: &skm_core::engine::SkillStatusRow) -> String {
             sanitize_remote_text(&shorten_source(src))
         };
         parts.push(shortened);
+    }
+    if let Some(author) = &row.author {
+        parts.push(format!("by {}", sanitize_remote_text(author)));
+    }
+    if let Some(commit) = &row.locked_commit {
+        let short: String = commit.chars().take(7).collect();
+        parts.push(format!("commit:{short}"));
     }
     if parts.is_empty() {
         "-".to_string()
@@ -4701,6 +4714,9 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
         }
         if let Some(sub) = &info.subpath {
             parts.push(format!("subpath: {}", sanitize_remote_text(sub)));
+        }
+        if let Some(author) = &info.author {
+            parts.push(format!("author: {}", sanitize_remote_text(author)));
         }
         if let Some(commit) = &info.locked_commit {
             let short: String = commit.chars().take(10).collect();

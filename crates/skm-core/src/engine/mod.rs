@@ -148,6 +148,8 @@ pub struct SkillStatusRow {
     pub is_local_override: bool,
     pub locked_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
@@ -673,6 +675,8 @@ pub struct SkillInspection {
     pub agents: AgentSelection,
     pub active_agents: Vec<String>,
     pub locked_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub content_hash: Option<String>,
     pub materialized_dir: Option<PathBuf>,
     pub is_store_copy: bool,
@@ -1787,6 +1791,7 @@ impl Engine {
         for (skill_id, entry) in &resolved.skills {
             let locked = lockfile.find_skill(skill_id);
             let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
+            let author = locked.and_then(|l| l.author.clone());
 
             let expected_source_dir: Option<PathBuf> = if let Some(local_raw) = &entry.spec.path {
                 let resolved_local = resolve_local_path(&base_dir, local_raw);
@@ -1922,6 +1927,7 @@ impl Engine {
                 from_preset: entry.from_preset.clone(),
                 is_local_override: entry.is_local_override,
                 locked_commit,
+                author,
                 source: entry
                     .spec
                     .path
@@ -5263,6 +5269,7 @@ impl Engine {
 
         let locked = lockfile.find_skill(skill_id);
         let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
+        let author = locked.and_then(|l| l.author.clone());
         let content_hash = locked.map(|l| l.content_hash.clone());
         let store_path = locked
             .map(|l| self.store.blob_path_for_hash(&l.content_hash))
@@ -5425,6 +5432,7 @@ impl Engine {
             agents,
             active_agents,
             locked_commit,
+            author,
             content_hash,
             materialized_dir,
             is_store_copy,
@@ -8822,6 +8830,39 @@ agents = ["claude"]
             events
                 .iter()
                 .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3))
+        );
+    }
+
+    #[test]
+    fn status_and_inspection_surface_lockfile_author_and_commit() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[skills.alpha]\nsource = \"https://github.com/alice/repo.git\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.lock"),
+            "schema_version = 1\ngenerated_by = \"skm\"\n\n[[skills]]\nid = \"alpha\"\nsource_kind = \"git\"\nsource = \"https://github.com/alice/repo.git\"\nresolved_commit = \"abcdef1234567890abcdef1234567890abcdef12\"\ncontent_hash = \"blake3:deadbeef\"\nskill_name = \"alpha\"\nauthor = \"alice\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        let row = status.rows.iter().find(|r| r.skill_id == "alpha").unwrap();
+        assert_eq!(row.author.as_deref(), Some("alice"));
+        assert_eq!(
+            row.locked_commit.as_deref(),
+            Some("abcdef1234567890abcdef1234567890abcdef12")
+        );
+        let inspected = engine
+            .inspect_skill(LedgerScope::Project, Some(&ws), "alpha")
+            .unwrap();
+        assert_eq!(inspected.author.as_deref(), Some("alice"));
+        assert_eq!(
+            inspected.locked_commit.as_deref(),
+            Some("abcdef1234567890abcdef1234567890abcdef12")
         );
     }
 
