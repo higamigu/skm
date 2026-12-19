@@ -268,10 +268,12 @@ Static catalog example:
 }
 ```
 
-Search and add:
+Search, browse, and add:
 
 ```bash
 skm search deploy --json
+skm search --list                 # browse enabled static catalogs (up to --limit each)
+skm search --list --tag infra     # filter static catalogs by tag
 skm add registry:company/internal-deploy
 skm add internal-deploy
 ```
@@ -332,7 +334,7 @@ Layout summary:
 | `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |
 | `skm update [id]` (`up`) | Fetch upstream changes, update lockfile, re-sync; `--check`, `-n`/`--dry-run`, `--scope`, `-g`/`--global`, `--json` |
 | `skm status` (`ls`, `list`) | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `-g`/`--global`, `--all` (include undetected project-visible agents), `--json` |
-| `skm search <query>` (`find`) | Search enabled registries; `--limit`, `--json` |
+| `skm search [query]` (`find`) | Search enabled registries, or browse enabled static catalogs without a keyword (up to `--limit` per catalog; public community index needs a 2+ character keyword); `--list`, `--tag <tag>` (static catalogs), `--limit`, `--json` |
 | `skm agents` | List agents, detection status, and paths, and manage overrides; `--all`, `-v`/`--verbose` (show matched probes), `--pin`, `--ignore`, `--reset`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |

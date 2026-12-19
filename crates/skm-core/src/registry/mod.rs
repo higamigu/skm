@@ -281,6 +281,38 @@ impl StaticCatalogProvider {
         Ok(parsed.skills)
     }
 
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RegistryEntry>> {
+        let q = query.trim().to_ascii_lowercase();
+        let wanted_tag = tag
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase);
+        let entries = self.load_entries()?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| {
+                q.is_empty()
+                    || e.id.to_ascii_lowercase().contains(&q)
+                    || e.name.to_ascii_lowercase().contains(&q)
+                    || e.description
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
+                    || e.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+            })
+            .filter(|e| {
+                wanted_tag
+                    .as_ref()
+                    .is_none_or(|tag| e.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)))
+            })
+            .take(limit)
+            .collect())
+    }
+
     pub fn find_entry(&self, id_or_name: &str) -> Result<RegistryEntry> {
         let entries = self.load_entries()?;
         entries
@@ -303,21 +335,7 @@ impl RegistryProvider for StaticCatalogProvider {
     }
 
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistryEntry>> {
-        let q = query.trim().to_ascii_lowercase();
-        let entries = self.load_entries()?;
-        Ok(entries
-            .into_iter()
-            .filter(|e| {
-                q.is_empty()
-                    || e.id.to_ascii_lowercase().contains(&q)
-                    || e.name.to_ascii_lowercase().contains(&q)
-                    || e.description
-                        .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
-                    || e.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
-            })
-            .take(limit)
-            .collect())
+        self.search_filtered(query, None, limit)
     }
 
     async fn resolve(&self, skill_id: &str) -> Result<SkillSourceSpec> {
@@ -1356,7 +1374,7 @@ impl RegistryProvider for CommunityIndexProvider {
     }
 
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistryEntry>> {
-        if !self.enabled {
+        if !self.enabled || query.trim().chars().count() < 2 {
             return Ok(Vec::new());
         }
         if let Some(path) = self.cache_path.clone() {
@@ -1467,10 +1485,14 @@ impl RegistryManager {
         &self,
         source: &RegistrySourceConfig,
         query: &str,
+        tag: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RegistryEntry>> {
         match classify_provider_kind(source) {
             RegistryProviderKind::Community => {
+                if tag.is_some_and(|t| !t.trim().is_empty()) || query.trim().chars().count() < 2 {
+                    return Ok(Vec::new());
+                }
                 let provider = self.community_provider(source);
                 let mut entries = provider.search(query, limit).await?;
                 let enrich_count = entries.len().min(MAX_ENRICH_ENTRIES);
@@ -1514,6 +1536,16 @@ impl RegistryManager {
 
     /// Searches all enabled registries concurrently, returning hits in configured priority order.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistrySearchHit>> {
+        self.search_filtered(query, None, limit).await
+    }
+
+    /// Searches all enabled registries, optionally keeping only entries carrying `tag`.
+    pub async fn search_filtered(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RegistrySearchHit>> {
         let config_path = self.paths.config_file();
         for source in &self.registries.sources {
             if source.enabled {
@@ -1533,7 +1565,7 @@ impl RegistryManager {
         let results = join_all(enabled_sources.iter().map(|source| async move {
             (
                 source.id.as_str(),
-                self.search_source(source, query, limit).await,
+                self.search_source(source, query, tag, limit).await,
             )
         }))
         .await;
@@ -2025,6 +2057,46 @@ default_ref = "main"
     }
 
     #[tokio::test]
+    async fn static_catalog_tag_filter_applies_before_limit() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.json");
+        let skills: Vec<serde_json::Value> = (0..4)
+            .map(|idx| {
+                serde_json::json!({
+                    "id": format!("skill-{idx}"),
+                    "name": format!("Skill {idx}"),
+                    "description": format!("Entry {idx}"),
+                    "tags": if idx == 3 { vec!["rare"] } else { vec!["common"] },
+                    "source": format!("github:org/skill-{idx}")
+                })
+            })
+            .collect();
+        std::fs::write(
+            &catalog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "Tagged Catalog",
+                "skills": skills
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "tagcat",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let hits = mgr.search_filtered("", Some("rare"), 1).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.id, "skill-3");
+    }
+
+    #[tokio::test]
     async fn manager_resolves_bare_references_by_config_order() {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(&tmp);
@@ -2209,6 +2281,31 @@ default_ref = "main"
             .await
             .unwrap();
         assert_eq!(resolved.entry.id, "http-skill");
+    }
+
+    #[tokio::test]
+    async fn community_search_skips_empty_short_queries_and_tag_filters() {
+        let provider =
+            CommunityIndexProvider::new("community".into(), "http://127.0.0.1:1".into(), true)
+                .unwrap();
+        assert!(provider.search("", 10).await.unwrap().is_empty());
+        assert!(provider.search("a", 10).await.unwrap().is_empty());
+
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mgr = manager(
+            &paths,
+            vec![source("community", "skills_sh", "http://127.0.0.1:1")],
+            true,
+        );
+        assert!(mgr.search("", 10).await.unwrap().is_empty());
+        assert!(mgr.search("a", 10).await.unwrap().is_empty());
+        assert!(
+            mgr.search_filtered("deploy", Some("infra"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

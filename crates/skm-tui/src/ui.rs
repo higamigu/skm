@@ -1134,12 +1134,30 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
             results_inner,
         );
     } else if app.discover.results.is_empty() {
-        frame.render_widget(
-            Paragraph::new(
-                "Type a keyword to search registries, or paste `owner/repo`, a GitHub URL, `./local-path`, or `preset:<url>` and press Enter.\nPress Esc (when empty) to return to Matrix, or Ctrl+u for the dedicated source box.",
+        let community_line = if app.discover.public_index_enabled {
+            "public community index (skills.sh): enabled"
+        } else {
+            "public community index (skills.sh): disabled"
+        };
+        let team_line = if app.discover.team_catalogs.is_empty() {
+            "team/private catalogs: none configured".to_string()
+        } else {
+            format!(
+                "team/private catalogs: {}",
+                skm_core::registry::sanitize_remote_text(&app.discover.team_catalogs.join(", "))
             )
-            .style(Style::default().fg(Color::DarkGray))
-            .wrap(Wrap { trim: true }),
+        };
+        let empty = format!(
+            "Starter searches (examples, run against enabled sources): pdf · code-review · frontend-design · testing\n\
+             Featured public repo example (direct Git source): anthropics/skills\n\
+             Enabled sources: {community_line}; {team_line}\n\
+             Or paste a source: https://github.com/owner/repo · ./local-skill · preset:<url>\n\
+             Type a keyword and press Enter, or Esc (when empty) to return to Matrix."
+        );
+        frame.render_widget(
+            Paragraph::new(empty)
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true }),
             results_inner,
         );
     } else {
@@ -2751,6 +2769,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(
             "  Type + Enter       Search registries or paste owner/repo, URL, ./path, preset:<url>",
         ),
+        Line::from("  Empty state        Starter queries, featured repos, and source examples"),
         Line::from("  Up/Down / Ctrl+u   Select result / toggle Search vs Direct Source input"),
         Line::from("  Ctrl+p             Toggle pre-install preview (metadata + SKILL.md)"),
         Line::from("  After install      Press u on Matrix to undo (session-only history)"),
