@@ -897,6 +897,13 @@ enabled = true
     pump(&mut app, &mut worker).await;
 
     press(&mut app, KeyCode::Char('2'));
+    let empty_screen = render_text(&app, 140, 35);
+    assert!(empty_screen.contains("Starter searches"), "{empty_screen}");
+    assert!(empty_screen.contains("pdf"), "{empty_screen}");
+    assert!(
+        empty_screen.contains("public community index"),
+        "{empty_screen}"
+    );
     type_text(&mut app, "remote");
     app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
     pump(&mut app, &mut worker).await;
