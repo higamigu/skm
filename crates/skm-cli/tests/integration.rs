@@ -2888,6 +2888,42 @@ supported_agents = ["claude"]
 
 #[cfg(unix)]
 #[test]
+fn sync_installs_inline_recipe_with_yes_without_missing_recipe_lookup_failure() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[hooks.mytool]
+kind = "recipe"
+binary = "sh"
+install_cmd = ["sh", "-c", "true"]
+uninstall_cmd = ["sh", "-c", "true"]
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let sync = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        sync.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn sync_prompts_before_running_newly_configured_recipe_install() {
     let env = TestEnv::new();
     env.write_config(

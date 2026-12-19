@@ -7,6 +7,7 @@ use crate::ledger::LedgerScope;
 use crate::manifest::{McpServerSpec, McpTransport};
 use crate::registry::sanitize_remote_text;
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -113,7 +114,7 @@ pub fn record_mcp_health_result(
     workspace_root: Option<&Path>,
     report: &McpHealthReport,
 ) -> Result<()> {
-    let mut cache = load_mcp_health_cache(paths)?;
+    let mut cache = load_mcp_health_cache(paths).unwrap_or_default();
     let ws = normalized_workspace(workspace_root);
     cache.entries.retain(|entry| {
         !(entry.scope == scope
@@ -135,7 +136,7 @@ pub fn clear_cached_mcp_health(
     workspace_root: Option<&Path>,
     mcp_id: &str,
 ) -> Result<()> {
-    let mut cache = load_mcp_health_cache(paths)?;
+    let mut cache = load_mcp_health_cache(paths).unwrap_or_default();
     let ws = normalized_workspace(workspace_root);
     let before = cache.entries.len();
     cache.entries.retain(|entry| {
@@ -270,27 +271,27 @@ pub fn check_mcp_server_health_in(
                     "Endpoint URL is invalid.".to_string(),
                 );
             }
+            let redacted = redact_mcp_url(raw);
             match probe_http_initialize(spec, &expanded, timeout) {
-                Ok(()) => {
-                    let redacted = redact_mcp_url(raw);
-                    match env_warning {
-                        Some(warn) => report(
-                            McpHealthStatus::Warning,
-                            format!("Endpoint {redacted} responded to MCP initialize, but {warn}."),
-                        ),
-                        None => report(
-                            McpHealthStatus::Healthy,
-                            format!("Endpoint {redacted} responded to MCP initialize."),
-                        ),
-                    }
-                }
-                Err(reason) => report(
-                    McpHealthStatus::Unhealthy,
-                    format!(
-                        "Endpoint {} did not complete MCP initialize: {reason}.",
-                        redact_mcp_url(raw)
+                Ok(()) => match env_warning {
+                    Some(warn) => report(
+                        McpHealthStatus::Warning,
+                        format!("Endpoint {redacted} responded to MCP initialize, but {warn}."),
                     ),
-                ),
+                    None => report(
+                        McpHealthStatus::Healthy,
+                        format!("Endpoint {redacted} responded to MCP initialize."),
+                    ),
+                },
+                Err(reason) => {
+                    let safe_reason = reason.replace(&expanded, &redacted);
+                    report(
+                        McpHealthStatus::Unhealthy,
+                        format!(
+                            "Endpoint {redacted} did not complete MCP initialize: {safe_reason}."
+                        ),
+                    )
+                }
             }
         }
     }
@@ -332,51 +333,191 @@ async fn http_initialize_request(
 ) -> std::result::Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| {
             format!(
                 "failed to create HTTP client: {}",
-                sanitize_remote_text(&e.to_string())
+                sanitize_reqwest_error(e.without_url(), timeout)
             )
         })?;
     let request = initialize_request_json();
-    let mut builder = client
-        .post(url)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&request);
+    tokio::time::timeout(timeout, async {
+        if spec.transport.unwrap_or(McpTransport::Http) == McpTransport::Sse {
+            sse_initialize(&client, spec, url, &request, timeout).await
+        } else {
+            streamable_http_initialize(&client, spec, url, &request, timeout).await
+        }
+    })
+    .await
+    .map_err(|_| format!("timed out after {}s", timeout.as_secs().max(1)))?
+}
+
+fn sanitize_reqwest_error(err: reqwest::Error, timeout: Duration) -> String {
+    if err.is_timeout() {
+        format!("timed out after {}s", timeout.as_secs().max(1))
+    } else {
+        sanitize_remote_text(&err.without_url().to_string())
+    }
+}
+
+fn apply_mcp_headers(
+    mut builder: reqwest::RequestBuilder,
+    spec: &McpServerSpec,
+) -> reqwest::RequestBuilder {
     if let Some(headers) = &spec.headers {
         for (key, value) in headers {
             builder = builder.header(key.as_str(), expand_env_refs(value));
         }
     }
-    let response = builder.send().await.map_err(|e| {
-        if e.is_timeout() {
-            format!("timed out after {}s", timeout.as_secs().max(1))
-        } else {
-            sanitize_remote_text(&e.to_string())
-        }
-    })?;
+    builder
+}
+
+async fn streamable_http_initialize(
+    client: &reqwest::Client,
+    spec: &McpServerSpec,
+    url: &str,
+    request: &serde_json::Value,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let builder = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(request);
+    let response = apply_mcp_headers(builder, spec)
+        .send()
+        .await
+        .map_err(|e| sanitize_reqwest_error(e, timeout))?;
     let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP endpoint returned status {}", status.as_u16()));
+    }
     let content_type = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if content_type.contains("text/event-stream") {
+        let mut stream = response.bytes_stream();
+        let mut parser = SseParser::default();
+        let mut buffer = String::new();
+        let mut last_error = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| sanitize_reqwest_error(e, timeout))?;
+            for (event, data) in parser.push_chunk(&mut buffer, &String::from_utf8_lossy(&chunk)) {
+                if let Some(result) = handle_sse_json_event(&event, &data, &mut last_error) {
+                    return result;
+                }
+            }
+        }
+        return Err(last_error
+            .unwrap_or_else(|| "SSE response did not include an MCP JSON-RPC result".to_string()));
+    }
     let body = response
         .text()
         .await
-        .map_err(|e| sanitize_remote_text(&e.to_string()))?;
-    if !status.is_success() {
-        return Err(format!("HTTP endpoint returned status {}", status.as_u16()));
-    }
-    if content_type.contains("text/event-stream")
-        || body.lines().any(|l| l.trim_start().starts_with("data:"))
-    {
+        .map_err(|e| sanitize_reqwest_error(e, timeout))?;
+    if body.lines().any(|l| l.trim_start().starts_with("data:")) {
         parse_sse_initialize_body(&body)
     } else {
         parse_initialize_response(&body)
     }
+}
+
+async fn sse_initialize(
+    client: &reqwest::Client,
+    spec: &McpServerSpec,
+    url: &str,
+    request: &serde_json::Value,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let base_url = reqwest::Url::parse(url).map_err(|_| "Endpoint URL is invalid".to_string())?;
+    let builder = client.get(url).header("Accept", "text/event-stream");
+    let response = apply_mcp_headers(builder, spec)
+        .send()
+        .await
+        .map_err(|e| sanitize_reqwest_error(e, timeout))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("SSE endpoint returned status {}", status.as_u16()));
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("text/event-stream") {
+        return Err("SSE endpoint did not return text/event-stream".to_string());
+    }
+    let mut stream = response.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut buffer = String::new();
+    let mut endpoint_posted = false;
+    let mut last_error = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| sanitize_reqwest_error(e, timeout))?;
+        for (event, data) in parser.push_chunk(&mut buffer, &String::from_utf8_lossy(&chunk)) {
+            if !endpoint_posted && event == "endpoint" {
+                let endpoint_data = data.trim();
+                if endpoint_data.is_empty() || endpoint_data.starts_with('{') {
+                    continue;
+                }
+                let endpoint = base_url
+                    .join(endpoint_data)
+                    .map_err(|_| "SSE endpoint event contained an invalid URL".to_string())?;
+                let post = apply_mcp_headers(
+                    client
+                        .post(endpoint)
+                        .header("Content-Type", "application/json")
+                        .json(request),
+                    spec,
+                );
+                let post_response = post
+                    .send()
+                    .await
+                    .map_err(|e| sanitize_reqwest_error(e, timeout))?;
+                if !post_response.status().is_success() {
+                    return Err(format!(
+                        "SSE message endpoint returned status {}",
+                        post_response.status().as_u16()
+                    ));
+                }
+                endpoint_posted = true;
+                continue;
+            }
+            if let Some(result) = handle_sse_json_event(&event, &data, &mut last_error) {
+                return result;
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        if endpoint_posted {
+            "SSE stream ended before the initialize response".to_string()
+        } else {
+            "SSE stream ended before an endpoint event".to_string()
+        }
+    }))
+}
+
+fn handle_sse_json_event(
+    _event: &str,
+    data: &str,
+    last_error: &mut Option<String>,
+) -> Option<std::result::Result<(), String>> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" || !trimmed.starts_with('{') {
+        return None;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        *last_error = Some("SSE message was not valid JSON".to_string());
+        return None;
+    };
+    if value.get("result").is_none() && value.get("error").is_none() {
+        return None;
+    }
+    Some(parse_initialize_value(&value))
 }
 
 fn initialize_request_json() -> serde_json::Value {
@@ -393,22 +534,55 @@ fn initialize_request_json() -> serde_json::Value {
 }
 
 fn parse_sse_initialize_body(body: &str) -> std::result::Result<(), String> {
+    let mut parser = SseParser::default();
+    let mut buffer = String::new();
     let mut last_error = None;
-    for line in body.lines() {
-        let Some(data) = line.trim_start().strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        match parse_initialize_response(data) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_error = Some(err),
+    for (event, data) in parser.push_chunk(&mut buffer, &format!("{body}\n\n")) {
+        if let Some(result) = handle_sse_json_event(&event, &data, &mut last_error) {
+            return result;
         }
     }
     Err(last_error
         .unwrap_or_else(|| "SSE response did not include an MCP JSON-RPC result".to_string()))
+}
+
+#[derive(Default)]
+struct SseParser {
+    event: String,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    fn push_chunk(&mut self, buffer: &mut String, chunk: &str) -> Vec<(String, String)> {
+        buffer.push_str(chunk);
+        let mut events = Vec::new();
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            if let Some(event) = self.push_line(&line) {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    fn push_line(&mut self, line: &str) -> Option<(String, String)> {
+        if line.is_empty() {
+            if self.event.is_empty() && self.data.is_empty() {
+                return None;
+            }
+            let event = std::mem::take(&mut self.event);
+            let data = std::mem::take(&mut self.data).join("\n");
+            return Some((event, data));
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            self.event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            self.data
+                .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+        None
+    }
 }
 
 fn probe_stdio_initialize(
@@ -545,6 +719,15 @@ fn parse_initialize_response(raw: &str) -> std::result::Result<(), String> {
         let sample: String = sanitize_remote_text(line).chars().take(120).collect();
         return Err(format!("process output was not JSON (got: {sample})"));
     };
+    parse_initialize_value(&value)
+}
+
+fn parse_initialize_value(value: &serde_json::Value) -> std::result::Result<(), String> {
+    if let Some(id) = value.get("id")
+        && id != &serde_json::json!(1)
+    {
+        return Err("response id did not match the initialize request".to_string());
+    }
     if value.get("result").is_some() {
         return Ok(());
     }
@@ -724,10 +907,55 @@ mod tests {
             health.summary
         );
 
-        let sse_url = spawn_server(false, true);
+        let sse_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let write_chunk = |stream: &mut std::net::TcpStream, text: &str| {
+                let _ = write!(stream, "{:x}\r\n{}\r\n", text.len(), text);
+                let _ = stream.flush();
+            };
+            let (mut get_stream, _) = sse_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = get_stream.read(&mut buf).unwrap_or(0);
+            let get_req = String::from_utf8_lossy(&buf[..n]);
+            assert!(get_req.starts_with("GET /sse "), "{get_req}");
+            assert!(
+                get_req
+                    .to_ascii_lowercase()
+                    .contains("accept: text/event-stream"),
+                "{get_req}"
+            );
+            let _ = write!(
+                get_stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            );
+            write_chunk(
+                &mut get_stream,
+                "event: endpoint\ndata: /messages?sessionId=abc\n\n",
+            );
+            let (mut post_stream, _) = sse_listener.accept().unwrap();
+            let n = post_stream.read(&mut buf).unwrap_or(0);
+            let post_req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                post_req.starts_with("POST /messages?sessionId=abc "),
+                "{post_req}"
+            );
+            assert!(post_req.contains("\"method\":\"initialize\""), "{post_req}");
+            let _ = write!(
+                post_stream,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            write_chunk(
+                &mut get_stream,
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+            );
+            let _ = write!(get_stream, "0\r\n\r\n");
+            let _ = get_stream.flush();
+        });
         let sse_spec = McpServerSpec {
             transport: Some(McpTransport::Sse),
-            url: Some(sse_url),
+            url: Some(format!("http://{sse_addr}/sse")),
             ..Default::default()
         };
         let sse_health = check_mcp_server_health("sse", &sse_spec, Duration::from_secs(3));
@@ -737,6 +965,45 @@ mod tests {
             "{}",
             sse_health.summary
         );
+        assert!(
+            sse_health.summary.contains("MCP initialize"),
+            "{}",
+            sse_health.summary
+        );
+    }
+
+    #[test]
+    fn http_probe_does_not_leak_expanded_url_secret_into_summary_or_cache() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        let var = "SKM_TEST_HTTP_SECRET_VALUE";
+        // SAFETY: test-only unique env variable; restored before returning.
+        unsafe {
+            std::env::set_var(var, "SUPERSECRET123");
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some(format!("http://127.0.0.1:1/mcp?token=${{{var}}}")),
+            ..Default::default()
+        };
+        let health = check_mcp_server_health("web", &spec, Duration::from_secs(2));
+        assert_eq!(health.status, McpHealthStatus::Unhealthy);
+        assert!(
+            !health.summary.contains("SUPERSECRET123"),
+            "{}",
+            health.summary
+        );
+        record_mcp_health_result(&paths, LedgerScope::Project, Some(tmp.path()), &health).unwrap();
+        let cache_raw = std::fs::read_to_string(mcp_health_cache_file(&paths)).unwrap();
+        assert!(!cache_raw.contains("SUPERSECRET123"), "{cache_raw}");
+        unsafe {
+            std::env::remove_var(var);
+        }
     }
 
     #[test]
