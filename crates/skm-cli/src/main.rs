@@ -5,7 +5,7 @@ use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_roo
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
-    SyncOptions, SyncProgress,
+    SkillAgentUpdate, SyncOptions, SyncProgress,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
@@ -779,9 +779,52 @@ enum Commands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
+        /// Target specific agent ID(s) instead of all detected agents (repeatable)
+        #[arg(long = "agent", conflicts_with = "preset")]
+        agents: Vec<String>,
         /// Replace an existing skill entry if the same ID is already defined from a different source
         #[arg(long, conflicts_with = "preset")]
         replace: bool,
+    },
+    /// Enable a skill for specific agent(s) or all agents
+    Enable {
+        /// Skill ID to enable
+        id: String,
+        /// Agent ID(s) to enable the skill for (repeatable; omit for all agents)
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Enable for all agents (default when no --agent is provided)
+        #[arg(short, long, conflicts_with = "agents")]
+        all: bool,
+        /// Edit global skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Write override to gitignored skm.local.toml
+        #[arg(short, long)]
+        local: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Disable a skill for specific agent(s) or all agents without removing it
+    Disable {
+        /// Skill ID to disable
+        id: String,
+        /// Agent ID(s) to disable the skill for (repeatable; omit to disable for all agents)
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Disable for all agents (default when no --agent is provided)
+        #[arg(short, long, conflicts_with = "agents")]
+        all: bool,
+        /// Edit global skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Write override to gitignored skm.local.toml
+        #[arg(short, long)]
+        local: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
     },
     /// Remove a skill from the manifest and unlink managed targets
     #[command(visible_alias = "rm")]
@@ -1112,6 +1155,7 @@ async fn run(cli: Cli) -> Result<i32> {
             global,
             local,
             no_sync,
+            agents,
             replace,
         }) => {
             let engine = Engine::open(paths)?;
@@ -1119,6 +1163,13 @@ async fn run(cli: Cli) -> Result<i32> {
             let scope_label = scope_desc(scope, ws);
             let ansi = Ansi::stdout();
             let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+
+            let selected_agents = dedup_validated_agents(&engine, ws, &agents)?;
+            let agent_selection = if selected_agents.is_empty() {
+                None
+            } else {
+                Some(AgentSelection::Only(selected_agents.clone()))
+            };
 
             if preset {
                 let parsed = skm_core::git::parse_source_shorthand(&source);
@@ -1173,13 +1224,16 @@ async fn run(cli: Cli) -> Result<i32> {
                         "Fetching {}...",
                         shorten_source(&resolved.entry.source)
                     ));
-                    let plan = engine.plan_add_registry_skill(
+                    let mut plan = engine.plan_add_registry_skill(
                         scope,
                         ws,
                         &resolved.provider_id,
                         &resolved.entry,
                         local,
                     )?;
+                    if let Some(sel) = &agent_selection {
+                        plan = plan.with_agents(sel.clone());
+                    }
                     progress.clear();
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
                         engine.apply_skill_add_plan(&plan, allow_rep)
@@ -1191,6 +1245,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                     };
                     println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
+                    print_add_target_agents(&engine, ws, agent_selection.as_ref());
                 } else if skills.is_empty() && !all && interactive {
                     let base_dir = match scope {
                         LedgerScope::Project => {
@@ -1218,7 +1273,7 @@ async fn run(cli: Cli) -> Result<i32> {
                             }
                         }
                     };
-                    let plan = engine.plan_add_source_candidates(
+                    let mut plan = engine.plan_add_source_candidates(
                         scope,
                         ws,
                         &source,
@@ -1226,6 +1281,9 @@ async fn run(cli: Cli) -> Result<i32> {
                         &chosen,
                         local,
                     )?;
+                    if let Some(sel) = &agent_selection {
+                        plan = plan.with_agents(sel.clone());
+                    }
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
                         engine.apply_skill_add_plan(&plan, allow_rep)
                     })? {
@@ -1241,12 +1299,13 @@ async fn run(cli: Cli) -> Result<i32> {
                         added.len(),
                         added.join(", ")
                     );
+                    print_add_target_agents(&engine, ws, agent_selection.as_ref());
                     warn_if_external_local_source(scope, local, ws, &source);
                 } else {
                     // Resolve (and for Git sources, fetch) once: confirming a replacement
                     // writes exactly the entries listed in the prompt.
                     progress.update(&format!("Fetching {display_source}..."));
-                    let plan = engine.plan_add_source(
+                    let mut plan = engine.plan_add_source(
                         scope,
                         ws,
                         &AddSourceOptions {
@@ -1259,6 +1318,9 @@ async fn run(cli: Cli) -> Result<i32> {
                             replace,
                         },
                     )?;
+                    if let Some(sel) = &agent_selection {
+                        plan = plan.with_agents(sel.clone());
+                    }
                     progress.clear();
                     let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
                         engine.apply_skill_add_plan(&plan, allow_rep)
@@ -1275,10 +1337,101 @@ async fn run(cli: Cli) -> Result<i32> {
                         added.len(),
                         added.join(", ")
                     );
+                    print_add_target_agents(&engine, ws, agent_selection.as_ref());
                     warn_if_external_local_source(scope, local, ws, &source);
                 }
             }
 
+            if !no_sync {
+                let report =
+                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                print_sync_human(&report);
+                if report.skipped_conflicts > 0 {
+                    return Ok(2);
+                }
+            }
+            Ok(0)
+        }
+        Some(Commands::Enable {
+            id,
+            agents,
+            all: _,
+            global,
+            local,
+            no_sync,
+        }) => {
+            let engine = Engine::open(paths)?;
+            let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let scope_label = scope_desc(scope, ws);
+            let validated = dedup_validated_agents(&engine, ws, &agents)?;
+            let update = if validated.is_empty() {
+                SkillAgentUpdate::EnableAll
+            } else {
+                SkillAgentUpdate::EnableAgents(validated)
+            };
+            let next = match engine.set_skill_agents(scope, ws, &id, update, local) {
+                Ok(sel) => sel,
+                Err(err) => {
+                    return Err(enrich_global_scope_miss(
+                        &engine,
+                        err,
+                        ArtifactKind::Skill,
+                        &id,
+                        scope,
+                        workspace_root.as_deref(),
+                        "skm enable",
+                    ));
+                }
+            };
+            println!(
+                "Enabled skill '{id}' in {scope_label} (targets: {})",
+                format_agent_selection(&next)
+            );
+            if !no_sync {
+                let report =
+                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                print_sync_human(&report);
+                if report.skipped_conflicts > 0 {
+                    return Ok(2);
+                }
+            }
+            Ok(0)
+        }
+        Some(Commands::Disable {
+            id,
+            agents,
+            all: _,
+            global,
+            local,
+            no_sync,
+        }) => {
+            let engine = Engine::open(paths)?;
+            let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
+            let scope_label = scope_desc(scope, ws);
+            let validated = dedup_validated_agents(&engine, ws, &agents)?;
+            let update = if validated.is_empty() {
+                SkillAgentUpdate::DisableAll
+            } else {
+                SkillAgentUpdate::DisableAgents(validated)
+            };
+            let next = match engine.set_skill_agents(scope, ws, &id, update, local) {
+                Ok(sel) => sel,
+                Err(err) => {
+                    return Err(enrich_global_scope_miss(
+                        &engine,
+                        err,
+                        ArtifactKind::Skill,
+                        &id,
+                        scope,
+                        workspace_root.as_deref(),
+                        "skm disable",
+                    ));
+                }
+            };
+            println!(
+                "Disabled skill '{id}' in {scope_label} (targets: {})",
+                format_agent_selection(&next)
+            );
             if !no_sync {
                 let report =
                     run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
@@ -2889,6 +3042,60 @@ fn resolve_target_scopes(
                 Ok(vec![LedgerScope::Project])
             } else {
                 Ok(vec![LedgerScope::Global])
+            }
+        }
+    }
+}
+
+fn dedup_validated_agents(
+    engine: &Engine,
+    workspace_root: Option<&Path>,
+    raw_agents: &[String],
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in raw_agents {
+        let trimmed = raw.trim();
+        validate_known_agent(&engine.paths, &engine.config, workspace_root, trimmed)?;
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn format_agent_selection(selection: &AgentSelection) -> String {
+    match selection {
+        AgentSelection::All => "all agents".to_string(),
+        AgentSelection::Only(list) if list.is_empty() => "none".to_string(),
+        AgentSelection::Only(list) => list.join(", "),
+        AgentSelection::Exclude(list) if list.is_empty() => "all agents".to_string(),
+        AgentSelection::Exclude(list) => format!("all except {}", list.join(", ")),
+    }
+}
+
+fn print_add_target_agents(
+    engine: &Engine,
+    workspace_root: Option<&Path>,
+    selection: Option<&AgentSelection>,
+) {
+    match selection {
+        Some(sel) => {
+            println!("Target agents: {}", format_agent_selection(sel));
+        }
+        None => {
+            let active: Vec<String> = probe_agents(&engine.paths, &engine.config, workspace_root)
+                .map(|agents| {
+                    agents
+                        .into_iter()
+                        .filter(|a| a.state.included_in_sync())
+                        .map(|a| a.descriptor.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if active.is_empty() {
+                println!("Target agents: all detected agents");
+            } else {
+                println!("Target agents: all detected ({})", active.join(", "));
             }
         }
     }

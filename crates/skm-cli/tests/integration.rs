@@ -3297,3 +3297,88 @@ esac
         "{failures:?}"
     );
 }
+
+#[test]
+fn cli_add_with_agent_and_enable_disable_toggle_targets() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "opencode"]
+ignored = ["agy", "codex", "cursor", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let skill_dir = ws.path().join("skills-src/solo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: solo\ndescription: Targeted skill.\n---\n# Solo\n",
+    )
+    .unwrap();
+
+    // Unknown --agent fails cleanly before mutating skm.toml.
+    let bad = env.skm(
+        ws.path(),
+        &["add", "./skills-src/solo", "--agent", "not-an-agent"],
+    );
+    assert!(!bad.status.success());
+
+    // `skm add --agent claude` deploys only to claude and states target agents.
+    let add = env.skm(
+        ws.path(),
+        &["add", "./skills-src/solo", "--agent", "claude"],
+    );
+    assert!(
+        add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let add_out = String::from_utf8_lossy(&add.stdout);
+    assert!(add_out.contains("Target agents: claude"), "{add_out}");
+    assert!(ws.path().join(".claude/skills/solo/SKILL.md").exists());
+    assert!(!ws.path().join(".opencode/skills/solo").exists());
+
+    // `skm enable solo --agent opencode` adds opencode and syncs it.
+    let enable = env.skm(ws.path(), &["enable", "solo", "--agent", "opencode"]);
+    assert!(
+        enable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+    assert!(ws.path().join(".claude/skills/solo/SKILL.md").exists());
+    assert!(ws.path().join(".opencode/skills/solo/SKILL.md").exists());
+
+    // `skm disable solo --agent claude` removes claude target while keeping opencode.
+    let disable_claude = env.skm(ws.path(), &["disable", "solo", "--agent", "claude"]);
+    assert!(
+        disable_claude.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disable_claude.stderr)
+    );
+    assert!(!ws.path().join(".claude/skills/solo").exists());
+    assert!(ws.path().join(".opencode/skills/solo/SKILL.md").exists());
+
+    // `skm disable solo` disables all agents while keeping the skill in skm.toml.
+    let disable_all = env.skm(ws.path(), &["disable", "solo"]);
+    assert!(
+        disable_all.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disable_all.stderr)
+    );
+    assert!(!ws.path().join(".opencode/skills/solo").exists());
+
+    // `skm enable solo` restores targeting for all agents.
+    let enable_all = env.skm(ws.path(), &["enable", "solo"]);
+    assert!(
+        enable_all.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enable_all.stderr)
+    );
+    assert!(ws.path().join(".claude/skills/solo/SKILL.md").exists());
+    assert!(ws.path().join(".opencode/skills/solo/SKILL.md").exists());
+}
