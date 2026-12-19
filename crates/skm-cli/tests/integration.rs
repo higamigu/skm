@@ -2523,13 +2523,10 @@ case " $* " in
       *) echo "rtk: skipped opencode patch (no --auto-patch)" ;;
     esac
     ;;
-  *" --agent pi"*)
-    case " $* " in
-      *" --auto-patch "*) touch "$HOME/.rtk-pi-hook"; echo "rtk: pi extension installed" ;;
-      *) echo "rtk: skipped pi extension (no --auto-patch)" ;;
-    esac
+  *" --agent pi "*)
+    touch "$HOME/.rtk-pi-hook"; echo "rtk: pi extension installed"
     ;;
-  *" --agent antigravity"*)
+  *" --agent antigravity "*)
     touch "$HOME/.rtk-agy-hook"; echo "rtk: antigravity plugin installed"
     ;;
   *)
@@ -2600,14 +2597,15 @@ ignored = ["codex", "cursor"]
     );
 
     let log = std::fs::read_to_string(env.home_dir.join("rtk.log")).unwrap();
-    assert!(log.contains("init --global --auto-patch"), "{log}");
+    let log_lines: Vec<&str> = log.lines().collect();
+    assert!(log_lines.contains(&"init --global --auto-patch"), "{log}");
     assert!(
-        log.contains("init --global --opencode --auto-patch"),
+        log_lines.contains(&"init --global --opencode --auto-patch"),
         "{log}"
     );
-    assert!(log.contains("init --global --agent pi --auto-patch"), "{log}");
+    assert!(log_lines.contains(&"init --global --agent pi"), "{log}");
     assert!(
-        log.contains("init --global --agent antigravity"),
+        log_lines.contains(&"init --global --agent antigravity"),
         "{log}"
     );
 

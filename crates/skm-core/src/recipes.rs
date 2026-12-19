@@ -564,11 +564,11 @@ status_cmd = ["custom-tool", "status"]
         );
         assert_eq!(
             rtk.install_command_for_agent(LedgerScope::Global, "pi"),
-            vec!["rtk", "init", "--global", "--agent", "pi", "--auto-patch"]
+            vec!["rtk", "init", "--global", "--agent", "pi"]
         );
         assert_eq!(
             rtk.install_command_for_agent(LedgerScope::Project, "pi"),
-            vec!["rtk", "init", "--agent", "pi", "--auto-patch"]
+            vec!["rtk", "init", "--agent", "pi"]
         );
         assert_eq!(
             rtk.uninstall_command_for_agent(LedgerScope::Global, "pi"),
