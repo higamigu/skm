@@ -905,6 +905,18 @@ enabled = true
     let screen = render_text(&app, 140, 35);
     assert!(screen.contains("testcat"));
     assert!(screen.contains("remote-skill"));
+    assert!(screen.contains("From static catalog"), "{screen}");
+    assert!(screen.contains("SKILL.md preview"), "{screen}");
+    assert!(screen.contains("Remote v1"), "{screen}");
+    assert!(screen.contains("SKILL.md"), "{screen}");
+
+    // Ctrl+p toggles the Discover preview pane without stealing typed characters.
+    ctrl(&mut app, 'p');
+    let hidden = render_text(&app, 140, 35);
+    assert!(!hidden.contains("Skill Preview (Ctrl+P)"), "{hidden}");
+    ctrl(&mut app, 'p');
+    let shown = render_text(&app, 140, 35);
+    assert!(shown.contains("Skill Preview (Ctrl+P)"), "{shown}");
 
     press(&mut app, KeyCode::Enter);
     pump(&mut app, &mut worker).await;
@@ -917,6 +929,201 @@ enabled = true
     app.set_tab(Tab::Matrix);
     let screen = render_text(&app, 140, 35);
     assert!(screen.contains("[reg]"));
+
+    // Discover adds are undoable with `u`.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[skills.remote-skill]")
+    );
+    assert!(!env.ws.join(".claude/skills/remote-skill").exists());
+    assert!(
+        !app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "remote-skill")
+    );
+}
+
+#[tokio::test]
+async fn discover_add_in_staged_mode_pushes_undo_without_clearing_prior_history() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("local-skill", "local-skill", "Local skill", "# Local");
+    env.write_manifest(
+        r#"schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.local-skill]
+path = "./local-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    );
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, _work) = create_bare_skill_repo(&root, "remote-skill");
+    let catalog = root.join("catalog.json");
+    std::fs::write(
+        &catalog,
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "Test Catalog",
+            "skills": [{
+                "id": "remote-skill",
+                "name": "Remote Skill",
+                "description": "From static catalog",
+                "tags": ["test"],
+                "source": toml_path(&bare),
+                "subpath": "skills/remote-skill",
+                "default_ref": "main"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+
+[registries]
+enable_public = false
+
+[[registries.sources]]
+id = "testcat"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+            toml_path(&catalog)
+        ),
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Switch to staged mode and create an earlier undo entry via a manifest edit.
+    press(&mut app, KeyCode::Char('m'));
+    assert!(!app.instant_apply);
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.undo_stack.len(), 1);
+
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "remote");
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.tab, Tab::Matrix);
+    assert_eq!(app.undo_stack.len(), 2);
+
+    // Undo the Discover add: prior staged undo entry must still be available.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.undo_stack.len(), 1);
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(!manifest.contains("[skills.remote-skill]"), "{manifest}");
+    assert!(manifest.contains("[skills.local-skill]"), "{manifest}");
+
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(app.undo_stack.is_empty());
+}
+
+#[tokio::test]
+async fn discover_preview_requests_are_debounced_while_moving_selection() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare_one, _) = create_bare_skill_repo(&root.join("repo-one"), "remote-one");
+    let (bare_two, _) = create_bare_skill_repo(&root.join("repo-two"), "remote-two");
+    let catalog = root.join("catalog.json");
+    std::fs::write(
+        &catalog,
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "Test Catalog",
+            "skills": [
+                {
+                    "id": "remote-one",
+                    "name": "Remote One",
+                    "description": "First",
+                    "source": toml_path(&bare_one),
+                    "subpath": "skills/remote-one",
+                    "default_ref": "main"
+                },
+                {
+                    "id": "remote-two",
+                    "name": "Remote Two",
+                    "description": "Second",
+                    "source": toml_path(&bare_two),
+                    "subpath": "skills/remote-two",
+                    "default_ref": "main"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+[registries]
+enable_public = false
+[[registries.sources]]
+id = "testcat"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+            toml_path(&catalog)
+        ),
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "remote");
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.discover.results.len(), 2);
+
+    // Moving through results must not fire a preview fetch per keypress.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.discover.selected_result, 1);
+    assert!(
+        !app.take_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, Command::PreviewRegistrySkill { .. }))
+    );
+
+    // Once selection stops moving, exactly one debounced preview request is queued,
+    // even if focus moved to the direct-source box meanwhile.
+    ctrl(&mut app, 'u');
+    assert_eq!(app.discover.focus, skm_tui::app::DiscoverFocus::Source);
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    let preview_requests = app
+        .take_commands()
+        .into_iter()
+        .filter(|cmd| matches!(cmd, Command::PreviewRegistrySkill { .. }))
+        .count();
+    assert_eq!(preview_requests, 1);
 }
 
 #[tokio::test]
