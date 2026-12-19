@@ -1,10 +1,12 @@
-use crate::adapters::mcp::{collect_mcp_env_refs, redact_mcp_url, validate_mcp_spec};
+use crate::adapters::mcp::{
+    collect_mcp_env_refs, expand_env_refs, extract_env_var_refs, redact_mcp_url, validate_mcp_spec,
+};
 use crate::manifest::{McpServerSpec, McpTransport};
 use crate::registry::sanitize_remote_text;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::process::{Command, Stdio};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -83,19 +85,14 @@ pub fn check_mcp_server_health(
 
     match transport {
         McpTransport::Stdio => {
-            let cmd = spec
-                .command
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_string();
-            if which::which(&cmd).is_err() {
+            let cmd = expand_env_refs(spec.command.as_deref().map(str::trim).unwrap_or_default());
+            let Ok(resolved_cmd) = which::which(&cmd) else {
                 return report(
                     McpHealthStatus::Unhealthy,
                     format!("Command '{cmd}' was not found on PATH."),
                 );
-            }
-            match probe_stdio_initialize(spec, &cmd, timeout) {
+            };
+            match probe_stdio_initialize(spec, &resolved_cmd, timeout) {
                 Ok(()) => match env_warning {
                     Some(warn) => report(
                         McpHealthStatus::Warning,
@@ -114,7 +111,21 @@ pub fn check_mcp_server_health(
         }
         McpTransport::Http | McpTransport::Sse => {
             let raw = spec.url.as_deref().unwrap_or("").trim();
-            let Ok(url) = reqwest::Url::parse(raw) else {
+            let url_missing: Vec<String> = extract_env_var_refs(raw)
+                .into_iter()
+                .filter(|name| std::env::var(name).is_err())
+                .collect();
+            if !url_missing.is_empty() {
+                return report(
+                    McpHealthStatus::Unhealthy,
+                    format!(
+                        "Endpoint URL references unset environment variable(s): {}.",
+                        url_missing.join(", ")
+                    ),
+                );
+            }
+            let expanded = expand_env_refs(raw);
+            let Ok(url) = reqwest::Url::parse(&expanded) else {
                 return report(
                     McpHealthStatus::Unhealthy,
                     "Endpoint URL is invalid.".to_string(),
@@ -124,15 +135,18 @@ pub fn check_mcp_server_health(
             let port = url
                 .port_or_known_default()
                 .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-            let addrs: Vec<SocketAddr> = match url
-                .socket_addrs(|| None)
-                .or_else(|_| (host.as_str(), port).to_socket_addrs().map(|i| i.collect()))
-            {
+            let addrs = match resolve_addrs_with_timeout(url, timeout) {
                 Ok(addrs) if !addrs.is_empty() => addrs,
-                _ => {
+                Ok(_) => {
                     return report(
                         McpHealthStatus::Unhealthy,
                         format!("Could not resolve host '{host}:{port}'."),
+                    );
+                }
+                Err(reason) => {
+                    return report(
+                        McpHealthStatus::Unhealthy,
+                        format!("Could not resolve host '{host}:{port}': {reason}."),
                     );
                 }
             };
@@ -140,16 +154,14 @@ pub fn check_mcp_server_health(
             for addr in addrs {
                 match TcpStream::connect_timeout(&addr, timeout) {
                     Ok(_) => {
-                        let summary = format!(
-                            "Reachable at {host}:{port} ({}) (TCP connection succeeded; MCP protocol handshake not performed).",
+                        let mut summary = format!(
+                            "Reachable at {host}:{port} ({}) — TCP connection succeeded; MCP protocol handshake not performed.",
                             redact_mcp_url(raw)
                         );
-                        return match env_warning {
-                            Some(warn) => {
-                                report(McpHealthStatus::Warning, format!("{summary} Also {warn}."))
-                            }
-                            None => report(McpHealthStatus::Healthy, summary),
-                        };
+                        if let Some(warn) = &env_warning {
+                            summary.push_str(&format!(" Also {warn}."));
+                        }
+                        return report(McpHealthStatus::Warning, summary);
                     }
                     Err(err) => last_err = Some(err),
                 }
@@ -165,14 +177,34 @@ pub fn check_mcp_server_health(
     }
 }
 
+fn resolve_addrs_with_timeout(
+    url: reqwest::Url,
+    timeout: Duration,
+) -> std::result::Result<Vec<SocketAddr>, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(url.socket_addrs(|| None));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(err)) => Err(sanitize_remote_text(&err.to_string())),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("timed out resolving host".to_string()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("host resolution thread exited".to_string())
+        }
+    }
+}
+
 fn probe_stdio_initialize(
     spec: &McpServerSpec,
-    cmd: &str,
+    resolved_cmd: &std::path::Path,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
-    let mut command = Command::new(cmd);
+    let mut command = Command::new(resolved_cmd);
     if let Some(args) = &spec.args {
-        command.args(args);
+        for arg in args {
+            command.arg(expand_env_refs(arg));
+        }
     }
     if let Some(env) = &spec.env {
         for (key, value) in env {
@@ -183,6 +215,7 @@ fn probe_stdio_initialize(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    configure_process_group(&mut command);
     let mut child = command.spawn().map_err(|err| {
         format!(
             "failed to start process: {}",
@@ -192,16 +225,14 @@ fn probe_stdio_initialize(
     let mut stdin = match child.stdin.take() {
         Some(stdin) => stdin,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_tree(&mut child);
             return Err("failed to open child stdin".to_string());
         }
     };
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_tree(&mut child);
             return Err("failed to open child stdout".to_string());
         }
     };
@@ -222,17 +253,15 @@ fn probe_stdio_initialize(
             .flush()
             .map_err(|_| "failed to send initialize request".to_string())?;
         let (tx, rx) = mpsc::channel();
-        let reader_handle = std::thread::spawn(move || {
+        // The reader thread is detached: on timeout a launcher's grandchild may still hold the
+        // stdout pipe open, and joining would defeat the timeout.
+        let _reader = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut response = String::new();
             let outcome = reader.read_line(&mut response).map(|_| response);
             let _ = tx.send(outcome);
         });
         let received = rx.recv_timeout(timeout);
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(stdin);
-        let _ = reader_handle.join();
         match received {
             Ok(Ok(response)) => parse_initialize_response(&response),
             Ok(Err(err)) => Err(format!(
@@ -247,11 +276,44 @@ fn probe_stdio_initialize(
             }
         }
     })();
-    if outcome.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    // Always tear down the whole process tree and close stdin so launchers and their children
+    // cannot linger after a timeout or a successful probe.
+    drop(stdin);
+    terminate_process_tree(&mut child);
     outcome
+}
+
+#[cfg(unix)]
+fn configure_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_command: &mut Command) {}
+
+fn terminate_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            // Negative pid signals the process group created by `process_group(0)`.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn parse_initialize_response(raw: &str) -> std::result::Result<(), String> {
@@ -274,30 +336,6 @@ fn parse_initialize_response(raw: &str) -> std::result::Result<(), String> {
         return Err(format!("server returned an error: {detail}"));
     }
     Err("response was not an MCP JSON-RPC result".to_string())
-}
-
-fn expand_env_refs(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if bytes[i] == b'$'
-            && bytes[i + 1] == b'{'
-            && let Some(end_rel) = input[i + 2..].find('}')
-        {
-            let name = &input[i + 2..i + 2 + end_rel];
-            if let Ok(value) = std::env::var(name) {
-                out.push_str(&value);
-                i = i + 3 + end_rel;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out.push_str(&input[i..]);
-    out
 }
 
 #[cfg(test)]
@@ -328,7 +366,6 @@ mod tests {
 
     #[test]
     fn expand_env_refs_handles_known_and_missing_vars() {
-        // Ambient variable that always exists on Unix/Windows runners.
         let expanded = expand_env_refs("v=${PATH}");
         assert!(
             expanded.starts_with("v=") && expanded.len() > 2,
@@ -341,8 +378,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_mcp_url_rejects_invalid_shapes() {
-        use crate::adapters::mcp::{mcp_command_on_path, redact_mcp_url, validate_mcp_spec};
+    fn validate_mcp_url_rejects_invalid_shapes_and_allows_env_placeholders() {
+        use crate::adapters::mcp::{
+            mcp_command_on_path, redact_mcp_url, validate_mcp_spec, validate_mcp_url,
+        };
         use crate::manifest::{McpServerSpec, McpTransport};
 
         let base = |url: &str| McpServerSpec {
@@ -354,9 +393,24 @@ mod tests {
         assert!(validate_mcp_spec("web", &base("not a url")).is_err());
         assert!(validate_mcp_spec("web", &base("ftp://example.com/mcp")).is_err());
         assert!(validate_mcp_spec("web", &base("https://")).is_err());
+        assert!(
+            validate_mcp_url(
+                "web",
+                McpTransport::Http,
+                "http://localhost:${MCP_PORT}/mcp"
+            )
+            .is_ok()
+        );
+        assert!(validate_mcp_url("web", McpTransport::Http, "https://${MCP_HOST}/mcp").is_ok());
         assert_eq!(
-            redact_mcp_url("https://user:${PASS}@example.com:8443/mcp?token=secret#frag"),
-            "https://example.com:8443/mcp"
+            redact_mcp_url(
+                "https://user:${PASS}@example.com:8443/mcp/sk-ak-abcdefghijklmnopqrstuvwxyz0123456789/sse?token=secret#frag"
+            ),
+            "https://example.com:8443"
+        );
+        assert_eq!(
+            redact_mcp_url("https://${MCP_HOST}:${MCP_PORT}/mcp/secret-token"),
+            "https://${MCP_HOST}:${MCP_PORT}"
         );
 
         let stdio = McpServerSpec {
@@ -424,6 +478,61 @@ mod tests {
             bad_health.summary.contains("server returned an error"),
             "{}",
             bad_health.summary
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_mcp_health_timeout_kills_launcher_children() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let hang = tmp.path().join("hang-mcp");
+        std::fs::write(&hang, "#!/bin/sh\n(sleep 12) &\nsleep 12\n").unwrap();
+        std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some(hang.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let health = check_mcp_server_health("hang", &spec, Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        assert_eq!(health.status, McpHealthStatus::Unhealthy);
+        assert!(health.summary.contains("timed out"), "{}", health.summary);
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "probe took too long: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_probe_expands_args_env_refs() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("arg-mcp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nIFS= read -r line || exit 1\nif [ \"$1\" = \"$PATH\" ]; then echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; else echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"bad arg\"}}'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some(script.to_string_lossy().to_string()),
+            args: Some(vec!["${PATH}".into()]),
+            ..Default::default()
+        };
+        let health = check_mcp_server_health("arg", &spec, Duration::from_secs(3));
+        assert_eq!(
+            health.status,
+            McpHealthStatus::Healthy,
+            "{}",
+            health.summary
         );
     }
 }

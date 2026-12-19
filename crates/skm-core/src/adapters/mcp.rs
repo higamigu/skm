@@ -40,6 +40,67 @@ pub fn extract_env_var_refs(input: &str) -> Vec<String> {
     vars
 }
 
+/// Expands `${VAR}` references using the current process environment, leaving missing refs intact.
+pub fn expand_env_refs(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'$'
+            && bytes[i + 1] == b'{'
+            && let Some(end_rel) = input[i + 2..].find('}')
+        {
+            let name = &input[i + 2..i + 2 + end_rel];
+            if is_valid_env_var_name(name)
+                && let Ok(value) = std::env::var(name)
+            {
+                out.push_str(&value);
+                i = i + 3 + end_rel;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
+fn safe_url_placeholders(url: &str) -> String {
+    let bytes = url.as_bytes();
+    let mut out = String::with_capacity(url.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(end_rel) = url[i + 2..].find('}')
+        {
+            let name = &url[i + 2..i + 2 + end_rel];
+            if is_valid_env_var_name(name) {
+                let prev = url[..i].chars().next_back();
+                let rest = &url[i + 3 + end_rel..];
+                let next = rest.chars().next();
+                let replacement = if prev == Some(':')
+                    && matches!(next, None | Some('/') | Some('?') | Some('#'))
+                {
+                    "8080"
+                } else {
+                    "example.invalid"
+                };
+                out.push_str(replacement);
+                i = i + 3 + end_rel;
+                continue;
+            }
+        }
+        let ch = url[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn is_valid_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -157,8 +218,10 @@ pub fn validate_mcp_spec(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
 }
 
 /// Validates that a remote MCP endpoint URL is a well-formed http(s) URL with a host.
+/// `${VAR}` placeholders are substituted with syntactically valid stand-ins before parsing.
 pub fn validate_mcp_url(mcp_id: &str, transport: McpTransport, url: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url.trim()).map_err(|e| {
+    let candidate = safe_url_placeholders(url.trim());
+    let parsed = reqwest::Url::parse(&candidate).map_err(|e| {
         SkmError::InvalidArgument(format!(
             "MCP server '{mcp_id}' has invalid URL for transport '{}': {e}",
             transport.as_str()
@@ -178,35 +241,61 @@ pub fn validate_mcp_url(mcp_id: &str, transport: McpTransport, url: &str) -> Res
     Ok(())
 }
 
-/// Returns a safe display form of a remote MCP URL without userinfo, query, or fragment.
+/// Returns a safe display form of a remote MCP URL: only `scheme://host[:port]`.
+/// Userinfo, path, query, and fragment are dropped so provider tokens in URLs never leak.
 pub fn redact_mcp_url(raw: &str) -> String {
-    match reqwest::Url::parse(raw.trim()) {
-        Ok(url) => {
-            let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or("<host>"));
-            if let Some(port) = url.port() {
-                out.push_str(&format!(":{port}"));
-            }
-            if url.path() != "/" && !url.path().is_empty() {
-                out.push_str(url.path());
-            }
-            out
-        }
-        Err(_) => "<invalid URL>".to_string(),
+    let trimmed = raw.trim();
+    let candidate = safe_url_placeholders(trimmed);
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return "<invalid URL>".to_string();
+    };
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        let host = parsed.host_str().unwrap_or("<host>");
+        return match parsed.port() {
+            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+            None => format!("{}://{host}", parsed.scheme()),
+        };
     }
+    format!("{}://{host_port}", parsed.scheme())
 }
 
-/// Whether a stdio MCP spec's command is found on `PATH`.
+/// Whether a stdio MCP spec's command is found on `PATH` (or as a relative path under `base`).
 ///
 /// Returns `None` for non-stdio transports or a missing/blank command.
 pub fn mcp_command_on_path(spec: &McpServerSpec) -> Option<bool> {
+    mcp_command_on_path_in(spec, None)
+}
+
+/// Like [`mcp_command_on_path`], resolving relative `./path` commands against `base`.
+pub fn mcp_command_on_path_in(
+    spec: &McpServerSpec,
+    base: Option<&std::path::Path>,
+) -> Option<bool> {
     if spec.transport.unwrap_or(McpTransport::Stdio) != McpTransport::Stdio {
         return None;
     }
-    let cmd = spec.command.as_deref()?.trim();
-    if cmd.is_empty() {
+    let raw = spec.command.as_deref()?.trim();
+    if raw.is_empty() {
         return None;
     }
-    Some(which::which(cmd).is_ok())
+    let cmd = expand_env_refs(raw);
+    if cmd.contains('/') || cmd.contains('\\') {
+        let candidate = match (base, std::path::Path::new(&cmd)) {
+            (Some(base), relative) if relative.is_relative() => base.join(relative),
+            (_, path) => path.to_path_buf(),
+        };
+        return Some(which::which(candidate).is_ok());
+    }
+    Some(which::which(&cmd).is_ok())
 }
 
 fn detect_url_embedded_secret(url: &str) -> Option<String> {
