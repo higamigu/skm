@@ -14,7 +14,8 @@ use skm_core::manifest::{
     PresetSpec, derive_preset_id,
 };
 use skm_core::recipes::{check_recipe_health, probe_recipes};
-use skm_core::registry::RegistryManager;
+use skm_core::registry::{RegistryManager, RegistryResolveOutcome};
+use skm_core::security::{RiskSeverity, SkillInstallPreview};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -731,6 +732,45 @@ struct Cli {
 }
 
 #[derive(clap::Args, Debug)]
+struct AddArgs {
+    /// Source: owner/repo[@ref], GitHub/Git URL, local directory, or registry skill ID
+    source: String,
+    /// Select specific skill(s) from a multi-skill source (repeatable)
+    #[arg(short = 's', long = "skill")]
+    skills: Vec<String>,
+    /// Add all discovered skills from a multi-skill repository
+    #[arg(short, long)]
+    all: bool,
+    /// Git branch, tag, or commit ref
+    #[arg(long = "ref")]
+    ref_name: Option<String>,
+    /// Register source as a team preset instead of an individual skill
+    #[arg(long)]
+    preset: bool,
+    /// Preset file path inside the repo (used with --preset)
+    #[arg(long, default_value = "preset.toml")]
+    preset_path: String,
+    /// Add to global skm.toml instead of project skm.toml
+    #[arg(short, long)]
+    global: bool,
+    /// Write to gitignored skm.local.toml instead of skm.toml
+    #[arg(short, long)]
+    local: bool,
+    /// Skip syncing after updating the manifest
+    #[arg(long)]
+    no_sync: bool,
+    /// Target specific agent ID(s) instead of all detected agents (repeatable)
+    #[arg(long = "agent", conflicts_with = "preset")]
+    agents: Vec<String>,
+    /// Replace an existing skill entry if the same ID is already defined from a different source
+    #[arg(long, conflicts_with = "preset")]
+    replace: bool,
+    /// Confirm installation without prompting (required non-interactively for public bare IDs, flagged risks, and bulk --all adds)
+    #[arg(short = 'y', long = "yes")]
+    yes: bool,
+}
+
+#[derive(clap::Args, Debug)]
 struct EnableArgs {
     /// Skill ID to enable
     id: String,
@@ -830,40 +870,7 @@ enum Commands {
     },
     /// Add skill(s) or a preset from owner/repo, GitHub URL, Git URL, local path, or registry
     #[command(visible_aliases = ["install", "i"])]
-    Add {
-        /// Source: owner/repo[@ref], GitHub/Git URL, local directory, or registry skill ID
-        source: String,
-        /// Select specific skill(s) from a multi-skill source (repeatable)
-        #[arg(short = 's', long = "skill")]
-        skills: Vec<String>,
-        /// Add all discovered skills from a multi-skill repository
-        #[arg(short, long)]
-        all: bool,
-        /// Git branch, tag, or commit ref
-        #[arg(long = "ref")]
-        ref_name: Option<String>,
-        /// Register source as a team preset instead of an individual skill
-        #[arg(long)]
-        preset: bool,
-        /// Preset file path inside the repo (used with --preset)
-        #[arg(long, default_value = "preset.toml")]
-        preset_path: String,
-        /// Add to global skm.toml instead of project skm.toml
-        #[arg(short, long)]
-        global: bool,
-        /// Write to gitignored skm.local.toml instead of skm.toml
-        #[arg(short, long)]
-        local: bool,
-        /// Skip syncing after updating the manifest
-        #[arg(long)]
-        no_sync: bool,
-        /// Target specific agent ID(s) instead of all detected agents (repeatable)
-        #[arg(long = "agent", conflicts_with = "preset")]
-        agents: Vec<String>,
-        /// Replace an existing skill entry if the same ID is already defined from a different source
-        #[arg(long, conflicts_with = "preset")]
-        replace: bool,
-    },
+    Add(AddArgs),
     /// Enable a skill for specific agent(s) or all agents
     Enable(EnableArgs),
     /// Disable a skill for specific agent(s) or all agents without removing it
@@ -1076,8 +1083,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 cmd_status(&engine, cli.scope, workspace_root.as_deref(), false, false)
             }
         }
-        Some(cmd @ Commands::Add { .. }) => {
-            Box::pin(run_add_command(cmd, paths, cwd, workspace_root)).await
+        Some(Commands::Add(args)) => {
+            Box::pin(run_add_command(args, paths, cwd, workspace_root)).await
         }
         Some(Commands::Search { query, limit, json }) => {
             Box::pin(run_search_command(paths, query, limit, json)).await
@@ -1113,12 +1120,12 @@ async fn run_search_command(
 }
 
 async fn run_add_command(
-    command: Commands,
+    args: AddArgs,
     paths: AppPaths,
     cwd: std::path::PathBuf,
     workspace_root: Option<std::path::PathBuf>,
 ) -> Result<i32> {
-    let Commands::Add {
+    let AddArgs {
         source,
         skills,
         all,
@@ -1130,10 +1137,8 @@ async fn run_add_command(
         no_sync,
         agents,
         replace,
-    } = command
-    else {
-        unreachable!("run_add_command called with non-Add command");
-    };
+        yes,
+    } = args;
 
     let engine = Engine::open(paths)?;
     let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
@@ -1181,136 +1186,192 @@ async fn run_add_command(
         let display_source = shorten_source(&source);
         progress.update(&format!("Resolving {display_source}..."));
         let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
-        if let Some(mut resolved) = manager.resolve_source(&source).await? {
-            if let Some(requested) = skills.first().map(String::as_str)
-                && !requested.eq_ignore_ascii_case(&resolved.entry.id)
-                && !resolved
-                    .entry
-                    .id
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
-            {
+        match manager.resolve_source_detailed(&source).await? {
+            Some(RegistryResolveOutcome::Ambiguous { query, matches }) => {
                 progress.clear();
-                return Err(SkmError::UnknownSkill(requested.to_string()));
+                let mut msg = format!(
+                    "Multiple public registry skills match '{query}':\n{}\nRe-run with a specific ID, e.g.:",
+                    format_search_table(&matches, detect_terminal_width())
+                );
+                if let Some(first) = matches.first() {
+                    msg.push_str(&format!(
+                        "\n  skm add registry:{}/{}",
+                        first.provider_id, first.entry.id
+                    ));
+                }
+                return Err(SkmError::SelectionRequired(msg));
             }
-            if let Some(override_ref) = &ref_name {
-                resolved.entry.default_ref = Some(override_ref.clone());
-            }
-            progress.update(&format!(
-                "Fetching {}...",
-                shorten_source(&resolved.entry.source)
-            ));
-            let mut plan = engine.plan_add_registry_skill(
-                scope,
-                ws,
-                &resolved.provider_id,
-                &resolved.entry,
-                local,
-            )?;
-            if let Some(sel) = &agent_selection {
-                plan = plan.with_agents(sel.clone());
-            }
-            progress.clear();
-            let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                engine.apply_skill_add_plan(&plan, allow_rep)
-            })? {
-                Some(ids) => ids.join(", "),
-                None => {
+            Some(RegistryResolveOutcome::Single(mut resolved)) => {
+                if let Some(requested) = skills.first().map(String::as_str)
+                    && !requested.eq_ignore_ascii_case(&resolved.entry.id)
+                    && !resolved
+                        .entry
+                        .id
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
+                {
+                    progress.clear();
+                    return Err(SkmError::UnknownSkill(requested.to_string()));
+                }
+                if let Some(override_ref) = &ref_name {
+                    resolved.entry.default_ref = Some(override_ref.clone());
+                }
+                progress.update(&format!(
+                    "Fetching {}...",
+                    shorten_source(&resolved.entry.source)
+                ));
+                let mut plan = engine.plan_add_registry_skill(
+                    scope,
+                    ws,
+                    &resolved.provider_id,
+                    &resolved.entry,
+                    local,
+                )?;
+                if let Some(sel) = &agent_selection {
+                    plan = plan.with_agents(sel.clone());
+                }
+                let previews = engine.preview_skill_add_plan(
+                    &plan,
+                    Some(&resolved.entry),
+                    resolved.is_public,
+                )?;
+                progress.clear();
+                let is_bare_public = resolved.is_public && resolved.from_bare_id;
+                if !confirm_skill_install(
+                    &previews,
+                    &scope_label,
+                    interactive,
+                    yes,
+                    is_bare_public,
+                    false,
+                )? {
                     println!("Cancelled.");
                     return Ok(0);
                 }
-            };
-            println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
-            print_add_target_agents(&engine, ws, agent_selection.as_ref());
-        } else if skills.is_empty() && !all && interactive {
-            let base_dir = match scope {
-                LedgerScope::Project => ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone()),
-                LedgerScope::Global => engine.paths.config_dir.clone(),
-            };
-            progress.update(&format!("Fetching {display_source}..."));
-            let candidates = engine.discover_source(&base_dir, &source, ref_name.as_deref())?;
-            progress.clear();
-            if candidates.is_empty() {
-                return Err(SkmError::InvalidArgument(format!(
-                    "no SKILL.md found in {source}"
-                )));
-            }
-            let chosen = if candidates.len() == 1 {
-                candidates
-            } else {
-                match prompt_select_skills(&source, &candidates)? {
-                    Some(sel) => sel,
+                let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                    engine.apply_skill_add_plan(&plan, allow_rep)
+                })? {
+                    Some(ids) => ids.join(", "),
                     None => {
                         println!("Cancelled.");
                         return Ok(0);
                     }
-                }
-            };
-            let mut plan = engine.plan_add_source_candidates(
-                scope,
-                ws,
-                &source,
-                ref_name.as_deref(),
-                &chosen,
-                local,
-            )?;
-            if let Some(sel) = &agent_selection {
-                plan = plan.with_agents(sel.clone());
+                };
+                println!("{} 1 skill to {scope_label}: {added}", ansi.green("Added"));
+                print_add_target_agents(&engine, ws, agent_selection.as_ref());
             }
-            let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                engine.apply_skill_add_plan(&plan, allow_rep)
-            })? {
-                Some(ids) => ids,
-                None => {
+            None if skills.is_empty() && !all && interactive => {
+                let base_dir = match scope {
+                    LedgerScope::Project => {
+                        ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
+                    }
+                    LedgerScope::Global => engine.paths.config_dir.clone(),
+                };
+                progress.update(&format!("Fetching {display_source}..."));
+                let candidates = engine.discover_source(&base_dir, &source, ref_name.as_deref())?;
+                progress.clear();
+                if candidates.is_empty() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "no SKILL.md found in {source}"
+                    )));
+                }
+                let chosen = if candidates.len() == 1 {
+                    candidates
+                } else {
+                    match prompt_select_skills(&source, &candidates)? {
+                        Some(sel) => sel,
+                        None => {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                    }
+                };
+                let mut plan = engine.plan_add_source_candidates(
+                    scope,
+                    ws,
+                    &source,
+                    ref_name.as_deref(),
+                    &chosen,
+                    local,
+                )?;
+                if let Some(sel) = &agent_selection {
+                    plan = plan.with_agents(sel.clone());
+                }
+                let previews = engine.preview_skill_add_plan(&plan, None, false)?;
+                if !confirm_skill_install(&previews, &scope_label, interactive, yes, false, false)?
+                {
                     println!("Cancelled.");
                     return Ok(0);
                 }
-            };
-            println!(
-                "{} {} skill(s) to {scope_label}: {}",
-                ansi.green("Added"),
-                added.len(),
-                added.join(", ")
-            );
-            print_add_target_agents(&engine, ws, agent_selection.as_ref());
-            warn_if_external_local_source(scope, local, ws, &source);
-        } else {
-            progress.update(&format!("Fetching {display_source}..."));
-            let mut plan = engine.plan_add_source(
-                scope,
-                ws,
-                &AddSourceOptions {
-                    source: &source,
-                    skill_filter: None,
-                    skill_filters: &skills,
-                    all_skills: all,
-                    ref_name: ref_name.as_deref(),
-                    local_override_file: local,
-                    replace,
-                },
-            )?;
-            if let Some(sel) = &agent_selection {
-                plan = plan.with_agents(sel.clone());
+                let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                    engine.apply_skill_add_plan(&plan, allow_rep)
+                })? {
+                    Some(ids) => ids,
+                    None => {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    }
+                };
+                println!(
+                    "{} {} skill(s) to {scope_label}: {}",
+                    ansi.green("Added"),
+                    added.len(),
+                    added.join(", ")
+                );
+                print_add_target_agents(&engine, ws, agent_selection.as_ref());
+                warn_if_external_local_source(scope, local, ws, &source);
             }
-            progress.clear();
-            let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
-                engine.apply_skill_add_plan(&plan, allow_rep)
-            })? {
-                Some(ids) => ids,
-                None => {
+            None => {
+                progress.update(&format!("Fetching {display_source}..."));
+                let mut plan = engine.plan_add_source(
+                    scope,
+                    ws,
+                    &AddSourceOptions {
+                        source: &source,
+                        skill_filter: None,
+                        skill_filters: &skills,
+                        all_skills: all,
+                        ref_name: ref_name.as_deref(),
+                        local_override_file: local,
+                        replace,
+                    },
+                )?;
+                if let Some(sel) = &agent_selection {
+                    plan = plan.with_agents(sel.clone());
+                }
+                let previews = engine.preview_skill_add_plan(&plan, None, false)?;
+                progress.clear();
+                let is_bulk_all = all && previews.len() > 1;
+                if !confirm_skill_install(
+                    &previews,
+                    &scope_label,
+                    interactive,
+                    yes,
+                    false,
+                    is_bulk_all,
+                )? {
                     println!("Cancelled.");
                     return Ok(0);
                 }
-            };
-            println!(
-                "{} {} skill(s) to {scope_label}: {}",
-                ansi.green("Added"),
-                added.len(),
-                added.join(", ")
-            );
-            print_add_target_agents(&engine, ws, agent_selection.as_ref());
-            warn_if_external_local_source(scope, local, ws, &source);
+                let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                    engine.apply_skill_add_plan(&plan, allow_rep)
+                })? {
+                    Some(ids) => ids,
+                    None => {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    }
+                };
+                println!(
+                    "{} {} skill(s) to {scope_label}: {}",
+                    ansi.green("Added"),
+                    added.len(),
+                    added.join(", ")
+                );
+                print_add_target_agents(&engine, ws, agent_selection.as_ref());
+                warn_if_external_local_source(scope, local, ws, &source);
+            }
         }
     }
 
@@ -2607,7 +2668,7 @@ fn cmd_status(
             for a in &visible_agents {
                 print!(" {:<10}", a.id());
             }
-            println!();
+            println!(" SOURCE");
 
             let mut any_copied = false;
             let mut no_symlink_copy_agents: Vec<&str> = Vec::new();
@@ -2634,7 +2695,8 @@ fn cmd_status(
                     let pad = 10usize.saturating_sub(raw.chars().count());
                     print!(" {painted}{}", " ".repeat(pad));
                 }
-                println!();
+                let src_label = format_status_provenance(row);
+                println!(" {}", ansi.dim(&src_label));
             }
             println!(
                 "{}",
@@ -3066,6 +3128,228 @@ fn warn_if_external_local_source(scope: LedgerScope, local: bool, ws: Option<&Pa
 /// Runs `op(replace)`; on a skill ID conflict in an interactive session, asks before
 /// running `op(true)`. `op` must only write an already-resolved plan, so the second
 /// call writes what the prompt showed instead of re-resolving the source.
+fn format_status_provenance(row: &skm_core::engine::SkillStatusRow) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    let mut parts = Vec::new();
+    if let Some(reg) = &row.registry {
+        parts.push(format!("registry:{}", sanitize_remote_text(reg)));
+    }
+    if let Some(preset) = &row.from_preset {
+        parts.push(format!("preset:{}", sanitize_remote_text(preset)));
+    }
+    if let Some(src) = &row.source {
+        let shortened = if src.starts_with("./")
+            || src.starts_with("../")
+            || src.starts_with('/')
+            || src.starts_with('~')
+        {
+            sanitize_remote_text(src)
+        } else {
+            sanitize_remote_text(&shorten_source(src))
+        };
+        parts.push(shortened);
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn format_install_previews(
+    previews: &[SkillInstallPreview],
+    scope_label: &str,
+    ansi: &Ansi,
+) -> String {
+    use skm_core::registry::{
+        format_install_count, sanitize_remote_text, sanitize_terminal_multiline,
+    };
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} ({} skill(s) → {scope_label}):",
+        ansi.bold("Install preview"),
+        previews.len()
+    );
+    for p in previews {
+        let id = sanitize_remote_text(&p.skill_id);
+        let title = match p
+            .name
+            .as_deref()
+            .map(sanitize_remote_text)
+            .filter(|n| !n.is_empty() && n != &id)
+        {
+            Some(name) => format!("{name} ({id})"),
+            None => id,
+        };
+        let _ = writeln!(out, "\n  Skill:  {}", ansi.bold(&title));
+        if let Some(author) = p.author.as_deref().map(sanitize_remote_text) {
+            let mut line = format!("  Author: {author}");
+            if let Some(n) = p.installs {
+                line.push_str(&format!("  ({} installs)", format_install_count(n)));
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        let mut src_parts = vec![sanitize_remote_text(&shorten_source(&p.source))];
+        if let Some(reg) = &p.registry {
+            let kind = if p.is_public_registry {
+                "public registry"
+            } else {
+                "registry"
+            };
+            src_parts.push(format!("{kind}: {}", sanitize_remote_text(reg)));
+        }
+        if let Some(r) = &p.ref_name {
+            src_parts.push(format!("ref: {}", sanitize_remote_text(r)));
+        }
+        if let Some(sub) = &p.subpath {
+            src_parts.push(format!("subpath: {}", sanitize_remote_text(sub)));
+        }
+        if let Some(commit) = &p.resolved_commit {
+            let short: String = commit.chars().take(10).collect();
+            src_parts.push(format!("commit: {}", sanitize_remote_text(&short)));
+        }
+        let _ = writeln!(out, "  Source: {}", src_parts.join("  "));
+        if let Some(desc) = p
+            .description
+            .as_deref()
+            .map(sanitize_remote_text)
+            .filter(|d| !d.is_empty())
+        {
+            let _ = writeln!(out, "  About:  {desc}");
+        }
+        if !p.supporting_files.is_empty() {
+            let shown: Vec<String> = p
+                .supporting_files
+                .iter()
+                .take(6)
+                .map(|f| sanitize_remote_text(f))
+                .collect();
+            let extra = p.supporting_files.len().saturating_sub(shown.len()) + p.files_truncated;
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  Files:  {}{suffix}", shown.join(", "));
+        }
+        if !p.risks.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {}",
+                ansi.yellow(&format!("Security warnings ({}):", p.risks.len()))
+            );
+            for risk in &p.risks {
+                let badge = match risk.severity {
+                    RiskSeverity::High => ansi.red("[HIGH]"),
+                    RiskSeverity::Medium => ansi.yellow("[WARN]"),
+                    RiskSeverity::Info => ansi.dim("[INFO]"),
+                };
+                let loc = match risk.line {
+                    Some(l) => format!("{}:{l}", sanitize_remote_text(&risk.file)),
+                    None => sanitize_remote_text(&risk.file),
+                };
+                let _ = writeln!(
+                    out,
+                    "    {badge} {} ({loc}): {}",
+                    risk.category.label(),
+                    sanitize_remote_text(&risk.summary)
+                );
+                if let Some(snip) = &risk.snippet {
+                    let _ = writeln!(out, "      {}", ansi.dim(&sanitize_remote_text(snip)));
+                }
+            }
+        }
+        // Show bounded SKILL.md preview for single-skill installs or any flagged skill.
+        if (previews.len() == 1 || p.has_risks())
+            && let Some(md) = &p.skill_md_preview
+        {
+            let _ = writeln!(out, "  {}", ansi.dim("--- SKILL.md preview ---"));
+            for line in sanitize_terminal_multiline(md).lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+            if p.skill_md_truncated {
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    ansi.dim("… (truncated; run `skm show <id>` after install or inspect source)")
+                );
+            }
+        }
+    }
+    out
+}
+
+fn confirm_skill_install(
+    previews: &[SkillInstallPreview],
+    scope_label: &str,
+    interactive: bool,
+    yes: bool,
+    is_bare_public: bool,
+    is_bulk_all: bool,
+) -> Result<bool> {
+    if previews.is_empty() {
+        return Ok(true);
+    }
+    let blocking_risk_count: usize = previews
+        .iter()
+        .flat_map(|p| &p.risks)
+        .filter(|r| matches!(r.severity, RiskSeverity::High | RiskSeverity::Medium))
+        .count();
+    let has_blocking_risks = blocking_risk_count > 0;
+    let is_public = previews.iter().any(|p| p.is_public_registry);
+    let needs_consent =
+        !yes && (interactive || is_bare_public || has_blocking_risks || is_bulk_all);
+
+    if needs_consent || has_blocking_risks || is_public {
+        let ansi = Ansi::stderr();
+        eprint!("{}", format_install_previews(previews, scope_label, &ansi));
+    }
+
+    if !needs_consent {
+        return Ok(true);
+    }
+
+    if !interactive {
+        let mut reasons = Vec::new();
+        if is_bare_public {
+            reasons.push(
+                "bare skill ID resolved via a public registry (pass `--yes` or use the explicit `registry:community/<id>` form)"
+                    .to_string(),
+            );
+        }
+        if has_blocking_risks {
+            reasons.push(format!(
+                "skill content triggered {blocking_risk_count} security warning(s) (review the preview above and re-run with `--yes` to install)"
+            ));
+        }
+        if is_bulk_all {
+            reasons.push(format!(
+                "bulk `--all` install adds {} skills at once (pass `--yes` or select specific skills with `-s <skill>`)",
+                previews.len()
+            ));
+        }
+        return Err(SkmError::InvalidArgument(format!(
+            "confirmation required before installing: {}",
+            reasons.join("; ")
+        )));
+    }
+
+    let prompt = if has_blocking_risks {
+        "Review the warnings above. Install anyway? [y/N]: "
+    } else {
+        "Install? [y/N]: "
+    };
+    eprint!("\n{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
 fn run_with_replace_confirm<T, F>(interactive: bool, replace: bool, mut op: F) -> Result<Option<T>>
 where
     F: FnMut(bool) -> Result<T>,
