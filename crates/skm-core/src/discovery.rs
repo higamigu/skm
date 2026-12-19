@@ -25,6 +25,9 @@ pub struct DiscoveredSkill {
     pub name: String,
     pub description: Option<String>,
     pub leaf_dir: PathBuf,
+    /// Canonical source directory when `leaf_dir` is a symlink to a skill folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_dir: Option<PathBuf>,
     pub rel_subpath: String,
     pub body: String,
 }
@@ -120,6 +123,21 @@ pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd
 
 /// Walks `root` looking for leaf directories containing valid `SKILL.md` files.
 pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
+    discover_skills_impl(root, false)
+}
+
+/// Like [`discover_skills`], but also treats symlinked directories inside `root` as
+/// candidate skill leaves. Symlink targets are resolved for reads/display while the logical
+/// symlink name still identifies the skill; loops, broken links, and filesystem-root targets
+/// are skipped without recursing into the target tree.
+pub fn discover_skills_following_symlinks(root: &Path) -> Result<Vec<DiscoveredSkill>> {
+    discover_skills_impl(root, true)
+}
+
+fn discover_skills_impl(
+    root: &Path,
+    follow_symlinked_leaves: bool,
+) -> Result<Vec<DiscoveredSkill>> {
     let mut found = Vec::new();
     let mut first_parse_error: Option<SkmError> = None;
     let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
@@ -134,16 +152,42 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
 
     for entry in walker {
         let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
-        if !entry.file_type().is_file() {
+        let (skill_md_path, leaf_dir, resolved_dir) = if entry.file_type().is_file() {
+            if entry.file_name() != "SKILL.md" {
+                continue;
+            }
+            let skill_md_path = entry.path().to_path_buf();
+            let leaf_dir = skill_md_path.parent().unwrap_or(root).to_path_buf();
+            (skill_md_path, leaf_dir, None)
+        } else if follow_symlinked_leaves && entry.file_type().is_symlink() {
+            let logical = entry.path().to_path_buf();
+            let Ok(target_meta) = std::fs::metadata(&logical) else {
+                continue;
+            };
+            if !target_meta.is_dir() {
+                continue;
+            }
+            let Ok(canonical) = std::fs::canonicalize(&logical) else {
+                continue;
+            };
+            // Guard against symlinks resolving to the filesystem root or back to the scan root.
+            if canonical.parent().is_none()
+                || std::fs::canonicalize(root)
+                    .ok()
+                    .is_some_and(|root_canon| root_canon == canonical)
+            {
+                continue;
+            }
+            let skill_md = canonical.join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            (skill_md, logical, Some(canonical))
+        } else {
             continue;
-        }
-        if entry.file_name() != "SKILL.md" {
-            continue;
-        }
-        let skill_md_path = entry.path();
-        let leaf_dir = skill_md_path.parent().unwrap_or(root).to_path_buf();
+        };
 
-        let parsed = match parse_skill_md(skill_md_path) {
+        let parsed = match parse_skill_md(&skill_md_path) {
             Ok(p) => p,
             Err(e) => {
                 if first_parse_error.is_none() {
@@ -168,6 +212,7 @@ pub fn discover_skills(root: &Path) -> Result<Vec<DiscoveredSkill>> {
             name: parsed.frontmatter.name,
             description: parsed.frontmatter.description,
             leaf_dir,
+            resolved_dir,
             rel_subpath,
             body: parsed.body,
         });
@@ -273,6 +318,7 @@ pub fn discover_skills_git(
             name: parsed.frontmatter.name,
             description: parsed.frontmatter.description,
             leaf_dir,
+            resolved_dir: None,
             rel_subpath,
             body: parsed.body,
         });

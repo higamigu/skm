@@ -2,7 +2,7 @@ use crate::adapters::hooks::{StoredArrayHookMetadata, render_native_hook};
 use crate::adapters::mcp::{detect_raw_secret_in_value, render_mcp_entry, validate_mcp_spec};
 use crate::adapters::patcher::{ConfigFormat, encode_key_path, read_config_key};
 use crate::agents::{AgentState, probe_agents};
-use crate::discovery::discover_skills;
+use crate::discovery::discover_skills_following_symlinks;
 use crate::engine::Engine;
 use crate::engine::plan::{ConflictKey, ConflictResolution};
 use crate::error::{Result, SkmError};
@@ -541,7 +541,7 @@ fn scan_skills(
                 kind: ImportKind::Skill,
                 path: dir.clone(),
             });
-            let discovered = match discover_skills(&dir) {
+            let discovered = match discover_skills_following_symlinks(&dir) {
                 Ok(found) => found,
                 Err(err) => {
                     skipped.push(ImportSkip {
@@ -565,7 +565,8 @@ fn scan_skills(
                     .and_then(|n| n.to_str())
                     .unwrap_or(&skill.name)
                     .to_string();
-                let source = display_path(scope, workspace_root, &skill.leaf_dir, home);
+                let source_dir = skill.resolved_dir.as_deref().unwrap_or(&skill.leaf_dir);
+                let source = display_path(scope, workspace_root, source_dir, home);
                 if let Err(err) = validate_skill_id(&id) {
                     skipped.push(ImportSkip {
                         kind: ImportKind::Skill,
@@ -584,7 +585,7 @@ fn scan_skills(
                 {
                     continue;
                 }
-                let hash = match hash_directory(&skill.leaf_dir) {
+                let hash = match hash_directory(source_dir) {
                     Ok(hash) => hash,
                     Err(err) => {
                         skipped.push(ImportSkip {
@@ -608,7 +609,7 @@ fn scan_skills(
                         pending.insert(
                             id.clone(),
                             PendingSkill {
-                                leaf_dir: skill.leaf_dir,
+                                leaf_dir: source_dir.to_path_buf(),
                                 agents: BTreeSet::from([agent.id().to_string()]),
                                 sources: BTreeSet::from([source]),
                                 hash,
@@ -662,48 +663,84 @@ fn scan_mcp(
     }
     let mut pending: BTreeMap<String, PendingMcp> = BTreeMap::new();
     for agent in agents {
-        let Some(file) = agent.target_mcp_file(scope, workspace_root) else {
-            continue;
-        };
-        if !file.is_file() {
-            continue;
-        }
-        scanned.push(ScannedImportSource {
-            agent_id: agent.id().to_string(),
-            kind: ImportKind::Mcp,
-            path: file.clone(),
-        });
         let Some(format) = agent.mcp_format() else {
             continue;
         };
         let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
         let adapter = agent.mcp_adapter_name().unwrap_or("standard_mcp");
-        let Some(JsonValue::Object(root)) =
-            read_config_key(&file, format, &encode_key_path(&[root_key]))?
-        else {
-            continue;
-        };
-        let source = display_path(scope, workspace_root, &file, home);
-        for (id, value) in root {
-            if !validate_skill_id(&id).is_ok() {
-                skipped.push(ImportSkip {
-                    kind: ImportKind::Mcp,
-                    id: Some(id),
-                    source: source.clone(),
-                    reason: "invalid MCP server ID".into(),
-                });
-                continue;
+        let mut sources: Vec<(PathBuf, BTreeMap<String, JsonValue>)> = Vec::new();
+        if let Some(file) = agent.target_mcp_file(scope, workspace_root)
+            && file.is_file()
+        {
+            scanned.push(ScannedImportSource {
+                agent_id: agent.id().to_string(),
+                kind: ImportKind::Mcp,
+                path: file.clone(),
+            });
+            if let Some(JsonValue::Object(root)) =
+                read_config_key(&file, format, &encode_key_path(&[root_key]))?
+            {
+                sources.push((file, root.into_iter().collect()));
             }
-            if declared.mcp.contains(&id) {
-                continue;
-            }
-            let managed_key = encode_key_path(&[root_key, &id]);
-            if ledger.find_by_target_and_key(&file, &managed_key).is_some() {
-                continue;
-            }
-            let spec = match parse_mcp_value(adapter, &value) {
-                Ok(spec) => spec,
-                Err(reason) => {
+        }
+        // Claude stores project-scoped MCP servers in ~/.claude.json under
+        // `projects.<absolute workspace path>.mcpServers`.
+        if scope == LedgerScope::Project
+            && agent.id() == "claude"
+            && let Some(global_file) = agent.target_mcp_file(LedgerScope::Global, None)
+            && global_file.is_file()
+            && let Some(entries) = claude_project_mcp_servers(&global_file, workspace_root)?
+        {
+            scanned.push(ScannedImportSource {
+                agent_id: agent.id().to_string(),
+                kind: ImportKind::Mcp,
+                path: global_file.clone(),
+            });
+            sources.push((global_file, entries));
+        }
+        for (file, root) in sources {
+            let source = display_path(scope, workspace_root, &file, home);
+            for (id, value) in root {
+                if !validate_skill_id(&id).is_ok() {
+                    skipped.push(ImportSkip {
+                        kind: ImportKind::Mcp,
+                        id: Some(id),
+                        source: source.clone(),
+                        reason: "invalid MCP server ID".into(),
+                    });
+                    continue;
+                }
+                if declared.mcp.contains(&id) {
+                    continue;
+                }
+                let managed_key = encode_key_path(&[root_key, &id]);
+                if ledger.find_by_target_and_key(&file, &managed_key).is_some() {
+                    continue;
+                }
+                let spec = match parse_mcp_value(adapter, &value) {
+                    Ok(spec) => spec,
+                    Err(reason) => {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Mcp,
+                            id: Some(id),
+                            source: source.clone(),
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                if let Err(err) = validate_mcp_spec(&id, &spec) {
+                    let reason = match err {
+                        SkmError::SecretLiteral { .. } => {
+                            "contains a raw secret/token literal; replace it with ${ENV_VAR} in the agent config before importing".to_string()
+                        }
+                        other => format!(
+                            "unsupported MCP config: {}",
+                            crate::registry::sanitize_remote_text(
+                                other.to_string().lines().next().unwrap_or_default()
+                            )
+                        ),
+                    };
                     skipped.push(ImportSkip {
                         kind: ImportKind::Mcp,
                         id: Some(id),
@@ -712,58 +749,38 @@ fn scan_mcp(
                     });
                     continue;
                 }
-            };
-            if let Err(err) = validate_mcp_spec(&id, &spec) {
-                let reason = match err {
-                    SkmError::SecretLiteral { .. } => {
-                        "contains a raw secret/token literal; replace it with ${ENV_VAR} in the agent config before importing".to_string()
-                    }
-                    other => format!(
-                        "unsupported MCP config: {}",
-                        crate::registry::sanitize_remote_text(
-                            other.to_string().lines().next().unwrap_or_default()
-                        )
-                    ),
-                };
-                skipped.push(ImportSkip {
-                    kind: ImportKind::Mcp,
-                    id: Some(id),
-                    source: source.clone(),
-                    reason,
-                });
-                continue;
-            }
-            if let Some(args) = &spec.args
-                && args
-                    .iter()
-                    .any(|arg| detect_raw_secret_in_value(arg).is_some())
-            {
-                skipped.push(ImportSkip {
-                    kind: ImportKind::Mcp,
-                    id: Some(id),
-                    source: source.clone(),
-                    reason: "contains a raw secret/token literal in args; use an environment variable before importing".into(),
-                });
-                continue;
-            }
-            match pending.get_mut(&id) {
-                Some(existing) => {
-                    existing.agents.insert(agent.id().to_string());
-                    existing.sources.insert(source.clone());
-                    if existing.spec != spec {
-                        existing.conflict = true;
-                    }
+                if let Some(args) = &spec.args
+                    && args
+                        .iter()
+                        .any(|arg| detect_raw_secret_in_value(arg).is_some())
+                {
+                    skipped.push(ImportSkip {
+                        kind: ImportKind::Mcp,
+                        id: Some(id),
+                        source: source.clone(),
+                        reason: "contains a raw secret/token literal in args; use an environment variable before importing".into(),
+                    });
+                    continue;
                 }
-                None => {
-                    pending.insert(
-                        id.clone(),
-                        PendingMcp {
-                            spec,
-                            agents: BTreeSet::from([agent.id().to_string()]),
-                            sources: BTreeSet::from([source.clone()]),
-                            conflict: false,
-                        },
-                    );
+                match pending.get_mut(&id) {
+                    Some(existing) => {
+                        existing.agents.insert(agent.id().to_string());
+                        existing.sources.insert(source.clone());
+                        if existing.spec != spec {
+                            existing.conflict = true;
+                        }
+                    }
+                    None => {
+                        pending.insert(
+                            id.clone(),
+                            PendingMcp {
+                                spec,
+                                agents: BTreeSet::from([agent.id().to_string()]),
+                                sources: BTreeSet::from([source.clone()]),
+                                conflict: false,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -790,6 +807,54 @@ fn scan_mcp(
         });
     }
     Ok(out)
+}
+
+fn normalize_workspace_key(raw: &str) -> String {
+    let mut out = raw.replace('\\', "/");
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if cfg!(windows) {
+        out.make_ascii_lowercase();
+    }
+    out
+}
+
+fn workspace_path_variants(workspace_root: &Path) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    keys.insert(normalize_workspace_key(&workspace_root.to_string_lossy()));
+    keys.insert(normalize_workspace_key(
+        &crate::config::normalize_lexical_path(workspace_root).to_string_lossy(),
+    ));
+    if let Ok(canonical) = workspace_root.canonicalize() {
+        keys.insert(normalize_workspace_key(&canonical.to_string_lossy()));
+    }
+    keys
+}
+
+fn claude_project_mcp_servers(
+    file: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<Option<BTreeMap<String, JsonValue>>> {
+    let Some(workspace_root) = workspace_root else {
+        return Ok(None);
+    };
+    let Some(JsonValue::Object(projects)) =
+        read_config_key(file, ConfigFormat::Json, &encode_key_path(&["projects"]))?
+    else {
+        return Ok(None);
+    };
+    let workspace_keys = workspace_path_variants(workspace_root);
+    for (project_path, project_value) in projects {
+        if !workspace_keys.contains(&normalize_workspace_key(&project_path)) {
+            continue;
+        }
+        let Some(JsonValue::Object(servers)) = project_value.get("mcpServers") else {
+            continue;
+        };
+        return Ok(Some(servers.clone().into_iter().collect()));
+    }
+    Ok(None)
 }
 
 fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpServerSpec, String> {
@@ -1123,82 +1188,94 @@ fn scan_hooks(
 ) -> Result<Vec<ImportedHook>> {
     let mut pending: BTreeMap<HookFingerprint, PendingHook> = BTreeMap::new();
     for agent in agents {
-        let Some(file) = agent.target_hooks_file(scope, workspace_root) else {
-            continue;
-        };
-        if !file.is_file() {
-            continue;
-        }
-        scanned.push(ScannedImportSource {
-            agent_id: agent.id().to_string(),
-            kind: ImportKind::Hook,
-            path: file.clone(),
-        });
         let Some(driver) = agent.hooks_driver() else {
             continue;
         };
         if !agent.supports_native_hooks() {
             continue;
         }
-        let source = display_path(scope, workspace_root, &file, home);
-        let ledger_entries: Vec<_> = ledger
-            .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
-            .into_iter()
-            .filter(|e| e.target_path == file)
-            .collect();
-        let managed_keys: HashSet<String> = ledger_entries
-            .iter()
-            .filter_map(|e| e.managed_key.clone())
-            .collect();
-        let managed_items: Vec<JsonValue> = ledger_entries
-            .iter()
-            .filter_map(|e| e.managed_value_json.as_deref())
-            .filter_map(|raw| serde_json::from_str::<StoredArrayHookMetadata>(raw).ok())
-            .filter_map(|meta| serde_json::from_str::<JsonValue>(&meta.item_json).ok())
-            .collect();
-        let format = match driver {
-            "codex_hooks" => ConfigFormat::Toml,
-            _ => ConfigFormat::Json,
-        };
-        let Ok(Some(JsonValue::Object(root))) =
-            read_config_key(&file, format, &encode_key_path(&["hooks"]))
-        else {
-            continue;
-        };
-        match driver {
-            "claude_settings" | "hooks_json" => {
-                for (event_name, groups_val) in &root {
-                    let Some(event) = claude_event_from_name(event_name) else {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: None,
-                            source: source.clone(),
-                            reason: format!("unsupported hook event '{event_name}' skipped"),
-                        });
-                        continue;
-                    };
-                    let Some(groups) = groups_val.as_array() else {
-                        continue;
-                    };
-                    for group in groups {
-                        if managed_items.iter().any(|v| v == group) {
-                            continue;
-                        }
-                        let Some(group_obj) = group.as_object() else {
-                            continue;
-                        };
-                        let Some(hooks_arr) = group_obj.get("hooks").and_then(JsonValue::as_array)
-                        else {
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Some(file) = agent.target_hooks_file(scope, workspace_root)
+            && file.is_file()
+        {
+            files.push(file);
+        }
+        // Claude project hooks can also live in .claude/settings.local.json.
+        if scope == LedgerScope::Project
+            && agent.id() == "claude"
+            && let Some(ws) = workspace_root
+        {
+            let local = ws.join(".claude/settings.local.json");
+            if local.is_file() && !files.iter().any(|f| f == &local) {
+                files.push(local);
+            }
+        }
+        for file in files {
+            scanned.push(ScannedImportSource {
+                agent_id: agent.id().to_string(),
+                kind: ImportKind::Hook,
+                path: file.clone(),
+            });
+            let source = display_path(scope, workspace_root, &file, home);
+            let ledger_entries: Vec<_> = ledger
+                .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
+                .into_iter()
+                .filter(|e| e.target_path == file)
+                .collect();
+            let managed_keys: HashSet<String> = ledger_entries
+                .iter()
+                .filter_map(|e| e.managed_key.clone())
+                .collect();
+            let managed_items: Vec<JsonValue> = ledger_entries
+                .iter()
+                .filter_map(|e| e.managed_value_json.as_deref())
+                .filter_map(|raw| serde_json::from_str::<StoredArrayHookMetadata>(raw).ok())
+                .filter_map(|meta| serde_json::from_str::<JsonValue>(&meta.item_json).ok())
+                .collect();
+            let format = match driver {
+                "codex_hooks" => ConfigFormat::Toml,
+                _ => ConfigFormat::Json,
+            };
+            let Ok(Some(JsonValue::Object(root))) =
+                read_config_key(&file, format, &encode_key_path(&["hooks"]))
+            else {
+                continue;
+            };
+            match driver {
+                "claude_settings" | "hooks_json" => {
+                    for (event_name, groups_val) in &root {
+                        let Some(event) = claude_event_from_name(event_name) else {
                             skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
-                                reason: "hook group is missing a hooks array".into(),
+                                reason: format!("unsupported hook event '{event_name}' skipped"),
                             });
                             continue;
                         };
-                        if hooks_arr.len() != 1 {
-                            skipped.push(ImportSkip {
+                        let Some(groups) = groups_val.as_array() else {
+                            continue;
+                        };
+                        for group in groups {
+                            if managed_items.iter().any(|v| v == group) {
+                                continue;
+                            }
+                            let Some(group_obj) = group.as_object() else {
+                                continue;
+                            };
+                            let Some(hooks_arr) =
+                                group_obj.get("hooks").and_then(JsonValue::as_array)
+                            else {
+                                skipped.push(ImportSkip {
+                                    kind: ImportKind::Hook,
+                                    id: None,
+                                    source: source.clone(),
+                                    reason: "hook group is missing a hooks array".into(),
+                                });
+                                continue;
+                            };
+                            if hooks_arr.len() != 1 {
+                                skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
@@ -1207,150 +1284,157 @@ fn scan_hooks(
                                     hooks_arr.len()
                                 ),
                             });
-                            continue;
-                        }
-                        let Some(item_obj) = hooks_arr[0].as_object() else {
-                            continue;
-                        };
-                        if item_obj.get("type").and_then(JsonValue::as_str) != Some("command") {
-                            skipped.push(ImportSkip {
-                                kind: ImportKind::Hook,
-                                id: None,
-                                source: source.clone(),
-                                reason: "non-command hook type skipped".into(),
-                            });
-                            continue;
-                        }
-                        let Some(command) = item_obj.get("command").and_then(JsonValue::as_str)
-                        else {
-                            skipped.push(ImportSkip {
-                                kind: ImportKind::Hook,
-                                id: None,
-                                source: source.clone(),
-                                reason: "command hook is missing a command string".into(),
-                            });
-                            continue;
-                        };
-                        if detect_raw_secret_in_value(command).is_some() {
-                            skipped.push(ImportSkip {
+                                continue;
+                            }
+                            let Some(item_obj) = hooks_arr[0].as_object() else {
+                                continue;
+                            };
+                            if item_obj.get("type").and_then(JsonValue::as_str) != Some("command") {
+                                skipped.push(ImportSkip {
+                                    kind: ImportKind::Hook,
+                                    id: None,
+                                    source: source.clone(),
+                                    reason: "non-command hook type skipped".into(),
+                                });
+                                continue;
+                            }
+                            let Some(command) = item_obj.get("command").and_then(JsonValue::as_str)
+                            else {
+                                skipped.push(ImportSkip {
+                                    kind: ImportKind::Hook,
+                                    id: None,
+                                    source: source.clone(),
+                                    reason: "command hook is missing a command string".into(),
+                                });
+                                continue;
+                            };
+                            if detect_raw_secret_in_value(command).is_some() {
+                                skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
                                 reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
                             });
-                            continue;
-                        }
-                        let matcher =
-                            normalize_matcher(group_obj.get("matcher").and_then(JsonValue::as_str));
-                        let timeout_secs = item_obj.get("timeout").and_then(JsonValue::as_u64);
-                        let spec = HookSpec {
-                            kind: Some(HookKind::Command),
-                            event: Some(event),
-                            matcher: matcher.clone(),
-                            command: Some(command.to_string()),
-                            timeout_secs,
-                            ..Default::default()
-                        };
-                        let rendered =
-                            match render_native_hook(driver, "imported-hook", event, &spec) {
-                                Ok((_, _, rendered, _)) => rendered,
-                                Err(err) => {
-                                    skipped.push(ImportSkip {
-                                        kind: ImportKind::Hook,
-                                        id: None,
-                                        source: source.clone(),
-                                        reason: format!("hook cannot be represented safely: {err}"),
-                                    });
-                                    continue;
-                                }
-                            };
-                        if &rendered != group {
-                            let reason = if group_obj
-                                .get("matcher")
-                                .and_then(JsonValue::as_str)
-                                .is_none()
-                            {
-                                "hook group has no matcher; add \"matcher\": \"*\" to import this hook safely"
-                            } else {
-                                "hook group has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)"
-                            };
-                            skipped.push(ImportSkip {
-                                kind: ImportKind::Hook,
-                                id: None,
-                                source: source.clone(),
-                                reason: reason.into(),
-                            });
-                            continue;
-                        }
-                        add_hook_pending(
-                            &mut pending,
-                            declared,
-                            HookFingerprint {
-                                event: HookEventKey::from_event(event),
-                                matcher,
-                                command: command.to_string(),
+                                continue;
+                            }
+                            let matcher = normalize_matcher(
+                                group_obj.get("matcher").and_then(JsonValue::as_str),
+                            );
+                            let timeout_secs = item_obj.get("timeout").and_then(JsonValue::as_u64);
+                            let spec = HookSpec {
+                                kind: Some(HookKind::Command),
+                                event: Some(event),
+                                matcher: matcher.clone(),
+                                command: Some(command.to_string()),
                                 timeout_secs,
-                            },
-                            agent.id(),
-                            &source,
-                            None,
-                        );
+                                ..Default::default()
+                            };
+                            let rendered =
+                                match render_native_hook(driver, "imported-hook", event, &spec) {
+                                    Ok((_, _, rendered, _)) => rendered,
+                                    Err(err) => {
+                                        skipped.push(ImportSkip {
+                                            kind: ImportKind::Hook,
+                                            id: None,
+                                            source: source.clone(),
+                                            reason: format!(
+                                                "hook cannot be represented safely: {err}"
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                };
+                            if &rendered != group {
+                                let reason = if group_obj
+                                    .get("matcher")
+                                    .and_then(JsonValue::as_str)
+                                    .is_none()
+                                {
+                                    "hook group has no matcher; add \"matcher\": \"*\" to import this hook safely"
+                                } else {
+                                    "hook group has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)"
+                                };
+                                skipped.push(ImportSkip {
+                                    kind: ImportKind::Hook,
+                                    id: None,
+                                    source: source.clone(),
+                                    reason: reason.into(),
+                                });
+                                continue;
+                            }
+                            add_hook_pending(
+                                &mut pending,
+                                declared,
+                                HookFingerprint {
+                                    event: HookEventKey::from_event(event),
+                                    matcher,
+                                    command: command.to_string(),
+                                    timeout_secs,
+                                },
+                                agent.id(),
+                                &source,
+                                None,
+                            );
+                        }
                     }
                 }
-            }
-            "cursor_hooks" => {
-                for (event_name, items_val) in &root {
-                    let Some(event) = cursor_event_from_name(event_name) else {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: None,
-                            source: source.clone(),
-                            reason: format!("unsupported hook event '{event_name}' skipped"),
-                        });
-                        continue;
-                    };
-                    let Some(items) = items_val.as_array() else {
-                        continue;
-                    };
-                    for item in items {
-                        if managed_items.iter().any(|v| v == item) {
-                            continue;
-                        }
-                        let Some(obj) = item.as_object() else {
-                            continue;
-                        };
-                        let Some(command) = obj.get("command").and_then(JsonValue::as_str) else {
+                "cursor_hooks" => {
+                    for (event_name, items_val) in &root {
+                        let Some(event) = cursor_event_from_name(event_name) else {
                             skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
-                                reason: "cursor hook is missing a command string".into(),
+                                reason: format!("unsupported hook event '{event_name}' skipped"),
                             });
                             continue;
                         };
-                        if detect_raw_secret_in_value(command).is_some() {
-                            skipped.push(ImportSkip {
+                        let Some(items) = items_val.as_array() else {
+                            continue;
+                        };
+                        for item in items {
+                            if managed_items.iter().any(|v| v == item) {
+                                continue;
+                            }
+                            let Some(obj) = item.as_object() else {
+                                continue;
+                            };
+                            let Some(command) = obj.get("command").and_then(JsonValue::as_str)
+                            else {
+                                skipped.push(ImportSkip {
+                                    kind: ImportKind::Hook,
+                                    id: None,
+                                    source: source.clone(),
+                                    reason: "cursor hook is missing a command string".into(),
+                                });
+                                continue;
+                            };
+                            if detect_raw_secret_in_value(command).is_some() {
+                                skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
                                 reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
                             });
-                            continue;
-                        }
-                        let matcher =
-                            normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str));
-                        let timeout_secs = obj.get("timeout").and_then(JsonValue::as_u64);
-                        let spec = HookSpec {
-                            kind: Some(HookKind::Command),
-                            event: Some(event),
-                            matcher: matcher.clone(),
-                            command: Some(command.to_string()),
-                            timeout_secs,
-                            ..Default::default()
-                        };
-                        let rendered =
-                            match render_native_hook("cursor_hooks", "imported-hook", event, &spec)
-                            {
+                                continue;
+                            }
+                            let matcher =
+                                normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str));
+                            let timeout_secs = obj.get("timeout").and_then(JsonValue::as_u64);
+                            let spec = HookSpec {
+                                kind: Some(HookKind::Command),
+                                event: Some(event),
+                                matcher: matcher.clone(),
+                                command: Some(command.to_string()),
+                                timeout_secs,
+                                ..Default::default()
+                            };
+                            let rendered = match render_native_hook(
+                                "cursor_hooks",
+                                "imported-hook",
+                                event,
+                                &spec,
+                            ) {
                                 Ok((_, _, rendered, _)) => rendered,
                                 Err(err) => {
                                     skipped.push(ImportSkip {
@@ -1362,13 +1446,113 @@ fn scan_hooks(
                                     continue;
                                 }
                             };
-                        if &rendered != item {
-                            skipped.push(ImportSkip {
+                            if &rendered != item {
+                                skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
                                 reason: "hook item has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)".into(),
                             });
+                                continue;
+                            }
+                            add_hook_pending(
+                                &mut pending,
+                                declared,
+                                HookFingerprint {
+                                    event: HookEventKey::from_event(event),
+                                    matcher,
+                                    command: command.to_string(),
+                                    timeout_secs,
+                                },
+                                agent.id(),
+                                &source,
+                                None,
+                            );
+                        }
+                    }
+                }
+                "codex_hooks" => {
+                    for (id, value) in &root {
+                        if validate_skill_id(id).is_err() {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: Some(id.clone()),
+                                source: source.clone(),
+                                reason: "invalid hook ID skipped".into(),
+                            });
+                            continue;
+                        }
+                        if declared.hook_keys.contains(id) {
+                            continue;
+                        }
+                        let key = encode_key_path(&["hooks", id]);
+                        if managed_keys.contains(&key) {
+                            continue;
+                        }
+                        let Some(obj) = value.as_object() else {
+                            continue;
+                        };
+                        let Some(event) = obj
+                            .get("event")
+                            .and_then(JsonValue::as_str)
+                            .and_then(hook_event_from_str)
+                        else {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: Some(id.clone()),
+                                source: source.clone(),
+                                reason: "unsupported or missing hook event skipped".into(),
+                            });
+                            continue;
+                        };
+                        let Some(command) = obj.get("command").and_then(JsonValue::as_str) else {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: Some(id.clone()),
+                                source: source.clone(),
+                                reason: "hook is missing a command string".into(),
+                            });
+                            continue;
+                        };
+                        if detect_raw_secret_in_value(command).is_some() {
+                            skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
+                        });
+                            continue;
+                        }
+                        let matcher =
+                            normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str));
+                        let timeout_secs = obj.get("timeout_secs").and_then(JsonValue::as_u64);
+                        let spec = HookSpec {
+                            kind: Some(HookKind::Command),
+                            event: Some(event),
+                            matcher: matcher.clone(),
+                            command: Some(command.to_string()),
+                            timeout_secs,
+                            ..Default::default()
+                        };
+                        let rendered = match render_native_hook("codex_hooks", id, event, &spec) {
+                            Ok((_, _, rendered, _)) => rendered,
+                            Err(err) => {
+                                skipped.push(ImportSkip {
+                                    kind: ImportKind::Hook,
+                                    id: Some(id.clone()),
+                                    source: source.clone(),
+                                    reason: format!("hook cannot be represented safely: {err}"),
+                                });
+                                continue;
+                            }
+                        };
+                        if &rendered != value {
+                            skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "hook table has extra fields or a shape skm cannot preserve losslessly".into(),
+                        });
                             continue;
                         }
                         add_hook_pending(
@@ -1382,110 +1566,12 @@ fn scan_hooks(
                             },
                             agent.id(),
                             &source,
-                            None,
+                            Some(id.clone()),
                         );
                     }
                 }
+                _ => {}
             }
-            "codex_hooks" => {
-                for (id, value) in &root {
-                    if validate_skill_id(id).is_err() {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: Some(id.clone()),
-                            source: source.clone(),
-                            reason: "invalid hook ID skipped".into(),
-                        });
-                        continue;
-                    }
-                    if declared.hook_keys.contains(id) {
-                        continue;
-                    }
-                    let key = encode_key_path(&["hooks", id]);
-                    if managed_keys.contains(&key) {
-                        continue;
-                    }
-                    let Some(obj) = value.as_object() else {
-                        continue;
-                    };
-                    let Some(event) = obj
-                        .get("event")
-                        .and_then(JsonValue::as_str)
-                        .and_then(hook_event_from_str)
-                    else {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: Some(id.clone()),
-                            source: source.clone(),
-                            reason: "unsupported or missing hook event skipped".into(),
-                        });
-                        continue;
-                    };
-                    let Some(command) = obj.get("command").and_then(JsonValue::as_str) else {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: Some(id.clone()),
-                            source: source.clone(),
-                            reason: "hook is missing a command string".into(),
-                        });
-                        continue;
-                    };
-                    if detect_raw_secret_in_value(command).is_some() {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: Some(id.clone()),
-                            source: source.clone(),
-                            reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
-                        });
-                        continue;
-                    }
-                    let matcher = normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str));
-                    let timeout_secs = obj.get("timeout_secs").and_then(JsonValue::as_u64);
-                    let spec = HookSpec {
-                        kind: Some(HookKind::Command),
-                        event: Some(event),
-                        matcher: matcher.clone(),
-                        command: Some(command.to_string()),
-                        timeout_secs,
-                        ..Default::default()
-                    };
-                    let rendered = match render_native_hook("codex_hooks", id, event, &spec) {
-                        Ok((_, _, rendered, _)) => rendered,
-                        Err(err) => {
-                            skipped.push(ImportSkip {
-                                kind: ImportKind::Hook,
-                                id: Some(id.clone()),
-                                source: source.clone(),
-                                reason: format!("hook cannot be represented safely: {err}"),
-                            });
-                            continue;
-                        }
-                    };
-                    if &rendered != value {
-                        skipped.push(ImportSkip {
-                            kind: ImportKind::Hook,
-                            id: Some(id.clone()),
-                            source: source.clone(),
-                            reason: "hook table has extra fields or a shape skm cannot preserve losslessly".into(),
-                        });
-                        continue;
-                    }
-                    add_hook_pending(
-                        &mut pending,
-                        declared,
-                        HookFingerprint {
-                            event: HookEventKey::from_event(event),
-                            matcher,
-                            command: command.to_string(),
-                            timeout_secs,
-                        },
-                        agent.id(),
-                        &source,
-                        Some(id.clone()),
-                    );
-                }
-            }
-            _ => {}
         }
     }
 
