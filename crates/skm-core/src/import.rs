@@ -1,9 +1,10 @@
-use crate::adapters::hooks::StoredArrayHookMetadata;
-use crate::adapters::mcp::{render_mcp_entry, validate_mcp_spec};
-use crate::adapters::patcher::{encode_key_path, read_config_key};
-use crate::agents::AgentState;
+use crate::adapters::hooks::{StoredArrayHookMetadata, render_native_hook};
+use crate::adapters::mcp::{detect_raw_secret_in_value, render_mcp_entry, validate_mcp_spec};
+use crate::adapters::patcher::{ConfigFormat, encode_key_path, read_config_key};
+use crate::agents::{AgentState, probe_agents};
 use crate::discovery::discover_skills;
 use crate::engine::Engine;
+use crate::engine::plan::{ConflictKey, ConflictResolution};
 use crate::error::{Result, SkmError};
 use crate::ledger::{ArtifactKind, LedgerScope, OwnershipLedger};
 use crate::manifest::{
@@ -11,7 +12,7 @@ use crate::manifest::{
     McpTransport, SkillSpec, upsert_hook_in_manifest, upsert_mcp_in_manifest,
     upsert_skill_in_manifest,
 };
-use crate::store::validate_skill_id;
+use crate::store::{hash_directory, validate_skill_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -120,6 +121,14 @@ impl ImportReport {
     }
 }
 
+#[derive(Default)]
+struct Declared {
+    skills: HashSet<String>,
+    mcp: HashSet<String>,
+    hook_keys: HashSet<String>,
+    hook_specs: Vec<HookSpec>,
+}
+
 /// Scans existing unmanaged agent skills, MCP server entries, and native command hooks for a scope.
 pub fn preview_import(
     engine: &Engine,
@@ -146,8 +155,27 @@ pub fn preview_import(
         })
         .collect();
     let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
-    let (base_manifest_path, _, _) = engine.manifest_paths(scope, workspace_root)?;
-    let manifest = Manifest::load(&base_manifest_path)?;
+    let (base_manifest_path, local_manifest_path, _) =
+        engine.manifest_paths(scope, workspace_root)?;
+    let base_manifest = Manifest::load(&base_manifest_path)?;
+    let local_manifest = if local_manifest_path.is_file() {
+        Some(Manifest::load(&local_manifest_path)?)
+    } else {
+        None
+    };
+    let resolved = engine.resolved_manifest_cached(scope, workspace_root)?;
+    let mut declared = Declared::default();
+    declared.skills.extend(resolved.skills.keys().cloned());
+    declared.mcp.extend(resolved.mcp.keys().cloned());
+    declared
+        .hook_specs
+        .extend(resolved.hooks.values().map(|entry| entry.spec.clone()));
+    for manifest in std::iter::once(&base_manifest).chain(local_manifest.as_ref()) {
+        declared.skills.extend(manifest.skills.keys().cloned());
+        declared.mcp.extend(manifest.mcp.keys().cloned());
+        declared.hook_keys.extend(manifest.hooks.keys().cloned());
+        declared.hook_specs.extend(manifest.hooks.values().cloned());
+    }
     let home = crate::config::home_dir();
 
     let mut scanned: Vec<ScannedImportSource> = Vec::new();
@@ -158,7 +186,7 @@ pub fn preview_import(
         workspace_root,
         &agents,
         &ledger,
-        &manifest,
+        &declared,
         home.as_deref(),
         &mut scanned,
         &mut skipped,
@@ -168,7 +196,7 @@ pub fn preview_import(
         workspace_root,
         &agents,
         &ledger,
-        &manifest,
+        &declared,
         home.as_deref(),
         &mut scanned,
         &mut skipped,
@@ -178,7 +206,7 @@ pub fn preview_import(
         workspace_root,
         &agents,
         &ledger,
-        &manifest,
+        &declared,
         home.as_deref(),
         &mut scanned,
         &mut skipped,
@@ -193,6 +221,90 @@ pub fn preview_import(
         hooks,
         skipped,
     })
+}
+
+/// Builds per-target Adopt resolutions only for targets/keys of the imported items so
+/// post-import sync does not adopt unrelated unmanaged conflicts in the same scope.
+pub fn import_sync_resolutions(
+    engine: &Engine,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    preview: &ImportPreview,
+) -> Result<BTreeMap<ConflictKey, ConflictResolution>> {
+    let agents = probe_agents(&engine.paths, &engine.config, workspace_root)?;
+    let active: Vec<_> = agents
+        .into_iter()
+        .filter(|a| a.state.included_in_sync())
+        .collect();
+    let resolved = engine.resolved_manifest_cached(scope, workspace_root)?;
+    let link_mode = resolved
+        .project
+        .link_mode
+        .unwrap_or(engine.config.deploy.link_mode);
+    let mut out = BTreeMap::new();
+    for skill in &preview.skills {
+        let selection = AgentSelection::Only(skill.agents.clone());
+        for agent in &active {
+            if !selection.matches(agent.id()) {
+                continue;
+            }
+            if let Some(root) = agent.target_skills_dir(scope, workspace_root, link_mode) {
+                out.insert(
+                    ConflictKey::path(root.join(&skill.id)),
+                    ConflictResolution::Adopt,
+                );
+            }
+        }
+    }
+    for server in &preview.mcp {
+        let selection = server.spec.agents.clone().unwrap_or(AgentSelection::All);
+        for agent in &active {
+            if !selection.matches(agent.id()) {
+                continue;
+            }
+            let Some(file) = agent.target_mcp_file(scope, workspace_root) else {
+                continue;
+            };
+            let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
+            let managed_key = encode_key_path(&[root_key, server.id.as_str()]);
+            out.insert(
+                ConflictKey::entry(file, managed_key),
+                ConflictResolution::Adopt,
+            );
+        }
+    }
+    for hook in &preview.hooks {
+        let Some(event) = hook.spec.event else {
+            continue;
+        };
+        let selection = hook.spec.agents.clone().unwrap_or(AgentSelection::All);
+        for agent in &active {
+            if !selection.matches(agent.id()) {
+                continue;
+            }
+            let Some(driver) = agent.hooks_driver() else {
+                continue;
+            };
+            let Some(file) = agent.target_hooks_file(scope, workspace_root) else {
+                continue;
+            };
+            let Ok((_, key, _, is_array_item)) =
+                render_native_hook(driver, &hook.id, event, &hook.spec)
+            else {
+                continue;
+            };
+            let managed_key = if is_array_item {
+                format!("hook:{}", hook.id)
+            } else {
+                key
+            };
+            out.insert(
+                ConflictKey::entry(file, managed_key),
+                ConflictResolution::Adopt,
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Returns a copy of `preview` restricted to the IDs selected by `selection` and validates
@@ -232,6 +344,7 @@ pub fn apply_import(
     selection: &ImportSelection,
 ) -> Result<ImportReport> {
     let (manifest_path, _, _) = engine.manifest_paths(scope, workspace_root)?;
+    let current_manifest = Manifest::load(&manifest_path)?;
     let selected_skills = select_import_ids(
         "skill",
         preview.skills.iter().map(|s| s.id.as_str()),
@@ -253,13 +366,19 @@ pub fn apply_import(
         if !selected_skills.contains(skill.id.as_str()) {
             continue;
         }
+        if current_manifest.skills.contains_key(&skill.id) {
+            return Err(SkmError::InvalidArgument(format!(
+                "skill '{}' was added to the manifest since preview; re-run `skm import`",
+                skill.id
+            )));
+        }
         upsert_skill_in_manifest(
             &manifest_path,
             &skill.id,
             &SkillSpec {
                 path: Some(skill.path.clone()),
                 link_mode: Some(LocalLinkMode::Direct),
-                agents: Some(AgentSelection::All),
+                agents: Some(AgentSelection::Only(skill.agents.clone())),
                 ..Default::default()
             },
         )?;
@@ -269,12 +388,24 @@ pub fn apply_import(
         if !selected_mcp.contains(server.id.as_str()) {
             continue;
         }
+        if current_manifest.mcp.contains_key(&server.id) {
+            return Err(SkmError::InvalidArgument(format!(
+                "MCP server '{}' was added to the manifest since preview; re-run `skm import`",
+                server.id
+            )));
+        }
         upsert_mcp_in_manifest(&manifest_path, &server.id, &server.spec)?;
         report.mcp.push(server.id.clone());
     }
     for hook in &preview.hooks {
         if !selected_hooks.contains(hook.id.as_str()) {
             continue;
+        }
+        if current_manifest.hooks.contains_key(&hook.id) {
+            return Err(SkmError::InvalidArgument(format!(
+                "hook '{}' was added to the manifest since preview; re-run `skm import`",
+                hook.id
+            )));
         }
         upsert_hook_in_manifest(&manifest_path, &hook.id, &hook.spec)?;
         report.hooks.push(hook.id.clone());
@@ -345,13 +476,20 @@ fn scan_skills(
     workspace_root: Option<&Path>,
     agents: &[crate::agents::ResolvedAgent],
     ledger: &OwnershipLedger,
-    manifest: &Manifest,
+    declared: &Declared,
     home: Option<&Path>,
     scanned: &mut Vec<ScannedImportSource>,
     skipped: &mut Vec<ImportSkip>,
 ) -> Result<Vec<ImportedSkill>> {
+    struct PendingSkill {
+        leaf_dir: PathBuf,
+        agents: BTreeSet<String>,
+        sources: BTreeSet<String>,
+        hash: String,
+        conflict: bool,
+    }
     let mut seen_dirs: BTreeSet<(String, PathBuf)> = BTreeSet::new();
-    let mut pending: BTreeMap<String, (PathBuf, BTreeSet<String>)> = BTreeMap::new();
+    let mut pending: BTreeMap<String, PendingSkill> = BTreeMap::new();
     for agent in agents {
         let mut dirs: Vec<PathBuf> = Vec::new();
         match scope {
@@ -377,23 +515,41 @@ fn scan_skills(
                 kind: ImportKind::Skill,
                 path: dir.clone(),
             });
-            for skill in discover_skills(&dir)? {
+            let discovered = match discover_skills(&dir) {
+                Ok(found) => found,
+                Err(err) => {
+                    skipped.push(ImportSkip {
+                        kind: ImportKind::Skill,
+                        id: None,
+                        source: display_path(scope, workspace_root, &dir, home),
+                        reason: format!(
+                            "could not parse skill(s) in directory: {}",
+                            crate::registry::sanitize_remote_text(
+                                err.to_string().lines().next().unwrap_or_default()
+                            )
+                        ),
+                    });
+                    continue;
+                }
+            };
+            for skill in discovered {
                 let id = skill
                     .leaf_dir
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&skill.name)
                     .to_string();
+                let source = display_path(scope, workspace_root, &skill.leaf_dir, home);
                 if let Err(err) = validate_skill_id(&id) {
                     skipped.push(ImportSkip {
                         kind: ImportKind::Skill,
                         id: Some(id),
-                        source: display_path(scope, workspace_root, &skill.leaf_dir, home),
+                        source,
                         reason: format!("invalid skill ID: {err}"),
                     });
                     continue;
                 }
-                if manifest.skills.contains_key(&id) {
+                if declared.skills.contains(&id) {
                     continue;
                 }
                 if ledger
@@ -402,23 +558,60 @@ fn scan_skills(
                 {
                     continue;
                 }
-                pending
-                    .entry(id)
-                    .and_modify(|(_, ags)| {
-                        ags.insert(agent.id().to_string());
-                    })
-                    .or_insert_with(|| (skill.leaf_dir, BTreeSet::from([agent.id().to_string()])));
+                let hash = match hash_directory(&skill.leaf_dir) {
+                    Ok(hash) => hash,
+                    Err(err) => {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Skill,
+                            id: Some(id),
+                            source,
+                            reason: format!("could not read skill contents: {err}"),
+                        });
+                        continue;
+                    }
+                };
+                match pending.get_mut(&id) {
+                    Some(existing) => {
+                        existing.agents.insert(agent.id().to_string());
+                        existing.sources.insert(source);
+                        if existing.hash != hash {
+                            existing.conflict = true;
+                        }
+                    }
+                    None => {
+                        pending.insert(
+                            id.clone(),
+                            PendingSkill {
+                                leaf_dir: skill.leaf_dir,
+                                agents: BTreeSet::from([agent.id().to_string()]),
+                                sources: BTreeSet::from([source]),
+                                hash,
+                                conflict: false,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
     let mut out = Vec::new();
-    for (id, (leaf_dir, agents)) in pending {
-        let display_path = display_path(scope, workspace_root, &leaf_dir, home);
+    for (id, item) in pending {
+        if item.conflict {
+            skipped.push(ImportSkip {
+                kind: ImportKind::Skill,
+                id: Some(id),
+                source: item.sources.into_iter().collect::<Vec<_>>().join(", "),
+                reason: "different skill contents exist across agents; align them before importing"
+                    .into(),
+            });
+            continue;
+        }
+        let display_path = display_path(scope, workspace_root, &item.leaf_dir, home);
         out.push(ImportedSkill {
             id,
             path: display_path.clone(),
             display_path,
-            agents: agents.into_iter().collect(),
+            agents: item.agents.into_iter().collect(),
         });
     }
     Ok(out)
@@ -430,7 +623,7 @@ fn scan_mcp(
     workspace_root: Option<&Path>,
     agents: &[crate::agents::ResolvedAgent],
     ledger: &OwnershipLedger,
-    manifest: &Manifest,
+    declared: &Declared,
     home: Option<&Path>,
     scanned: &mut Vec<ScannedImportSource>,
     skipped: &mut Vec<ImportSkip>,
@@ -441,13 +634,12 @@ fn scan_mcp(
         sources: BTreeSet<String>,
         conflict: bool,
     }
-    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut pending: BTreeMap<String, PendingMcp> = BTreeMap::new();
     for agent in agents {
         let Some(file) = agent.target_mcp_file(scope, workspace_root) else {
             continue;
         };
-        if !file.is_file() || !seen_files.insert(file.clone()) {
+        if !file.is_file() {
             continue;
         }
         scanned.push(ScannedImportSource {
@@ -476,7 +668,7 @@ fn scan_mcp(
                 });
                 continue;
             }
-            if manifest.mcp.contains_key(&id) {
+            if declared.mcp.contains(&id) {
                 continue;
             }
             let managed_key = encode_key_path(&[root_key, &id]);
@@ -512,6 +704,19 @@ fn scan_mcp(
                     id: Some(id),
                     source: source.clone(),
                     reason,
+                });
+                continue;
+            }
+            if let Some(args) = &spec.args
+                && args
+                    .iter()
+                    .any(|arg| detect_raw_secret_in_value(arg).is_some())
+            {
+                skipped.push(ImportSkip {
+                    kind: ImportKind::Mcp,
+                    id: Some(id),
+                    source: source.clone(),
+                    reason: "contains a raw secret/token literal in args; use an environment variable before importing".into(),
                 });
                 continue;
             }
@@ -584,7 +789,7 @@ fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpS
                         };
                         out.insert(k.clone(), normalize_env_refs(v, adapter));
                     }
-                    Ok(Some(out))
+                    Ok((!out.is_empty()).then_some(out))
                 }
                 Some(_) => Err(format!("field '{key}' must be an object")),
             }
@@ -765,10 +970,36 @@ fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpS
         }
         _ => {}
     }
+    strip_empty_mcp_fields(&mut original);
     if rendered != original {
         return Err("MCP entry has extra fields or values skm cannot preserve losslessly".into());
     }
     Ok(spec)
+}
+
+fn strip_empty_mcp_fields(value: &mut JsonValue) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "args",
+        "env",
+        "headers",
+        "environment",
+        "http_headers",
+        "env_http_headers",
+        "env_vars",
+    ] {
+        let empty = obj.get(key).is_some_and(|v| match v {
+            JsonValue::Array(arr) => arr.is_empty(),
+            JsonValue::Object(map) => map.is_empty(),
+            JsonValue::Null => true,
+            _ => false,
+        });
+        if empty {
+            obj.remove(key);
+        }
+    }
 }
 
 fn is_env_var_name(name: &str) -> bool {
@@ -859,18 +1090,17 @@ fn scan_hooks(
     workspace_root: Option<&Path>,
     agents: &[crate::agents::ResolvedAgent],
     ledger: &OwnershipLedger,
-    manifest: &Manifest,
+    declared: &Declared,
     home: Option<&Path>,
     scanned: &mut Vec<ScannedImportSource>,
     skipped: &mut Vec<ImportSkip>,
 ) -> Result<Vec<ImportedHook>> {
-    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut pending: BTreeMap<HookFingerprint, PendingHook> = BTreeMap::new();
     for agent in agents {
         let Some(file) = agent.target_hooks_file(scope, workspace_root) else {
             continue;
         };
-        if !file.is_file() || !seen_files.insert(file.clone()) {
+        if !file.is_file() {
             continue;
         }
         scanned.push(ScannedImportSource {
@@ -894,15 +1124,15 @@ fn scan_hooks(
             .iter()
             .filter_map(|e| e.managed_key.clone())
             .collect();
-        let managed_items: HashSet<String> = ledger_entries
+        let managed_items: Vec<JsonValue> = ledger_entries
             .iter()
             .filter_map(|e| e.managed_value_json.as_deref())
             .filter_map(|raw| serde_json::from_str::<StoredArrayHookMetadata>(raw).ok())
-            .map(|meta| meta.item_json)
+            .filter_map(|meta| serde_json::from_str::<JsonValue>(&meta.item_json).ok())
             .collect();
         let format = match driver {
-            "codex_hooks" => crate::adapters::patcher::ConfigFormat::Toml,
-            _ => crate::adapters::patcher::ConfigFormat::Json,
+            "codex_hooks" => ConfigFormat::Toml,
+            _ => ConfigFormat::Json,
         };
         let Ok(Some(JsonValue::Object(root))) =
             read_config_key(&file, format, &encode_key_path(&["hooks"]))
@@ -911,93 +1141,210 @@ fn scan_hooks(
         };
         match driver {
             "claude_settings" | "hooks_json" => {
-                for (event_name, groups) in &root {
+                for (event_name, groups_val) in &root {
                     let Some(event) = claude_event_from_name(event_name) else {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: None,
+                            source: source.clone(),
+                            reason: format!("unsupported hook event '{event_name}' skipped"),
+                        });
                         continue;
                     };
-                    let Some(groups) = groups.as_array() else {
+                    let Some(groups) = groups_val.as_array() else {
                         continue;
                     };
                     for group in groups {
+                        if managed_items.iter().any(|v| v == group) {
+                            continue;
+                        }
                         let Some(group_obj) = group.as_object() else {
                             continue;
                         };
-                        let matcher =
-                            normalize_matcher(group_obj.get("matcher").and_then(JsonValue::as_str));
-                        let Some(hooks) = group_obj.get("hooks").and_then(JsonValue::as_array)
+                        let Some(hooks_arr) = group_obj.get("hooks").and_then(JsonValue::as_array)
                         else {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "hook group is missing a hooks array".into(),
+                            });
                             continue;
                         };
-                        for item in hooks {
-                            let Some(obj) = item.as_object() else {
-                                continue;
-                            };
-                            if obj.get("type").and_then(JsonValue::as_str) != Some("command") {
-                                skipped.push(ImportSkip {
-                                    kind: ImportKind::Hook,
-                                    id: None,
-                                    source: source.clone(),
-                                    reason: "non-command hook type skipped".into(),
-                                });
-                                continue;
-                            }
-                            let Some(command) = obj.get("command").and_then(JsonValue::as_str)
-                            else {
-                                continue;
-                            };
-                            let item_json = serde_json::to_string(item).unwrap_or_default();
-                            if managed_items.contains(&item_json) {
-                                continue;
-                            }
-                            let timeout_secs = obj.get("timeout").and_then(JsonValue::as_u64);
-                            add_hook_pending(
-                                &mut pending,
-                                manifest,
-                                HookFingerprint {
-                                    event: HookEventKey::from_event(event),
-                                    matcher: matcher.clone(),
-                                    command: command.to_string(),
-                                    timeout_secs,
-                                },
-                                agent.id(),
-                                &source,
-                                None,
-                            );
+                        if hooks_arr.len() != 1 {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: format!(
+                                    "hook group contains {} hooks; split it into one hook per group before importing",
+                                    hooks_arr.len()
+                                ),
+                            });
+                            continue;
                         }
+                        let Some(item_obj) = hooks_arr[0].as_object() else {
+                            continue;
+                        };
+                        if item_obj.get("type").and_then(JsonValue::as_str) != Some("command") {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "non-command hook type skipped".into(),
+                            });
+                            continue;
+                        }
+                        let Some(command) = item_obj.get("command").and_then(JsonValue::as_str)
+                        else {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "command hook is missing a command string".into(),
+                            });
+                            continue;
+                        };
+                        if detect_raw_secret_in_value(command).is_some() {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
+                            });
+                            continue;
+                        }
+                        let matcher =
+                            normalize_matcher(group_obj.get("matcher").and_then(JsonValue::as_str));
+                        let timeout_secs = item_obj.get("timeout").and_then(JsonValue::as_u64);
+                        let spec = HookSpec {
+                            kind: Some(HookKind::Command),
+                            event: Some(event),
+                            matcher: matcher.clone(),
+                            command: Some(command.to_string()),
+                            timeout_secs,
+                            ..Default::default()
+                        };
+                        let rendered =
+                            match render_native_hook(driver, "imported-hook", event, &spec) {
+                                Ok((_, _, rendered, _)) => rendered,
+                                Err(err) => {
+                                    skipped.push(ImportSkip {
+                                        kind: ImportKind::Hook,
+                                        id: None,
+                                        source: source.clone(),
+                                        reason: format!("hook cannot be represented safely: {err}"),
+                                    });
+                                    continue;
+                                }
+                            };
+                        if &rendered != group {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "hook group has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)".into(),
+                            });
+                            continue;
+                        }
+                        add_hook_pending(
+                            &mut pending,
+                            declared,
+                            HookFingerprint {
+                                event: HookEventKey::from_event(event),
+                                matcher,
+                                command: command.to_string(),
+                                timeout_secs,
+                            },
+                            agent.id(),
+                            &source,
+                            None,
+                        );
                     }
                 }
             }
             "cursor_hooks" => {
-                for (event_name, items) in &root {
+                for (event_name, items_val) in &root {
                     let Some(event) = cursor_event_from_name(event_name) else {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: None,
+                            source: source.clone(),
+                            reason: format!("unsupported hook event '{event_name}' skipped"),
+                        });
                         continue;
                     };
-                    let Some(items) = items.as_array() else {
+                    let Some(items) = items_val.as_array() else {
                         continue;
                     };
                     for item in items {
+                        if managed_items.iter().any(|v| v == item) {
+                            continue;
+                        }
                         let Some(obj) = item.as_object() else {
                             continue;
                         };
                         let Some(command) = obj.get("command").and_then(JsonValue::as_str) else {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "cursor hook is missing a command string".into(),
+                            });
                             continue;
                         };
-                        let item_json = serde_json::to_string(item).unwrap_or_default();
-                        if managed_items.contains(&item_json) {
+                        if detect_raw_secret_in_value(command).is_some() {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
+                            });
                             continue;
                         }
-                        let fingerprint = HookFingerprint {
-                            event: HookEventKey::from_event(event),
-                            matcher: normalize_matcher(
-                                obj.get("matcher").and_then(JsonValue::as_str),
-                            ),
-                            command: command.to_string(),
-                            timeout_secs: obj.get("timeout").and_then(JsonValue::as_u64),
+                        let matcher =
+                            normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str));
+                        let timeout_secs = obj.get("timeout").and_then(JsonValue::as_u64);
+                        let spec = HookSpec {
+                            kind: Some(HookKind::Command),
+                            event: Some(event),
+                            matcher: matcher.clone(),
+                            command: Some(command.to_string()),
+                            timeout_secs,
+                            ..Default::default()
                         };
+                        let rendered =
+                            match render_native_hook("cursor_hooks", "imported-hook", event, &spec)
+                            {
+                                Ok((_, _, rendered, _)) => rendered,
+                                Err(err) => {
+                                    skipped.push(ImportSkip {
+                                        kind: ImportKind::Hook,
+                                        id: None,
+                                        source: source.clone(),
+                                        reason: format!("hook cannot be represented safely: {err}"),
+                                    });
+                                    continue;
+                                }
+                            };
+                        if &rendered != item {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: None,
+                                source: source.clone(),
+                                reason: "hook item has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)".into(),
+                            });
+                            continue;
+                        }
                         add_hook_pending(
                             &mut pending,
-                            manifest,
-                            fingerprint,
+                            declared,
+                            HookFingerprint {
+                                event: HookEventKey::from_event(event),
+                                matcher,
+                                command: command.to_string(),
+                                timeout_secs,
+                            },
                             agent.id(),
                             &source,
                             None,
@@ -1008,9 +1355,15 @@ fn scan_hooks(
             "codex_hooks" => {
                 for (id, value) in &root {
                     if validate_skill_id(id).is_err() {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "invalid hook ID skipped".into(),
+                        });
                         continue;
                     }
-                    if manifest.hooks.contains_key(id) {
+                    if declared.hook_keys.contains(id) {
                         continue;
                     }
                     let key = encode_key_path(&["hooks", id]);
@@ -1025,21 +1378,72 @@ fn scan_hooks(
                         .and_then(JsonValue::as_str)
                         .and_then(hook_event_from_str)
                     else {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "unsupported or missing hook event skipped".into(),
+                        });
                         continue;
                     };
                     let Some(command) = obj.get("command").and_then(JsonValue::as_str) else {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "hook is missing a command string".into(),
+                        });
                         continue;
                     };
-                    let fingerprint = HookFingerprint {
-                        event: HookEventKey::from_event(event),
-                        matcher: normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str)),
-                        command: command.to_string(),
-                        timeout_secs: obj.get("timeout_secs").and_then(JsonValue::as_u64),
+                    if detect_raw_secret_in_value(command).is_some() {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "hook command contains a raw secret/token literal; use an environment variable in the hook command before importing".into(),
+                        });
+                        continue;
+                    }
+                    let matcher = normalize_matcher(obj.get("matcher").and_then(JsonValue::as_str));
+                    let timeout_secs = obj.get("timeout_secs").and_then(JsonValue::as_u64);
+                    let spec = HookSpec {
+                        kind: Some(HookKind::Command),
+                        event: Some(event),
+                        matcher: matcher.clone(),
+                        command: Some(command.to_string()),
+                        timeout_secs,
+                        ..Default::default()
                     };
+                    let rendered = match render_native_hook("codex_hooks", id, event, &spec) {
+                        Ok((_, _, rendered, _)) => rendered,
+                        Err(err) => {
+                            skipped.push(ImportSkip {
+                                kind: ImportKind::Hook,
+                                id: Some(id.clone()),
+                                source: source.clone(),
+                                reason: format!("hook cannot be represented safely: {err}"),
+                            });
+                            continue;
+                        }
+                    };
+                    if &rendered != value {
+                        skipped.push(ImportSkip {
+                            kind: ImportKind::Hook,
+                            id: Some(id.clone()),
+                            source: source.clone(),
+                            reason: "hook table has extra fields or a shape skm cannot preserve losslessly".into(),
+                        });
+                        continue;
+                    }
                     add_hook_pending(
                         &mut pending,
-                        manifest,
-                        fingerprint,
+                        declared,
+                        HookFingerprint {
+                            event: HookEventKey::from_event(event),
+                            matcher,
+                            command: command.to_string(),
+                            timeout_secs,
+                        },
                         agent.id(),
                         &source,
                         Some(id.clone()),
@@ -1051,24 +1455,35 @@ fn scan_hooks(
     }
 
     let mut out = Vec::new();
-    let mut used_ids: HashSet<String> = manifest.hooks.keys().cloned().collect();
+    let mut used_ids: HashSet<String> = declared.hook_keys.clone();
     for (fingerprint, pending) in pending {
-        if hook_already_declared(manifest, &fingerprint) {
+        if hook_already_declared(&declared.hook_specs, &fingerprint) {
             continue;
         }
         let mut chosen_id = pending
             .preferred_id
             .filter(|id| !used_ids.contains(id) && validate_skill_id(id).is_ok());
         if chosen_id.is_none() {
-            let mut n = 1usize;
-            loop {
-                let candidate = format!("imported-hook-{n}");
-                if !used_ids.contains(&candidate) {
-                    chosen_id = Some(candidate);
-                    break;
-                }
+            let event_str = fingerprint.event.to_event().as_str();
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(event_str.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(fingerprint.matcher.as_deref().unwrap_or("").as_bytes());
+            hasher.update(&[0]);
+            hasher.update(fingerprint.command.as_bytes());
+            hasher.update(&[0]);
+            if let Some(timeout) = fingerprint.timeout_secs {
+                hasher.update(&timeout.to_le_bytes());
+            }
+            let digest = hasher.finalize().to_hex();
+            let base = format!("imported-{}-{}", event_str.replace('_', "-"), &digest[..8]);
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while used_ids.contains(&candidate) {
+                candidate = format!("{base}-{n}");
                 n += 1;
             }
+            chosen_id = Some(candidate);
         }
         let id = chosen_id.unwrap_or_else(|| "imported-hook".to_string());
         used_ids.insert(id.clone());
@@ -1093,7 +1508,7 @@ fn scan_hooks(
 
 fn add_hook_pending(
     pending: &mut BTreeMap<HookFingerprint, PendingHook>,
-    _manifest: &Manifest,
+    _declared: &Declared,
     fingerprint: HookFingerprint,
     agent_id: &str,
     source: &str,
@@ -1122,8 +1537,8 @@ fn normalize_matcher(matcher: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn hook_already_declared(manifest: &Manifest, fp: &HookFingerprint) -> bool {
-    manifest.hooks.values().any(|spec| {
+fn hook_already_declared(declared_specs: &[HookSpec], fp: &HookFingerprint) -> bool {
+    declared_specs.iter().any(|spec| {
         spec.resolved_kind() == Some(HookKind::Command)
             && spec.event == Some(fp.event.to_event())
             && spec.command.as_deref() == Some(fp.command.as_str())
@@ -1269,7 +1684,8 @@ mod tests {
             Some(&"${TEAM_DB_URL}".to_string())
         );
         assert_eq!(preview.hooks.len(), 1);
-        assert_eq!(preview.hooks[0].id, "imported-hook-1");
+        let hook_id = preview.hooks[0].id.clone();
+        assert!(hook_id.starts_with("imported-pre-tool-use-"), "{hook_id}");
         assert_eq!(preview.hooks[0].spec.event, Some(HookEvent::PreToolUse));
         assert_eq!(preview.hooks[0].spec.matcher.as_deref(), Some("Bash"));
         assert_eq!(
@@ -1294,7 +1710,7 @@ mod tests {
             preview.skipped
         );
 
-        // Selective apply: only the skill and hook, then all.
+        // Selective apply: only the skill and hook, then the MCP server.
         let report = apply_import(
             &engine,
             LedgerScope::Project,
@@ -1303,34 +1719,57 @@ mod tests {
             &ImportSelection {
                 skills: Some(vec!["old-skill".into()]),
                 mcp: Some(vec![]),
-                hooks: Some(vec!["imported-hook-1".into()]),
+                hooks: Some(vec![hook_id.clone()]),
             },
         )
         .unwrap();
         assert_eq!(report.skills, vec!["old-skill"]);
         assert!(report.mcp.is_empty());
-        assert_eq!(report.hooks, vec!["imported-hook-1"]);
+        assert_eq!(report.hooks, vec![hook_id.clone()]);
         let manifest = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
         assert!(manifest.contains("[skills.old-skill]"), "{manifest}");
         assert!(!manifest.contains("[mcp.postgres]"), "{manifest}");
 
-        let report_all = apply_import(
+        let report_mcp = apply_import(
             &engine,
             LedgerScope::Project,
             Some(&ws),
             &preview,
-            &ImportSelection::all(),
+            &ImportSelection {
+                skills: Some(vec![]),
+                mcp: Some(vec!["postgres".into()]),
+                hooks: Some(vec![]),
+            },
         )
         .unwrap();
-        assert_eq!(report_all.mcp, vec!["postgres"]);
+        assert_eq!(report_mcp.mcp, vec!["postgres"]);
         let manifest = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
         assert!(manifest.contains("[mcp.postgres]"), "{manifest}");
+        assert!(manifest.contains("agents = [\"claude\"]"), "{manifest}");
         assert!(
-            manifest.contains("agents = [\"claude\"]")
-                || manifest.contains("agents = [\"claude\"]\n"),
+            manifest.contains(&format!("[hooks.{hook_id}]")),
             "{manifest}"
         );
-        assert!(manifest.contains("[hooks.imported-hook-1]"), "{manifest}");
+
+        // Re-applying a stale preview does not overwrite ids that already appeared.
+        let stale = apply_import(
+            &engine,
+            LedgerScope::Project,
+            Some(&ws),
+            &preview,
+            &ImportSelection {
+                skills: Some(vec!["old-skill".into()]),
+                mcp: Some(vec![]),
+                hooks: Some(vec![]),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            stale
+                .to_string()
+                .contains("added to the manifest since preview"),
+            "{stale}"
+        );
 
         let err = apply_import(
             &engine,
@@ -1368,6 +1807,13 @@ mod tests {
             "args": ["srv"]
         });
         assert!(parse_mcp_value("standard_mcp", &claude_stdio).is_ok());
+        let claude_defaults = serde_json::json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": [],
+            "env": {}
+        });
+        assert!(parse_mcp_value("standard_mcp", &claude_defaults).is_ok());
         let claude_extra = serde_json::json!({
             "command": "npx",
             "args": ["srv"],
@@ -1426,5 +1872,152 @@ mod tests {
         let headers = spec.headers.as_ref().unwrap();
         assert_eq!(headers.get("X-Team"), Some(&"core".to_string()));
         assert_eq!(headers.get("Authorization"), Some(&"${TOKEN}".to_string()));
+    }
+    #[test]
+    fn import_skips_hook_groups_that_would_duplicate_on_sync() {
+        let (tmp, engine) = test_engine();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        std::fs::write(
+            ws.join(".claude/settings.json"),
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "./a.sh" },
+          { "type": "command", "command": "./b.sh" }
+        ]
+      }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "./stop.sh" } ] }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let preview = preview_import(&engine, LedgerScope::Project, Some(&ws)).unwrap();
+        assert!(preview.hooks.is_empty(), "{:?}", preview.hooks);
+        let reasons: Vec<&str> = preview
+            .skipped
+            .iter()
+            .filter(|s| s.kind == ImportKind::Hook)
+            .map(|s| s.reason.as_str())
+            .collect();
+        assert!(reasons.iter().any(|r| r.contains("2 hooks")), "{reasons:?}");
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("extra fields or a shape")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn import_skips_same_skill_id_with_different_content_across_agents() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"cursor\"]\nignored = [\"agy\", \"codex\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        for (dir, body) in [
+            (".claude/skills/foo", "CLAUDE VERSION"),
+            (".cursor/skills/foo", "CURSOR VERSION"),
+        ] {
+            let leaf = ws.join(dir);
+            std::fs::create_dir_all(&leaf).unwrap();
+            std::fs::write(
+                leaf.join("SKILL.md"),
+                format!("---\nname: foo\ndescription: Foo\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let preview = preview_import(&engine, LedgerScope::Project, Some(&ws)).unwrap();
+        assert!(preview.skills.is_empty(), "{:?}", preview.skills);
+        assert!(
+            preview
+                .skipped
+                .iter()
+                .any(|s| s.id.as_deref() == Some("foo")
+                    && s.reason.contains("different skill contents")),
+            "{:?}",
+            preview.skipped
+        );
+    }
+
+    #[test]
+    fn import_sync_resolutions_do_not_adopt_unrelated_conflicts() {
+        let (tmp, engine) = test_engine();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".claude/skills/bar")).unwrap();
+        std::fs::write(
+            ws.join(".claude/skills/bar/SKILL.md"),
+            "---\nname: bar\ndescription: Hand written\n---\n# Hand\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("vendor/bar")).unwrap();
+        std::fs::write(
+            ws.join("vendor/bar/SKILL.md"),
+            "---\nname: bar\ndescription: Vendor\n---\n# Vendor\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join(".claude/skills/newone")).unwrap();
+        std::fs::write(
+            ws.join(".claude/skills/newone/SKILL.md"),
+            "---\nname: newone\ndescription: New\n---\n# New\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"schema_version = 1
+[skills.bar]
+path = "./vendor/bar"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        let preview = preview_import(&engine, LedgerScope::Project, Some(&ws)).unwrap();
+        assert_eq!(preview.skills.len(), 1);
+        assert_eq!(preview.skills[0].id, "newone");
+        apply_import(
+            &engine,
+            LedgerScope::Project,
+            Some(&ws),
+            &preview,
+            &ImportSelection::all(),
+        )
+        .unwrap();
+        let resolutions =
+            import_sync_resolutions(&engine, LedgerScope::Project, Some(&ws), &preview).unwrap();
+        let report = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &crate::engine::SyncOptions {
+                    conflict_resolutions: resolutions,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            report.skipped_conflicts >= 1,
+            "unrelated bar conflict must remain: {}",
+            report.skipped_conflicts
+        );
+        let bar = std::fs::read_to_string(ws.join(".claude/skills/bar/SKILL.md")).unwrap();
+        assert!(bar.contains("# Hand"), "bar was overwritten: {bar}");
     }
 }
