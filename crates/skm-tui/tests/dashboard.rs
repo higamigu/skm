@@ -1474,11 +1474,25 @@ async fn unified_discover_and_project_init_modal_flow() {
     pump(&mut app, &mut worker).await;
     assert_eq!(app.scope, LedgerScope::Global);
 
-    // Pressing `g` opens InitProject modal instead of a dead end
+    // Pressing `g` opens InitProject modal and previews discovered skills
     press(&mut app, KeyCode::Char('g'));
     assert_eq!(app.modal, Some(ModalState::InitProject));
+    pump(&mut app, &mut worker).await;
     let modal_screen = render_text(&app, 140, 35);
-    assert!(modal_screen.contains("Initialize Project"));
+    assert!(
+        modal_screen.contains("Initialize Project"),
+        "{modal_screen}"
+    );
+    assert!(
+        modal_screen.contains("Found 1 existing skill(s)"),
+        "{modal_screen}"
+    );
+    assert!(modal_screen.contains("existing-skill"), "{modal_screen}");
+    assert!(
+        modal_screen.contains(".claude/skills/existing-skill"),
+        "{modal_screen}"
+    );
+    assert!(modal_screen.contains("claude"), "{modal_screen}");
 
     // Confirm with Enter -> creates skm.toml, adopts existing-skill, switches to Project scope
     press(&mut app, KeyCode::Enter);
@@ -1506,6 +1520,32 @@ async fn unified_discover_and_project_init_modal_flow() {
             .iter()
             .any(|r| r.skill_id == "extra-skill")
     );
+}
+
+#[tokio::test]
+async fn project_init_modal_e_initializes_empty_without_adopting() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let existing = env.ws.join(".claude/skills/existing-skill");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(
+        existing.join("SKILL.md"),
+        "---\nname: existing-skill\ndescription: Preexisting\n---\n# Existing\n",
+    )
+    .unwrap();
+
+    let mut app = App::with_cwd(env.paths.clone(), env.ws.clone(), None, None);
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    assert!(render_text(&app, 140, 35).contains("existing-skill"));
+
+    press(&mut app, KeyCode::Char('e'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    assert_eq!(app.scope, LedgerScope::Project);
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(!manifest.contains("existing-skill"), "{manifest}");
 }
 
 #[tokio::test]
