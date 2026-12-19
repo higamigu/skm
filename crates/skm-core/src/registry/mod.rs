@@ -30,6 +30,12 @@ pub struct RegistryEntry {
     pub subpath: Option<String>,
     #[serde(default)]
     pub default_ref: Option<String>,
+    /// Registry-reported verification flag, when a provider exposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    /// Registry-reported official/owner flag, when a provider exposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official: Option<bool>,
 }
 
 impl RegistryEntry {
@@ -41,6 +47,17 @@ impl RegistryEntry {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| infer_author_from_source(&self.source))
+    }
+
+    /// Human marker for verified/official registry entries, when exposed.
+    pub fn trust_marker(&self) -> Option<&'static str> {
+        if self.official == Some(true) {
+            Some("official")
+        } else if self.verified == Some(true) {
+            Some("verified")
+        } else {
+            None
+        }
     }
 }
 
@@ -596,6 +613,12 @@ struct SkillsShSearchSkill {
     description: Option<String>,
     #[serde(default)]
     installs: Option<u64>,
+    #[serde(default)]
+    verified: Option<bool>,
+    #[serde(default, alias = "ownerVerified", alias = "owner_verified")]
+    owner_verified: Option<bool>,
+    #[serde(default)]
+    official: Option<bool>,
 }
 
 impl SkillsShSearchSkill {
@@ -678,6 +701,8 @@ impl SkillsShSearchSkill {
             source,
             subpath: None,
             default_ref: None,
+            verified: self.verified.or(self.owner_verified),
+            official: self.official,
         })
     }
 }
@@ -1871,6 +1896,8 @@ mod tests {
             source: source_url.into(),
             subpath: Some(format!("skills/{id}")),
             default_ref: Some("main".into()),
+            verified: None,
+            official: None,
         }
     }
 
@@ -2012,6 +2039,53 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn static_catalog_surfaces_verified_markers() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.json");
+        std::fs::write(
+            &catalog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "Verified Catalog",
+                "skills": [
+                    {
+                        "id": "official-skill",
+                        "name": "Official Skill",
+                        "description": "Official entry",
+                        "source": "github:org/official",
+                        "subpath": "skills/official",
+                        "official": true
+                    },
+                    {
+                        "id": "verified-skill",
+                        "name": "Verified Skill",
+                        "description": "Verified entry",
+                        "source": "github:org/verified",
+                        "subpath": "skills/verified",
+                        "verified": true
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "company",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let official = mgr.search("official", 5).await.unwrap();
+        assert_eq!(official[0].entry.trust_marker(), Some("official"));
+        let verified = mgr.search("verified", 5).await.unwrap();
+        assert_eq!(verified[0].entry.trust_marker(), Some("verified"));
     }
 
     #[tokio::test]
@@ -2486,6 +2560,8 @@ default_ref = "main"
                     source: "github:other/repo".into(),
                     subpath: None,
                     default_ref: None,
+                    verified: None,
+                    official: None,
                 },
                 entries[0].clone(),
             ],

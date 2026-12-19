@@ -74,6 +74,10 @@ pub struct SkillInstallPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_md_preview: Option<String>,
     #[serde(default)]
     pub skill_md_truncated: bool,
@@ -90,6 +94,17 @@ pub struct SkillInstallPreview {
 }
 
 impl SkillInstallPreview {
+    /// Human marker for verified/official registry entries, when exposed.
+    pub fn trust_marker(&self) -> Option<&'static str> {
+        if self.official == Some(true) {
+            Some("official")
+        } else if self.verified == Some(true) {
+            Some("verified")
+        } else {
+            None
+        }
+    }
+
     pub fn has_risks(&self) -> bool {
         !self.risks.is_empty()
     }
