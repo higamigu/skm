@@ -49,7 +49,7 @@ global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "antigravity", "--
 project_uninstall_cmd = ["rtk", "init", "--agent", "antigravity", "--uninstall"]
 
 [agents.pi]
-global_install_cmd = ["rtk", "init", "--global", "--agent", "pi", "--auto-patch"]
-project_install_cmd = ["rtk", "init", "--agent", "pi", "--auto-patch"]
+global_install_cmd = ["rtk", "init", "--global", "--agent", "pi"]
+project_install_cmd = ["rtk", "init", "--agent", "pi"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "pi", "--uninstall", "--auto-patch"]
 project_uninstall_cmd = ["rtk", "init", "--agent", "pi", "--uninstall", "--auto-patch"]
