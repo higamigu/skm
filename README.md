@@ -149,7 +149,7 @@ Other tab keys:
 
 * **Discover:** type a keyword for live registry search, **or** paste `owner/repo[@ref]`, a GitHub/GitLab URL, `./local-path`, or `preset:<url>` directly into the search bar and press `Enter`; `↑/↓` selects a result; `Ctrl+u` focuses the dedicated source input; `Esc` clears or returns to Matrix. In the multi-skill picker: `Space` toggles, `a` toggles all, `Enter` installs.
 * **Agents:** `p` pin/unpin, `i` ignore/unignore, `o` open the user TOML override, `a` toggle undetected agents.
-* **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `i` previews and imports existing unmanaged agent skills, MCP servers, and native command hooks; `r` re-runs checks.
+* **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `i` previews existing unmanaged agent skills, MCP servers, and native command hooks, then lets you toggle items (`j/k`, `Space`, `a`) before importing the selected set; `r` re-runs checks.
 * **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
 * **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall.
 
@@ -326,7 +326,7 @@ Layout summary:
 |---|---|
 | `skm` | Launch TUI (falls back to `status` when not a TTY) |
 | `skm init` | Initialize project `skm.toml`: previews discovered skills and prompts before adopting/syncing; `--dry-run`, `--yes`, `--skill <id>` (repeatable), `--empty`, `--from-existing [adopt\|import]`, `--git-mode`, `--no-sync` |
-| `skm import` | Preview and import existing unmanaged agent skills, MCP servers, and native command hooks into the current project (or `-g`/`--global`) and adopt them on sync; `--dry-run`, `--yes`, `--skill <id>`, `--mcp <id>`, `--hook <id>` (repeatable; any filter limits unspecified kinds), `--no-sync`, `--json` |
+| `skm import` | Preview and import existing unmanaged agent skills, MCP servers, and native command hooks into the current project (or `-g`/`--global`) and adopt only the imported targets on sync; `--dry-run`, `--yes`, `--skill <id>`, `--mcp <id>`, `--hook <id>` (repeatable; any filter limits unspecified kinds), `--no-sync`, `--json` |
 | `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `-g`/`--global`, `-l`/`--local`, `--no-sync`, `--replace` (overwrite a skill ID already defined from a different source; prompts instead in a TTY) |
 | `skm remove <id>` (`rm`) | Unlink managed targets and remove from manifest; `-g`/`--global`, `-l`/`--local`, `--purge-store`, `-f`/`--force` |
 | `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |

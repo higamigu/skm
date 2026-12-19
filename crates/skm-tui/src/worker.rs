@@ -9,7 +9,8 @@ use skm_core::engine::{
 };
 use skm_core::error::{SkillSourceConflict, SkmError};
 use skm_core::import::{
-    ImportPreview, ImportReport, ImportSelection, apply_import, preview_import,
+    ImportPreview, ImportReport, ImportSelection, apply_import, import_sync_resolutions,
+    preview_import,
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{
@@ -169,6 +170,7 @@ pub struct InitOutcome {
 pub struct ImportOutcome {
     pub report: ImportReport,
     pub skipped_conflicts: usize,
+    pub sync_error: Option<String>,
     pub refresh: RefreshPayload,
 }
 
@@ -702,24 +704,34 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 )
                 .map_err(|e| e.to_string())?;
                 let mut skipped_conflicts = 0;
+                let mut sync_error = None;
                 if report.total() > 0 {
-                    let sync_report = engine
-                        .sync(
+                    match import_sync_resolutions(
+                        &engine,
+                        scope,
+                        workspace_root.as_deref(),
+                        &preview,
+                    ) {
+                        Ok(conflict_resolutions) => match engine.sync(
                             scope,
                             workspace_root.as_deref(),
                             &SyncOptions {
-                                adopt: true,
+                                conflict_resolutions,
                                 ..Default::default()
                             },
-                        )
-                        .map_err(|e| e.to_string())?;
-                    skipped_conflicts = sync_report.skipped_conflicts;
+                        ) {
+                            Ok(sync_report) => skipped_conflicts = sync_report.skipped_conflicts,
+                            Err(err) => sync_error = Some(err.to_string()),
+                        },
+                        Err(err) => sync_error = Some(err.to_string()),
+                    }
                 }
                 let refresh =
                     build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(ImportOutcome {
                     report,
                     skipped_conflicts,
+                    sync_error,
                     refresh,
                 })
             })
