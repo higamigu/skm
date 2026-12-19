@@ -1082,12 +1082,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Search enabled skill registries
+    /// Search enabled skill registries (or browse with --list / --tag)
     #[command(visible_alias = "find")]
     Search {
-        /// Search query (skill id, name, description, or tag)
-        query: String,
-        /// Maximum results per registry
+        /// Search query (skill id, name, description, or tag); omit with --list to browse
+        query: Option<String>,
+        /// Browse entries from enabled static catalogs (capped at --limit per catalog)
+        #[arg(long, conflicts_with = "query")]
+        list: bool,
+        /// Filter results by static-catalog tag (community index entries have no tags)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Maximum results per registry/catalog
         #[arg(long, default_value_t = 20)]
         limit: usize,
         /// Output structured JSON
@@ -1197,24 +1203,55 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::Add(args)) => {
             Box::pin(run_add_command(args, paths, cwd, workspace_root)).await
         }
-        Some(Commands::Search { query, limit, json }) => {
-            Box::pin(run_search_command(paths, query, limit, json)).await
-        }
+        Some(Commands::Search {
+            query,
+            list,
+            tag,
+            limit,
+            json,
+        }) => Box::pin(run_search_command(paths, query, list, tag, limit, json)).await,
         Some(cmd) => run_sync_command(cmd, paths, cwd, workspace_root, verbose),
     }
 }
 
 async fn run_search_command(
     paths: AppPaths,
-    query: String,
+    query: Option<String>,
+    list: bool,
+    tag: Option<String>,
     limit: usize,
     json: bool,
 ) -> Result<i32> {
     let engine = Engine::open(paths)?;
+    let query = query.unwrap_or_default();
+    let browse_mode = list || query.trim().is_empty();
     let mut progress = ProgressLine::stderr(!json);
-    progress.update(&format!("Searching registries for '{query}'..."));
+    if browse_mode {
+        progress.update("Browsing enabled static catalogs...");
+    } else {
+        progress.update(&format!("Searching registries for '{query}'..."));
+    }
     let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
-    let hits = manager.search(&query, limit).await?;
+    let tag_filter = tag.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let static_catalogs: Vec<&str> = manager
+        .registries
+        .sources
+        .iter()
+        .filter(|source| {
+            manager.source_enabled(source)
+                && skm_core::registry::classify_provider_kind(source)
+                    == skm_core::registry::RegistryProviderKind::Static
+        })
+        .map(|source| source.id.as_str())
+        .collect();
+    let public_enabled = manager.registries.sources.iter().any(|source| {
+        manager.source_enabled(source)
+            && skm_core::registry::classify_provider_kind(source)
+                == skm_core::registry::RegistryProviderKind::Community
+    });
+    let hits = manager
+        .search_filtered(query.trim(), tag_filter, limit)
+        .await?;
     progress.clear();
     if json {
         println!(
@@ -1222,8 +1259,40 @@ async fn run_search_command(
             serde_json::to_string_pretty(&hits).map_err(|e| SkmError::Other(e.into()))?
         );
     } else if hits.is_empty() {
-        println!("No matching skills found.");
+        if browse_mode && static_catalogs.is_empty() {
+            if public_enabled {
+                println!(
+                    "No catalogs to browse: the public community index requires a keyword of at least 2 characters; configure a static catalog to browse without one."
+                );
+            } else {
+                println!("No enabled static catalogs to browse.");
+            }
+        } else if tag_filter.is_some() {
+            println!(
+                "No matching skills found (tag filters apply to static catalogs; the public community index has no tags)."
+            );
+        } else if !browse_mode && query.trim().chars().count() < 2 && public_enabled {
+            println!(
+                "No matching skills found (the public community index requires a keyword of at least 2 characters)."
+            );
+        } else {
+            println!("No matching skills found.");
+        }
     } else {
+        if browse_mode {
+            let mut details = vec![format!("up to {limit} per catalog")];
+            if let Some(tag) = tag_filter {
+                details.push(format!("tag '{tag}'"));
+            }
+            if public_enabled {
+                details.push("public community index needs a keyword".to_string());
+            }
+            println!(
+                "Browsing static catalogs: {} ({})",
+                static_catalogs.join(", "),
+                details.join("; ")
+            );
+        }
         let term_width = detect_terminal_width();
         print!("{}", format_search_table(&hits, term_width));
     }

@@ -529,6 +529,23 @@ impl App {
             doctor_fix_request: None,
             override_request: None,
         };
+        app.discover.public_index_enabled = config.registries.enable_public
+            && config.registries.sources.iter().any(|source| {
+                source.enabled
+                    && skm_core::registry::classify_provider_kind(source)
+                        == skm_core::registry::RegistryProviderKind::Community
+            });
+        app.discover.team_catalogs = config
+            .registries
+            .sources
+            .iter()
+            .filter(|source| {
+                source.enabled
+                    && skm_core::registry::classify_provider_kind(source)
+                        == skm_core::registry::RegistryProviderKind::Static
+            })
+            .map(|source| source.id.clone())
+            .collect();
         app.request_refresh();
         app
     }

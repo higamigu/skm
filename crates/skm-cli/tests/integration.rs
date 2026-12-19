@@ -616,6 +616,21 @@ enabled = true
     assert!(stdout.contains("INSTALLS"), "stdout: {stdout}");
     assert!(stdout.contains("DESCRIPTION"), "stdout: {stdout}");
 
+    // Browsing and tag filtering work without a keyword.
+    let browse = env.skm(ws.path(), &["search", "--list", "--json"]);
+    assert!(browse.status.success());
+    let browse_json: serde_json::Value = serde_json::from_slice(&browse.stdout).unwrap();
+    assert_eq!(browse_json.as_array().unwrap().len(), 2);
+    let tagged = env.skm(
+        ws.path(),
+        &["search", "--list", "--tag", "review", "--json"],
+    );
+    assert!(tagged.status.success());
+    let tagged_json: serde_json::Value = serde_json::from_slice(&tagged.stdout).unwrap();
+    let tagged_arr = tagged_json.as_array().unwrap();
+    assert_eq!(tagged_arr.len(), 1);
+    assert_eq!(tagged_arr[0]["entry"]["id"], "beta-skill");
+
     let out = env.skm(ws.path(), &["search", "does-not-exist"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("No matching skills found"));
