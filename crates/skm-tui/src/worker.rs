@@ -448,11 +448,45 @@ impl Worker {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(64);
         let (evt_tx, evt_rx) = mpsc::channel::<Event>(64);
         tokio::spawn(async move {
+            #[derive(Clone, Copy)]
+            enum ConcurrentKind {
+                Search,
+                Source,
+                Preview,
+                Other,
+            }
+            let mut search_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut source_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut preview_task: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(cmd) = cmd_rx.recv().await {
                 if is_concurrent_read_command(&cmd) {
+                    let kind = match &cmd {
+                        Command::SearchRegistries { .. } => ConcurrentKind::Search,
+                        Command::DiscoverSource { .. } => ConcurrentKind::Source,
+                        Command::PreviewRegistrySkill { .. } => ConcurrentKind::Preview,
+                        _ => ConcurrentKind::Other,
+                    };
+                    match kind {
+                        ConcurrentKind::Search => {
+                            if let Some(prev) = search_task.take() {
+                                prev.abort();
+                            }
+                        }
+                        ConcurrentKind::Source => {
+                            if let Some(prev) = source_task.take() {
+                                prev.abort();
+                            }
+                        }
+                        ConcurrentKind::Preview => {
+                            if let Some(prev) = preview_task.take() {
+                                prev.abort();
+                            }
+                        }
+                        ConcurrentKind::Other => {}
+                    }
                     let paths = paths.clone();
                     let evt_tx = evt_tx.clone();
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         let events = process_command(&paths, cmd).await;
                         for event in events {
                             if evt_tx.send(event).await.is_err() {
@@ -460,6 +494,12 @@ impl Worker {
                             }
                         }
                     });
+                    match kind {
+                        ConcurrentKind::Search => search_task = Some(handle),
+                        ConcurrentKind::Source => source_task = Some(handle),
+                        ConcurrentKind::Preview => preview_task = Some(handle),
+                        ConcurrentKind::Other => {}
+                    }
                 } else {
                     let events = process_command(&paths, cmd).await;
                     for event in events {
