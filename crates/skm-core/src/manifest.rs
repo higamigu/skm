@@ -273,6 +273,14 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    pub const ALL: [HookEvent; 5] = [
+        HookEvent::PreToolUse,
+        HookEvent::PostToolUse,
+        HookEvent::UserPromptSubmit,
+        HookEvent::Stop,
+        HookEvent::SessionStart,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             HookEvent::PreToolUse => "pre_tool_use",
@@ -280,6 +288,17 @@ impl HookEvent {
             HookEvent::UserPromptSubmit => "user_prompt_submit",
             HookEvent::Stop => "stop",
             HookEvent::SessionStart => "session_start",
+        }
+    }
+
+    /// Plain-language explanation used by interactive hook creation.
+    pub fn description(&self) -> &'static str {
+        match self {
+            HookEvent::PreToolUse => "Runs before a tool call (can inspect or block it)",
+            HookEvent::PostToolUse => "Runs after a tool call completes",
+            HookEvent::UserPromptSubmit => "Runs when the user submits a prompt",
+            HookEvent::Stop => "Runs when the agent finishes responding",
+            HookEvent::SessionStart => "Runs when a new agent session starts",
         }
     }
 }

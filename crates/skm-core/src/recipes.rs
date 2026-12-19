@@ -119,6 +119,12 @@ pub struct RecipeDescriptor {
     #[serde(default)]
     pub provides: Vec<String>,
     pub binary: String,
+    /// Project homepage or install documentation URL shown when the binary is missing.
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// Optional plain-language installation guidance shown when the binary is missing.
+    #[serde(default)]
+    pub install_hint: Option<String>,
     #[serde(default)]
     pub min_version: Option<String>,
     #[serde(default = "default_version_args")]
@@ -355,6 +361,10 @@ pub struct RecipeHealth {
     pub category: Option<String>,
     #[serde(default)]
     pub provides: Vec<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub install_hint: Option<String>,
     pub binary_found: bool,
     pub binary_path: Option<PathBuf>,
     /// Version of `binary` (the runtime for tools like `node`), checked against `min_version`.
@@ -438,6 +448,8 @@ pub fn check_recipe_health_for_agents(
             recipe_id: recipe.descriptor.id.clone(),
             category: recipe.descriptor.category.clone(),
             provides: recipe.descriptor.provides.clone(),
+            homepage: recipe.descriptor.homepage.clone(),
+            install_hint: recipe.descriptor.install_hint.clone(),
             binary_found: false,
             binary_path: None,
             detected_version: None,
@@ -490,6 +502,8 @@ pub fn check_recipe_health_for_agents(
         recipe_id: recipe.descriptor.id.clone(),
         category: recipe.descriptor.category.clone(),
         provides: recipe.descriptor.provides.clone(),
+        homepage: recipe.descriptor.homepage.clone(),
+        install_hint: recipe.descriptor.install_hint.clone(),
         binary_found: true,
         binary_path: recipe.binary_path.clone(),
         detected_version,

@@ -153,8 +153,8 @@ Other tab keys:
 * **Discover:** type a keyword for live registry search, **or** paste `owner/repo[@ref]`, a GitHub/GitLab URL, `./local-path`, or `preset:<url>` directly into the search bar and press `Enter`; `↑/↓` selects a result; `Ctrl+p` toggles the pre-install preview drawer (source, author/provider, description, `SKILL.md` preview, and security warnings); `Ctrl+u` focuses the dedicated source input; `Esc` clears or returns to Matrix. The empty state lists starter search examples, a featured public repo example, and which enabled sources (public community index vs. team/private catalogs) will be searched. Installs from Discover are recorded on the in-session undo stack — press `u` on Matrix to undo — and results show `[official]` / `[verified]` markers when the registry exposes them. In the multi-skill picker: `Space` toggles, `a` toggles all, `Enter` installs.
 * **Agents:** `p` pin/unpin, `i` ignore/unignore, `o` open the user TOML override, `a` toggle undetected agents.
 * **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `i` previews existing unmanaged agent skills, MCP servers, and native command hooks, then lets you toggle items (`j/k`, `Space`, `a`) before importing the selected set; `r` re-runs checks.
-* **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
-* **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall.
+* **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets), and `+` / `n` open the Add MCP Server form (ID, stdio command or HTTP/SSE URL, env/headers with inline secret-literal validation, and target agents). The form applies through the normal Instant/Staged flow.
+* **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall, and `+` / `n` open the Add Native Command Hook form (ID, event picker with plain-language descriptions, optional matcher, command, and target agents). Missing recipe binaries show the recipe's optional `homepage` and `install_hint` in Hook Details and `skm hooks recipes`.
 * **Accessibility:** set `tui.ascii_glyphs = true` in `config.toml` to replace status glyphs with ASCII fallbacks (`* ~ + > x ! ? -`) and ASCII legends, and `tui.monochrome = true` to drop all colors while preserving emphasis with bold/reverse text and bold+underline for the focused cell. The preview drawers spell out the focused cell state in plain language, and `skm status --json` is the screen-reader-friendly plain-text equivalent.
 
 ## Manifest & lockfile
@@ -221,6 +221,8 @@ agents = "all"
   project_uninstall_cmd = ["npx", "-y", "agy-fast", "uninstall", "--project", "."]
   status_cmd = ["npx", "-y", "agy-fast", "status"]  # fallback for both scopes
   project_status_cmd = ["npx", "-y", "agy-fast", "status", "--project", "."]
+  homepage = "https://github.com/rtk-ai/rtk"        # optional, shown when binary is missing
+  install_hint = "Install RTK, ensure it is on PATH, then enable."  # optional guidance
   tool_version_marker = "- Version"                 # version = first one on the first line containing this
   # tool_version_cmd = [...]                        # optional: read the version from this command instead of status output
   supported_agents = ["agy"]

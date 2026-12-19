@@ -2545,7 +2545,9 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     if items_data.is_empty() {
         frame.render_widget(
-            Paragraph::new("No hooks or recipes available.")
+            Paragraph::new(
+                "No hooks or recipes configured.\nPress + (or n) to add a native command hook here.",
+            )
                 .style(Style::default().fg(Color::DarkGray)),
             chunks[0],
         );
@@ -2824,6 +2826,29 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                 None => format!("binary: {} (NOT FOUND on PATH)", recipe.descriptor.binary),
             };
             lines.push(Line::from(bin_line));
+            if recipe.binary_path.is_none() {
+                if let Some(homepage) = recipe
+                    .descriptor
+                    .homepage
+                    .as_deref()
+                    .map(sanitize_remote_text)
+                    .filter(|h| !h.is_empty())
+                {
+                    lines.push(Line::from(format!("homepage: {homepage}")));
+                }
+                if let Some(hint) = recipe
+                    .descriptor
+                    .install_hint
+                    .as_deref()
+                    .map(sanitize_remote_text)
+                    .filter(|h| !h.is_empty())
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("install hint: {hint}"),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
             if let Some(mv) = &recipe.descriptor.min_version {
                 lines.push(Line::from(format!("min_version: {mv}")));
             }
@@ -2912,6 +2937,37 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                     if let Some(bin) = &row.binary {
                         let st = if row.binary_found { "found" } else { "MISSING" };
                         lines.push(Line::from(format!("binary: {bin} ({st})")));
+                    }
+                    if !row.binary_found
+                        && let Some(recipe) = row.recipe_id.as_deref().and_then(|rid| {
+                            app.status
+                                .as_ref()?
+                                .recipes
+                                .iter()
+                                .find(|r| r.descriptor.id == rid)
+                        })
+                    {
+                        if let Some(homepage) = recipe
+                            .descriptor
+                            .homepage
+                            .as_deref()
+                            .map(sanitize_remote_text)
+                            .filter(|h| !h.is_empty())
+                        {
+                            lines.push(Line::from(format!("homepage: {homepage}")));
+                        }
+                        if let Some(hint) = recipe
+                            .descriptor
+                            .install_hint
+                            .as_deref()
+                            .map(sanitize_remote_text)
+                            .filter(|h| !h.is_empty())
+                        {
+                            lines.push(Line::from(Span::styled(
+                                format!("install hint: {hint}"),
+                                Style::default().fg(Color::Yellow),
+                            )));
+                        }
                     }
                     if let Some(cmd) = &row.command {
                         lines.push(Line::from(format!("install: {cmd}")));
@@ -3050,6 +3106,7 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
         ),
         Tab::Hooks => (
             &[
+                "+ add hook",
                 "Space toggle/enable",
                 "a all",
                 "d remove",
@@ -3279,6 +3336,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  MCP: d / Enter,p   Remove focused MCP server / toggle preview"),
         Line::from("  Hooks: h/j/k/l     Navigate hooks/recipes and agent columns"),
         Line::from("  Hooks: Space / a   Toggle hook for agent (or enable recipe) / all agents"),
+        Line::from("  Hooks: + / n       Open the Add Native Command Hook form"),
         Line::from("  Hooks: d / Enter,p Remove or uninstall hook / toggle preview"),
         Line::from(""),
         section("Diff & Apply / Conflicts"),

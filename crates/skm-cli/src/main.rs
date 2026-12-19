@@ -3034,6 +3034,29 @@ fn run_sync_command(
                                 r.descriptor.description.as_deref().unwrap_or("")
                             );
                         }
+                        for (r, h) in recipes.iter().zip(health.iter()) {
+                            if h.binary_found {
+                                continue;
+                            }
+                            if let Some(hint) = r
+                                .descriptor
+                                .install_hint
+                                .as_deref()
+                                .map(skm_core::registry::sanitize_remote_text)
+                                .filter(|hint| !hint.is_empty())
+                            {
+                                println!("  {} install: {hint}", r.descriptor.id);
+                            }
+                            if let Some(homepage) = r
+                                .descriptor
+                                .homepage
+                                .as_deref()
+                                .map(skm_core::registry::sanitize_remote_text)
+                                .filter(|url| !url.is_empty())
+                            {
+                                println!("  {} homepage: {homepage}", r.descriptor.id);
+                            }
+                        }
                     }
                     Ok(0)
                 }
