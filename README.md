@@ -127,13 +127,13 @@ Common keys:
 | `Tab` / `Shift+Tab` / `1`–`6` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
 
-Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Enter` applies, `Esc` cancels.
+Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Ctrl+R` re-scans without losing your choices, `Enter` applies, `Esc` cancels.
 
 Other tab keys:
 
 * **Discover:** type a keyword for live registry search, **or** paste `owner/repo[@ref]`, a GitHub/GitLab URL, `./local-path`, or `preset:<url>` directly into the search bar and press `Enter`; `↑/↓` selects a result; `Ctrl+u` focuses the dedicated source input; `Esc` clears or returns to Matrix. In the multi-skill picker: `Space` toggles, `a` toggles all, `Enter` installs.
 * **Agents:** `p` pin/unpin, `i` ignore/unignore, `o` open the user TOML override, `a` toggle undetected agents.
-* **Doctor:** `f` repair safe diagnostics (broken targets, copy drift, stale workspaces), `r` re-run.
+* **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `r` re-runs checks.
 * **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets).
 * **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall.
 
@@ -262,7 +262,7 @@ Preset commits and `preset.toml` content hashes are locked in `skm.lock`; `skm u
 
 Built-in agent descriptors live in [`agents/`](agents/) and are embedded into the binary. Override a built-in or define a custom agent by dropping `<config>/agents/<id>.toml` (see [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md) for the descriptor schema).
 
-Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. States: `Active`, `Pinned`, `ConfigOnly`, `ProjectVisible`, `NotFound`, `Ignored`.
+Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
 
 Deployment fallback when `deploy.default_strategy = "auto"`:
 
@@ -297,14 +297,16 @@ Layout summary:
 | `skm remove <id>` (`rm`) | Unlink managed targets and remove from manifest; `-g`/`--global`, `-l`/`--local`, `--purge-store`, `-f`/`--force` |
 | `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |
 | `skm update [id]` (`up`) | Fetch upstream changes, update lockfile, re-sync; `--check`, `-n`/`--dry-run`, `--scope`, `-g`/`--global`, `--json` |
-| `skm status` (`ls`, `list`) | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `-g`/`--global`, `--json` |
+| `skm status` (`ls`, `list`) | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `-g`/`--global`, `--all` (include undetected project-visible agents), `--json` |
 | `skm search <query>` (`find`) | Search enabled registries; `--limit`, `--json` |
-| `skm agents` | List agents/detection/probes/paths and manage overrides; `--all`, `--pin`, `--ignore`, `--reset`, `--json` |
-| `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps; `--fix`, `--json` |
+| `skm agents` | List agents, detection status, and paths, and manage overrides; `--all`, `-v`/`--verbose` (show matched probes), `--pin`, `--ignore`, `--reset`, `--json` |
+| `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
 | `skm mcp <list\|add\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`) |
 | `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`) |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
+
+Global option: pass `-v` / `--verbose` on any command to stream raw Git transfer output during network fetches and show extra diagnostic details (such as matched agent probes in `skm agents`).
 
 Exit codes:
 
