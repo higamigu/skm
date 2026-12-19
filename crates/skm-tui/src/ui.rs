@@ -1155,16 +1155,16 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     Span::styled(e.id.clone(), Style::default().add_modifier(Modifier::BOLD)),
                 ];
-                if let Some(installs) = e.installs {
-                    spans.push(Span::styled(
-                        format!("  [{}]", skm_core::registry::format_install_count(installs)),
-                        Style::default().fg(Color::Green),
-                    ));
-                }
                 if !e.name.is_empty() && !e.name.eq_ignore_ascii_case(leaf) && e.name != e.id {
                     spans.push(Span::styled(
                         format!(" — {}", e.name),
                         Style::default().fg(Color::Cyan),
+                    ));
+                }
+                if let Some(installs) = e.installs {
+                    spans.push(Span::styled(
+                        format!("  [{}]", skm_core::registry::format_install_count(installs)),
+                        Style::default().fg(Color::Green),
                     ));
                 }
                 if let Some(desc) = e
