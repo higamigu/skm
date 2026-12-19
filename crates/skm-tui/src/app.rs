@@ -1129,7 +1129,12 @@ impl App {
                             ));
                         }
                     }
-                    Err(err) => self.toast_error(format!("Import failed: {err}")),
+                    Err(failure) => {
+                        if let Some(refresh) = failure.refresh {
+                            self.apply_refresh(*refresh);
+                        }
+                        self.toast_error(format!("Import failed: {}", failure.message));
+                    }
                 }
             }
             Event::ProjectInitialized { request_id, result } => {
