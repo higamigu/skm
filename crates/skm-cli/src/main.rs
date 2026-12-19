@@ -5,7 +5,7 @@ use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_roo
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
-    SkillAgentUpdate, SyncOptions, SyncProgress,
+    SkillAgentUpdate, SkillInspection, SyncOptions, SyncProgress,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
@@ -844,6 +844,37 @@ enum Commands {
         #[arg(short, long)]
         force: bool,
     },
+    /// Inspect a skill's metadata, supporting files, and SKILL.md contents
+    #[command(visible_alias = "info")]
+    Show {
+        /// Skill ID to inspect
+        id: String,
+        /// Inspect in global scope instead of checking project scope first
+        #[arg(short, long)]
+        global: bool,
+        /// Show metadata and file list without printing SKILL.md contents
+        #[arg(long)]
+        no_content: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a skill's folder in the system file manager
+    Open {
+        /// Skill ID to open
+        id: String,
+        /// Look up in global scope instead of checking project scope first
+        #[arg(short, long)]
+        global: bool,
+    },
+    /// Open a skill's SKILL.md in $VISUAL or $EDITOR
+    Edit {
+        /// Skill ID to edit
+        id: String,
+        /// Look up in global scope instead of checking project scope first
+        #[arg(short, long)]
+        global: bool,
+    },
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
         /// Target scope (default: project if inside one, else global)
@@ -1476,6 +1507,67 @@ async fn run(cli: Cli) -> Result<i32> {
                 workspace_root.as_deref(),
                 "skm remove",
             );
+            Ok(0)
+        }
+        Some(Commands::Show {
+            id,
+            global,
+            no_content,
+            json,
+        }) => {
+            let engine = Engine::open(paths)?;
+            let inspected =
+                inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inspected)
+                        .map_err(|e| SkmError::Other(e.into()))?
+                );
+            } else {
+                let ansi = Ansi::stdout();
+                print!(
+                    "{}",
+                    format_skill_inspection(&inspected, !no_content, &ansi)
+                );
+            }
+            Ok(0)
+        }
+        Some(Commands::Open { id, global }) => {
+            let engine = Engine::open(paths)?;
+            let inspected =
+                inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
+            let dir = inspected.materialized_dir.ok_or_else(|| {
+                SkmError::InvalidArgument(format!(
+                    "skill '{id}' is not materialized on disk yet — run `skm sync` first"
+                ))
+            })?;
+            open_path_in_os(&dir)?;
+            println!("Opened {}", dir.display());
+            Ok(0)
+        }
+        Some(Commands::Edit { id, global }) => {
+            let engine = Engine::open(paths)?;
+            let inspected =
+                inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
+            let dir = inspected.materialized_dir.ok_or_else(|| {
+                SkmError::InvalidArgument(format!(
+                    "skill '{id}' is not materialized on disk yet — run `skm sync` first"
+                ))
+            })?;
+            let skill_md = dir.join("SKILL.md");
+            if !skill_md.is_file() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "SKILL.md not found at {}",
+                    skill_md.display()
+                )));
+            }
+            if inspected.is_store_copy {
+                eprintln!(
+                    "Note: '{id}' is a remote skill stored in skm's managed cache; edits here may be overwritten on update."
+                );
+            }
+            open_file_in_editor(&skill_md)?;
             Ok(0)
         }
         Some(Commands::Sync {
@@ -3045,6 +3137,213 @@ fn resolve_target_scopes(
             }
         }
     }
+}
+
+fn inspect_skill_resolved(
+    engine: &Engine,
+    id: &str,
+    global: bool,
+    workspace_root: Option<&Path>,
+) -> Result<SkillInspection> {
+    if global || workspace_root.is_none() {
+        return engine.inspect_skill(LedgerScope::Global, None, id);
+    }
+    match engine.inspect_skill(LedgerScope::Project, workspace_root, id) {
+        Ok(found) => Ok(found),
+        Err(SkmError::UnknownSkill(_)) => engine.inspect_skill(LedgerScope::Global, None, id),
+        Err(err) => Err(err),
+    }
+}
+
+fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: &Ansi) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let heading = match info
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) if name != info.id => format!("{} ({})", ansi.bold(name), info.id),
+        _ => ansi.bold(&info.id),
+    };
+    let _ = writeln!(out, "Skill:       {heading}");
+
+    if let Some(desc) = info
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        let _ = writeln!(out, "Description: {desc}");
+    }
+
+    let mut scope_text = scope_desc(info.scope, info.workspace_root.as_deref());
+    if info.is_local_override {
+        scope_text.push_str(" (skm.local.toml)");
+    }
+    let _ = writeln!(out, "Scope:       {scope_text}");
+
+    let origin_text = match info.origin.as_str() {
+        "registry" => match &info.registry {
+            Some(reg) => format!("registry ({reg})"),
+            None => "registry".to_string(),
+        },
+        "preset" => match &info.from_preset {
+            Some(preset) => format!("preset ({preset})"),
+            None => "preset".to_string(),
+        },
+        other => other.to_string(),
+    };
+    let _ = writeln!(out, "Origin:      {origin_text}");
+
+    if let Some(source) = &info.source {
+        let readable = if info.origin == "local" {
+            source.clone()
+        } else {
+            shorten_source(source)
+        };
+        let mut parts = vec![readable];
+        if let Some(r) = &info.ref_name {
+            parts.push(format!("ref: {r}"));
+        }
+        if let Some(sub) = &info.subpath {
+            parts.push(format!("subpath: {sub}"));
+        }
+        if let Some(commit) = &info.locked_commit {
+            let short = &commit[..commit.len().min(10)];
+            parts.push(format!("commit: {short}"));
+        }
+        let _ = writeln!(out, "Source:      {}", parts.join("  "));
+    }
+
+    let mut agents_text = format_agent_selection(&info.agents);
+    if !info.active_agents.is_empty() {
+        agents_text.push_str(&format!(" (active: {})", info.active_agents.join(", ")));
+    }
+    let _ = writeln!(out, "Agents:      {agents_text}");
+
+    if !info.files.is_empty() {
+        if info.files.len() <= 3 {
+            let _ = writeln!(out, "Files:       {}", info.files.join(", "));
+        } else {
+            let _ = writeln!(out, "Files ({}):", info.files.len());
+            for f in &info.files {
+                let _ = writeln!(out, "  - {f}");
+            }
+        }
+    }
+
+    if let Some(err) = &info.parse_error {
+        let _ = writeln!(out, "Warning:     frontmatter parse error: {err}");
+    }
+
+    if include_content {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", ansi.dim("--- SKILL.md ---"));
+        match &info.skill_md {
+            Some(md) => {
+                out.push_str(md);
+                if !md.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "(SKILL.md not materialized yet — run `skm sync` to fetch)"
+                );
+            }
+        }
+    }
+    out
+}
+
+fn open_path_in_os(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(path);
+        c
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    let status = cmd
+        .status()
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch file manager: {e}")))?;
+    if !status.success() {
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "file manager exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn open_file_in_editor(path: &Path) -> Result<()> {
+    let editor_raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            SkmError::InvalidArgument(
+                "no editor configured: set $VISUAL or $EDITOR (e.g. `EDITOR=nano skm edit ...`)"
+                    .into(),
+            )
+        })?;
+    let parts = split_editor_command(&editor_raw);
+    let Some((prog, args)) = parts.split_first() else {
+        return Err(SkmError::InvalidArgument("empty $EDITOR value".into()));
+    };
+    let status = std::process::Command::new(prog)
+        .args(args)
+        .arg(path)
+        .status()
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch editor '{prog}': {e}")))?;
+    if !status.success() {
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "editor '{prog}' exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Splits an `$EDITOR` string like `code --wait` or `"/path/with spaces/ed" -w` into tokens.
+fn split_editor_command(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 fn dedup_validated_agents(
