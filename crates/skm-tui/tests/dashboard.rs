@@ -1315,6 +1315,7 @@ agents = ["claude", "opencode"]
     // showing program, command, declared files it may modify, and undo note.
     press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
     assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
     let confirm_screen = render_text(&app, 110, 26);
     assert!(
@@ -1345,6 +1346,7 @@ agents = ["claude", "opencode"]
 
     // Open again and press `y` to confirm staging it, then undo with `u`.
     press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
     assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
     press(&mut app, KeyCode::Char('y'));
     pump(&mut app, &mut worker).await;
@@ -2312,6 +2314,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
     press(&mut app, KeyCode::Char('6'));
     assert_eq!(app.tab, Tab::Hooks);
     press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
     assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
 
     let screen = render_text(&app, 110, 26);
@@ -2337,5 +2340,93 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
         !std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
             .contains("[hooks.rtk]")
+    );
+
+    // Verify B5: Instant-mode Uninstall modal clearly explains that `u` re-runs install.
+    app.pending_recipe_action = Some(skm_tui::app::PendingRecipeAction {
+        scope: LedgerScope::Project,
+        manifest_path: env.ws.join("skm.toml"),
+        hook_id: "rtk".into(),
+        recipe_id: "rtk".into(),
+        display_name: "RTK".into(),
+        binary: "rtk".into(),
+        action: skm_core::engine::plan::RecipeAction::Uninstall,
+        steps: vec![skm_core::engine::RecipeStepPreview {
+            agent_ids: vec!["claude".into()],
+            command: vec!["rtk".into(), "init".into(), "--uninstall".into()],
+            touches: vec!["./CLAUDE.md".into()],
+        }],
+        touches: vec!["./CLAUDE.md".into()],
+        is_instant: true,
+        remove_via_disable: false,
+        scroll: 0,
+        max_scroll: std::cell::Cell::new(None),
+        page_height: std::cell::Cell::new(10),
+    });
+    app.modal = Some(ModalState::RecipeConfirm);
+    let uninstall_screen = render_text(&app, 110, 26);
+    assert!(
+        uninstall_screen.contains("rtk init --uninstall"),
+        "{uninstall_screen}"
+    );
+    assert!(
+        uninstall_screen.contains("re-runs the recipe's install command"),
+        "Uninstall Instant-mode undo note must mention re-running install:\n{uninstall_screen}"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+
+    // Verify NB2: Enter cancels UpdateReview when blocking security risks are present.
+    app.pending_update_review = Some(skm_tui::app::PendingUpdateReview {
+        scope: LedgerScope::Project,
+        diffs: vec![skm_core::engine::SkillUpdateDiff {
+            skill_id: "evil-update".into(),
+            source: "github:acme/skills".into(),
+            subpath: None,
+            current_commit: Some("1111111111".into()),
+            latest_commit: "2222222222".into(),
+            affected_agents: vec!["claude".into()],
+            compare_url: None,
+            skill_md_diff: None,
+            skill_md_diff_truncated: false,
+            local_diff_error: Some("previous commit 1111111111 is not available locally".into()),
+            file_changes: Vec::new(),
+            file_changes_truncated: 0,
+            risks: vec![skm_core::security::RiskFinding {
+                category: skm_core::security::RiskCategory::RemoteCodeExecution,
+                severity: skm_core::security::RiskSeverity::High,
+                file: "SKILL.md".into(),
+                line: Some(3),
+                summary: "rce".into(),
+                snippet: None,
+            }],
+            risks_truncated: 0,
+            is_preset: false,
+            preset_skills: Vec::new(),
+            recovery_note: "Recovery: pin ref.".into(),
+        }],
+        scroll: 0,
+        max_scroll: std::cell::Cell::new(None),
+        page_height: std::cell::Cell::new(10),
+    });
+    app.modal = Some(ModalState::UpdateReview);
+    let risky_update_screen = render_text(&app, 110, 26);
+    assert!(
+        risky_update_screen.contains("Local diff unavailable"),
+        "{risky_update_screen}"
+    );
+    assert!(
+        !risky_update_screen.contains("SKILL.md unchanged"),
+        "{risky_update_screen}"
+    );
+    assert!(
+        risky_update_screen.contains("[n / Enter / Esc] Cancel"),
+        "{risky_update_screen}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert!(
+        !app.updating,
+        "Enter on risky UpdateReview must cancel, not apply"
     );
 }

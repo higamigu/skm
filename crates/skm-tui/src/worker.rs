@@ -193,6 +193,16 @@ pub enum Command {
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
     },
+    PreviewRecipeAction {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        manifest_path: PathBuf,
+        hook_id: String,
+        recipe_id: String,
+        action: skm_core::engine::plan::RecipeAction,
+        remove_via_disable: bool,
+    },
     ApplyUpdates {
         request_id: u64,
         scope: LedgerScope,
@@ -283,6 +293,13 @@ pub enum Event {
         request_id: u64,
         scope: LedgerScope,
         result: Result<Vec<skm_core::engine::SkillUpdateDiff>, String>,
+    },
+    RecipeActionPreviewed {
+        request_id: u64,
+        manifest_path: PathBuf,
+        hook_id: String,
+        remove_via_disable: bool,
+        result: Result<skm_core::engine::RecipeActionPreview, String>,
     },
     UpdatesApplied {
         request_id: u64,
@@ -388,6 +405,7 @@ fn is_concurrent_read_command(cmd: &Command) -> bool {
             | Command::DiscoverSource { .. }
             | Command::CheckUpdates { .. }
             | Command::PreviewUpdates { .. }
+            | Command::PreviewRecipeAction { .. }
             | Command::OpenAgentToml { .. }
     )
 }
@@ -503,6 +521,43 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             vec![Event::UpdatesPreviewed {
                 request_id,
                 scope,
+                result,
+            }]
+        }
+        Command::PreviewRecipeAction {
+            request_id,
+            scope,
+            workspace_root,
+            manifest_path,
+            hook_id,
+            recipe_id,
+            action,
+            remove_via_disable,
+        } => {
+            let paths = paths.clone();
+            let hook_id_inner = hook_id.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths).map_err(|e| e.to_string())?;
+                match action {
+                    skm_core::engine::plan::RecipeAction::Install => engine
+                        .preview_recipe_action(scope, workspace_root.as_deref(), &recipe_id, action)
+                        .map_err(|e| e.to_string()),
+                    skm_core::engine::plan::RecipeAction::Uninstall => engine
+                        .preview_hook_recipe_removal(
+                            scope,
+                            workspace_root.as_deref(),
+                            &hook_id_inner,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("hook '{hook_id_inner}' is not a recipe hook")),
+                }
+            })
+            .await;
+            vec![Event::RecipeActionPreviewed {
+                request_id,
+                manifest_path,
+                hook_id,
+                remove_via_disable,
                 result,
             }]
         }

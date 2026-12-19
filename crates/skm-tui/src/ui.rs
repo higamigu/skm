@@ -2154,7 +2154,11 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             }
             let touches = collect_recipe_touches_for_scope(&recipe.descriptor, app);
             if !touches.is_empty() {
-                lines.push(Line::from(format!("touches: {}", touches.join(", "))));
+                let clean: Vec<String> = touches
+                    .iter()
+                    .map(|t| skm_core::registry::sanitize_remote_text(t))
+                    .collect();
+                lines.push(Line::from(format!("touches: {}", clean.join(", "))));
             }
             lines.push(Line::from(""));
             if staged_uninstall {
@@ -3629,14 +3633,24 @@ fn render_update_review_modal(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::DarkGray),
                 )));
             }
-        } else {
+        } else if let Some(err) = &diff.local_diff_error {
             lines.push(Line::from(Span::styled(
-                "  (SKILL.md unchanged)",
+                format!("  Local diff unavailable: {}", sanitize_remote_text(err)),
+                Style::default().fg(Color::Yellow),
+            )));
+        } else {
+            let unchanged = if diff.is_preset {
+                "  (preset manifest unchanged)"
+            } else {
+                "  (SKILL.md unchanged)"
+            };
+            lines.push(Line::from(Span::styled(
+                unchanged,
                 Style::default().fg(Color::DarkGray),
             )));
         }
         lines.push(Line::from(Span::styled(
-            format!("  {}", diff.recovery_note),
+            format!("  {}", sanitize_remote_text(&diff.recovery_note)),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(""));
@@ -3654,10 +3668,15 @@ fn render_update_review_modal(frame: &mut Frame, app: &App, area: Rect) {
     let scroll = pending.scroll.min(max_scroll);
 
     frame.render_widget(paragraph.scroll((scroll, 0)), chunks[0]);
-    let hint = if max_scroll > 0 {
-        "[↑/↓] Scroll    [y / Enter] Apply updates    [n / Esc] Cancel"
+    let apply_keys = if has_warnings {
+        "[y] Apply anyway    [n / Enter / Esc] Cancel"
     } else {
         "[y / Enter] Apply updates    [n / Esc] Cancel"
+    };
+    let hint = if max_scroll > 0 {
+        format!("[↑/↓] Scroll    {apply_keys}")
+    } else {
+        apply_keys.to_string()
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -3768,10 +3787,19 @@ fn render_recipe_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     lines.push(Line::from(""));
-    let undo_msg = if pending.is_instant {
-        "Instant mode is ON: confirming runs the external program immediately. Pressing `u` (undo) restores skm.toml and runs the recipe's uninstall command, which may not revert every manual edit."
-    } else {
-        "Staged mode: confirming updates skm.toml without running the external command yet (press `s` to apply). Pressing `u` before applying unstages it cleanly."
+    let undo_msg = match (pending.action, pending.is_instant) {
+        (RecipeAction::Install, true) => {
+            "Instant mode is ON: confirming runs the external installer immediately. Pressing `u` (undo) restores skm.toml and runs the recipe's uninstall command, which may not revert every manual edit."
+        }
+        (RecipeAction::Install, false) => {
+            "Staged mode: confirming updates skm.toml without running the external command yet (press `s` to apply). Pressing `u` before applying unstages it cleanly."
+        }
+        (RecipeAction::Uninstall, true) => {
+            "Instant mode is ON: confirming runs the external uninstall command immediately. Pressing `u` (undo) restores skm.toml and automatically re-runs the recipe's install command."
+        }
+        (RecipeAction::Uninstall, false) => {
+            "Staged mode: confirming stages the uninstall in skm.toml without running it yet (press `s` to apply). Pressing `u` before applying cancels the staged removal."
+        }
     };
     lines.push(Line::from(Span::styled(
         undo_msg,

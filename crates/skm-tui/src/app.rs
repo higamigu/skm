@@ -370,6 +370,7 @@ pub struct App {
     apply_request: Option<u64>,
     updates_request: Option<u64>,
     preview_updates_request: Option<u64>,
+    preview_recipe_request: Option<u64>,
     apply_updates_request: Option<u64>,
     init_request: Option<u64>,
     doctor_fix_request: Option<u64>,
@@ -466,6 +467,7 @@ impl App {
             apply_request: None,
             updates_request: None,
             preview_updates_request: None,
+            preview_recipe_request: None,
             apply_updates_request: None,
             init_request: None,
             doctor_fix_request: None,
@@ -868,6 +870,42 @@ impl App {
                         self.modal = Some(ModalState::UpdateReview);
                     }
                     Err(e) => self.toast_error(format!("Update preview failed: {e}")),
+                }
+            }
+            Event::RecipeActionPreviewed {
+                request_id,
+                manifest_path,
+                hook_id,
+                remove_via_disable,
+                result,
+            } => {
+                if self
+                    .preview_recipe_request
+                    .is_some_and(|id| id != request_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        self.pending_recipe_action = Some(PendingRecipeAction {
+                            scope: preview.scope,
+                            manifest_path,
+                            hook_id,
+                            recipe_id: preview.recipe_id,
+                            display_name: preview.display_name,
+                            binary: preview.binary,
+                            action: preview.action,
+                            steps: preview.steps,
+                            touches: preview.touches,
+                            is_instant: self.instant_apply,
+                            remove_via_disable,
+                            scroll: 0,
+                            max_scroll: Cell::new(None),
+                            page_height: Cell::new(10),
+                        });
+                        self.modal = Some(ModalState::RecipeConfirm);
+                    }
+                    Err(e) => self.toast_error(format!("Recipe preview failed: {e}")),
                 }
             }
             Event::UpdatesApplied { request_id, result } => {
@@ -2490,8 +2528,19 @@ impl App {
                 _ => {}
             },
             ModalState::UpdateReview => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.confirm_pending_update_review();
+                }
+                KeyCode::Enter => {
+                    let has_warnings = self
+                        .pending_update_review
+                        .as_ref()
+                        .is_some_and(|p| p.diffs.iter().any(|d| d.has_blocking_risks()));
+                    if has_warnings {
+                        self.cancel_pending_update_review();
+                    } else {
+                        self.confirm_pending_update_review();
+                    }
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.cancel_pending_update_review();
@@ -2623,114 +2672,26 @@ impl App {
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_pending_recipe_action(
-        &self,
+    fn request_preview_recipe_action(
+        &mut self,
         manifest_path: PathBuf,
         hook_id: String,
         recipe_id: String,
-        fallback_binary: Option<String>,
-        fallback_cmd: Option<String>,
         action: skm_core::engine::plan::RecipeAction,
         remove_via_disable: bool,
-    ) -> PendingRecipeAction {
-        use skm_core::engine::RecipeStepPreview;
-        use skm_core::engine::plan::RecipeAction;
-        use std::collections::BTreeSet;
-
-        let active_agents: Vec<String> = self
-            .visible_agents()
-            .into_iter()
-            .filter(|a| a.state.included_in_sync())
-            .map(|a| a.id().to_string())
-            .collect();
-
-        let mut steps = Vec::new();
-        let mut all_touches = BTreeSet::new();
-        let recipes_slice = self
-            .status
-            .as_ref()
-            .map(|s| s.recipes.as_slice())
-            .unwrap_or(&[]);
-        let (display_name, binary) =
-            if let Some(recipe) = recipes_slice.iter().find(|r| r.descriptor.id == recipe_id) {
-                let desc = &recipe.descriptor;
-                let supported: Vec<String> = active_agents
-                    .iter()
-                    .filter(|id| desc.supports_agent(id))
-                    .cloned()
-                    .collect();
-                if desc.uses_per_agent_commands() {
-                    for agent_id in &supported {
-                        let cmd = match action {
-                            RecipeAction::Install => {
-                                desc.install_command_for_agent(self.scope, agent_id)
-                            }
-                            RecipeAction::Uninstall => {
-                                desc.uninstall_command_for_agent(self.scope, agent_id)
-                            }
-                        };
-                        if cmd.is_empty() {
-                            continue;
-                        }
-                        let touches = desc.touches_for_agent(self.scope, agent_id);
-                        for t in &touches {
-                            all_touches.insert(t.clone());
-                        }
-                        steps.push(RecipeStepPreview {
-                            agent_ids: vec![agent_id.clone()],
-                            command: cmd,
-                            touches,
-                        });
-                    }
-                } else if desc.supported_agents.is_empty() || !supported.is_empty() {
-                    let cmd = match action {
-                        RecipeAction::Install => desc.install_command_for(self.scope),
-                        RecipeAction::Uninstall => desc.uninstall_command_for(self.scope),
-                    };
-                    if !cmd.is_empty() {
-                        let touches = desc.touches_for(self.scope);
-                        for t in &touches {
-                            all_touches.insert(t.clone());
-                        }
-                        steps.push(RecipeStepPreview {
-                            agent_ids: supported,
-                            command: cmd,
-                            touches,
-                        });
-                    }
-                }
-                (desc.display_name().to_string(), desc.binary.clone())
-            } else {
-                if let Some(cmd) = fallback_cmd.filter(|c| !c.trim().is_empty()) {
-                    steps.push(RecipeStepPreview {
-                        agent_ids: active_agents,
-                        command: vec![cmd],
-                        touches: Vec::new(),
-                    });
-                }
-                (
-                    hook_id.clone(),
-                    fallback_binary.unwrap_or_else(|| recipe_id.clone()),
-                )
-            };
-
-        PendingRecipeAction {
+    ) {
+        let id = self.next_id();
+        self.preview_recipe_request = Some(id);
+        self.commands.push_back(Command::PreviewRecipeAction {
+            request_id: id,
             scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
             manifest_path,
             hook_id,
             recipe_id,
-            display_name,
-            binary,
             action,
-            steps,
-            touches: all_touches.into_iter().collect(),
-            is_instant: self.instant_apply,
             remove_via_disable,
-            scroll: 0,
-            max_scroll: Cell::new(None),
-            page_height: Cell::new(10),
-        }
+        });
     }
 
     fn confirm_pending_recipe_action(&mut self) {
@@ -3326,17 +3287,13 @@ impl App {
         match item {
             HookListItem::AvailableRecipe { recipe, .. } => {
                 let id = recipe.descriptor.id.clone();
-                let pending = self.build_pending_recipe_action(
+                self.request_preview_recipe_action(
                     path,
                     id.clone(),
                     id,
-                    Some(recipe.descriptor.binary.clone()),
-                    None,
                     skm_core::engine::plan::RecipeAction::Install,
                     false,
                 );
-                self.pending_recipe_action = Some(pending);
-                self.modal = Some(ModalState::RecipeConfirm);
             }
             HookListItem::Configured {
                 row,
@@ -3460,17 +3417,13 @@ impl App {
         let remove_via_disable = !(in_base && !from_preset && !local_override);
         if row.kind == HookKind::Recipe {
             let recipe_id = row.recipe_id.clone().unwrap_or_else(|| row.hook_id.clone());
-            let pending = self.build_pending_recipe_action(
+            self.request_preview_recipe_action(
                 path,
                 row.hook_id.clone(),
                 recipe_id,
-                row.binary.clone(),
-                row.command.clone(),
                 skm_core::engine::plan::RecipeAction::Uninstall,
                 remove_via_disable,
             );
-            self.pending_recipe_action = Some(pending);
-            self.modal = Some(ModalState::RecipeConfirm);
             return;
         }
         self.push_undo_snapshot(&path);
