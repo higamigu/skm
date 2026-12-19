@@ -3,7 +3,7 @@ use crate::app::{
     conflict_is_resolvable, conflict_reason_plain, plan_groups,
 };
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
@@ -14,6 +14,47 @@ use skm_core::engine::{
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{HookKind, McpTransport};
 use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitAction {
+    Tab(Tab),
+    MatrixRow(usize),
+    MatrixCell(usize, usize),
+    DiscoverResult(usize),
+    AgentRow(usize),
+    DoctorRow(usize),
+    McpRow(usize),
+    McpCell(usize, usize),
+    HookRow(usize),
+    HookCell(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitRegion {
+    pub rect: Rect,
+    pub action: HitAction,
+}
+
+#[derive(Debug, Default)]
+pub struct HitMap {
+    pub regions: Vec<HitRegion>,
+    pub preview: Option<Rect>,
+}
+
+impl HitMap {
+    pub fn clear(&mut self) {
+        self.regions.clear();
+        self.preview = None;
+    }
+
+    pub fn push(&mut self, rect: Rect, action: HitAction) {
+        self.regions.push(HitRegion { rect, action });
+    }
+}
+
+fn record_hit(app: &App, rect: Rect, action: HitAction) {
+    app.hit_map.borrow_mut().push(rect, action);
+}
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ASCII_SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
@@ -215,6 +256,7 @@ fn render_too_small(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 pub fn render(frame: &mut Frame, app: &App) {
+    app.hit_map.borrow_mut().clear();
     let area = frame.area();
     if is_too_small(area) {
         render_too_small(frame, app, area);
@@ -552,10 +594,11 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let build_spans = |mode: u8| -> (Vec<Span<'static>>, usize) {
+    let build_spans = |mode: u8| -> (Vec<Span<'static>>, usize, Vec<(usize, usize, Tab)>) {
         let sep = if mode == 0 { "  " } else { " " };
         let mut spans = Vec::new();
         let mut total_width = 0usize;
+        let mut ranges = Vec::new();
         for (idx, (tab, num, full, short)) in tab_specs.iter().enumerate() {
             let text = match mode {
                 0 | 1 => format!(" {num}: {full} "),
@@ -577,22 +620,41 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
                 total_width += sep.len();
                 spans.push(Span::raw(sep));
             }
-            total_width += display_width(&text);
+            let width = display_width(&text);
+            ranges.push((total_width, width, *tab));
+            total_width += width;
             spans.push(Span::styled(text, style));
         }
-        (spans, total_width)
+        (spans, total_width, ranges)
     };
 
     let avail = area.width as usize;
     let mut chosen_spans = Vec::new();
+    let mut chosen_ranges = Vec::new();
     for mode in 0..=3 {
-        let (spans, width) = build_spans(mode);
+        let (spans, width, ranges) = build_spans(mode);
         chosen_spans = spans;
+        chosen_ranges = ranges;
         if width <= avail {
             break;
         }
     }
     frame.render_widget(Paragraph::new(Line::from(chosen_spans)), area);
+    for (start, width, tab) in chosen_ranges {
+        if start < avail {
+            let clipped = width.min(avail - start) as u16;
+            record_hit(
+                app,
+                Rect {
+                    x: area.x + start as u16,
+                    y: area.y,
+                    width: clipped,
+                    height: 1,
+                },
+                HitAction::Tab(tab),
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +723,27 @@ fn badge_style(badge: &str) -> Style {
         "reg" => Style::default().fg(Color::Magenta),
         _ => Style::default().fg(Color::Cyan),
     }
+}
+
+fn table_column_rects(
+    x: u16,
+    total_width: u16,
+    min_first: u16,
+    agent_widths: &[u16],
+    spacing: u16,
+) -> Vec<(u16, u16)> {
+    let mut constraints = vec![Constraint::Min(min_first)];
+    constraints.extend(agent_widths.iter().map(|w| Constraint::Length(*w)));
+    let cols = Layout::horizontal(constraints)
+        .flex(Flex::Start)
+        .spacing(spacing)
+        .split(Rect {
+            x,
+            y: 0,
+            width: total_width,
+            height: 1,
+        });
+    cols.iter().skip(1).map(|r| (r.x, r.width)).collect()
 }
 
 fn matrix_legend_text(app: &App, width: usize) -> &'static str {
@@ -791,9 +874,10 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         .height(header_height)
         .style(Style::default().add_modifier(Modifier::BOLD));
 
+    let agent_widths: Vec<u16> = label_widths.iter().map(|w| (*w).max(3)).collect();
     let mut widths = vec![Constraint::Min(18)];
-    for width in label_widths {
-        widths.push(Constraint::Length(width.max(3)));
+    for width in &agent_widths {
+        widths.push(Constraint::Length(*width));
     }
 
     if rows_data.is_empty() {
@@ -837,6 +921,7 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         0
     };
     let end = (start + max_rows.max(1)).min(rows_data.len());
+    let matrix_cols = table_column_rects(chunks[1].x, chunks[1].width, 18, &agent_widths, 1);
     let mut table_rows = Vec::new();
     for (idx, row) in rows_data
         .iter()
@@ -844,6 +929,31 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         .skip(start)
         .take(end.saturating_sub(start))
     {
+        let row_y = chunks[1].y + header_height + (idx - start) as u16;
+        if row_y < chunks[1].y + chunks[1].height {
+            record_hit(
+                app,
+                Rect {
+                    x: chunks[1].x,
+                    y: row_y,
+                    width: chunks[1].width,
+                    height: 1,
+                },
+                HitAction::MatrixRow(idx),
+            );
+            for (col_idx, (col_x, col_w)) in matrix_cols.iter().enumerate() {
+                record_hit(
+                    app,
+                    Rect {
+                        x: *col_x,
+                        y: row_y,
+                        width: *col_w,
+                        height: 1,
+                    },
+                    HitAction::MatrixCell(idx, col_idx),
+                );
+            }
+        }
         let mut name_spans = vec![
             Span::styled(
                 row.skill_id.clone(),
@@ -951,15 +1061,45 @@ fn format_readable_source(raw: &str) -> String {
     url
 }
 
+fn render_scrollable_preview(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    base_title: &str,
+    lines: Vec<Line<'static>>,
+) {
+    app.hit_map.borrow_mut().preview = Some(area);
+    let probe_block = Block::bordered();
+    let inner = probe_block.inner(area);
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let total_lines = paragraph.line_count(inner.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total_lines.saturating_sub(inner.height);
+    app.preview_max_scroll.set(max_scroll);
+    let scroll = app.preview_scroll.min(max_scroll);
+    let title = if max_scroll > 0 {
+        let first = scroll + 1;
+        let last = (scroll + inner.height).min(total_lines);
+        format!(" {base_title} [{first}-{last}/{total_lines}] (PgUp/PgDn) ")
+    } else {
+        format!(" {base_title} ")
+    };
+    let block = Block::bordered().title(title);
+    frame.render_widget(block, area);
+    frame.render_widget(paragraph.scroll((scroll, 0)), inner);
+}
+
 fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
     use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
-    let block = Block::bordered().title(" Preview (p) ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
     let Some(row) = app.selected_skill_row() else {
-        frame.render_widget(
-            Paragraph::new("No skill selected.").style(Style::default().fg(Color::DarkGray)),
-            inner,
+        render_scrollable_preview(
+            frame,
+            app,
+            area,
+            "Preview (p)",
+            vec![Line::from(Span::styled(
+                "No skill selected.",
+                Style::default().fg(Color::DarkGray),
+            ))],
         );
         return;
     };
@@ -1186,8 +1326,7 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, inner);
+    render_scrollable_preview(frame, app, area, "Preview (p)", lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -1348,6 +1487,26 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
             List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected(selected);
         frame.render_stateful_widget(list, results_inner, &mut state);
+        let offset = state.offset();
+        let visible_count = app
+            .discover
+            .results
+            .len()
+            .saturating_sub(offset)
+            .min(results_inner.height as usize);
+        for row_idx in 0..visible_count {
+            let row_y = results_inner.y.saturating_add(row_idx as u16);
+            record_hit(
+                app,
+                Rect {
+                    x: results_inner.x,
+                    y: row_y,
+                    width: results_inner.width,
+                    height: 1,
+                },
+                HitAction::DiscoverResult(offset + row_idx),
+            );
+        }
     }
 
     let source_focused = app.discover.focus == DiscoverFocus::Source;
@@ -1713,6 +1872,21 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, inner);
+    for idx in start..end {
+        let row_y = inner.y.saturating_add(1 + (idx - start) as u16);
+        if row_y < inner.y.saturating_add(inner.height) {
+            record_hit(
+                app,
+                Rect {
+                    x: inner.x,
+                    y: row_y,
+                    width: inner.width,
+                    height: 1,
+                },
+                HitAction::AgentRow(idx),
+            );
+        }
+    }
 
     let detail_block = Block::bordered().title(" Agent Details ");
     let detail_inner = detail_block.inner(chunks[1]);
@@ -1927,6 +2101,22 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
             .scroll((scroll, 0)),
         list_inner,
     );
+    let total_diags = report.diagnostics.len();
+    for idx in (scroll as usize)..(scroll as usize + visible).min(total_diags) {
+        let row_y = list_inner.y.saturating_add((idx - scroll as usize) as u16);
+        if row_y < list_inner.y.saturating_add(list_inner.height) {
+            record_hit(
+                app,
+                Rect {
+                    x: list_inner.x,
+                    y: row_y,
+                    width: list_inner.width,
+                    height: 1,
+                },
+                HitAction::DoctorRow(idx),
+            );
+        }
+    }
 
     // Selected finding details pane: plain-language finding + next action first, technical details last
     let detail_block = Block::bordered().title(" Selected finding ");
@@ -2117,14 +2307,43 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
+    let agent_widths: Vec<u16> = label_widths.iter().map(|w| (*w).max(3)).collect();
     let mut widths = vec![Constraint::Min(18)];
-    for w in label_widths {
-        widths.push(Constraint::Length(w.max(3)));
+    for w in &agent_widths {
+        widths.push(Constraint::Length(*w));
     }
     let table = Table::new(table_rows, widths)
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, chunks[0]);
+    let mcp_cols = table_column_rects(chunks[0].x, chunks[0].width, 18, &agent_widths, 1);
+    for idx in 0..rows_data.len() {
+        let row_y = chunks[0].y.saturating_add(1 + idx as u16);
+        if row_y < chunks[0].y.saturating_add(chunks[0].height) {
+            record_hit(
+                app,
+                Rect {
+                    x: chunks[0].x,
+                    y: row_y,
+                    width: chunks[0].width,
+                    height: 1,
+                },
+                HitAction::McpRow(idx),
+            );
+            for (col_idx, (col_x, col_w)) in mcp_cols.iter().enumerate() {
+                record_hit(
+                    app,
+                    Rect {
+                        x: *col_x,
+                        y: row_y,
+                        width: *col_w,
+                        height: 1,
+                    },
+                    HitAction::McpCell(idx, col_idx),
+                );
+            }
+        }
+    }
     let mcp_legend = if app.ascii_glyphs {
         pick_fitting_str(
             chunks[1].width as usize,
@@ -2152,13 +2371,16 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" MCP Details (p) ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
     let Some(row) = app.selected_mcp_row() else {
-        frame.render_widget(
-            Paragraph::new("No MCP server selected.").style(Style::default().fg(Color::DarkGray)),
-            inner,
+        render_scrollable_preview(
+            frame,
+            app,
+            area,
+            "MCP Details (p)",
+            vec![Line::from(Span::styled(
+                "No MCP server selected.",
+                Style::default().fg(Color::DarkGray),
+            ))],
         );
         return;
     };
@@ -2270,10 +2492,7 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
         "Note: synced means the config was written; last test is cached from `skm mcp test`. Run it in a shell to refresh.",
         Style::default().fg(Color::DarkGray),
     )));
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
-        inner,
-    );
+    render_scrollable_preview(frame, app, area, "MCP Details (p)", lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,14 +2684,43 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
+    let agent_widths: Vec<u16> = label_widths.iter().map(|w| (*w).max(3)).collect();
     let mut widths = vec![Constraint::Min(20)];
-    for w in label_widths {
-        widths.push(Constraint::Length(w.max(3)));
+    for w in &agent_widths {
+        widths.push(Constraint::Length(*w));
     }
     let table = Table::new(table_rows, widths)
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, chunks[0]);
+    let hook_cols = table_column_rects(chunks[0].x, chunks[0].width, 20, &agent_widths, 1);
+    for idx in 0..items_data.len() {
+        let row_y = chunks[0].y.saturating_add(1 + idx as u16);
+        if row_y < chunks[0].y.saturating_add(chunks[0].height) {
+            record_hit(
+                app,
+                Rect {
+                    x: chunks[0].x,
+                    y: row_y,
+                    width: chunks[0].width,
+                    height: 1,
+                },
+                HitAction::HookRow(idx),
+            );
+            for (col_idx, (col_x, col_w)) in hook_cols.iter().enumerate() {
+                record_hit(
+                    app,
+                    Rect {
+                        x: *col_x,
+                        y: row_y,
+                        width: *col_w,
+                        height: 1,
+                    },
+                    HitAction::HookCell(idx, col_idx),
+                );
+            }
+        }
+    }
     let hooks_legend = if app.ascii_glyphs {
         pick_fitting_str(
             chunks[1].width as usize,
@@ -2501,14 +2749,16 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
     use skm_core::registry::sanitize_remote_text;
-    let block = Block::bordered().title(" Hook Details (p) ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
     let Some(item) = app.selected_hook_item() else {
-        frame.render_widget(
-            Paragraph::new("No hook or recipe selected.")
-                .style(Style::default().fg(Color::DarkGray)),
-            inner,
+        render_scrollable_preview(
+            frame,
+            app,
+            area,
+            "Hook Details (p)",
+            vec![Line::from(Span::styled(
+                "No hook or recipe selected.",
+                Style::default().fg(Color::DarkGray),
+            ))],
         );
         return;
     };
@@ -2703,10 +2953,7 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
-        inner,
-    );
+    render_scrollable_preview(frame, app, area, "Hook Details (p)", lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -2965,6 +3212,10 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  Space / a          Toggle focused skill for one agent / all agents"),
         Line::from("  d / + or n         Remove focused skill / jump to Discover to add"),
         Line::from("  Enter / p          Open or toggle skill preview drawer"),
+        Line::from("  PgUp/PgDn · J/K    Scroll preview drawer (Ctrl+d/u or mouse wheel too)"),
+        Line::from(
+            "  Mouse              Click tabs/rows/cells to focus; click focused cell to toggle",
+        ),
         Line::from("  / / Esc            Fuzzy filter skills / clear active filter"),
         Line::from(
             "  Input editing      ←/→ Home/End Delete · Ctrl+A/E/W/K · bracketed paste supported",

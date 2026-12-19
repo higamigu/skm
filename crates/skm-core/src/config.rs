@@ -134,6 +134,9 @@ pub struct TuiConfig {
     /// Render without foreground/background colors, using text modifiers for emphasis.
     #[serde(default)]
     pub monochrome: bool,
+    /// Enable terminal mouse capture (disable to keep native terminal text selection).
+    #[serde(default = "default_true")]
+    pub mouse: bool,
 }
 
 impl Default for TuiConfig {
@@ -144,6 +147,7 @@ impl Default for TuiConfig {
             preview_pane: true,
             ascii_glyphs: false,
             monochrome: false,
+            mouse: true,
         }
     }
 }
