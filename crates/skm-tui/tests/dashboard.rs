@@ -1553,6 +1553,34 @@ async fn project_init_modal_e_initializes_empty_without_adopting() {
 }
 
 #[tokio::test]
+async fn project_init_modal_shows_invalid_skill_warning_when_no_valid_skills_found() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let invalid = env.ws.join(".claude/skills/bad..id");
+    std::fs::create_dir_all(&invalid).unwrap();
+    std::fs::write(
+        invalid.join("SKILL.md"),
+        "---\nname: bad..id\ndescription: Invalid\n---\n# Invalid\n",
+    )
+    .unwrap();
+
+    let mut app = App::with_cwd(env.paths.clone(), env.ws.clone(), None, None);
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains("No existing project skills found."),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Skipped invalid skill folder(s)"),
+        "{screen}"
+    );
+    assert!(screen.contains("bad..id"), "{screen}");
+}
+
+#[tokio::test]
 async fn project_init_adopts_only_previewed_skills_even_if_new_appears() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     let existing = env.ws.join(".claude/skills/existing-skill");
