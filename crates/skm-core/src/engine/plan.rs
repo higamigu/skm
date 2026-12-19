@@ -234,6 +234,10 @@ pub enum SyncOp {
         managed_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uninstall_metadata_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_status_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_command_prefix: Option<String>,
     },
     Notice {
         artifact_kind: ArtifactKind,

@@ -25,6 +25,19 @@ pub struct RecipeAgentCommands {
     /// Substring expected in `status_cmd` output when this agent's hook is installed.
     #[serde(default)]
     pub status_ok_contains: Option<String>,
+    /// Display label (`statusMessage`) patched onto matching command hook handlers in
+    /// `.codex/hooks.json` when the recipe installer omits it.
+    ///
+    /// Currently applied only for the `codex` agent (ignored on other agents), and not
+    /// included in `recipe_content_hash_for_agent` (changing it alone does not trigger a
+    /// reinstall or overwrite an existing non-empty label).
+    #[serde(default)]
+    pub hook_status_message: Option<String>,
+    /// Optional argument prefix required after the recipe binary when matching handlers in
+    /// `.codex/hooks.json` for `hook_status_message` (for example `"hook codex"`). Prevents
+    /// labeling unrelated user hooks that invoke the same binary.
+    #[serde(default)]
+    pub hook_command_prefix: Option<String>,
 }
 
 impl RecipeAgentCommands {
@@ -482,6 +495,166 @@ pub fn run_recipe_command(cmd: &[String], working_dir: Option<&Path>) -> Result<
     })
 }
 
+/// Resolves Codex's `hooks.json` path for the given scope, honoring `CODEX_HOME` globally.
+pub fn codex_hooks_json_path(scope: LedgerScope, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    codex_hooks_json_path_with_env(
+        scope,
+        workspace_root,
+        std::env::var("CODEX_HOME").ok().as_deref(),
+    )
+}
+
+fn codex_hooks_json_path_with_env(
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    codex_home: Option<&str>,
+) -> Option<PathBuf> {
+    match scope {
+        LedgerScope::Project => workspace_root.map(|root| root.join(".codex").join("hooks.json")),
+        LedgerScope::Global => {
+            if let Some(home) = codex_home.map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(home).join("hooks.json"));
+            }
+            Some(crate::config::expand_path("~/.codex/hooks.json"))
+        }
+    }
+}
+
+/// Splits the first command token (supporting leading single or double quotes) from the rest.
+fn split_command_program(command: &str) -> Option<(&str, &str)> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    if first == '"' || first == '\'' {
+        let rest = &trimmed[first.len_utf8()..];
+        let end = rest.find(first)?;
+        let program = &rest[..end];
+        let args = rest[end + first.len_utf8()..].trim_start();
+        (!program.is_empty()).then_some((program, args))
+    } else {
+        let split_at = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let program = &trimmed[..split_at];
+        let args = trimmed[split_at..].trim_start();
+        Some((program, args))
+    }
+}
+
+fn path_leaf_name(raw: &str) -> &str {
+    raw.rsplit(['/', '\\']).next().unwrap_or(raw)
+}
+
+fn command_matches_binary(command: &str, binary: &str, args_prefix: Option<&str>) -> bool {
+    let Some((program, args)) = split_command_program(command) else {
+        return false;
+    };
+    let prog_leaf = path_leaf_name(program);
+    let bin_leaf = path_leaf_name(binary);
+    let bin_has_ext = Path::new(bin_leaf).extension().is_some();
+    let program_matches = program == binary
+        || prog_leaf == bin_leaf
+        || (!bin_has_ext
+            && Path::new(prog_leaf)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(bin_leaf)));
+    if !program_matches {
+        return false;
+    }
+    let Some(prefix) = args_prefix.map(str::trim).filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    match args.strip_prefix(prefix) {
+        Some(tail) => tail.is_empty() || tail.starts_with(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// Sets `statusMessage` on matching command hook handlers in a Codex `hooks.json` file when
+/// missing or empty. Returns `Ok(true)` if the file was updated, or `Ok(false)` if the file
+/// does not exist, is not valid JSON, or had no matching unnamed handlers.
+///
+/// Preserves symlinks (writes to the canonical target) and existing Unix file permissions.
+pub fn ensure_codex_hook_status_message(
+    hooks_file: &Path,
+    binary: &str,
+    args_prefix: Option<&str>,
+    status_message: &str,
+) -> Result<bool> {
+    let msg = status_message.trim();
+    if msg.is_empty() || binary.trim().is_empty() || !hooks_file.exists() {
+        return Ok(false);
+    }
+    let write_target =
+        std::fs::canonicalize(hooks_file).unwrap_or_else(|_| hooks_file.to_path_buf());
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&write_target)
+            .ok()
+            .map(|m| m.permissions().mode())
+    };
+    let raw = std::fs::read_to_string(&write_target)?;
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(hooks_obj) = doc.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+    for event_entries in hooks_obj.values_mut() {
+        let Some(groups) = event_entries.as_array_mut() else {
+            continue;
+        };
+        for group in groups {
+            let Some(handlers) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            for handler in handlers {
+                let Some(obj) = handler.as_object_mut() else {
+                    continue;
+                };
+                let is_command = obj.get("type").and_then(|v| v.as_str()) == Some("command");
+                let matches = obj
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|cmd| command_matches_binary(cmd, binary, args_prefix));
+                let missing_label = obj
+                    .get("statusMessage")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s.trim().is_empty());
+                if is_command && matches && missing_label {
+                    obj.insert(
+                        "statusMessage".to_string(),
+                        serde_json::Value::String(msg.to_string()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+    let mut rendered = serde_json::to_string_pretty(&doc).map_err(|e| {
+        SkmError::Other(anyhow::anyhow!(
+            "failed to serialize {}: {e}",
+            write_target.display()
+        ))
+    })?;
+    rendered.push('\n');
+    crate::config::atomic_write(&write_target, rendered.as_bytes())?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&write_target, std::fs::Permissions::from_mode(mode));
+    }
+    Ok(true)
+}
+
 /// Extracts a tool version from command output: with a marker, from the first line containing
 /// it; otherwise the first version anywhere in the output.
 pub fn extract_tool_version(text: &str, marker: Option<&str>) -> Option<String> {
@@ -808,6 +981,34 @@ project_status_cmd = ["sh", "-c", "echo 'not installed in project'; exit 1"]
                 "--auto-patch"
             ]
         );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Global, "codex"),
+            vec!["rtk", "init", "--global", "--codex"]
+        );
+        assert_eq!(
+            rtk.install_command_for_agent(LedgerScope::Project, "codex"),
+            vec!["rtk", "init", "--codex"]
+        );
+        assert_eq!(
+            rtk.uninstall_command_for_agent(LedgerScope::Global, "codex"),
+            vec!["rtk", "init", "--global", "--codex", "--uninstall"]
+        );
+        assert_eq!(
+            rtk.uninstall_command_for_agent(LedgerScope::Project, "codex"),
+            vec!["rtk", "init", "--codex", "--uninstall"]
+        );
+        assert_eq!(
+            rtk.agents
+                .get("codex")
+                .and_then(|c| c.hook_status_message.as_deref()),
+            Some("RTK")
+        );
+        assert_eq!(
+            rtk.agents
+                .get("codex")
+                .and_then(|c| c.hook_command_prefix.as_deref()),
+            Some("hook codex")
+        );
 
         // Exact issue #19 repro output: exits 0 with RTK.md ok, but Hook: not found
         let partial_out = "[--] Hook: not found\n[ok] RTK.md: ~/.claude/RTK.md (slim mode)\n[--] OpenCode: plugin not found\n".to_string();
@@ -837,8 +1038,148 @@ project_status_cmd = ["sh", "-c", "echo 'not installed in project'; exit 1"]
             no_claude_out.clone(),
         );
         assert_eq!(ok_agy_pi, None);
-        let (ok_codex, _) =
-            evaluate_recipe_status_output(&rtk, &["codex".into()], no_claude_out);
+        let (ok_codex, _) = evaluate_recipe_status_output(&rtk, &["codex".into()], no_claude_out);
         assert_eq!(ok_codex, None);
+    }
+
+    #[test]
+    fn codex_hooks_json_path_handles_env_and_defaults() {
+        let ws = Path::new("/tmp/ws");
+        assert_eq!(
+            codex_hooks_json_path_with_env(LedgerScope::Project, Some(ws), Some("/custom")),
+            Some(PathBuf::from("/tmp/ws/.codex/hooks.json"))
+        );
+        assert_eq!(
+            codex_hooks_json_path_with_env(LedgerScope::Global, None, Some("/custom/codex")),
+            Some(PathBuf::from("/custom/codex/hooks.json"))
+        );
+        let default_path = codex_hooks_json_path_with_env(LedgerScope::Global, None, None).unwrap();
+        assert!(
+            default_path.ends_with(".codex/hooks.json"),
+            "{default_path:?}"
+        );
+        assert_eq!(
+            codex_hooks_json_path_with_env(LedgerScope::Global, None, Some("")),
+            Some(default_path.clone())
+        );
+        assert_eq!(
+            codex_hooks_json_path_with_env(LedgerScope::Global, None, Some("   ")),
+            Some(default_path)
+        );
+    }
+
+    #[test]
+    fn ensure_codex_hook_status_message_patches_only_unnamed_matching_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_file = dir.path().join("hooks.json");
+
+        // Missing file is a no-op.
+        assert!(
+            !ensure_codex_hook_status_message(&hooks_file, "rtk", Some("hook codex"), "RTK")
+                .unwrap()
+        );
+
+        // Malformed JSON is a no-op.
+        std::fs::write(&hooks_file, "{not json").unwrap();
+        assert!(
+            !ensure_codex_hook_status_message(&hooks_file, "rtk", Some("hook codex"), "RTK")
+                .unwrap()
+        );
+
+        // Non-object `hooks` field is a no-op.
+        std::fs::write(&hooks_file, r#"{"hooks": []}"#).unwrap();
+        assert!(
+            !ensure_codex_hook_status_message(&hooks_file, "rtk", Some("hook codex"), "RTK")
+                .unwrap()
+        );
+
+        std::fs::write(
+            &hooks_file,
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "rtk hook codex" },
+          { "type": "command", "command": "/opt/bin/rtk hook codex", "statusMessage": "" },
+          { "type": "command", "command": "\"/opt/my tools/rtk\" hook codex" },
+          { "type": "command", "command": "C:\\Tools\\rtk.exe hook codex" },
+          { "type": "command", "command": "rtk hook codex", "statusMessage": "Custom RTK" },
+          { "type": "command", "command": "rtk gain" },
+          { "type": "prompt", "command": "rtk hook codex" },
+          { "type": "command", "command": "rtk-other hook codex" },
+          { "type": "command", "command": "other hook" }
+        ]
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hooks_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert!(
+            ensure_codex_hook_status_message(&hooks_file, "rtk", Some("hook codex"), "RTK")
+                .unwrap()
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_file).unwrap()).unwrap();
+        let handlers = doc["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        assert_eq!(handlers[0]["statusMessage"], "RTK");
+        assert_eq!(handlers[1]["statusMessage"], "RTK");
+        assert_eq!(handlers[2]["statusMessage"], "RTK");
+        assert_eq!(handlers[3]["statusMessage"], "RTK");
+        assert_eq!(handlers[4]["statusMessage"], "Custom RTK");
+        assert!(handlers[5].get("statusMessage").is_none()); // rtk gain
+        assert!(handlers[6].get("statusMessage").is_none()); // type: prompt
+        assert!(handlers[7].get("statusMessage").is_none()); // rtk-other
+        assert!(handlers[8].get("statusMessage").is_none()); // other
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hooks_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+
+        // Idempotent second run.
+        assert!(
+            !ensure_codex_hook_status_message(&hooks_file, "rtk", Some("hook codex"), "RTK")
+                .unwrap()
+        );
+
+        // Symlinked hooks.json stays a symlink and updates its target.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real-hooks.json");
+            let link = dir.path().join("linked-hooks.json");
+            std::fs::write(
+                &target,
+                r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook codex"}]}]}}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                ensure_codex_hook_status_message(&link, "rtk", Some("hook codex"), "RTK").unwrap()
+            );
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let linked_doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+            assert_eq!(
+                linked_doc["hooks"]["PreToolUse"][0]["hooks"][0]["statusMessage"],
+                "RTK"
+            );
+        }
     }
 }
