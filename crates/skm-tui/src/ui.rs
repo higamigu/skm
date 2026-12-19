@@ -3444,18 +3444,11 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                 let transport = server.spec.transport.unwrap_or(McpTransport::Stdio);
                 let endpoint = match transport {
                     McpTransport::Stdio => {
-                        let mut cmd = vec![
-                            server
-                                .spec
-                                .command
-                                .as_deref()
-                                .unwrap_or_default()
-                                .to_string(),
-                        ];
-                        if let Some(args) = &server.spec.args {
-                            cmd.extend(args.iter().cloned());
-                        }
-                        format!("stdio: {}", sanitize_remote_text(&cmd.join(" ")))
+                        let cmd = skm_core::adapters::mcp::redact_mcp_command_line(
+                            server.spec.command.as_deref(),
+                            server.spec.args.as_deref(),
+                        );
+                        format!("stdio: {}", sanitize_remote_text(&cmd))
                     }
                     McpTransport::Http | McpTransport::Sse => format!(
                         "{}: {}",
