@@ -27,6 +27,8 @@ global_install_cmd = ["rtk", "init", "--global", "--codex"]
 project_install_cmd = ["rtk", "init", "--codex"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--codex", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--codex", "--uninstall"]
+hook_status_message = "RTK"
+hook_command_prefix = "hook codex"
 
 [agents.cursor]
 global_install_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--auto-patch"]

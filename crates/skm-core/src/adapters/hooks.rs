@@ -528,6 +528,14 @@ impl ArtifactAdapter for HookAdapter {
                                     content_hash,
                                     managed_key: Some(mkey),
                                     uninstall_metadata_json: Some(meta_json),
+                                    hook_status_message: desc
+                                        .agents
+                                        .get(agent_id)
+                                        .and_then(|c| c.hook_status_message.clone()),
+                                    hook_command_prefix: desc
+                                        .agents
+                                        .get(agent_id)
+                                        .and_then(|c| c.hook_command_prefix.clone()),
                                 });
                             }
                         }
@@ -583,6 +591,8 @@ impl ArtifactAdapter for HookAdapter {
                                 content_hash,
                                 managed_key: Some(mkey),
                                 uninstall_metadata_json: Some(meta_json),
+                                hook_status_message: None,
+                                hook_command_prefix: None,
                             });
                         }
                     }
@@ -1046,6 +1056,8 @@ impl ArtifactAdapter for HookAdapter {
                         content_hash: entry.content_hash.clone(),
                         managed_key: Some(managed_key.clone()),
                         uninstall_metadata_json: None,
+                        hook_status_message: None,
+                        hook_command_prefix: None,
                     });
                 }
                 DeployedStrategy::ConfigPatch => {

@@ -1240,13 +1240,15 @@ impl Engine {
                         hook_id,
                         recipe_id,
                         action,
+                        binary,
                         command,
                         working_dir,
                         agent_ids,
                         content_hash,
                         managed_key,
                         uninstall_metadata_json,
-                        ..
+                        hook_status_message,
+                        hook_command_prefix,
                     } => {
                         if !command.is_empty() {
                             let output = run_recipe_command(command, working_dir.as_deref())?;
@@ -1260,6 +1262,30 @@ impl Engine {
                                     output,
                                 });
                             }
+                        }
+                        if *action == RecipeAction::Install
+                            && agent_ids.iter().any(|id| id == "codex")
+                            && let Some(msg) = hook_status_message.as_deref()
+                            && let Some(hooks_file) =
+                                crate::recipes::codex_hooks_json_path(scope, workspace_root)
+                            && let Err(err) = crate::recipes::ensure_codex_hook_status_message(
+                                &hooks_file,
+                                binary,
+                                hook_command_prefix.as_deref(),
+                                msg,
+                            )
+                        {
+                            recipe_outputs.push(RecipeCommandOutput {
+                                hook_id: hook_id.clone(),
+                                recipe_id: recipe_id.clone(),
+                                action: *action,
+                                agent_ids: agent_ids.clone(),
+                                command: command.clone(),
+                                output: format!(
+                                    "warning: failed to set statusMessage in {}: {err}",
+                                    hooks_file.display()
+                                ),
+                            });
                         }
                         let target = recipe_target_path(scope, workspace_root, hook_id);
                         let mkey = managed_key
