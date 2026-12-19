@@ -12,6 +12,7 @@ pub const MAX_SCRIPT_FINDINGS: usize = 5;
 pub enum RiskSeverity {
     High,
     Medium,
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -85,6 +86,13 @@ pub struct SkillInstallPreview {
 impl SkillInstallPreview {
     pub fn has_risks(&self) -> bool {
         !self.risks.is_empty()
+    }
+
+    /// True when the skill has `High` or `Medium` security findings requiring confirmation.
+    pub fn has_blocking_risks(&self) -> bool {
+        self.risks
+            .iter()
+            .any(|r| matches!(r.severity, RiskSeverity::High | RiskSeverity::Medium))
     }
 
     pub fn has_high_risks(&self) -> bool {
@@ -379,7 +387,7 @@ pub fn scan_skill_contents(
             }
             findings.push(RiskFinding {
                 category: RiskCategory::ExecutableScript,
-                severity: RiskSeverity::Medium,
+                severity: RiskSeverity::Info,
                 file: (*script).clone(),
                 line: None,
                 summary: format!("includes executable script file ({script})"),
@@ -390,7 +398,7 @@ pub fn scan_skill_contents(
             let extra = script_files.len() - MAX_SCRIPT_FINDINGS;
             findings.push(RiskFinding {
                 category: RiskCategory::ExecutableScript,
-                severity: RiskSeverity::Medium,
+                severity: RiskSeverity::Info,
                 file: ".".to_string(),
                 line: None,
                 summary: format!("includes {extra} additional script file(s)"),
