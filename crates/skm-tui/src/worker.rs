@@ -304,6 +304,21 @@ pub enum Command {
 }
 
 #[derive(Debug)]
+pub struct ImportFailure {
+    pub message: String,
+    pub refresh: Option<Box<RefreshPayload>>,
+}
+
+impl From<String> for ImportFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            refresh: None,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum Event {
     Refreshed {
         request_id: u64,
@@ -347,7 +362,7 @@ pub enum Event {
     },
     ImportApplied {
         request_id: u64,
-        result: Result<ImportOutcome, String>,
+        result: Result<ImportOutcome, ImportFailure>,
     },
     DoctorFixed {
         request_id: u64,
@@ -694,15 +709,26 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
-                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let report = apply_import(
+                let failure = |message: String| ImportFailure {
+                    message,
+                    refresh: build_refresh(&paths, scope, workspace_root.clone())
+                        .ok()
+                        .map(Box::new),
+                };
+                let engine = match Engine::open(paths.clone()) {
+                    Ok(engine) => engine,
+                    Err(err) => return Err(failure(err.to_string())),
+                };
+                let report = match apply_import(
                     &engine,
                     scope,
                     workspace_root.as_deref(),
                     &preview,
                     &ImportSelection::all(),
-                )
-                .map_err(|e| e.to_string())?;
+                ) {
+                    Ok(report) => report,
+                    Err(err) => return Err(failure(err.to_string())),
+                };
                 let mut skipped_conflicts = 0;
                 let mut sync_error = None;
                 if report.total() > 0 {
@@ -727,7 +753,10 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                     }
                 }
                 let refresh =
-                    build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
+                    build_refresh(&paths, scope, workspace_root).map_err(|err| ImportFailure {
+                        message: err.to_string(),
+                        refresh: None,
+                    })?;
                 Ok(ImportOutcome {
                     report,
                     skipped_conflicts,

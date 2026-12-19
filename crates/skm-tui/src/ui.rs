@@ -3474,12 +3474,26 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                 ));
             }
-            detail.push(format!(
-                "Select items ({} of {}; j/k move · Space toggle · a all):",
-                app.selected_import_count(),
-                items.len()
-            ));
-            for (idx, (key, label)) in items.iter().enumerate() {
+            let total = items.len();
+            let remaining_rows = (body_area.height as usize).saturating_sub(lines.len());
+            let budget = remaining_rows.saturating_sub(2).max(1);
+            let window = budget.saturating_sub(1).max(1);
+            let target = app.import_cursor.min(total.saturating_sub(1));
+            let mut start = target.saturating_sub(window.saturating_sub(1));
+            let end = (start + window).min(total);
+            if end == total {
+                start = end.saturating_sub(window);
+            }
+            let mut header = format!(
+                "Select items ({} of {total}; j/k move · Space toggle · a all",
+                app.selected_import_count()
+            );
+            if total > window {
+                header.push_str(&format!("; showing {}-{}", start + 1, end));
+            }
+            header.push_str("):");
+            detail.push(header);
+            for (idx, (key, label)) in items.iter().enumerate().take(end).skip(start) {
                 let mark = if app.import_selected.contains(key) {
                     "[x]"
                 } else {
