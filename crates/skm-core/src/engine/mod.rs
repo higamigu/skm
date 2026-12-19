@@ -7860,7 +7860,7 @@ agents = ["claude"]
         );
         run_git(&repo, &["commit", "-m", "initial"]);
 
-        let repo_url = format!("file://{}", repo.display());
+        let repo_url = format!("file://{}", repo.to_string_lossy().replace('\\', "/"));
         let plan = SkillAddPlan {
             target_manifest: ws.join("skm.toml"),
             sibling_manifest: ws.join("skm.local.toml"),
