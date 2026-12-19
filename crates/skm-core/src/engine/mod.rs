@@ -446,6 +446,65 @@ pub struct RecipeActionPreview {
     pub undo_note: String,
 }
 
+/// A pre-existing project skill discovered during `skm init` preview.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredInitSkill {
+    pub skill_id: String,
+    pub rel_path: String,
+    #[serde(default)]
+    pub found_in_agents: Vec<String>,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+}
+
+/// Read-only preview of what `skm init` will create and adopt in `workspace_root`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitProjectPreview {
+    pub workspace_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_root: Option<PathBuf>,
+    pub manifest_exists: bool,
+    #[serde(default)]
+    pub active_agents: Vec<String>,
+    #[serde(default)]
+    pub active_agent_names: Vec<String>,
+    #[serde(default)]
+    pub discovered_skills: Vec<DiscoveredInitSkill>,
+}
+
+/// Detects whether `cwd` looks like a project directory (inside a Git repo or containing common
+/// project/agent markers) even though no `skm.toml` workspace root was found.
+///
+/// Returns the detected project root directory (the Git root when inside a Git repo, otherwise
+/// `cwd`) or `None` when `workspace_root.is_some()` or `cwd` does not look like a project.
+pub fn detect_uninitialized_project_dir(
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if workspace_root.is_some() {
+        return None;
+    }
+    if let Some(git_root) = crate::config::find_git_root(cwd) {
+        return Some(git_root);
+    }
+    const PROJECT_MARKERS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+        "Gemfile",
+        ".claude",
+        ".cursor",
+        ".codex",
+        ".agents",
+    ];
+    if PROJECT_MARKERS.iter().any(|m| cwd.join(m).exists()) {
+        return Some(cwd.to_path_buf());
+    }
+    None
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddSourceOptions<'a> {
     pub source: &'a str,
@@ -3595,30 +3654,21 @@ impl Engine {
         })
     }
 
-    /// Scaffolds a project-local `skm.toml`, optionally adopting or importing existing agent skills.
-    pub fn init_project(
-        &self,
-        workspace_root: &Path,
-        git_mode: GitMode,
-        from_existing: Option<&str>,
-    ) -> Result<Vec<String>> {
-        let manifest_path = workspace_root.join("skm.toml");
-        if !manifest_path.exists() {
-            init_manifest_file(&manifest_path, git_mode, true)?;
-        }
-
-        let Some(mode) = from_existing else {
-            return Ok(Vec::new());
-        };
-        if mode != "adopt" && mode != "import" {
-            return Err(SkmError::InvalidArgument(format!(
-                "invalid --from-existing mode '{mode}', expected 'adopt' or 'import'"
-            )));
-        }
-
+    /// Scans `workspace_root` read-only to preview what `skm init` would adopt and sync.
+    pub fn preview_init_project(&self, workspace_root: &Path) -> Result<InitProjectPreview> {
         let agents = probe_agents(&self.paths, &self.config, Some(workspace_root))?;
-        let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
+        let active_agents: Vec<String> = agents
+            .iter()
+            .filter(|a| a.state.included_in_sync())
+            .map(|a| a.descriptor.id.clone())
+            .collect();
+        let active_agent_names: Vec<String> = agents
+            .iter()
+            .filter(|a| a.state.included_in_sync())
+            .map(|a| a.descriptor.name.clone())
+            .collect();
 
+        let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
         for agent in &agents {
             let mut candidate_dirs =
                 vec![workspace_root.join(&agent.descriptor.skills.project_dir)];
@@ -3648,9 +3698,8 @@ impl Engine {
             }
         }
 
-        let mut added = Vec::new();
-        for (skill_id, (leaf_dir, _ags)) in discovered_by_id {
-            validate_skill_id(&skill_id)?;
+        let mut discovered_skills = Vec::with_capacity(discovered_by_id.len());
+        for (skill_id, (leaf_dir, found_in_agents)) in discovered_by_id {
             let rel = leaf_dir
                 .strip_prefix(workspace_root)
                 .unwrap_or(&leaf_dir)
@@ -3661,6 +3710,69 @@ impl Engine {
             } else {
                 format!("./{rel}")
             };
+            discovered_skills.push(DiscoveredInitSkill {
+                skill_id,
+                rel_path,
+                found_in_agents,
+                target_agents: active_agents.clone(),
+            });
+        }
+
+        Ok(InitProjectPreview {
+            workspace_root: workspace_root.to_path_buf(),
+            git_root: crate::config::find_git_root(workspace_root),
+            manifest_exists: workspace_root.join("skm.toml").is_file(),
+            active_agents,
+            active_agent_names,
+            discovered_skills,
+        })
+    }
+
+    /// Scaffolds a project-local `skm.toml`, optionally adopting or importing existing agent skills.
+    pub fn init_project(
+        &self,
+        workspace_root: &Path,
+        git_mode: GitMode,
+        from_existing: Option<&str>,
+    ) -> Result<Vec<String>> {
+        self.init_project_with_selection(workspace_root, git_mode, from_existing, None)
+    }
+
+    /// Scaffolds a project-local `skm.toml`, adopting either all discovered existing skills
+    /// (`selected_skill_ids == None`) or only those listed in `selected_skill_ids`.
+    pub fn init_project_with_selection(
+        &self,
+        workspace_root: &Path,
+        git_mode: GitMode,
+        from_existing: Option<&str>,
+        selected_skill_ids: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let manifest_path = workspace_root.join("skm.toml");
+        if !manifest_path.exists() {
+            init_manifest_file(&manifest_path, git_mode, true)?;
+        }
+
+        let Some(mode) = from_existing else {
+            return Ok(Vec::new());
+        };
+        if mode != "adopt" && mode != "import" {
+            return Err(SkmError::InvalidArgument(format!(
+                "invalid --from-existing mode '{mode}', expected 'adopt' or 'import'"
+            )));
+        }
+
+        let preview = self.preview_init_project(workspace_root)?;
+        let selected_set: Option<std::collections::HashSet<&str>> =
+            selected_skill_ids.map(|ids| ids.iter().map(String::as_str).collect());
+
+        let mut added = Vec::new();
+        for skill in preview.discovered_skills {
+            if let Some(allowed) = &selected_set
+                && !allowed.contains(skill.skill_id.as_str())
+            {
+                continue;
+            }
+            validate_skill_id(&skill.skill_id)?;
 
             let link_mode = if mode == "import" {
                 LocalLinkMode::Snapshot
@@ -3670,15 +3782,15 @@ impl Engine {
 
             upsert_skill_in_manifest(
                 &manifest_path,
-                &skill_id,
+                &skill.skill_id,
                 &SkillSpec {
-                    path: Some(rel_path),
+                    path: Some(skill.rel_path),
                     link_mode: Some(link_mode),
                     agents: Some(AgentSelection::All),
                     ..Default::default()
                 },
             )?;
-            added.push(skill_id);
+            added.push(skill.skill_id);
         }
 
         Ok(added)
@@ -9274,5 +9386,77 @@ agents = ["claude"]
                     && s.touches.iter().any(|t| t.contains("./.codex/hooks.json"))),
             "{project_preview:?}"
         );
+    }
+
+    #[test]
+    fn preview_init_project_and_selective_adoption_work_without_writing_early() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(ws.join(".claude/skills/alpha")).unwrap();
+        std::fs::create_dir_all(ws.join(".claude/skills/beta")).unwrap();
+        std::fs::write(
+            ws.join(".claude/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha\n---\n# Alpha\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".claude/skills/beta/SKILL.md"),
+            "---\nname: beta\ndescription: Beta\n---\n# Beta\n",
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert!(!ws.join("skm.toml").exists(), "preview must be read-only");
+        assert!(!preview.manifest_exists);
+        assert_eq!(preview.discovered_skills.len(), 2);
+        assert_eq!(preview.discovered_skills[0].skill_id, "alpha");
+        assert_eq!(
+            preview.discovered_skills[0].rel_path,
+            "./.claude/skills/alpha"
+        );
+        assert_eq!(preview.discovered_skills[0].found_in_agents, vec!["claude"]);
+        assert_eq!(
+            preview.discovered_skills[0].target_agents,
+            vec!["claude", "codex"]
+        );
+
+        // Selective adoption writes only `alpha` to skm.toml.
+        let adopted = engine
+            .init_project_with_selection(
+                &ws,
+                GitMode::LocalExclude,
+                Some("adopt"),
+                Some(&["alpha".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(adopted, vec!["alpha"]);
+        let manifest_str = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
+        assert!(manifest_str.contains("[skills.alpha]"), "{manifest_str}");
+        assert!(!manifest_str.contains("[skills.beta]"), "{manifest_str}");
+    }
+
+    #[test]
+    fn detect_uninitialized_project_dir_recognizes_git_and_markers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let empty = tmp.path().join("plain");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(detect_uninitialized_project_dir(&empty, None).is_none());
+
+        let cargo_proj = tmp.path().join("rust-app");
+        std::fs::create_dir_all(&cargo_proj).unwrap();
+        std::fs::write(cargo_proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(
+            detect_uninitialized_project_dir(&cargo_proj, None),
+            Some(cargo_proj.clone())
+        );
+        // Once initialized (workspace_root is Some), guard returns None.
+        assert!(detect_uninitialized_project_dir(&cargo_proj, Some(&cargo_proj)).is_none());
     }
 }
