@@ -4,8 +4,9 @@ use skm_core::agents::{AgentState, probe_agents};
 use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
-    AddSourceOptions, CellStatus, DiagnosticSeverity, Engine, HookCellStatus, McpCellStatus,
-    SkillAgentUpdate, SkillInspection, SyncOptions, SyncProgress,
+    AddSourceOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill, Engine, HookCellStatus,
+    InitProjectPreview, McpCellStatus, SkillAgentUpdate, SkillInspection, SyncOptions,
+    SyncProgress,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
@@ -883,14 +884,23 @@ struct EditArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize a project skm.toml (auto-adopts existing agent skills unless --empty)
+    /// Initialize a project skm.toml (previews existing agent skills before adopting them)
     Init {
         /// Adopt or import existing agent skills (modes: adopt | import)
         #[arg(long, num_args = 0..=1, default_missing_value = "adopt")]
         from_existing: Option<String>,
         /// Create an empty skm.toml without scanning for existing project skills
-        #[arg(long, conflicts_with = "from_existing")]
+        #[arg(long, conflicts_with_all = ["from_existing", "skills"])]
         empty: bool,
+        /// Adopt only the specified existing project skill(s) (repeatable)
+        #[arg(long = "skill", conflicts_with = "empty")]
+        skills: Vec<String>,
+        /// Preview discovered skills and planned sync operations without writing skm.toml
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm adopting and syncing discovered existing skills without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Project Git integration mode
         #[arg(long, value_enum, default_value = "local-exclude")]
         git_mode: GitModeArg,
@@ -1419,6 +1429,9 @@ fn run_sync_command(
         Commands::Init {
             from_existing,
             empty,
+            skills,
+            dry_run,
+            yes,
             git_mode,
             no_sync,
             nested,
@@ -1435,13 +1448,115 @@ fn run_sync_command(
                 )));
             }
             let engine = Engine::open(paths)?;
-            let effective_existing = if empty {
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let ansi = Ansi::stdout();
+            let preview = if empty {
+                None
+            } else {
+                Some(engine.preview_init_project(&cwd)?)
+            };
+
+            if dry_run {
+                match &preview {
+                    Some(p) => print!("{}", format_init_preview(&engine, p, &ansi)),
+                    None => println!(
+                        "{}",
+                        ansi.dim(&format!(
+                            "Dry run: would initialize {} without scanning existing project skills.",
+                            cwd.join("skm.toml").display()
+                        ))
+                    ),
+                }
+                return Ok(0);
+            }
+
+            let mut skip_adoption = empty;
+            let mut selected_skills: Option<Vec<String>> = None;
+            if let Some(preview) = &preview {
+                if !preview.discovered_skills.is_empty() || !skills.is_empty() {
+                    print!("{}", format_init_preview(&engine, preview, &ansi));
+                }
+                if !skills.is_empty() {
+                    let missing: Vec<&str> = skills
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| !preview.discovered_skills.iter().any(|s| s.skill_id == *id))
+                        .collect();
+                    if !missing.is_empty() {
+                        let found: Vec<&str> = preview
+                            .discovered_skills
+                            .iter()
+                            .map(|s| s.skill_id.as_str())
+                            .collect();
+                        return Err(SkmError::InvalidArgument(format!(
+                            "unknown skill(s) to adopt: {} (discovered: {})",
+                            missing.join(", "),
+                            if found.is_empty() {
+                                "none".to_string()
+                            } else {
+                                found.join(", ")
+                            }
+                        )));
+                    }
+                    let mut deduped = Vec::new();
+                    for id in &skills {
+                        if !deduped.contains(id) {
+                            deduped.push(id.clone());
+                        }
+                    }
+                    selected_skills = Some(deduped);
+                } else if !preview.discovered_skills.is_empty() {
+                    let explicit_from_existing = from_existing.is_some();
+                    if yes || explicit_from_existing {
+                        // Explicit opt-in: adopt the exact set shown in the preview.
+                        selected_skills = Some(
+                            preview
+                                .discovered_skills
+                                .iter()
+                                .map(|s| s.skill_id.clone())
+                                .collect(),
+                        );
+                    } else if interactive {
+                        match prompt_init_adoption(preview)? {
+                            InitAdoption::AdoptAll => {
+                                selected_skills = Some(
+                                    preview
+                                        .discovered_skills
+                                        .iter()
+                                        .map(|s| s.skill_id.clone())
+                                        .collect(),
+                                );
+                            }
+                            InitAdoption::Adopt(ids) => selected_skills = Some(ids),
+                            InitAdoption::Empty => skip_adoption = true,
+                            InitAdoption::Cancel => {
+                                println!("Cancelled.");
+                                return Ok(0);
+                            }
+                        }
+                    } else {
+                        return Err(SkmError::InvalidArgument(format!(
+                            "found {} existing project skill(s) but stdin is not a terminal; confirmation is required before adopting and syncing them. Re-run with --yes to adopt all, --from-existing to opt in, --empty to initialize without adoption, or --dry-run to preview only.",
+                            preview.discovered_skills.len()
+                        )));
+                    }
+                }
+            }
+
+            let effective_existing = if skip_adoption {
                 None
             } else {
                 Some(from_existing.as_deref().unwrap_or("adopt"))
             };
-            let added = engine.init_project(&cwd, git_mode.into(), effective_existing)?;
-            let ansi = Ansi::stdout();
+            let added = match &selected_skills {
+                Some(ids) => engine.init_project_with_selection(
+                    &cwd,
+                    git_mode.into(),
+                    effective_existing,
+                    Some(ids),
+                )?,
+                None => engine.init_project(&cwd, git_mode.into(), effective_existing)?,
+            };
             println!(
                 "{} {}",
                 ansi.green("Initialized"),
@@ -4379,6 +4494,192 @@ fn print_other_scope_shadow_note(
     println!("{}", ansi.dim(&msg));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InitAdoption {
+    AdoptAll,
+    Adopt(Vec<String>),
+    Empty,
+    Cancel,
+}
+
+fn format_init_preview(engine: &Engine, preview: &InitProjectPreview, ansi: &Ansi) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        ansi.bold("Project init preview:"),
+        sanitize_remote_text(&preview.workspace_root.display().to_string())
+    );
+    let manifest_state = if preview.manifest_exists {
+        "skm.toml exists; adopted skills will be added to it"
+    } else {
+        "skm.toml will be created"
+    };
+    let _ = writeln!(out, "  Manifest: {manifest_state}");
+    if preview.discovered_skills.is_empty() {
+        let _ = writeln!(out, "  No existing project skills found.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "  Found {} existing project skill(s):",
+        preview.discovered_skills.len()
+    );
+    for (idx, skill) in preview.discovered_skills.iter().enumerate() {
+        let found = if skill.found_in_agents.is_empty() {
+            "unknown".to_string()
+        } else {
+            skill.found_in_agents.join(", ")
+        };
+        let targets = if skill.target_agents.is_empty() {
+            "no active agents".to_string()
+        } else {
+            skill.target_agents.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "    {:>2}. {}  (source: {}; found in: {}; syncs to: {})",
+            idx + 1,
+            sanitize_remote_text(&skill.skill_id),
+            sanitize_remote_text(&skill.rel_path),
+            sanitize_remote_text(&found),
+            sanitize_remote_text(&targets),
+        );
+    }
+
+    let active_agents = probe_agents(&engine.paths, &engine.config, Some(&preview.workspace_root))
+        .unwrap_or_default();
+    let link_mode = engine.config.deploy.link_mode;
+    let mut ops = Vec::new();
+    for skill in &preview.discovered_skills {
+        let source_dir = preview
+            .workspace_root
+            .join(skill.rel_path.trim_start_matches("./"));
+        for agent in active_agents.iter().filter(|a| a.state.included_in_sync()) {
+            let Some(root) = agent.target_skills_dir(
+                LedgerScope::Project,
+                Some(&preview.workspace_root),
+                link_mode,
+            ) else {
+                continue;
+            };
+            let target = root.join(&skill.skill_id);
+            if same_existing_path(&target, &source_dir) {
+                continue;
+            }
+            let rel = target
+                .strip_prefix(&preview.workspace_root)
+                .unwrap_or(&target)
+                .to_string_lossy()
+                .replace('\\', "/");
+            ops.push(format!(
+                "+ install {} [{}] -> ./{}",
+                sanitize_remote_text(&skill.skill_id),
+                sanitize_remote_text(agent.id()),
+                sanitize_remote_text(&rel)
+            ));
+        }
+    }
+    let _ = writeln!(out, "  Planned sync operations:");
+    if ops.is_empty() {
+        let _ = writeln!(
+            out,
+            "    (each skill is already in its own agent folder or no active agents target it)"
+        );
+    } else {
+        for op in ops {
+            let _ = writeln!(out, "    {op}");
+        }
+    }
+    out
+}
+
+fn same_existing_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn parse_init_adoption(
+    line: &str,
+    skills: &[DiscoveredInitSkill],
+) -> std::result::Result<InitAdoption, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(InitAdoption::Cancel);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "y" | "yes" | "all") {
+        return Ok(InitAdoption::AdoptAll);
+    }
+    if matches!(lower.as_str(), "n" | "no" | "q" | "quit" | "cancel") {
+        return Ok(InitAdoption::Cancel);
+    }
+    if matches!(lower.as_str(), "e" | "empty" | "none" | "skip") {
+        return Ok(InitAdoption::Empty);
+    }
+    let mut selected: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| c == ',' || c.is_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let found = if let Ok(idx) = token.parse::<usize>() {
+            if idx == 0 || idx > skills.len() {
+                return Err(format!(
+                    "selection {idx} is out of range (choose 1..={})",
+                    skills.len()
+                ));
+            }
+            Some(skills[idx - 1].skill_id.clone())
+        } else {
+            skills
+                .iter()
+                .find(|s| s.skill_id == token || s.skill_id.eq_ignore_ascii_case(token))
+                .map(|s| s.skill_id.clone())
+        };
+        match found {
+            Some(id) => {
+                if !selected.contains(&id) {
+                    selected.push(id);
+                }
+            }
+            None => {
+                return Err(format!(
+                    "unknown skill '{token}' (use numbers 1..={} or displayed skill IDs)",
+                    skills.len()
+                ));
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Err("no skills selected".to_string());
+    }
+    Ok(InitAdoption::Adopt(selected))
+}
+
+fn prompt_init_adoption(preview: &InitProjectPreview) -> Result<InitAdoption> {
+    let mut err = std::io::stderr();
+    loop {
+        write!(
+            err,
+            "Adopt and sync these skills? [y] adopt all, [e] initialize empty, [n] cancel, or numbers/names to select: "
+        )?;
+        err.flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            return Ok(InitAdoption::Cancel);
+        }
+        match parse_init_adoption(&line, &preview.discovered_skills) {
+            Ok(choice) => return Ok(choice),
+            Err(msg) => writeln!(err, "{msg}")?,
+        }
+    }
+}
+
 fn resolve_write_scope(
     global: bool,
     workspace_root: Option<&Path>,
@@ -4938,6 +5239,56 @@ mod tests {
         assert!(
             rendered_recipe.contains("~/.claude/CLAUDE.md"),
             "{rendered_recipe}"
+        );
+    }
+
+    #[test]
+    fn parse_init_adoption_accepts_all_empty_cancel_and_selection() {
+        let skills = vec![
+            DiscoveredInitSkill {
+                skill_id: "alpha".into(),
+                rel_path: "./.claude/skills/alpha".into(),
+                found_in_agents: vec!["claude".into()],
+                target_agents: vec!["claude".into()],
+            },
+            DiscoveredInitSkill {
+                skill_id: "beta".into(),
+                rel_path: "./.claude/skills/beta".into(),
+                found_in_agents: vec!["claude".into()],
+                target_agents: vec!["claude".into()],
+            },
+        ];
+        assert_eq!(parse_init_adoption("", &skills), Ok(InitAdoption::Cancel));
+        assert_eq!(
+            parse_init_adoption("y", &skills),
+            Ok(InitAdoption::AdoptAll)
+        );
+        assert_eq!(
+            parse_init_adoption("ALL", &skills),
+            Ok(InitAdoption::AdoptAll)
+        );
+        assert_eq!(parse_init_adoption("n", &skills), Ok(InitAdoption::Cancel));
+        assert_eq!(
+            parse_init_adoption("empty", &skills),
+            Ok(InitAdoption::Empty)
+        );
+        assert_eq!(
+            parse_init_adoption("2, beta", &skills),
+            Ok(InitAdoption::Adopt(vec!["beta".into()]))
+        );
+        assert_eq!(
+            parse_init_adoption("1 beta", &skills),
+            Ok(InitAdoption::Adopt(vec!["alpha".into(), "beta".into()]))
+        );
+        assert!(
+            parse_init_adoption("3", &skills)
+                .unwrap_err()
+                .contains("out of range")
+        );
+        assert!(
+            parse_init_adoption("nope", &skills)
+                .unwrap_err()
+                .contains("unknown skill")
         );
     }
 }
