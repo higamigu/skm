@@ -46,6 +46,9 @@ impl RegistryEntry {
 
 /// Extracts an owner/author name from common Git source specs (`github:owner/repo`,
 /// `https://github.com/owner/repo`, `git@github.com:owner/repo`).
+///
+/// Best-effort: does not parse `ssh://`, `git+https://`, `https://www.github.com/...`,
+/// or self-hosted Git hosts.
 pub fn infer_author_from_source(source: &str) -> Option<String> {
     let trimmed = source.trim().trim_end_matches('/').trim_end_matches(".git");
     let rest = trimmed
@@ -64,20 +67,28 @@ pub fn infer_author_from_source(source: &str) -> Option<String> {
     (!owner.is_empty() && !owner.contains(' ') && !owner.contains(':')).then(|| owner.to_string())
 }
 
-/// Formats an install count compactly for CLI/TUI columns (e.g. `842`, `12k`, `254.4k`, `1.2M`).
+/// Formats an install count compactly for CLI/TUI columns (e.g. `842`, `12k`, `254.4k`, `1M`, `1.2M`, `1B`).
 pub fn format_install_count(n: u64) -> String {
+    fn round_one_decimal(value: f64) -> f64 {
+        (value * 10.0).round() / 10.0
+    }
     fn format_scaled(value: f64, suffix: char) -> String {
         let s = format!("{value:.1}");
         let trimmed = s.strip_suffix(".0").unwrap_or(&s);
         format!("{trimmed}{suffix}")
     }
-    if n >= 1_000_000 {
-        format_scaled(n as f64 / 1_000_000.0, 'M')
-    } else if n >= 1_000 {
-        format_scaled(n as f64 / 1_000.0, 'k')
-    } else {
-        n.to_string()
+    if n < 1_000 {
+        return n.to_string();
     }
+    let k = round_one_decimal(n as f64 / 1_000.0);
+    if k < 1_000.0 {
+        return format_scaled(k, 'k');
+    }
+    let m = round_one_decimal(n as f64 / 1_000_000.0);
+    if m < 1_000.0 {
+        return format_scaled(m, 'M');
+    }
+    format_scaled(round_one_decimal(n as f64 / 1_000_000_000.0), 'B')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -640,10 +651,34 @@ impl SkillsShSearchSkill {
 const MAX_ENRICH_ENTRIES: usize = 20;
 const ENRICH_CONCURRENCY: usize = 6;
 const ENRICH_TIMEOUT_SECS: u64 = 3;
+const ENRICH_DEADLINE_SECS: u64 = 4;
+const ABSENT_DESCRIPTION_TTL_SECS: i64 = 300;
+const MAX_DETAIL_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CACHED_DESCRIPTIONS: usize = 512;
 
+fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Strips control characters and bidi overrides, then collapses whitespace to single spaces.
+pub fn sanitize_remote_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some(' ')
+            } else if c.is_control() || is_bidi_override(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn collapse_whitespace(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    sanitize_remote_text(raw)
 }
 
 fn unescape_html_entities(input: &str) -> String {
@@ -713,9 +748,44 @@ fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
     None
 }
 
+fn is_software_application_type(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => s.eq_ignore_ascii_case("SoftwareApplication"),
+        serde_json::Value::Array(items) => items.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("SoftwareApplication"))
+        }),
+        _ => false,
+    }
+}
+
+fn find_software_application_description(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Array(items) => {
+            items.iter().find_map(find_software_application_description)
+        }
+        serde_json::Value::Object(obj) => {
+            if obj.get("@type").is_some_and(is_software_application_type)
+                && let Some(desc) = obj.get("description").and_then(|v| v.as_str())
+            {
+                let cleaned = collapse_whitespace(desc);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+            if let Some(graph) = obj.get("@graph") {
+                return find_software_application_description(graph);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Extracts a skill description from a `skills.sh` detail HTML page.
 ///
-/// Prefers the untruncated JSON-LD `SoftwareApplication.description` field and falls back to
+/// Prefers the untruncated JSON-LD `SoftwareApplication.description` field (including inside
+/// arrays or `@graph`, ignoring unrelated blocks like `WebSite`) and falls back to
 /// `<meta name="description" content="...">`.
 pub fn parse_skills_sh_description(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
@@ -739,12 +809,9 @@ pub fn parse_skills_sh_description(html: &str) -> Option<String> {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(desc) = val.get("description").and_then(|v| v.as_str())
+            && let Some(desc) = find_software_application_description(&val)
         {
-            let cleaned = collapse_whitespace(desc);
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
+            return Some(desc);
         }
     }
 
@@ -777,11 +844,51 @@ fn is_safe_skill_detail_path(id: &str) -> bool {
     let mut count = 0usize;
     for seg in trimmed.split('/') {
         count += 1;
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['?', '#', '\\', ':', ' ']) {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
             return false;
         }
     }
     count >= 2
+}
+
+fn skills_sh_detail_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed == "https://skills.sh" {
+        "https://www.skills.sh".to_string()
+    } else if trimmed == "http://skills.sh" {
+        "http://www.skills.sh".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+enum DescriptionFetchOutcome {
+    Found(String),
+    Absent,
+    Transient,
+}
+
+async fn read_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len() + chunk.len() > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn community_entry_match_rank(entry: &RegistryEntry, requested: &str) -> Option<u8> {
@@ -972,11 +1079,17 @@ impl CommunityIndexProvider {
         }
         let cache = Self::read_cache_file(path);
         let now = Utc::now().timestamp();
+        let absent_ttl = ttl_secs.min(ABSENT_DESCRIPTION_TTL_SECS);
         for key in keys {
-            if let Some(entry) = cache.descriptions.get(key)
-                && now.saturating_sub(entry.fetched_at) <= ttl_secs
-            {
-                found.insert(key.clone(), entry.description.clone());
+            if let Some(entry) = cache.descriptions.get(key) {
+                let effective_ttl = if entry.description.is_some() {
+                    ttl_secs
+                } else {
+                    absent_ttl
+                };
+                if now.saturating_sub(entry.fetched_at) <= effective_ttl {
+                    found.insert(key.clone(), entry.description.clone());
+                }
             }
         }
         found
@@ -1063,35 +1176,51 @@ impl CommunityIndexProvider {
             return;
         }
 
+        let detail_base = skills_sh_detail_base_url(&self.base_url);
         let mut cache_updates = Vec::new();
-        for chunk in to_fetch.chunks(ENRICH_CONCURRENCY) {
-            let futures = chunk.iter().map(|(idx, key, id)| {
-                let url = format!("{}/{id}", self.base_url);
-                let client = self.client.clone();
-                let key = key.clone();
-                let idx = *idx;
-                async move {
-                    let resp = client
-                        .get(&url)
-                        .timeout(Duration::from_secs(ENRICH_TIMEOUT_SECS))
-                        .send()
-                        .await;
-                    let desc = match resp {
-                        Ok(r) if r.status().is_success() => r
-                            .text()
-                            .await
-                            .ok()
-                            .and_then(|html| parse_skills_sh_description(&html)),
-                        _ => None,
-                    };
-                    (idx, key, desc)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(ENRICH_DEADLINE_SECS);
+        let mut stream = futures_util::stream::iter(to_fetch.into_iter().map(|(idx, key, id)| {
+            let url = format!("{detail_base}/{id}");
+            let client = self.client.clone();
+            async move {
+                let resp = client
+                    .get(&url)
+                    .timeout(Duration::from_secs(ENRICH_TIMEOUT_SECS))
+                    .send()
+                    .await;
+                let outcome = match resp {
+                    Ok(r) if r.status().is_success() => {
+                        match read_body_limited(r, MAX_DETAIL_BODY_BYTES).await {
+                            Some(html) => match parse_skills_sh_description(&html) {
+                                Some(desc) => DescriptionFetchOutcome::Found(desc),
+                                None => DescriptionFetchOutcome::Absent,
+                            },
+                            None => DescriptionFetchOutcome::Transient,
+                        }
+                    }
+                    Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+                        DescriptionFetchOutcome::Absent
+                    }
+                    _ => DescriptionFetchOutcome::Transient,
+                };
+                (idx, key, outcome)
+            }
+        }))
+        .buffer_unordered(ENRICH_CONCURRENCY);
+
+        use futures_util::StreamExt;
+        while let Ok(Some((idx, key, outcome))) =
+            tokio::time::timeout_at(deadline, stream.next()).await
+        {
+            match outcome {
+                DescriptionFetchOutcome::Found(desc) => {
+                    entries[idx].description = Some(desc.clone());
+                    cache_updates.push((key, Some(desc)));
                 }
-            });
-            for (idx, key, desc) in join_all(futures).await {
-                if desc.is_some() {
-                    entries[idx].description = desc.clone();
+                DescriptionFetchOutcome::Absent => {
+                    cache_updates.push((key, None));
                 }
-                cache_updates.push((key, desc));
+                DescriptionFetchOutcome::Transient => {}
             }
         }
 
@@ -1127,9 +1256,7 @@ impl CommunityIndexProvider {
         }
         for query in queries {
             let entries = self.search(&query, 100).await?;
-            if let Some(mut found) = select_community_entry(entries, requested) {
-                self.enrich_descriptions(std::slice::from_mut(&mut found), 1)
-                    .await;
+            if let Some(found) = select_community_entry(entries, requested) {
                 return Ok(Some(found));
             }
         }
@@ -2076,10 +2203,26 @@ default_ref = "main"
         assert_eq!(infer_author_from_source("./local/skill"), None);
 
         assert_eq!(format_install_count(842), "842");
+        assert_eq!(format_install_count(999), "999");
         assert_eq!(format_install_count(1_000), "1k");
         assert_eq!(format_install_count(254_393), "254.4k");
+        assert_eq!(format_install_count(999_950), "1M");
+        assert_eq!(format_install_count(999_999), "1M");
         assert_eq!(format_install_count(1_200_000), "1.2M");
         assert_eq!(format_install_count(2_000_000), "2M");
+        assert_eq!(format_install_count(999_950_000), "1B");
+    }
+
+    #[test]
+    fn sanitize_and_safe_path_reject_terminal_controls_and_traversal() {
+        assert_eq!(
+            sanitize_remote_text("hi\x1b[31m\u{202E}\n\tworld"),
+            "hi[31m world"
+        );
+        assert!(is_safe_skill_detail_path("anthropics/skills/pdf"));
+        assert!(!is_safe_skill_detail_path("owner/%2e%2e/admin"));
+        assert!(!is_safe_skill_detail_path("owner/../admin"));
+        assert!(!is_safe_skill_detail_path("single"));
     }
 
     #[test]
@@ -2093,12 +2236,34 @@ default_ref = "main"
             Some("Full PDF toolkit &amp; guide".into())
         );
 
+        // Real 3-block layout: SoftwareApplication has no description, WebSite has site tagline.
+        let three_blocks_missing_app_desc = r#"<html><head>
+            <meta name="description" content="Fallback summary&hellip;">
+            <script type="application/ld+json">{"@type":"SoftwareApplication","name":"pdf"}</script>
+            <script type="application/ld+json">{"@type":"BreadcrumbList","itemListElement":[]}</script>
+            <script type="application/ld+json">{"@type":"WebSite","description":"Discover and install skills for AI agents."}</script>
+        </head></html>"#;
+        assert_eq!(
+            parse_skills_sh_description(three_blocks_missing_app_desc),
+            Some("Fallback summary…".into())
+        );
+
+        // @graph support
+        let graph_ld = r#"<html><head>
+            <script type="application/ld+json">{"@graph":[{"@type":"WebSite","description":"Wrong"},{"@type":["Product","SoftwareApplication"],"description":"From graph"}]}</script>
+        </head></html>"#;
+        assert_eq!(
+            parse_skills_sh_description(graph_ld),
+            Some("From graph".into())
+        );
+
+        // Meta control character entity is stripped
         let meta_only = r#"<html><head>
-            <meta content='Read &amp; edit PDFs &#39;fast&#39;' name='description'/>
+            <meta content='Read &#27;[31m&amp; edit PDFs &#39;fast&#39;' name='description'/>
         </head></html>"#;
         assert_eq!(
             parse_skills_sh_description(meta_only),
-            Some("Read & edit PDFs 'fast'".into())
+            Some("Read [31m& edit PDFs 'fast'".into())
         );
 
         assert_eq!(
@@ -2138,7 +2303,8 @@ default_ref = "main"
                         "application/json",
                         r#"{"skills":[
                             {"id":"anthropics/skills/pdf","source":"anthropics/skills","skillId":"pdf","name":"pdf","installs":254393},
-                            {"id":"acme/tools/missing","source":"acme/tools","skillId":"missing","name":"missing","installs":42}
+                            {"id":"acme/tools/missing","source":"acme/tools","skillId":"missing","name":"missing","installs":42},
+                            {"id":"acme/tools/ratelimited","source":"acme/tools","skillId":"ratelimited","name":"ratelimited","installs":10}
                         ]}"#,
                     )
                 } else if path == "/anthropics/skills/pdf" {
@@ -2146,8 +2312,11 @@ default_ref = "main"
                     (
                         "200 OK",
                         "text/html",
-                        r#"<html><head><script type="application/ld+json">{"description":"Read, merge, and extract PDF files."}</script></head></html>"#,
+                        r#"<html><head><script type="application/ld+json">{"@type":"SoftwareApplication","description":"Read, merge, and extract PDF files."}</script></head></html>"#,
                     )
+                } else if path == "/acme/tools/ratelimited" {
+                    detail_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    ("429 Too Many Requests", "text/plain", "slow down")
                 } else {
                     detail_hits_srv.fetch_add(1, Ordering::SeqCst);
                     ("404 Not Found", "text/plain", "not found")
@@ -2168,7 +2337,7 @@ default_ref = "main"
                 .with_cache(cache_path, 3600);
 
         let mut entries = provider.search("pdf", 10).await.unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].author.as_deref(), Some("anthropics"));
         assert_eq!(entries[0].installs, Some(254_393));
         assert_eq!(entries[1].author.as_deref(), Some("acme"));
@@ -2180,9 +2349,10 @@ default_ref = "main"
             Some("Read, merge, and extract PDF files.")
         );
         assert_eq!(entries[1].description, None);
-        assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(entries[2].description, None);
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 3);
 
-        // Second enrich call hits the cache (including negative cache for 404).
+        // Second enrich call hits cache for Found and 404 Absent, and retries transient 429.
         let mut second = provider.search("pdf", 10).await.unwrap();
         provider.enrich_descriptions(&mut second, 10).await;
         assert_eq!(
@@ -2190,7 +2360,8 @@ default_ref = "main"
             Some("Read, merge, and extract PDF files.")
         );
         assert_eq!(second[1].description, None);
-        assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(second[2].description, None);
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 4);
 
         server.abort();
     }
