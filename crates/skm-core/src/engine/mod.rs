@@ -2397,10 +2397,11 @@ impl Engine {
 
         let mut items = Vec::new();
         for (skill_id, entry) in &resolved.skills {
-            if let Some(filter) = skill_filter
-                && skill_id != filter
-            {
-                continue;
+            if let Some(filter) = skill_filter {
+                let preset_filter = filter.strip_prefix("preset:").unwrap_or(filter);
+                if skill_id != filter && entry.from_preset.as_deref() != Some(preset_filter) {
+                    continue;
+                }
             }
             let Some(source) = entry.spec.source.as_deref() else {
                 continue;
@@ -2502,10 +2503,11 @@ impl Engine {
         let mut diffs = Vec::new();
 
         for (skill_id, entry) in &resolved.skills {
-            if let Some(filter) = skill_filter
-                && skill_id != filter
-            {
-                continue;
+            if let Some(filter) = skill_filter {
+                let preset_filter = filter.strip_prefix("preset:").unwrap_or(filter);
+                if skill_id != filter && entry.from_preset.as_deref() != Some(preset_filter) {
+                    continue;
+                }
             }
             let Some(source) = entry.spec.source.as_deref() else {
                 continue;
@@ -5121,45 +5123,58 @@ impl Engine {
             replace,
         )?;
         let lock_path = self.lockfile_path_for_manifest(&plan.target_manifest)?;
+        let is_local_target = plan.target_manifest == plan.base_dir.join("skm.local.toml");
         let mut lockfile = Lockfile::load(&lock_path)?;
         let mut lock_dirty = false;
-        for (skill_id, spec) in &plan.entries {
-            let Some(commit) = plan.pinned_commits.get(skill_id) else {
-                continue;
-            };
-            let Some(source) = spec.source.as_deref() else {
-                continue;
-            };
-            let canonical_source = GitClient::normalize_source_url(source);
-            let tmp_export = tempfile::TempDir::new()?;
-            self.git.export_tree(
-                &canonical_source,
-                commit,
-                spec.subpath.as_deref(),
-                tmp_export.path(),
-            )?;
-            let parsed = parse_skill_md(&tmp_export.path().join("SKILL.md"))?;
-            let blob = self.store.ingest_directory(tmp_export.path())?;
-            let author = crate::registry::infer_author_from_source(&canonical_source);
-            let new_locked = LockedSkill {
-                id: skill_id.clone(),
-                source_kind: LockedSourceKind::Git,
-                source: canonical_source,
-                subpath: spec.subpath.clone(),
-                ref_name: spec.ref_name.clone(),
-                resolved_commit: Some(commit.clone()),
-                content_hash: blob.content_hash,
-                skill_name: parsed.frontmatter.name,
-                from_preset: None,
-                registry: spec.registry.clone(),
-                author,
-            };
-            if lockfile.find_skill(skill_id) != Some(&new_locked) {
-                lockfile.upsert_skill(new_locked);
-                lock_dirty = true;
+        let mut entries = plan.entries.clone();
+        if is_local_target {
+            // Never leak a private local override into the shared lockfile; pin its previewed
+            // commit directly in skm.local.toml instead.
+            for (skill_id, spec) in &mut entries {
+                if let Some(commit) = plan.pinned_commits.get(skill_id) {
+                    spec.ref_name = Some(commit.clone());
+                }
+            }
+        } else {
+            for (skill_id, spec) in &plan.entries {
+                let Some(commit) = plan.pinned_commits.get(skill_id) else {
+                    continue;
+                };
+                let Some(source) = spec.source.as_deref() else {
+                    continue;
+                };
+                let parsed_source = crate::git::parse_source_shorthand(source);
+                let canonical_source = GitClient::normalize_source_url(&parsed_source.source);
+                let tmp_export = tempfile::TempDir::new()?;
+                self.git.export_tree(
+                    &canonical_source,
+                    commit,
+                    spec.subpath.as_deref(),
+                    tmp_export.path(),
+                )?;
+                let parsed = parse_skill_md(&tmp_export.path().join("SKILL.md"))?;
+                let blob = self.store.ingest_directory(tmp_export.path())?;
+                let author = crate::registry::infer_author_from_source(&canonical_source);
+                let new_locked = LockedSkill {
+                    id: skill_id.clone(),
+                    source_kind: LockedSourceKind::Git,
+                    source: canonical_source,
+                    subpath: spec.subpath.clone(),
+                    ref_name: spec.ref_name.clone(),
+                    resolved_commit: Some(commit.clone()),
+                    content_hash: blob.content_hash,
+                    skill_name: parsed.frontmatter.name,
+                    from_preset: None,
+                    registry: spec.registry.clone(),
+                    author,
+                };
+                if lockfile.find_skill(skill_id) != Some(&new_locked) {
+                    lockfile.upsert_skill(new_locked);
+                    lock_dirty = true;
+                }
             }
         }
-        crate::manifest::upsert_skills_in_manifest(&plan.target_manifest, &plan.entries)?;
+        crate::manifest::upsert_skills_in_manifest(&plan.target_manifest, &entries)?;
         if lock_dirty {
             lockfile.save_atomic(&lock_path)?;
         }
@@ -5331,7 +5346,7 @@ impl Engine {
         update: SkillAgentUpdate,
         local_override_file: bool,
     ) -> Result<AgentSelection> {
-        let (base_path, local_path, lock_path) = self.manifest_paths(scope, workspace_root)?;
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
         let target_manifest = if local_override_file {
             &local_path
         } else {
@@ -5349,11 +5364,6 @@ impl Engine {
         let base_spec = base_m.skills.get(skill_id);
         let (resolved, lockfile, _) =
             self.load_and_resolve_manifest(scope, workspace_root, false)?;
-        let lockfile = if lockfile.presets.is_empty() {
-            Lockfile::load(&lock_path)?
-        } else {
-            lockfile
-        };
 
         let is_enable = matches!(
             update,
@@ -5497,11 +5507,13 @@ impl Engine {
                 ..Default::default()
             },
         )?;
-        let mut lockfile = Lockfile::load(&lock_path)?;
-        let before = lockfile.skills.len();
-        lockfile.remove_skill(skill_id);
-        if lockfile.skills.len() != before {
-            lockfile.save_atomic(&lock_path)?;
+        if !local_override_file {
+            let mut lockfile = Lockfile::load(&lock_path)?;
+            let before = lockfile.skills.len();
+            lockfile.remove_skill(skill_id);
+            if lockfile.skills.len() != before {
+                lockfile.save_atomic(&lock_path)?;
+            }
         }
         Ok(ForkSkillResult {
             skill_id: skill_id.to_string(),
@@ -5717,6 +5729,7 @@ impl Engine {
         }
 
         let source = spec.path.clone().or_else(|| spec.source.clone());
+        let is_local_path = spec.path.is_some();
 
         Ok(SkillInspection {
             id: skill_id.to_string(),
@@ -5727,8 +5740,8 @@ impl Engine {
             enabled,
             origin,
             source,
-            ref_name: spec.ref_name,
-            subpath: spec.subpath,
+            ref_name: if is_local_path { None } else { spec.ref_name },
+            subpath: if is_local_path { None } else { spec.subpath },
             registry: spec.registry,
             from_preset,
             is_local_override,
@@ -9899,6 +9912,12 @@ skill_name = "demo"
             "---\nname: forkable\ndescription: Fork me\n---\n# Forkable\n",
         )
         .unwrap();
+        std::fs::create_dir_all(repo.join("skills/forklocal")).unwrap();
+        std::fs::write(
+            repo.join("skills/forklocal/SKILL.md"),
+            "---\nname: forklocal\ndescription: Fork local\n---\n# Fork local\n",
+        )
+        .unwrap();
         run_git(&repo, &["init", "-b", "main"]);
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-m", "v1"]);
@@ -9953,11 +9972,33 @@ skill_name = "demo"
             !lock.contains("forkable"),
             "stale lock entry remains:\n{lock}"
         );
+        assert!(lock.contains("forklocal"), "{lock}");
         let inspected = engine
             .inspect_skill(LedgerScope::Project, Some(&ws), "forkable")
             .unwrap();
         assert_eq!(inspected.origin, "local");
         assert!(!inspected.is_store_copy);
+
+        // A `--local` fork must leave the team's shared lock entry intact.
+        engine
+            .fork_skill(
+                LedgerScope::Project,
+                Some(&ws),
+                "forklocal",
+                Some(Path::new("my-local-fork")),
+                true,
+            )
+            .unwrap();
+        let lock = std::fs::read_to_string(ws.join("skm.lock")).unwrap();
+        assert!(
+            lock.contains("forklocal"),
+            "local fork removed shared pin:\n{lock}"
+        );
+        let local_manifest = std::fs::read_to_string(ws.join("skm.local.toml")).unwrap();
+        assert!(
+            local_manifest.contains("path = \"./my-local-fork\""),
+            "{local_manifest}"
+        );
 
         engine
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
@@ -9967,6 +10008,95 @@ skill_name = "demo"
             std::fs::read_to_string(&target).unwrap(),
             std::fs::read_to_string(ws.join("my-fork/SKILL.md")).unwrap()
         );
+    }
+
+    #[test]
+    fn local_git_skill_add_does_not_write_shared_lockfile_and_pins_ref() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let repo = tmp.path().join("upstream");
+        std::fs::create_dir_all(repo.join("skills/localpin")).unwrap();
+        std::fs::write(
+            repo.join("skills/localpin/SKILL.md"),
+            "---\nname: localpin\ndescription: Local pin\n---\n# Version 1\n",
+        )
+        .unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v1"]);
+        let v1 = run_git(&repo, &["rev-parse", "HEAD"]);
+        let repo_url = format!("file://{}", repo.to_string_lossy().replace('\\', "/"));
+        let engine = Engine::open(paths).unwrap();
+        let mut plan = engine
+            .plan_add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: &repo_url,
+                    skill_filter: None,
+                    skill_filters: &[],
+                    all_skills: false,
+                    ref_name: Some("main"),
+                    local_override_file: true,
+                    replace: false,
+                },
+            )
+            .unwrap();
+        engine
+            .preview_skill_add_plan(&mut plan, None, false)
+            .unwrap();
+        engine.apply_skill_add_plan(&plan, false).unwrap();
+
+        let local_manifest = std::fs::read_to_string(ws.join("skm.local.toml")).unwrap();
+        assert!(
+            local_manifest.contains("[skills.localpin]"),
+            "{local_manifest}"
+        );
+        assert!(
+            local_manifest.contains(&format!("ref = \"{v1}\"")),
+            "{local_manifest}"
+        );
+        let lock_path = ws.join("skm.lock");
+        if lock_path.exists() {
+            let lock = std::fs::read_to_string(&lock_path).unwrap();
+            assert!(
+                !lock.contains("localpin"),
+                "local skill leaked lock:\n{lock}"
+            );
+        }
+
+        std::fs::write(
+            repo.join("skills/localpin/SKILL.md"),
+            "---\nname: localpin\ndescription: Local pin\n---\n# Version 2\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v2"]);
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let deployed =
+            std::fs::read_to_string(ws.join(".claude/skills/localpin/SKILL.md")).unwrap();
+        assert!(deployed.contains("# Version 1"), "{deployed}");
     }
 
     #[test]
