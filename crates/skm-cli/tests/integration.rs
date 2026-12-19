@@ -2696,7 +2696,7 @@ fn install_fake_rtk(fake_bin: &Path) -> String {
         &rtk_path,
         r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo "rtk 1.3.0"
+  echo "rtk 1.4.0"
   exit 0
 fi
 if [ "$1" = "init" ] && [ "$2" = "--show" ]; then
