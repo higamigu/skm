@@ -2,7 +2,7 @@ use crate::config::atomic_write;
 use crate::error::{Result, SkmError};
 use crate::manifest::GitMode;
 use crate::store::validate_subpath;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -806,7 +806,7 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
     validate_git_ref(ref_spec)?;
     // Try treeless shallow fetch first; fall back to standard shallow fetch if remote doesn't support partial clone
     let bare_str = bare_dir.to_string_lossy();
-    let fast = run_git(
+    let fast = run_git_inner(
         &[
             "-c",
             "core.autocrlf=false",
@@ -823,6 +823,7 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
         ],
         None,
         &[],
+        true,
     );
     if fast.is_ok() {
         return Ok(());
@@ -1108,20 +1109,57 @@ fn is_git_progress_line(line: &str) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
-/// Echoes git's stderr to `out` line by line (prefixed and redacted) and
-/// returns only the lines worth keeping for an error message: progress
-/// updates (`\r`-terminated or recognized progress text) are dropped.
-fn stream_git_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) -> String {
-    fn flush_line<W: Write>(raw: &[u8], progress: bool, out: &mut W, kept: &mut String) {
+/// Echoes git's stderr to `out` (prefixed and redacted) and returns only the
+/// lines worth keeping for an error message: progress updates (`\r`-terminated
+/// or recognized progress text) are dropped from the returned error buffer.
+///
+/// When `is_tty` is true, `\r` progress ticks redraw in place instead of
+/// printing one line per tick; when `is_tty` is false, intermediate `\r` ticks
+/// are omitted and only newline-terminated lines are printed.
+/// When `suppress_error_lines` is true (used for speculative attempts that have
+/// a fallback), non-progress error lines are kept in the return value but not
+/// echoed live to `out`.
+fn stream_git_stderr<R: Read, W: Write>(
+    mut reader: R,
+    out: &mut W,
+    is_tty: bool,
+    suppress_error_lines: bool,
+) -> String {
+    fn flush_line<W: Write>(
+        raw: &[u8],
+        progress: bool,
+        is_tty: bool,
+        suppress_error_lines: bool,
+        on_progress_line: &mut bool,
+        out: &mut W,
+        kept: &mut String,
+    ) {
         let text = String::from_utf8_lossy(raw);
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
-        let _ = writeln!(out, "git: {}", sanitize_git_text(trimmed));
-        if !progress && !is_git_progress_line(trimmed) {
+        let is_prog_text = is_git_progress_line(trimmed);
+        if !progress && !is_prog_text {
             kept.push_str(trimmed);
             kept.push('\n');
+            if suppress_error_lines {
+                return;
+            }
+        }
+        let safe = sanitize_git_text(trimmed);
+        if progress {
+            if is_tty {
+                let _ = write!(out, "\r\x1b[2Kgit: {safe}");
+                let _ = out.flush();
+                *on_progress_line = true;
+            }
+        } else {
+            if *on_progress_line {
+                let _ = write!(out, "\r\x1b[2K");
+                *on_progress_line = false;
+            }
+            let _ = writeln!(out, "git: {safe}");
         }
     }
 
@@ -1129,6 +1167,7 @@ fn stream_git_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) -> String {
     let mut line: Vec<u8> = Vec::new();
     // A `\r` not followed by `\n` marks an in-place progress update.
     let mut pending_cr = false;
+    let mut on_progress_line = false;
     let mut chunk = [0u8; 1024];
     loop {
         let n = match reader.read(&mut chunk) {
@@ -1141,7 +1180,15 @@ fn stream_git_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) -> String {
         for &b in &chunk[..n] {
             if pending_cr {
                 pending_cr = false;
-                flush_line(&line, b != b'\n', out, &mut kept);
+                flush_line(
+                    &line,
+                    b != b'\n',
+                    is_tty,
+                    suppress_error_lines,
+                    &mut on_progress_line,
+                    out,
+                    &mut kept,
+                );
                 line.clear();
                 if b == b'\n' {
                     continue;
@@ -1150,18 +1197,46 @@ fn stream_git_stderr<R: Read, W: Write>(mut reader: R, out: &mut W) -> String {
             match b {
                 b'\r' => pending_cr = true,
                 b'\n' => {
-                    flush_line(&line, false, out, &mut kept);
+                    flush_line(
+                        &line,
+                        false,
+                        is_tty,
+                        suppress_error_lines,
+                        &mut on_progress_line,
+                        out,
+                        &mut kept,
+                    );
                     line.clear();
                 }
                 _ => line.push(b),
             }
         }
     }
-    flush_line(&line, false, out, &mut kept);
+    flush_line(
+        &line,
+        false,
+        is_tty,
+        suppress_error_lines,
+        &mut on_progress_line,
+        out,
+        &mut kept,
+    );
+    if on_progress_line {
+        let _ = writeln!(out);
+    }
     kept
 }
 
 pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -> Result<String> {
+    run_git_inner(args, cwd, extra_envs, false)
+}
+
+fn run_git_inner(
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_envs: &[(&str, &str)],
+    suppress_error_lines: bool,
+) -> Result<String> {
     let stream_progress = verbose_progress_enabled() && is_network_git_op(args);
     let effective_args: Vec<&str> = if stream_progress {
         verbose_git_args(args)
@@ -1196,8 +1271,14 @@ pub fn run_git(args: &[&str], cwd: Option<&Path>, extra_envs: &[(&str, &str)]) -
             buf
         });
 
+        let stderr_is_tty = std::io::stderr().is_terminal();
         let stderr_buf = match child.stderr.take() {
-            Some(child_stderr) => stream_git_stderr(child_stderr, &mut std::io::stderr()),
+            Some(child_stderr) => stream_git_stderr(
+                child_stderr,
+                &mut std::io::stderr(),
+                stderr_is_tty,
+                suppress_error_lines,
+            ),
             None => String::new(),
         };
 
@@ -1880,19 +1961,49 @@ mod tests {
             b"remote: Enumerating objects: 1\rremote: Enumerating objects: 5, done.\n\
 Receiving objects:  50% (1/2)\rReceiving objects: 100% (2/2), done.\n\
 fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
-        let mut echoed = Vec::new();
-        let kept = stream_git_stderr(input, &mut echoed);
+
+        // Non-TTY: intermediate `\r` ticks are skipped so logs aren't flooded, final `\n` lines remain
+        let mut non_tty = Vec::new();
+        let kept = stream_git_stderr(input, &mut non_tty, false, false);
         assert_eq!(
             kept,
             "fatal: unable to access 'https://u:tok@host/r.git/': boom\n"
         );
-        let echoed = String::from_utf8(echoed).unwrap();
+        let non_tty = String::from_utf8(non_tty).unwrap();
         assert!(
-            echoed.contains("git: Receiving objects:  50% (1/2)\n"),
-            "{echoed}"
+            !non_tty.contains("Receiving objects:  50%"),
+            "non-TTY should not flood one line per \\r tick:\n{non_tty}"
         );
-        assert!(echoed.contains("https://***@host/r.git/"), "{echoed}");
-        assert!(!echoed.contains("tok@"), "{echoed}");
+        assert!(
+            non_tty.contains("git: Receiving objects: 100% (2/2), done.\n"),
+            "{non_tty}"
+        );
+        assert!(non_tty.contains("https://***@host/r.git/"), "{non_tty}");
+        assert!(!non_tty.contains("tok@"), "{non_tty}");
+
+        // TTY: `\r` ticks redraw in place with `\r\x1b[2K` instead of emitting a newline per tick
+        let mut tty = Vec::new();
+        let _ = stream_git_stderr(input, &mut tty, true, false);
+        let tty = String::from_utf8(tty).unwrap();
+        assert!(
+            tty.contains("\r\x1b[2Kgit: Receiving objects:  50% (1/2)\r\x1b[2Kgit: Receiving objects: 100% (2/2), done.\n"),
+            "{tty:?}"
+        );
+
+        // Speculative attempt (`suppress_error_lines = true`) holds back `fatal:` from live stream
+        let mut spec_out = Vec::new();
+        let spec_kept = stream_git_stderr(
+            b"fatal: filtering not recognized by server\n".as_slice(),
+            &mut spec_out,
+            false,
+            true,
+        );
+        assert_eq!(spec_kept, "fatal: filtering not recognized by server\n");
+        assert!(
+            spec_out.is_empty(),
+            "speculative partial-clone failure must not print false fatal live: {}",
+            String::from_utf8_lossy(&spec_out)
+        );
     }
 
     #[test]
@@ -1914,6 +2025,8 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         let kept = stream_git_stderr(
             ByteReader("fatal: dépôt introuvable\n".as_bytes()),
             &mut Vec::new(),
+            false,
+            false,
         );
         assert_eq!(kept, "fatal: dépôt introuvable\n");
     }
