@@ -3390,15 +3390,16 @@ impl Engine {
             SkillAgentUpdate::EnableAll | SkillAgentUpdate::EnableAgents(_)
         );
 
-        // If `skm.local.toml` shadows `agents` (or `enabled = false` when enabling) and the
-        // caller did not pass `--local`, refuse to silently write to `skm.toml` where the change
-        // would have no effect.
+        // If the skill is defined only in `skm.local.toml`, or `skm.local.toml` shadows `agents`
+        // (or `enabled = false` when enabling) and the caller did not pass `--local`, refuse to
+        // write into `skm.toml` (which would either be shadowed or create a sourceless stub).
         if !local_override_file {
+            let local_only = base_spec.is_none() && local_spec.is_some();
             let local_shadows_agents = local_spec.and_then(|s| s.agents.as_ref()).is_some();
             let local_disables = is_enable && local_spec.and_then(|s| s.enabled) == Some(false);
-            if local_shadows_agents || local_disables {
+            if local_only || local_shadows_agents || local_disables {
                 return Err(SkmError::InvalidArgument(format!(
-                    "skill '{skill_id}' is overridden in {} — pass --local to update the local override",
+                    "skill '{skill_id}' is defined or overridden in {} — pass --local to update it",
                     local_path.display()
                 )));
             }
@@ -3569,23 +3570,43 @@ impl Engine {
                 match std::fs::File::open(&md_path) {
                     Ok(file) => {
                         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                        let mut limited = String::new();
+                        let mut bytes = Vec::new();
                         let read_res = file
                             .take(MAX_INSPECT_SKILL_MD_BYTES)
-                            .read_to_string(&mut limited);
+                            .read_to_end(&mut bytes);
                         match read_res {
                             Ok(_) => {
-                                match parse_skill_md_str(&limited, &md_path) {
-                                    Ok(parsed) => {
-                                        name = Some(parsed.frontmatter.name);
-                                        description = parsed.frontmatter.description;
+                                let truncated = file_len > MAX_INSPECT_SKILL_MD_BYTES;
+                                let text_res = match std::str::from_utf8(&bytes) {
+                                    Ok(s) => Ok(s.to_string()),
+                                    Err(err)
+                                        if truncated
+                                            && err.error_len().is_none()
+                                            && err.valid_up_to() > 0 =>
+                                    {
+                                        // Truncation cut a multi-byte UTF-8 char at the boundary.
+                                        Ok(std::str::from_utf8(&bytes[..err.valid_up_to()])
+                                            .unwrap_or_default()
+                                            .to_string())
+                                    }
+                                    Err(err) => Err(err),
+                                };
+                                match text_res {
+                                    Ok(mut limited) => {
+                                        match parse_skill_md_str(&limited, &md_path) {
+                                            Ok(parsed) => {
+                                                name = Some(parsed.frontmatter.name);
+                                                description = parsed.frontmatter.description;
+                                            }
+                                            Err(e) => parse_error = Some(e.to_string()),
+                                        }
+                                        if truncated {
+                                            limited.push_str("\n… (truncated at 512 KiB)\n");
+                                        }
+                                        skill_md = Some(limited);
                                     }
                                     Err(e) => parse_error = Some(e.to_string()),
                                 }
-                                if file_len > MAX_INSPECT_SKILL_MD_BYTES {
-                                    limited.push_str("\n… (truncated at 512 KiB)\n");
-                                }
-                                skill_md = Some(limited);
                             }
                             Err(e) => parse_error = Some(e.to_string()),
                         }
@@ -3596,7 +3617,9 @@ impl Engine {
                 parse_error = Some("SKILL.md not found in skill directory".to_string());
             }
 
+            const MAX_WALK_FILES: usize = 2000;
             let mut all_entries = Vec::new();
+            let mut extra_beyond_walk = 0usize;
             for walk_res in walkdir::WalkDir::new(dir).into_iter().filter_entry(|e| {
                 let fname = e.file_name();
                 fname != ".git" && fname != "node_modules"
@@ -3607,6 +3630,10 @@ impl Engine {
                 let ft = walk_entry.file_type();
                 if !ft.is_file() && !ft.is_symlink() {
                     continue;
+                }
+                if all_entries.len() >= MAX_WALK_FILES {
+                    extra_beyond_walk += 1;
+                    break;
                 }
                 if let Ok(rel) = walk_entry.path().strip_prefix(dir) {
                     let rel_str = rel
@@ -3628,8 +3655,9 @@ impl Engine {
                 }
             }
             all_entries.sort();
-            if all_entries.len() > MAX_INSPECT_FILES {
-                files_truncated = all_entries.len() - MAX_INSPECT_FILES;
+            if all_entries.len() > MAX_INSPECT_FILES || extra_beyond_walk > 0 {
+                files_truncated =
+                    all_entries.len().saturating_sub(MAX_INSPECT_FILES) + extra_beyond_walk;
                 all_entries.truncate(MAX_INSPECT_FILES);
             }
             files = all_entries;
@@ -7268,6 +7296,68 @@ agents = ["claude"]
                 .inspect_skill(LedgerScope::Project, Some(&ws), "solo")
                 .unwrap()
                 .enabled
+        );
+
+        // Repro 4: skill defined ONLY in skm.local.toml without an `agents` key must NOT create
+        // a sourceless stub in skm.toml when `--local` is omitted.
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n\n[skills.solo]\npath = \"./local-skills/solo\"\n",
+        )
+        .unwrap();
+        let err_local_only = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::DisableAgents(vec!["claude".into()]),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err_local_only.to_string().contains("--local"),
+            "{err_local_only}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("skm.toml")).unwrap(),
+            "schema_version = 1\n"
+        );
+        // With --local, it updates skm.local.toml cleanly.
+        let updated_local = engine
+            .set_skill_agents(
+                LedgerScope::Project,
+                Some(&ws),
+                "solo",
+                SkillAgentUpdate::DisableAgents(vec!["claude".into()]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            updated_local,
+            AgentSelection::Exclude(vec!["claude".into()])
+        );
+
+        // Multi-byte UTF-8 character straddling the 512 KiB truncation boundary parses cleanly.
+        let header = "---\nname: solo\ndescription: Large UTF-8 skill.\n---\n";
+        let pad_len = (512 * 1024) - header.len() - 1;
+        let mut big = String::with_capacity(512 * 1024 + 8);
+        big.push_str(header);
+        big.extend(std::iter::repeat_n('a', pad_len));
+        big.push('é'); // 2-byte char split across 512 KiB boundary
+        std::fs::write(skill_dir.join("SKILL.md"), &big).unwrap();
+        let big_info = engine
+            .inspect_skill(LedgerScope::Project, Some(&ws), "solo")
+            .unwrap();
+        assert_eq!(big_info.name.as_deref(), Some("solo"));
+        assert_eq!(big_info.description.as_deref(), Some("Large UTF-8 skill."));
+        assert!(big_info.parse_error.is_none(), "{:?}", big_info.parse_error);
+        assert!(
+            big_info
+                .skill_md
+                .as_deref()
+                .unwrap()
+                .contains("truncated at 512 KiB")
         );
     }
 }
