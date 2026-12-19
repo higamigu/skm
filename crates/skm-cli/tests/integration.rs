@@ -2797,6 +2797,62 @@ exit 0
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+#[test]
+fn sync_prompts_before_running_newly_configured_recipe_install() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let enabled = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "rtk", "--no-sync"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        enabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    assert!(!env.home_dir.join("rtk.log").exists());
+
+    let blocked = env.skm_with_env(ws.path(), &["sync"], &[("PATH", &path_env)]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("rtk init"), "{err}");
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(err.contains("--yes"), "{err}");
+    assert!(!env.home_dir.join("rtk.log").exists());
+
+    let allowed = env.skm_with_env(ws.path(), &["sync", "--yes"], &[("PATH", &path_env)]);
+    assert!(
+        allowed.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&allowed.stdout),
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(env.home_dir.join("rtk.log").exists());
+
+    // Once recorded in the ledger, later syncs do not re-prompt.
+    let again = env.skm_with_env(ws.path(), &["sync"], &[("PATH", &path_env)]);
+    assert!(
+        again.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+}
+
 #[test]
 fn rtk_recipe_runs_per_agent_install_uninstall_and_checks_status_output() {
     let env = TestEnv::new();

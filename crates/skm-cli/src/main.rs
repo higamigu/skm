@@ -17,7 +17,7 @@ use skm_core::import::{
     ImportPreview, ImportReport, ImportSelection, apply_import, filter_import_preview,
     import_sync_resolutions, preview_import,
 };
-use skm_core::ledger::{ArtifactKind, LedgerScope};
+use skm_core::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
 use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
     PresetSpec, derive_preset_id,
@@ -1053,6 +1053,9 @@ enum Commands {
         /// committed project skm.toml. Review them first: they run under your account.
         #[arg(long)]
         trust_recipes: bool,
+        /// Confirm running newly configured external recipe installs without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -2196,6 +2199,7 @@ fn run_sync_command(
             adopt,
             force,
             trust_recipes,
+            yes,
             json,
         } => {
             let engine = Engine::open(paths)?;
@@ -2224,12 +2228,19 @@ fn run_sync_command(
 
             let mut reports = Vec::new();
             let mut has_conflicts = false;
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
             for sc in scopes {
                 let ws = if sc == LedgerScope::Project {
                     workspace_root.as_deref()
                 } else {
                     None
                 };
+                if !dry_run
+                    && !confirm_new_recipe_installs(&engine, sc, ws, &opts, interactive, yes, json)?
+                {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
                 let report = run_sync_with_progress(&engine, sc, ws, &opts, !json)?;
                 if report.skipped_conflicts > 0 {
                     has_conflicts = true;
@@ -4493,6 +4504,87 @@ fn run_update_command(
         }
     }
     Ok(if has_conflicts { 2 } else { 0 })
+}
+
+/// Previews newly configured recipe installs that sync would execute and requires
+/// confirmation before any external installer runs.
+fn confirm_new_recipe_installs(
+    engine: &Engine,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    opts: &SyncOptions,
+    interactive: bool,
+    yes: bool,
+    json: bool,
+) -> Result<bool> {
+    let mut plan_opts = opts.clone();
+    plan_opts.dry_run = true;
+    let plan_report = engine.sync(scope, workspace_root, &plan_opts)?;
+    let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
+    let mut previews = Vec::new();
+    for op in &plan_report.plan.ops {
+        let SyncOp::RunHookRecipe {
+            hook_id,
+            recipe_id,
+            action: RecipeAction::Install,
+            binary,
+            command,
+            agent_ids,
+            touches,
+            managed_key,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let recorded = ledger
+            .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
+            .into_iter()
+            .any(|entry| {
+                entry.strategy == DeployedStrategy::Recipe
+                    && entry.artifact_id == *hook_id
+                    && entry.managed_key.as_deref() == managed_key.as_deref()
+            });
+        if recorded {
+            continue;
+        }
+        let mut preview = engine.preview_recipe_action(
+            scope,
+            workspace_root,
+            recipe_id,
+            RecipeAction::Install,
+        )?;
+        preview.binary = binary.clone();
+        preview.steps = vec![skm_core::engine::RecipeStepPreview {
+            agent_ids: agent_ids.clone(),
+            command: command.clone(),
+            touches: touches.clone(),
+        }];
+        preview.touches = touches.clone();
+        previews.push(preview);
+    }
+    if previews.is_empty() || yes {
+        return Ok(true);
+    }
+    if !json {
+        let ansi = Ansi::stderr();
+        for preview in &previews {
+            eprint!("{}", format_recipe_action_preview(preview, &ansi));
+            eprintln!();
+        }
+    }
+    if !interactive {
+        return Err(SkmError::InvalidArgument(format!(
+            "confirmation required before sync runs {} newly configured recipe install(s); review the preview above and re-run with `--yes` to allow them",
+            previews.len()
+        )));
+    }
+    eprint!("Run {} external recipe install(s)? [y/N]: ", previews.len());
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
 }
 
 fn format_recipe_action_preview(
