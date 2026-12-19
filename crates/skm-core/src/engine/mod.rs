@@ -1080,10 +1080,15 @@ impl Engine {
                 lockfile
                     .find_skill(skill_id)
                     .filter(|locked| {
+                        let ref_matches = if entry.is_local_override {
+                            locked.ref_name == entry.spec.ref_name
+                        } else {
+                            locked.ref_name.is_none() || locked.ref_name == entry.spec.ref_name
+                        };
                         locked.source_kind == LockedSourceKind::Git
                             && locked.source == canonical_source
                             && locked.subpath == entry.spec.subpath
-                            && (locked.ref_name.is_none() || locked.ref_name == entry.spec.ref_name)
+                            && ref_matches
                     })
                     .cloned()
             };
@@ -10008,6 +10013,87 @@ skill_name = "demo"
             std::fs::read_to_string(&target).unwrap(),
             std::fs::read_to_string(ws.join("my-fork/SKILL.md")).unwrap()
         );
+    }
+
+    #[test]
+    fn local_git_skill_override_ignores_mismatched_shared_lock_pin() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let repo = tmp.path().join("upstream");
+        std::fs::create_dir_all(repo.join("skills/override")).unwrap();
+        std::fs::write(
+            repo.join("skills/override/SKILL.md"),
+            "---\nname: override\ndescription: Override\n---\n# Version 1\n",
+        )
+        .unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v1"]);
+        let repo_url = format!("file://{}", repo.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[skills.override]\nsource = \"{repo_url}\"\nsubpath = \"skills/override\"\nagents = [\"claude\"]\n"
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        std::fs::write(
+            repo.join("skills/override/SKILL.md"),
+            "---\nname: override\ndescription: Override\n---\n# Version 2\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v2"]);
+        let mut plan = engine
+            .plan_add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: &repo_url,
+                    skill_filter: None,
+                    skill_filters: &[],
+                    all_skills: true,
+                    ref_name: Some("main"),
+                    local_override_file: true,
+                    replace: true,
+                },
+            )
+            .unwrap();
+        engine
+            .preview_skill_add_plan(&mut plan, None, false)
+            .unwrap();
+        engine.apply_skill_add_plan(&plan, true).unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let deployed =
+            std::fs::read_to_string(ws.join(".claude/skills/override/SKILL.md")).unwrap();
+        assert!(deployed.contains("# Version 2"), "{deployed}");
     }
 
     #[test]
