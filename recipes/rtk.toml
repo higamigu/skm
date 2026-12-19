@@ -1,5 +1,7 @@
 schema_version = 1
 id = "rtk"
+category = "hook"
+provides = ["hooks", "plugin"]
 name = "RTK (Rust Token Killer)"
 description = "Condenses CLI command output for AI coding agents via rtk's native installer"
 binary = "rtk"

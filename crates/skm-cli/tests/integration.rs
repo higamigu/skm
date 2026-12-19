@@ -2799,6 +2799,95 @@ exit 0
 #[cfg(unix)]
 #[cfg(unix)]
 #[test]
+fn generic_recipe_metadata_is_surfaced_in_recipes_and_hook_listings() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("agy-fast.toml"),
+        r#"
+schema_version = 1
+id = "agy-fast"
+name = "Agy Fast"
+description = "Installs an Antigravity plugin + MCP server"
+category = "integration"
+provides = ["mcp", "plugin", "hooks"]
+binary = "sh"
+install_cmd = ["sh", "-c", "true"]
+uninstall_cmd = ["sh", "-c", "true"]
+status_cmd = ["sh", "-c", "true"]
+supported_agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let list_json = env.skm(ws.path(), &["hooks", "recipes", "--json"]);
+    assert!(list_json.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["recipe_id"] == "agy-fast")
+        .unwrap();
+    assert_eq!(row["category"], "integration", "{row}");
+    assert_eq!(
+        row["provides"],
+        serde_json::json!(["mcp", "plugin", "hooks"])
+    );
+
+    let list_human = env.skm(ws.path(), &["hooks", "recipes"]);
+    assert!(list_human.status.success());
+    let human = String::from_utf8_lossy(&list_human.stdout);
+    assert!(human.contains("integration"), "{human}");
+    assert!(human.contains("mcp, plugin, hooks"), "{human}");
+
+    let enabled = env.skm(ws.path(), &["hooks", "enable", "agy-fast", "-g", "--yes"]);
+    assert!(
+        enabled.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&enabled.stdout),
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let enable_out = String::from_utf8_lossy(&enabled.stdout);
+    let enable_err = String::from_utf8_lossy(&enabled.stderr);
+    assert!(
+        enable_err.contains("external integration") || enable_out.contains("external integration"),
+        "preview/output should label generic integration accurately:\nstdout: {enable_out}\nstderr: {enable_err}"
+    );
+    let hooks_json = env.skm(ws.path(), &["hooks", "list", "-g", "--json"]);
+    assert!(hooks_json.status.success());
+    let hook_rows: serde_json::Value = serde_json::from_slice(&hooks_json.stdout).unwrap();
+    let hook = hook_rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook_id"] == "agy-fast")
+        .unwrap();
+    assert_eq!(hook["recipe_category"], "integration", "{hook}");
+    assert_eq!(
+        hook["recipe_provides"],
+        serde_json::json!(["mcp", "plugin", "hooks"])
+    );
+    let hooks_human = env.skm(ws.path(), &["hooks", "list", "-g"]);
+    let hooks_human_out = String::from_utf8_lossy(&hooks_human.stdout);
+    assert!(
+        hooks_human_out.contains("[integration]"),
+        "{hooks_human_out}"
+    );
+}
+
+#[test]
 fn sync_prompts_before_running_newly_configured_recipe_install() {
     let env = TestEnv::new();
     env.write_config(
