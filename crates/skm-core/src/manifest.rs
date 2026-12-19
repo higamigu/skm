@@ -53,6 +53,75 @@ impl AgentSelection {
             AgentSelection::Only(list) | AgentSelection::Exclude(list) => list.as_slice(),
         }
     }
+
+    /// Returns a new selection with `agents` enabled.
+    pub fn enable_agents(&self, agents: &[String]) -> AgentSelection {
+        match self {
+            AgentSelection::All => AgentSelection::All,
+            AgentSelection::Only(list) => {
+                let mut next = list.clone();
+                for a in agents {
+                    if !next.iter().any(|x| x == a) {
+                        next.push(a.clone());
+                    }
+                }
+                next.sort();
+                AgentSelection::Only(next)
+            }
+            AgentSelection::Exclude(list) => {
+                let mut next: Vec<String> = list
+                    .iter()
+                    .filter(|x| !agents.iter().any(|a| a == *x))
+                    .cloned()
+                    .collect();
+                next.sort();
+                if next.is_empty() {
+                    AgentSelection::All
+                } else {
+                    AgentSelection::Exclude(next)
+                }
+            }
+        }
+    }
+
+    /// Returns a new selection with `agents` disabled.
+    pub fn disable_agents(&self, agents: &[String]) -> AgentSelection {
+        match self {
+            AgentSelection::All => {
+                let mut next = Vec::new();
+                for a in agents {
+                    if !next.iter().any(|x| x == a) {
+                        next.push(a.clone());
+                    }
+                }
+                next.sort();
+                if next.is_empty() {
+                    AgentSelection::All
+                } else {
+                    AgentSelection::Exclude(next)
+                }
+            }
+            AgentSelection::Only(list) => {
+                let mut next: Vec<String> = list
+                    .iter()
+                    .filter(|x| !agents.iter().any(|a| a == *x))
+                    .cloned()
+                    .collect();
+                next.sort();
+                AgentSelection::Only(next)
+            }
+            AgentSelection::Exclude(list) => {
+                let mut next = list.clone();
+                for a in agents {
+                    if !next.iter().any(|x| x == a) {
+                        next.push(a.clone());
+                    }
+                }
+                next.sort();
+                AgentSelection::Exclude(next)
+            }
+        }
+    }
 }
 
 impl Serialize for AgentSelection {
@@ -1713,5 +1782,39 @@ agents = "all"
             "{err}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn agent_selection_enable_and_disable_transitions() {
+        let all = AgentSelection::All;
+        assert_eq!(all.enable_agents(&["claude".into()]), AgentSelection::All);
+        assert_eq!(
+            all.disable_agents(&["codex".into(), "codex".into()]),
+            AgentSelection::Exclude(vec!["codex".into()])
+        );
+
+        let excluded = AgentSelection::Exclude(vec!["codex".into(), "pi".into()]);
+        assert_eq!(
+            excluded.enable_agents(&["codex".into()]),
+            AgentSelection::Exclude(vec!["pi".into()])
+        );
+        assert_eq!(
+            excluded.enable_agents(&["codex".into(), "pi".into()]),
+            AgentSelection::All
+        );
+        assert_eq!(
+            excluded.disable_agents(&["agy".into()]),
+            AgentSelection::Exclude(vec!["agy".into(), "codex".into(), "pi".into()])
+        );
+
+        let only = AgentSelection::Only(vec!["claude".into()]);
+        assert_eq!(
+            only.enable_agents(&["opencode".into(), "claude".into()]),
+            AgentSelection::Only(vec!["claude".into(), "opencode".into()])
+        );
+        assert_eq!(
+            only.disable_agents(&["claude".into()]),
+            AgentSelection::Only(vec![])
+        );
     }
 }
