@@ -3201,11 +3201,15 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    if inner.height < 4 {
+    if inner.height < 2 {
         return;
     }
-
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body_area = chunks[0];
+    let footer_area = chunks[1];
     let max_w = inner.width.saturating_sub(1) as usize;
+
+    let loaded = !app.init_preview_loading();
     let mut lines: Vec<Line> = vec![Line::from(truncate_end_ellipsis(
         &format!(
             "No skm.toml found. Initialize one in {}?",
@@ -3213,18 +3217,12 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
         ),
         max_w,
     ))];
-
-    let loaded = !app.init_preview_loading();
-    let discovered = app
-        .init_preview
-        .as_ref()
-        .map(|p| p.discovered_skills.len())
-        .unwrap_or(0);
-    if !loaded {
+    let footer = if !loaded {
         lines.push(Line::from(Span::styled(
             "Scanning for existing project skills...",
             Style::default().fg(Color::Gray),
         )));
+        "[n / Esc] Cancel"
     } else if let Some(err) = &app.init_preview_error {
         lines.push(Line::from(Span::styled(
             truncate_end_ellipsis(
@@ -3236,12 +3234,14 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
             ),
             Style::default().fg(Color::Red),
         )));
+        "[e] Initialize empty    [n / Esc] Cancel"
     } else if let Some(preview) = &app.init_preview {
         if preview.discovered_skills.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No existing project skills found.",
                 Style::default().fg(Color::Gray),
             )));
+            "[y / Enter] Initialize project    [e] Initialize empty    [n / Esc] Stay in Global"
         } else {
             lines.push(Line::from(Span::styled(
                 truncate_end_ellipsis(
@@ -3253,9 +3253,37 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Style::default().fg(Color::Yellow),
             )));
-            let footer_rows = 2usize;
-            let available = (inner.height as usize).saturating_sub(lines.len() + footer_rows + 1);
-            let show = preview.discovered_skills.len().min(available.max(1));
+            if !preview.invalid_skill_ids.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    truncate_end_ellipsis(
+                        &format!(
+                            "Skipped invalid skill folder(s): {}",
+                            sanitize_remote_text(&preview.invalid_skill_ids.join(", "))
+                        ),
+                        max_w,
+                    ),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+            "[y / Enter] Adopt & sync all    [e] Initialize empty    [n / Esc] Cancel"
+        }
+    } else {
+        "[e] Initialize empty    [n / Esc] Cancel"
+    };
+
+    if loaded
+        && app.init_preview_error.is_none()
+        && let Some(preview) = &app.init_preview
+        && !preview.discovered_skills.is_empty()
+    {
+        let total = preview.discovered_skills.len();
+        let remaining = (body_area.height as usize).saturating_sub(lines.len());
+        if remaining > 0 {
+            let show = if total <= remaining {
+                total
+            } else {
+                remaining.saturating_sub(1)
+            };
             for (idx, skill) in preview.discovered_skills.iter().take(show).enumerate() {
                 let found = if skill.found_in_agents.is_empty() {
                     "unknown".to_string()
@@ -3277,12 +3305,12 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
                 );
                 lines.push(Line::from(truncate_end_ellipsis(&row, max_w)));
             }
-            if preview.discovered_skills.len() > show {
+            if show < total && lines.len() < body_area.height as usize {
                 lines.push(Line::from(Span::styled(
                     truncate_end_ellipsis(
                         &format!(
                             "… and {} more (run `skm init --dry-run` in a shell for all)",
-                            preview.discovered_skills.len() - show
+                            total - show
                         ),
                         max_w,
                     ),
@@ -3291,24 +3319,19 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    lines.push(Line::from(""));
-
-    let footer = if !loaded {
-        "[n / Esc] Cancel"
-    } else if discovered > 0 {
-        "[y / Enter] Adopt & sync all    [e] Initialize empty    [n / Esc] Cancel"
-    } else {
-        "[y / Enter] Initialize project    [e] Initialize empty    [n / Esc] Stay in Global"
-    };
-    lines.push(Line::from(Span::styled(
-        truncate_end_ellipsis(footer, max_w),
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )));
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    let max_body_rows = body_area.height as usize;
+    lines.truncate(max_body_rows);
+    frame.render_widget(Paragraph::new(Text::from(lines)), body_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_end_ellipsis(footer, max_w),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        footer_area,
+    );
 }
-
 fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
     use skm_core::registry::{
         format_install_count, sanitize_remote_text, sanitize_terminal_multiline,
