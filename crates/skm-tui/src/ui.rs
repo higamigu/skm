@@ -4037,7 +4037,7 @@ fn render_update_review_modal(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_recipe_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
     use skm_core::engine::plan::RecipeAction;
-    use skm_core::registry::sanitize_remote_text;
+    use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
 
     let Some(pending) = &app.pending_recipe_action else {
         return;
@@ -4129,6 +4129,17 @@ fn render_recipe_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         for path in &pending.touches {
             lines.push(Line::from(format!("  • {}", sanitize_remote_text(path))));
+        }
+    }
+
+    if let Some(output) = &pending.dry_run_output {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Dry-run output:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        for line in sanitize_terminal_multiline(output).lines() {
+            lines.push(Line::from(format!("  {line}")));
         }
     }
 

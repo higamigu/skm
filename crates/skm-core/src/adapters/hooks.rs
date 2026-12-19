@@ -155,6 +155,7 @@ pub fn resolve_recipe_for_hook(
         touches: Vec::new(),
         global_touches: None,
         project_touches: None,
+        dry_run_cmd: None,
         agents: BTreeMap::new(),
     };
     let binary_path = which::which(&binary).ok();

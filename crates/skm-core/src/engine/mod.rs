@@ -459,6 +459,9 @@ pub struct RecipeActionPreview {
     pub steps: Vec<RecipeStepPreview>,
     #[serde(default)]
     pub touches: Vec<String>,
+    /// Optional output from the recipe's `dry_run_cmd`, shown alongside static `touches`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_output: Option<String>,
     pub undo_note: String,
 }
 
@@ -3103,12 +3106,63 @@ impl Engine {
                     all_touches.insert(t.clone());
                 }
                 steps.push(RecipeStepPreview {
-                    agent_ids: supported_active,
+                    agent_ids: supported_active.clone(),
                     command,
                     touches,
                 });
             }
         }
+
+        let dry_run_output = if action == RecipeAction::Install {
+            let working_dir = if scope == LedgerScope::Project {
+                workspace_root
+            } else {
+                None
+            };
+            let mut commands: Vec<(Option<String>, Vec<String>)> = Vec::new();
+            if let Some(cmd) = desc.dry_run_cmd.clone().filter(|cmd| !cmd.is_empty()) {
+                commands.push((None, cmd));
+            } else if desc.uses_per_agent_commands() {
+                for agent_id in &supported_active {
+                    if let Some(cmd) = desc
+                        .agents
+                        .get(agent_id)
+                        .and_then(|cfg| cfg.dry_run_cmd.clone())
+                        .filter(|cmd| !cmd.is_empty())
+                    {
+                        commands.push((Some(agent_id.clone()), cmd));
+                    }
+                }
+            }
+            let mut outputs = Vec::new();
+            for (agent_id, cmd) in commands {
+                let text = match crate::recipes::run_recipe_command(&cmd, working_dir) {
+                    Ok(text) => text.trim().to_string(),
+                    Err(err) => format!("dry-run command failed: {err}"),
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(agent_id) = agent_id {
+                    outputs.push(format!("[{agent_id}]\n{text}"));
+                } else {
+                    outputs.push(text);
+                }
+            }
+            if outputs.is_empty() {
+                None
+            } else {
+                let mut joined = outputs.join("\n");
+                const MAX_DRY_RUN_OUTPUT_CHARS: usize = 16_384;
+                if joined.chars().count() > MAX_DRY_RUN_OUTPUT_CHARS {
+                    joined = joined.chars().take(MAX_DRY_RUN_OUTPUT_CHARS).collect();
+                    joined.push_str("\n… (dry-run output truncated)");
+                }
+                Some(joined)
+            }
+        } else {
+            None
+        };
 
         let undo_note = match action {
             RecipeAction::Install => {
@@ -3127,6 +3181,7 @@ impl Engine {
             scope,
             steps,
             touches: all_touches.into_iter().collect(),
+            dry_run_output,
             undo_note,
         })
     }
@@ -3258,6 +3313,7 @@ impl Engine {
             scope,
             steps,
             touches: all_touches.into_iter().collect(),
+            dry_run_output: None,
             undo_note: "Note: this runs the recipe's external uninstall command to remove its changes from agent config.".to_string(),
         }))
     }
@@ -10568,6 +10624,42 @@ agents = ["claude"]
             global_prev.steps[0].command,
             vec![tool.to_string(), "uninstall-global".to_string()]
         );
+    }
+
+    #[test]
+    fn recipe_preview_includes_configured_dry_run_output() {
+        let (tmp, paths) = test_env();
+        let recipes_dir = paths.user_recipes_dir();
+        std::fs::create_dir_all(&recipes_dir).unwrap();
+        std::fs::write(
+            recipes_dir.join("drytool.toml"),
+            r#"
+schema_version = 1
+id = "drytool"
+name = "Dry Tool"
+binary = "sh"
+install_cmd = ["sh", "-c", "true"]
+uninstall_cmd = ["sh", "-c", "true"]
+dry_run_cmd = ["sh", "-c", "printf 'would touch ./dynamic-file\\n'"]
+touches = ["./static-file"]
+supported_agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine
+            .preview_recipe_action(
+                LedgerScope::Project,
+                Some(&ws),
+                "drytool",
+                RecipeAction::Install,
+            )
+            .unwrap();
+        assert!(preview.touches.contains(&"./static-file".to_string()));
+        let output = preview.dry_run_output.as_deref().unwrap_or_default();
+        assert!(output.contains("would touch ./dynamic-file"), "{output}");
     }
 
     #[test]
