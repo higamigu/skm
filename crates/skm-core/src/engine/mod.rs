@@ -175,6 +175,10 @@ pub struct McpStatusRow {
     pub env_vars: Vec<String>,
     pub from_preset: Option<String>,
     pub is_local_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test: Option<crate::mcp_health::McpHealthReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tested_at: Option<chrono::DateTime<chrono::Utc>>,
     pub cells: BTreeMap<String, McpCellStatus>,
 }
 
@@ -1979,6 +1983,8 @@ impl Engine {
         // Compute MCP status rows
         let mut mcp_rows = Vec::new();
         let mut desired_mcp_keys: HashSet<(PathBuf, String)> = HashSet::new();
+        let mcp_health_cache =
+            crate::mcp_health::load_mcp_health_cache(&self.paths).unwrap_or_default();
         for (mcp_id, entry) in &resolved.mcp {
             let transport = entry.spec.transport.unwrap_or(McpTransport::Stdio);
             let summary = match transport {
@@ -2061,6 +2067,13 @@ impl Engine {
                 };
                 cells.insert(agent.id().to_string(), status);
             }
+            let cached = crate::mcp_health::find_cached_mcp_health(
+                &mcp_health_cache,
+                scope,
+                workspace_root,
+                transport,
+                mcp_id,
+            );
             mcp_rows.push(McpStatusRow {
                 mcp_id: mcp_id.clone(),
                 transport,
@@ -2068,6 +2081,8 @@ impl Engine {
                 env_vars,
                 from_preset: entry.from_preset.clone(),
                 is_local_override: entry.is_local_override,
+                last_test: cached.map(|cached| cached.report.clone()),
+                last_tested_at: cached.map(|cached| cached.tested_at),
                 cells,
             });
         }
@@ -6006,7 +6021,9 @@ impl Engine {
             base_path
         };
         let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
-        upsert_mcp_in_manifest(&target_manifest, mcp_id, spec)
+        upsert_mcp_in_manifest(&target_manifest, mcp_id, spec)?;
+        crate::mcp_health::clear_cached_mcp_health(&self.paths, scope, workspace_root, mcp_id)?;
+        Ok(())
     }
 
     /// Removes `[mcp.<id>]` from the target manifest (returning error if unknown).
@@ -6037,6 +6054,7 @@ impl Engine {
                 &candidates,
             ));
         }
+        crate::mcp_health::clear_cached_mcp_health(&self.paths, scope, workspace_root, mcp_id)?;
         Ok(true)
     }
 
@@ -9208,6 +9226,42 @@ agents = ["claude"]
                 .iter()
                 .any(|e| matches!(e, SyncProgress::ApplyingOps { total } if *total >= 3))
         );
+    }
+
+    #[test]
+    fn status_surfaces_cached_mcp_health_result() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[mcp.web]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let report = crate::mcp_health::McpHealthReport {
+            mcp_id: "web".into(),
+            transport: McpTransport::Http,
+            status: crate::mcp_health::McpHealthStatus::Healthy,
+            summary: "Endpoint responded to MCP initialize.".into(),
+        };
+        crate::mcp_health::record_mcp_health_result(
+            &engine.paths,
+            LedgerScope::Project,
+            Some(&ws),
+            &report,
+        )
+        .unwrap();
+        let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        let row = status
+            .mcp_rows
+            .iter()
+            .find(|row| row.mcp_id == "web")
+            .unwrap();
+        assert_eq!(row.last_test.as_ref(), Some(&report));
+        assert!(row.last_tested_at.is_some());
+        let json = serde_json::to_value(row).unwrap();
+        assert_eq!(json["last_test"]["status"], "healthy");
     }
 
     #[test]

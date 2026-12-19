@@ -1,11 +1,15 @@
 use crate::adapters::mcp::{
     collect_mcp_env_refs, expand_env_refs, extract_env_var_refs, redact_mcp_url, validate_mcp_spec,
 };
+use crate::config::{AppPaths, atomic_write};
+use crate::error::Result;
+use crate::ledger::LedgerScope;
 use crate::manifest::{McpServerSpec, McpTransport};
 use crate::registry::sanitize_remote_text;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -46,6 +50,117 @@ impl McpHealthReport {
     pub fn is_healthy(&self) -> bool {
         self.status.is_healthy()
     }
+}
+
+/// One cached result from the most recent `skm mcp test` run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedMcpHealth {
+    pub scope: LedgerScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<PathBuf>,
+    pub report: McpHealthReport,
+    pub tested_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpHealthCache {
+    #[serde(default = "default_cache_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub entries: Vec<CachedMcpHealth>,
+}
+
+fn default_cache_schema_version() -> u32 {
+    1
+}
+
+pub fn mcp_health_cache_file(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("mcp_health.json")
+}
+
+fn normalized_workspace(workspace_root: Option<&Path>) -> Option<PathBuf> {
+    workspace_root.map(|ws| {
+        std::fs::canonicalize(ws).unwrap_or_else(|_| crate::config::normalize_lexical_path(ws))
+    })
+}
+
+pub fn load_mcp_health_cache(paths: &AppPaths) -> Result<McpHealthCache> {
+    let path = mcp_health_cache_file(paths);
+    if !path.is_file() {
+        return Ok(McpHealthCache {
+            schema_version: 1,
+            entries: Vec::new(),
+        });
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    serde_json::from_str(&raw).map_err(|e| crate::error::SkmError::Manifest {
+        path,
+        message: format!("invalid MCP health cache: {e}"),
+    })
+}
+
+pub fn save_mcp_health_cache(paths: &AppPaths, cache: &McpHealthCache) -> Result<()> {
+    let path = mcp_health_cache_file(paths);
+    let raw = serde_json::to_string_pretty(cache)
+        .map_err(|e| crate::error::SkmError::Other(anyhow::anyhow!("serialize MCP cache: {e}")))?;
+    atomic_write(&path, raw.as_bytes())
+}
+
+/// Persists a `skm mcp test` result for status/TUI display without rerunning probes.
+pub fn record_mcp_health_result(
+    paths: &AppPaths,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    report: &McpHealthReport,
+) -> Result<()> {
+    let mut cache = load_mcp_health_cache(paths)?;
+    let ws = normalized_workspace(workspace_root);
+    cache.entries.retain(|entry| {
+        !(entry.scope == scope
+            && entry.workspace_root == ws
+            && entry.report.mcp_id == report.mcp_id)
+    });
+    cache.entries.push(CachedMcpHealth {
+        scope,
+        workspace_root: ws,
+        report: report.clone(),
+        tested_at: Utc::now(),
+    });
+    save_mcp_health_cache(paths, &cache)
+}
+
+pub fn clear_cached_mcp_health(
+    paths: &AppPaths,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    mcp_id: &str,
+) -> Result<()> {
+    let mut cache = load_mcp_health_cache(paths)?;
+    let ws = normalized_workspace(workspace_root);
+    let before = cache.entries.len();
+    cache.entries.retain(|entry| {
+        !(entry.scope == scope && entry.workspace_root == ws && entry.report.mcp_id == mcp_id)
+    });
+    if cache.entries.len() != before {
+        save_mcp_health_cache(paths, &cache)?;
+    }
+    Ok(())
+}
+
+pub fn find_cached_mcp_health<'a>(
+    cache: &'a McpHealthCache,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    transport: McpTransport,
+    mcp_id: &str,
+) -> Option<&'a CachedMcpHealth> {
+    let ws = normalized_workspace(workspace_root);
+    cache.entries.iter().find(|entry| {
+        entry.scope == scope
+            && entry.workspace_root == ws
+            && entry.report.mcp_id == mcp_id
+            && entry.report.transport == transport
+    })
 }
 
 /// Probes a configured MCP server:
@@ -149,74 +264,153 @@ pub fn check_mcp_server_health_in(
                 );
             }
             let expanded = expand_env_refs(raw);
-            let Ok(url) = reqwest::Url::parse(&expanded) else {
+            if reqwest::Url::parse(&expanded).is_err() {
                 return report(
                     McpHealthStatus::Unhealthy,
                     "Endpoint URL is invalid.".to_string(),
                 );
-            };
-            let host = url.host_str().unwrap_or("<host>").to_string();
-            let port = url
-                .port_or_known_default()
-                .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-            let addrs = match resolve_addrs_with_timeout(url, timeout) {
-                Ok(addrs) if !addrs.is_empty() => addrs,
-                Ok(_) => {
-                    return report(
-                        McpHealthStatus::Unhealthy,
-                        format!("Could not resolve host '{host}:{port}'."),
-                    );
-                }
-                Err(reason) => {
-                    return report(
-                        McpHealthStatus::Unhealthy,
-                        format!("Could not resolve host '{host}:{port}': {reason}."),
-                    );
-                }
-            };
-            let mut last_err = None;
-            for addr in addrs {
-                match TcpStream::connect_timeout(&addr, timeout) {
-                    Ok(_) => {
-                        let mut summary = format!(
-                            "Reachable at {host}:{port} ({}) — TCP connection succeeded; MCP protocol handshake not performed.",
-                            redact_mcp_url(raw)
-                        );
-                        if let Some(warn) = &env_warning {
-                            summary.push_str(&format!(" Also {warn}."));
-                        }
-                        return report(McpHealthStatus::Warning, summary);
-                    }
-                    Err(err) => last_err = Some(err),
-                }
             }
-            let detail = last_err
-                .map(|e| sanitize_remote_text(&e.to_string()))
-                .unwrap_or_else(|| "connection failed".to_string());
-            report(
-                McpHealthStatus::Unhealthy,
-                format!("Could not connect to {host}:{port}: {detail}."),
-            )
+            match probe_http_initialize(spec, &expanded, timeout) {
+                Ok(()) => {
+                    let redacted = redact_mcp_url(raw);
+                    match env_warning {
+                        Some(warn) => report(
+                            McpHealthStatus::Warning,
+                            format!("Endpoint {redacted} responded to MCP initialize, but {warn}."),
+                        ),
+                        None => report(
+                            McpHealthStatus::Healthy,
+                            format!("Endpoint {redacted} responded to MCP initialize."),
+                        ),
+                    }
+                }
+                Err(reason) => report(
+                    McpHealthStatus::Unhealthy,
+                    format!(
+                        "Endpoint {} did not complete MCP initialize: {reason}.",
+                        redact_mcp_url(raw)
+                    ),
+                ),
+            }
         }
     }
 }
 
-fn resolve_addrs_with_timeout(
-    url: reqwest::Url,
+fn probe_http_initialize(
+    spec: &McpServerSpec,
+    expanded_url: &str,
     timeout: Duration,
-) -> std::result::Result<Vec<SocketAddr>, String> {
+) -> std::result::Result<(), String> {
+    let spec = spec.clone();
+    let url = expanded_url.to_string();
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(url.socket_addrs(|| None));
+    let _handle = std::thread::spawn(move || {
+        let outcome = (|| -> std::result::Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to start HTTP runtime: {e}"))?;
+            rt.block_on(http_initialize_request(&spec, &url, timeout))
+        })();
+        let _ = tx.send(outcome);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(addrs)) => Ok(addrs),
-        Ok(Err(err)) => Err(sanitize_remote_text(&err.to_string())),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err("timed out resolving host".to_string()),
+    match rx.recv_timeout(timeout + Duration::from_millis(250)) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("timed out after {}s", timeout.as_secs().max(1)))
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err("host resolution thread exited".to_string())
+            Err("HTTP probe exited before responding".to_string())
         }
     }
+}
+
+async fn http_initialize_request(
+    spec: &McpServerSpec,
+    url: &str,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| {
+            format!(
+                "failed to create HTTP client: {}",
+                sanitize_remote_text(&e.to_string())
+            )
+        })?;
+    let request = initialize_request_json();
+    let mut builder = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&request);
+    if let Some(headers) = &spec.headers {
+        for (key, value) in headers {
+            builder = builder.header(key.as_str(), expand_env_refs(value));
+        }
+    }
+    let response = builder.send().await.map_err(|e| {
+        let message = sanitize_remote_text(&e.to_string());
+        let message = if e.is_timeout() {
+            format!("timed out after {}s", timeout.as_secs().max(1))
+        } else {
+            message
+        };
+        message
+    })?;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| sanitize_remote_text(&e.to_string()))?;
+    if !status.is_success() {
+        return Err(format!("HTTP endpoint returned status {}", status.as_u16()));
+    }
+    if content_type.contains("text/event-stream")
+        || body.lines().any(|l| l.trim_start().starts_with("data:"))
+    {
+        parse_sse_initialize_body(&body)
+    } else {
+        parse_initialize_response(&body)
+    }
+}
+
+fn initialize_request_json() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "skm", "version": env!("CARGO_PKG_VERSION") }
+        }
+    })
+}
+
+fn parse_sse_initialize_body(body: &str) -> std::result::Result<(), String> {
+    let mut last_error = None;
+    for line in body.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        match parse_initialize_response(data) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| "SSE response did not include an MCP JSON-RPC result".to_string()))
 }
 
 fn probe_stdio_initialize(
@@ -464,6 +658,124 @@ mod tests {
             "{}",
             health.summary
         );
+    }
+
+    #[test]
+    fn check_mcp_health_runs_http_initialize_handshake_and_sse_response() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        use std::collections::BTreeMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let spawn_server = |expect_header: bool, sse: bool| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.contains("\"method\":\"initialize\""), "{request}");
+                if expect_header {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("x-test-header: test-header-value"),
+                        "{request}"
+                    );
+                }
+                let (content_type, body) = if sse {
+                    (
+                        "text/event-stream",
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+                    )
+                } else {
+                    (
+                        "application/json",
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}",
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+            format!("http://{addr}/mcp")
+        };
+
+        let url = spawn_server(true, false);
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Test-Header".to_string(), "test-header-value".to_string());
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some(url),
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let health = check_mcp_server_health("web", &spec, Duration::from_secs(3));
+        assert_eq!(
+            health.status,
+            McpHealthStatus::Healthy,
+            "{}",
+            health.summary
+        );
+        assert!(
+            health.summary.contains("MCP initialize"),
+            "{}",
+            health.summary
+        );
+
+        let sse_url = spawn_server(false, true);
+        let sse_spec = McpServerSpec {
+            transport: Some(McpTransport::Sse),
+            url: Some(sse_url),
+            ..Default::default()
+        };
+        let sse_health = check_mcp_server_health("sse", &sse_spec, Duration::from_secs(3));
+        assert_eq!(
+            sse_health.status,
+            McpHealthStatus::Healthy,
+            "{}",
+            sse_health.summary
+        );
+    }
+
+    #[test]
+    fn mcp_health_cache_records_looks_up_and_clears_results() {
+        use crate::ledger::LedgerScope;
+        use crate::manifest::McpTransport;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let report = McpHealthReport {
+            mcp_id: "web".into(),
+            transport: McpTransport::Http,
+            status: McpHealthStatus::Warning,
+            summary: "responded, but missing env".into(),
+        };
+        record_mcp_health_result(&paths, LedgerScope::Project, Some(tmp.path()), &report).unwrap();
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        let found = find_cached_mcp_health(
+            &cache,
+            LedgerScope::Project,
+            Some(tmp.path()),
+            McpTransport::Http,
+            "web",
+        )
+        .expect("cached result");
+        assert_eq!(found.report, report);
+        assert!(
+            find_cached_mcp_health(&cache, LedgerScope::Global, None, McpTransport::Http, "web")
+                .is_none()
+        );
+        clear_cached_mcp_health(&paths, LedgerScope::Project, Some(tmp.path()), "web").unwrap();
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        assert!(cache.entries.is_empty());
     }
 
     #[cfg(unix)]
