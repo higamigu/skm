@@ -86,10 +86,21 @@ pub fn resolve_recipe_for_hook(
             desc.uninstall_cmd = cmd.clone();
             desc.global_uninstall_cmd = None;
             desc.project_uninstall_cmd = None;
-            desc.agents.clear();
+            // Keep per-agent installs; every agent now falls back to the overridden uninstall.
+            for cfg in desc.agents.values_mut() {
+                cfg.uninstall_cmd.clear();
+                cfg.global_uninstall_cmd = None;
+                cfg.project_uninstall_cmd = None;
+            }
         }
         if let Some(cmd) = &spec.status_cmd {
             desc.status_cmd = cmd.clone();
+            // The built-in output markers describe the built-in status command only.
+            desc.status_ok_patterns.clear();
+            desc.status_fail_patterns.clear();
+            for cfg in desc.agents.values_mut() {
+                cfg.status_ok_contains = None;
+            }
         }
         let binary_path = if spec.binary.is_some() {
             which::which(&desc.binary).ok()
@@ -179,13 +190,20 @@ pub fn recipe_content_hash_for_agent(
         Some(aid) => desc.install_command_for_agent(scope, aid),
         None => desc.install_command_for(scope),
     };
-    hash_json_value(&json!({
+    let mut value = json!({
         "recipe_id": desc.id,
         "binary": desc.binary,
-        "agent": agent_id,
         "install_cmd": install_cmd,
         "scope": scope,
-    }))
+    });
+    // Only add `agent` for per-agent entries so whole-recipe hashes match those stored by
+    // earlier versions and existing installs are not re-run on upgrade.
+    if let Some(aid) = agent_id
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("agent".into(), JsonValue::String(aid.to_string()));
+    }
+    hash_json_value(&value)
 }
 
 fn claude_event_name(event: HookEvent) -> &'static str {
@@ -318,8 +336,10 @@ impl ArtifactAdapter for HookAdapter {
             .collect();
 
         let mut ops = Vec::new();
-        let mut desired_recipes: BTreeSet<String> = BTreeSet::new();
         let mut desired_recipe_keys: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+        // Hooks that keep per-agent ledger keys this sync; only these may drop a legacy
+        // whole-recipe key (`recipe:<id>`) without running its uninstall command.
+        let mut per_agent_recipe_hooks: BTreeSet<String> = BTreeSet::new();
         let mut desired_native: BTreeMap<(PathBuf, String), DesiredNativeHookBucket> =
             BTreeMap::new();
 
@@ -333,7 +353,6 @@ impl ArtifactAdapter for HookAdapter {
 
             match kind {
                 HookKind::Recipe => {
-                    desired_recipes.insert(hook_id.clone());
                     let matched_agents: Vec<String> = all_sync_agents
                         .iter()
                         .filter(|a| entry.agents.matches(a.id()))
@@ -380,11 +399,12 @@ impl ArtifactAdapter for HookAdapter {
                     let (desc, binary_path) =
                         resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
 
-                    let mut supported_agents: Vec<String> = matched_agents
+                    let all_supported_agents: Vec<String> = matched_agents
                         .iter()
                         .filter(|id| desc.supports_agent(id))
                         .cloned()
                         .collect();
+                    let mut supported_agents = all_supported_agents.clone();
                     if let Some(filter) = &ctx.agent_filter {
                         supported_agents.retain(|id| filter.iter().any(|f| f == id));
                     }
@@ -446,6 +466,17 @@ impl ArtifactAdapter for HookAdapter {
                     };
 
                     if desc.uses_per_agent_commands() {
+                        let has_legacy_key = ledger
+                            .find_by_target_and_key(&target, &recipe_managed_key(hook_id))
+                            .is_some();
+                        if !supported_agents.is_empty() {
+                            per_agent_recipe_hooks.insert(hook_id.clone());
+                        } else if has_legacy_key && !all_supported_agents.is_empty() {
+                            // An agent filter excludes every supported agent: keep the legacy
+                            // install until an unfiltered sync migrates it.
+                            desired_recipe_keys
+                                .insert((target.clone(), recipe_managed_key(hook_id)));
+                        }
                         // Emit one RunHookRecipe per supported active agent so each agent runs
                         // its own flags (e.g. `--opencode`, `--agent cursor`, `--codex`) and is
                         // tracked independently in the ledger.
@@ -491,10 +522,16 @@ impl ArtifactAdapter for HookAdapter {
                             }
                         }
                     } else {
+                        let mkey = recipe_managed_key(hook_id);
                         if !desc.supported_agents.is_empty() && supported_agents.is_empty() {
+                            if !all_supported_agents.is_empty() {
+                                // Only an agent filter excluded this hook: keep its install.
+                                desired_recipe_keys.insert((target.clone(), mkey));
+                            }
+                            // Otherwise no matched agent is supported, so an existing install
+                            // falls through to the removal pass and is uninstalled.
                             continue;
                         }
-                        let mkey = recipe_managed_key(hook_id);
                         desired_recipe_keys.insert((target.clone(), mkey.clone()));
                         let install_cmd = desc.install_command_for(ctx.scope);
                         if install_cmd.is_empty() {
@@ -513,11 +550,15 @@ impl ArtifactAdapter for HookAdapter {
                         let meta_json = serde_json::to_string(&meta).unwrap_or_default();
                         let content_hash = recipe_content_hash_for_agent(&desc, ctx.scope, None);
 
+                        // Compare and record the unfiltered agent list: one shared command serves
+                        // every supported agent, so `--agent` must not narrow the ledger entry.
                         let existing = ledger.find_by_target_and_key(&target, &mkey);
                         let needs_run = match existing {
                             None => true,
                             Some(e) => {
-                                e.content_hash != content_hash || e.agent_ids != supported_agents
+                                e.content_hash != content_hash
+                                    || e.agent_ids.iter().collect::<BTreeSet<_>>()
+                                        != all_supported_agents.iter().collect::<BTreeSet<_>>()
                             }
                         };
                         if needs_run {
@@ -528,7 +569,7 @@ impl ArtifactAdapter for HookAdapter {
                                 binary: desc.binary,
                                 command: install_cmd,
                                 working_dir,
-                                agent_ids: supported_agents,
+                                agent_ids: all_supported_agents,
                                 content_hash,
                                 managed_key: Some(mkey),
                                 uninstall_metadata_json: Some(meta_json),
@@ -952,7 +993,7 @@ impl ArtifactAdapter for HookAdapter {
                     // When upgrading an older single-key recipe entry (`recipe:<id>`) to per-agent
                     // keys while the hook is still enabled, drop the legacy ledger key without
                     // running an uninstall command that would undo the new per-agent install.
-                    let migrating_legacy_key = desired_recipes.contains(&entry.artifact_id)
+                    let migrating_legacy_key = per_agent_recipe_hooks.contains(&entry.artifact_id)
                         && *managed_key == recipe_managed_key(&entry.artifact_id);
                     let uninstall_cmd = if migrating_legacy_key {
                         Vec::new()
@@ -1134,5 +1175,63 @@ mod tests {
         };
         let entry = recipe_entry(local, None);
         assert!(untrusted_recipe_source(&entry, LedgerScope::Project, false).is_none());
+    }
+
+    fn builtin_rtk() -> Vec<crate::recipes::ResolvedRecipe> {
+        let descriptor: RecipeDescriptor =
+            toml::from_str(include_str!("../../../../recipes/rtk.toml")).unwrap();
+        vec![crate::recipes::ResolvedRecipe {
+            descriptor,
+            binary_path: None,
+            is_custom: false,
+        }]
+    }
+
+    #[test]
+    fn whole_recipe_hash_is_unchanged_from_pre_per_agent_format() {
+        let desc = builtin_rtk().remove(0).descriptor;
+        let legacy = hash_json_value(&json!({
+            "recipe_id": desc.id,
+            "binary": desc.binary,
+            "install_cmd": desc.install_command_for(LedgerScope::Global),
+            "scope": LedgerScope::Global,
+        }));
+        assert_eq!(recipe_content_hash(&desc, LedgerScope::Global), legacy);
+        assert_ne!(
+            recipe_content_hash_for_agent(&desc, LedgerScope::Global, Some("claude")),
+            legacy
+        );
+    }
+
+    #[test]
+    fn uninstall_override_keeps_per_agent_installs() {
+        let spec = HookSpec {
+            kind: Some(HookKind::Recipe),
+            uninstall_cmd: Some(vec!["rtk".into(), "init".into(), "--uninstall".into()]),
+            ..Default::default()
+        };
+        let (desc, _) = resolve_recipe_for_hook("rtk", &spec, &builtin_rtk()).unwrap();
+        assert!(desc.uses_per_agent_commands());
+        assert!(
+            desc.install_command_for_agent(LedgerScope::Global, "opencode")
+                .contains(&"--opencode".to_string())
+        );
+        assert_eq!(
+            desc.uninstall_command_for_agent(LedgerScope::Global, "opencode"),
+            vec!["rtk", "init", "--uninstall"]
+        );
+    }
+
+    #[test]
+    fn status_override_drops_builtin_status_markers() {
+        let spec = HookSpec {
+            kind: Some(HookKind::Recipe),
+            status_cmd: Some(vec!["rtk".into(), "gain".into()]),
+            ..Default::default()
+        };
+        let (desc, _) = resolve_recipe_for_hook("rtk", &spec, &builtin_rtk()).unwrap();
+        assert!(desc.status_ok_patterns.is_empty());
+        assert!(desc.status_fail_patterns.is_empty());
+        assert!(desc.agents.values().all(|a| a.status_ok_contains.is_none()));
     }
 }

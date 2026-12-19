@@ -661,6 +661,7 @@ impl App {
             self.details.clear();
             self.mcp_details.clear();
             self.hook_details.clear();
+            self.last_recipe_outputs.clear();
         }
         self.scope = payload.scope;
         self.status = Some(payload.status);
@@ -987,13 +988,16 @@ impl App {
         let applied_ops = outcome.report.applied_ops;
         let skipped = outcome.report.skipped_conflicts;
         let mut recipe_warning: Option<String> = None;
+        // Outputs from this apply replace any earlier run's output for the same hook; several
+        // per-agent runs of one hook within this apply are concatenated.
+        let mut fresh_outputs: BTreeMap<String, String> = BTreeMap::new();
         for rec in &outcome.report.recipe_outputs {
             let header = if rec.agent_ids.is_empty() {
                 rec.output.clone()
             } else {
                 format!("[{}]\n{}", rec.agent_ids.join(","), rec.output)
             };
-            self.last_recipe_outputs
+            fresh_outputs
                 .entry(rec.hook_id.clone())
                 .and_modify(|existing| {
                     existing.push('\n');
@@ -1023,6 +1027,8 @@ impl App {
             }
         }
         self.apply_refresh(outcome.refresh);
+        // Insert after the refresh so a scope change clears the other scope's output first.
+        self.last_recipe_outputs.extend(fresh_outputs);
         let scope = self.scope;
         if !self.instant_apply {
             self.undo_stack.retain(|e| e.scope != scope);
@@ -2064,6 +2070,7 @@ impl App {
         self.details.clear();
         self.mcp_details.clear();
         self.hook_details.clear();
+        self.last_recipe_outputs.clear();
         self.update_available.clear();
         self.updates_checked = false;
         self.diff_modal.resolutions.clear();

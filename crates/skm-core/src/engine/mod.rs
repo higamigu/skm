@@ -2003,13 +2003,13 @@ impl Engine {
     }
 
     fn any_configured_git_sources(&self, workspace_root: Option<&Path>) -> bool {
-        if self
-            .config
-            .registries
-            .sources
-            .iter()
-            .any(|s| s.enabled && s.provider.trim() == "static_git")
-        {
+        if self.config.registries.sources.iter().any(|s| {
+            s.enabled
+                && matches!(
+                    s.provider.trim().to_ascii_lowercase().as_str(),
+                    "static_git" | "git" | "git_catalog"
+                )
+        }) {
             return true;
         }
         let mut manifest_paths = vec![
@@ -2484,6 +2484,11 @@ impl Engine {
                             } else {
                                 None
                             };
+                            // Per-agent status markers only apply to agents installed under their
+                            // own `recipe:<id>:<agent>` key. A legacy whole-recipe entry lists
+                            // every matched agent even though its single install did not set up
+                            // each one, so it must not trigger per-agent checks.
+                            let per_agent = desc.uses_per_agent_commands();
                             let installed_agents: Vec<String> = ledger
                                 .entries_for_scope(sc, ws_opt, ArtifactKind::Hook)
                                 .into_iter()
@@ -2491,7 +2496,16 @@ impl Engine {
                                     e.strategy == DeployedStrategy::Recipe
                                         && e.artifact_id == *hook_id
                                 })
-                                .flat_map(|e| e.agent_ids.iter().cloned())
+                                .flat_map(|e| {
+                                    e.agent_ids.iter().filter(move |aid| {
+                                        !per_agent
+                                            || e.managed_key.as_deref()
+                                                == Some(
+                                                    recipe_agent_managed_key(hook_id, aid).as_str(),
+                                                )
+                                    })
+                                })
+                                .cloned()
                                 .collect();
                             let health = check_recipe_health_for_agents(
                                 &resolved_rec,
