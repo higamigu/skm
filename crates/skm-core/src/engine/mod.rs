@@ -8,8 +8,9 @@ use crate::adapters::hooks::{
     untrusted_recipe_source,
 };
 use crate::adapters::mcp::{
-    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path_in, render_mcp_entry,
-    validate_mcp_secrets, validate_mcp_spec, validate_mcp_url,
+    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path_in,
+    redact_mcp_command_line, render_mcp_entry, validate_mcp_secrets, validate_mcp_spec,
+    validate_mcp_url,
 };
 use crate::adapters::patcher::{
     ConfigFormat, JsoncConfigPatcher, TomlConfigPatcher, encode_key_path, patcher_for_format,
@@ -1979,17 +1980,14 @@ impl Engine {
             let transport = entry.spec.transport.unwrap_or(McpTransport::Stdio);
             let summary = match transport {
                 McpTransport::Stdio => {
-                    let cmd = entry.spec.command.as_deref().unwrap_or("-");
-                    let args = entry
-                        .spec
-                        .args
-                        .as_ref()
-                        .map(|a| a.join(" "))
-                        .unwrap_or_default();
-                    if args.is_empty() {
-                        cmd.to_string()
+                    let rendered = redact_mcp_command_line(
+                        entry.spec.command.as_deref(),
+                        entry.spec.args.as_deref(),
+                    );
+                    if rendered.is_empty() {
+                        "-".to_string()
                     } else {
-                        format!("{cmd} {args}")
+                        rendered
                     }
                 }
                 McpTransport::Http | McpTransport::Sse => {

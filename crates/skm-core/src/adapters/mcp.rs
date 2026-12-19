@@ -181,7 +181,92 @@ pub fn validate_mcp_secrets(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
             }
         }
     }
+    if let Some(args) = &spec.args {
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(reason) = detect_raw_secret_in_value(arg) {
+                return Err(SkmError::SecretLiteral {
+                    artifact_id: mcp_id.to_string(),
+                    field: format!("args[{idx}]"),
+                    reason,
+                });
+            }
+            let (flag, inline_value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some((idx, value))),
+                None => (arg.as_str(), None),
+            };
+            if !is_sensitive_flag(flag) {
+                continue;
+            }
+            let (value_idx, value) = if let Some((vidx, value)) = inline_value {
+                (vidx, Some(value))
+            } else if let Some(next) = args.get(idx + 1).filter(|v| !v.starts_with('-')) {
+                (idx + 1, Some(next.as_str()))
+            } else {
+                (idx, None)
+            };
+            if let Some(value) = value.filter(|v| !v.trim().is_empty())
+                && extract_env_var_refs(value).is_empty()
+            {
+                return Err(SkmError::SecretLiteral {
+                    artifact_id: mcp_id.to_string(),
+                    field: format!("args[{value_idx}]"),
+                    reason: format!(
+                        "sensitive argument '{flag}' must reference an environment variable (e.g. \"${{VAR}}\")"
+                    ),
+                });
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_sensitive_flag(raw_flag: &str) -> bool {
+    let flag = raw_flag.trim().trim_start_matches('-');
+    !flag.is_empty() && !flag.contains(char::is_whitespace) && is_sensitive_key(flag)
+}
+
+/// Formats a stdio MCP command line for display with sensitive flag values and raw secret
+/// literals redacted.
+pub fn redact_mcp_command_line(command: Option<&str>, args: Option<&[String]>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(cmd) = command {
+        let cmd = cmd.trim();
+        if !cmd.is_empty() {
+            out.push(cmd.to_string());
+        }
+    }
+    let mut redact_next = false;
+    for arg in args.into_iter().flatten() {
+        if redact_next {
+            redact_next = false;
+            if !arg.starts_with('-') {
+                out.push(redact_arg_value(arg, true));
+                continue;
+            }
+        }
+        if let Some((flag, value)) = arg.split_once('=') {
+            if is_sensitive_flag(flag) {
+                out.push(format!("{flag}={}", redact_arg_value(value, true)));
+                continue;
+            }
+        }
+        if is_sensitive_flag(arg) {
+            redact_next = true;
+            out.push(arg.clone());
+            continue;
+        }
+        out.push(redact_arg_value(arg, false));
+    }
+    out.join(" ")
+}
+
+fn redact_arg_value(value: &str, sensitive_flag: bool) -> String {
+    let has_env_ref = !extract_env_var_refs(value).is_empty();
+    if detect_raw_secret_in_value(value).is_some() || (sensitive_flag && !has_env_ref) {
+        "<redacted>".to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 /// Validates required fields for an MCP server specification.
@@ -1250,6 +1335,59 @@ mod tests {
             validate_mcp_spec("remote", &bad_http),
             Err(SkmError::SecretLiteral { .. })
         ));
+
+        // Raw secret tokens and sensitive flags in stdio args must be rejected.
+        let raw_arg_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("my-server".into()),
+            args: Some(vec!["--flag".into(), "ghp_1234567890abcdef".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("svc", &raw_arg_spec),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+        let flag_arg_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("my-server".into()),
+            args: Some(vec!["--api-key".into(), "plain-secret".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("svc", &flag_arg_spec),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+        let inline_flag_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("my-server".into()),
+            args: Some(vec!["--token=plain-secret".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_mcp_spec("svc", &inline_flag_spec),
+            Err(SkmError::SecretLiteral { .. })
+        ));
+        let env_ref_arg_spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("my-server".into()),
+            args: Some(vec!["--api-key".into(), "${MY_API_KEY}".into()]),
+            ..Default::default()
+        };
+        assert!(validate_mcp_spec("svc", &env_ref_arg_spec).is_ok());
+        let redacted = redact_mcp_command_line(
+            Some("my-server"),
+            Some(&[
+                "--api-key".into(),
+                "plain-secret".into(),
+                "ghp_1234567890abcdef".into(),
+                "--headers".into(),
+                "${SAFE}".into(),
+            ]),
+        );
+        assert!(!redacted.contains("plain-secret"), "{redacted}");
+        assert!(!redacted.contains("ghp_1234567890abcdef"), "{redacted}");
+        assert!(redacted.contains("<redacted>"), "{redacted}");
+        assert!(redacted.contains("${SAFE}"), "{redacted}");
     }
 
     #[test]
