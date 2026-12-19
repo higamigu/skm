@@ -3192,34 +3192,121 @@ fn render_replace_modal(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
-    let rect = centered_rect(64, 24, area);
+    use skm_core::registry::sanitize_remote_text;
+
+    let rect = centered_rect(78, 70, area);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .title(" Initialize Project ")
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let lines = vec![
-        Line::from(format!(
+    if inner.height < 4 {
+        return;
+    }
+
+    let max_w = inner.width.saturating_sub(1) as usize;
+    let mut lines: Vec<Line> = vec![Line::from(truncate_end_ellipsis(
+        &format!(
             "No skm.toml found. Initialize one in {}?",
-            app.cwd.display()
-        )),
-        Line::from(Span::styled(
-            "Existing project agent skills will be automatically adopted and synced.",
+            sanitize_remote_text(&app.cwd.display().to_string())
+        ),
+        max_w,
+    ))];
+
+    let loaded = !app.init_preview_loading();
+    let discovered = app
+        .init_preview
+        .as_ref()
+        .map(|p| p.discovered_skills.len())
+        .unwrap_or(0);
+    if !loaded {
+        lines.push(Line::from(Span::styled(
+            "Scanning for existing project skills...",
             Style::default().fg(Color::Gray),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "[y / Enter] Initialize project    [n / Esc] Stay in Global",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
-        inner,
-    );
+        )));
+    } else if let Some(err) = &app.init_preview_error {
+        lines.push(Line::from(Span::styled(
+            truncate_end_ellipsis(
+                &format!(
+                    "Could not scan existing skills: {}",
+                    sanitize_remote_text(err)
+                ),
+                max_w,
+            ),
+            Style::default().fg(Color::Red),
+        )));
+    } else if let Some(preview) = &app.init_preview {
+        if preview.discovered_skills.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No existing project skills found.",
+                Style::default().fg(Color::Gray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                truncate_end_ellipsis(
+                    &format!(
+                        "Found {} existing skill(s) to adopt and sync:",
+                        preview.discovered_skills.len()
+                    ),
+                    max_w,
+                ),
+                Style::default().fg(Color::Yellow),
+            )));
+            let footer_rows = 2usize;
+            let available = (inner.height as usize).saturating_sub(lines.len() + footer_rows + 1);
+            let show = preview.discovered_skills.len().min(available.max(1));
+            for (idx, skill) in preview.discovered_skills.iter().take(show).enumerate() {
+                let found = if skill.found_in_agents.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    skill.found_in_agents.join(", ")
+                };
+                let targets = if skill.target_agents.is_empty() {
+                    "none".to_string()
+                } else {
+                    skill.target_agents.join(", ")
+                };
+                let row = format!(
+                    "{:>2}. {}  ({})  found: {}  → {}",
+                    idx + 1,
+                    sanitize_remote_text(&skill.skill_id),
+                    sanitize_remote_text(&skill.rel_path),
+                    sanitize_remote_text(&found),
+                    sanitize_remote_text(&targets),
+                );
+                lines.push(Line::from(truncate_end_ellipsis(&row, max_w)));
+            }
+            if preview.discovered_skills.len() > show {
+                lines.push(Line::from(Span::styled(
+                    truncate_end_ellipsis(
+                        &format!(
+                            "… and {} more (run `skm init --dry-run` in a shell for all)",
+                            preview.discovered_skills.len() - show
+                        ),
+                        max_w,
+                    ),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+
+    let footer = if !loaded {
+        "[n / Esc] Cancel"
+    } else if discovered > 0 {
+        "[y / Enter] Adopt & sync all    [e] Initialize empty    [n / Esc] Cancel"
+    } else {
+        "[y / Enter] Initialize project    [e] Initialize empty    [n / Esc] Stay in Global"
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_end_ellipsis(footer, max_w),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {

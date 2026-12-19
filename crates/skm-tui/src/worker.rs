@@ -4,8 +4,8 @@ use skm_core::config::{AppPaths, GlobalConfig, expand_path};
 use skm_core::discovery::parse_skill_md_str;
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
-    ConflictKey, ConflictResolution, DoctorReport, Engine, SkillAddPlan, SourceSkillCandidate,
-    StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
+    ConflictKey, ConflictResolution, DoctorReport, Engine, InitProjectPreview, SkillAddPlan,
+    SourceSkillCandidate, StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
 use skm_core::error::{SkillSourceConflict, SkmError};
 use skm_core::ledger::LedgerScope;
@@ -208,9 +208,14 @@ pub enum Command {
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
     },
+    PreviewInitProject {
+        request_id: u64,
+        dir: PathBuf,
+    },
     InitProject {
         request_id: u64,
         dir: PathBuf,
+        adopt: bool,
     },
     DoctorFix {
         request_id: u64,
@@ -304,6 +309,10 @@ pub enum Event {
     UpdatesApplied {
         request_id: u64,
         result: Result<ApplyOutcome, String>,
+    },
+    InitProjectPreviewed {
+        request_id: u64,
+        result: Result<InitProjectPreview, String>,
     },
     ProjectInitialized {
         request_id: u64,
@@ -583,12 +592,26 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             .await;
             vec![Event::UpdatesApplied { request_id, result }]
         }
-        Command::InitProject { request_id, dir } => {
+        Command::PreviewInitProject { request_id, dir } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths).map_err(|e| e.to_string())?;
+                engine.preview_init_project(&dir).map_err(|e| e.to_string())
+            })
+            .await;
+            vec![Event::InitProjectPreviewed { request_id, result }]
+        }
+        Command::InitProject {
+            request_id,
+            dir,
+            adopt,
+        } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let mode = if adopt { Some("adopt") } else { None };
                 let adopted = engine
-                    .init_project(&dir, GitMode::LocalExclude, Some("adopt"))
+                    .init_project(&dir, GitMode::LocalExclude, mode)
                     .map_err(|e| e.to_string())?;
                 if !adopted.is_empty() {
                     let _ = engine
