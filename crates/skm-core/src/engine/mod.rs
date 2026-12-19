@@ -142,6 +142,10 @@ pub struct SkillStatusRow {
     pub from_preset: Option<String>,
     pub is_local_override: bool,
     pub locked_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
     pub cells: BTreeMap<String, CellStatus>,
 }
 
@@ -735,6 +739,8 @@ impl Engine {
                                 content_hash: content_hash.clone(),
                                 skill_name: parsed.frontmatter.name.clone(),
                                 from_preset: entry.from_preset.clone(),
+                                registry: entry.spec.registry.clone(),
+                                author: None,
                             };
                             if lockfile.find_skill(skill_id) != Some(&new_locked) {
                                 lockfile.upsert_skill(new_locked);
@@ -926,6 +932,7 @@ impl Engine {
                 }
 
                 if !item.entry.is_local_override {
+                    let author = crate::registry::infer_author_from_source(&checkout.canonical_url);
                     let new_locked = LockedSkill {
                         id: item.skill_id.clone(),
                         source_kind: LockedSourceKind::Git,
@@ -936,6 +943,8 @@ impl Engine {
                         content_hash: content_hash.clone(),
                         skill_name: parsed.frontmatter.name.clone(),
                         from_preset: item.entry.from_preset.clone(),
+                        registry: item.entry.spec.registry.clone(),
+                        author,
                     };
                     if lockfile.find_skill(&item.skill_id) != Some(&new_locked) {
                         lockfile.upsert_skill(new_locked);
@@ -1585,6 +1594,12 @@ impl Engine {
                 from_preset: entry.from_preset.clone(),
                 is_local_override: entry.is_local_override,
                 locked_commit,
+                source: entry
+                    .spec
+                    .path
+                    .clone()
+                    .or_else(|| entry.spec.source.clone()),
+                registry: entry.spec.registry.clone(),
                 cells,
             });
         }
@@ -3238,6 +3253,238 @@ impl Engine {
             base_dir,
             entries: vec![(skill_id.to_string(), spec)],
         })
+    }
+
+    /// Inspects planned skills read-only before installing, returning provenance metadata,
+    /// supporting file lists, a bounded `SKILL.md` preview, and security risk findings.
+    pub fn preview_skill_add_plan(
+        &self,
+        plan: &SkillAddPlan,
+        registry_entry: Option<&crate::registry::RegistryEntry>,
+        is_public_registry: bool,
+    ) -> Result<Vec<crate::security::SkillInstallPreview>> {
+        use crate::security::{
+            SkillInstallPreview, build_skill_md_preview, is_script_file, scan_skill_contents,
+        };
+        use std::io::Read;
+
+        const MAX_MD_BYTES: u64 = 512 * 1024;
+        const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
+        const MAX_SCRIPTS_TO_SCAN: usize = 20;
+        const MAX_FILES_LIST: usize = 200;
+        const MAX_WALK_FILES: usize = 2000;
+
+        let mut previews = Vec::with_capacity(plan.entries.len());
+        for (skill_id, spec) in &plan.entries {
+            let mut name = None;
+            let mut description = None;
+            let mut resolved_commit = None;
+            let mut supporting_files = Vec::new();
+            let mut files_truncated = 0usize;
+            let mut skill_md_raw = None;
+            let mut scanned_scripts: Vec<(String, String)> = Vec::new();
+
+            if let Some(local_raw) = &spec.path {
+                let dir = normalize_lexical_path(&resolve_local_path(&plan.base_dir, local_raw));
+                let md_path = dir.join("SKILL.md");
+                if md_path.is_file()
+                    && let Ok(file) = std::fs::File::open(&md_path)
+                {
+                    let mut bytes = Vec::new();
+                    if file.take(MAX_MD_BYTES).read_to_end(&mut bytes).is_ok() {
+                        let raw = match std::str::from_utf8(&bytes) {
+                            Ok(s) => s.to_string(),
+                            Err(err) if err.valid_up_to() > 0 => {
+                                std::str::from_utf8(&bytes[..err.valid_up_to()])
+                                    .unwrap_or_default()
+                                    .to_string()
+                            }
+                            Err(_) => String::new(),
+                        };
+                        if let Ok(parsed) = parse_skill_md_str(&raw, &md_path) {
+                            name = Some(parsed.frontmatter.name);
+                            description = parsed.frontmatter.description;
+                        }
+                        if !raw.is_empty() {
+                            skill_md_raw = Some(raw);
+                        }
+                    }
+                }
+                if dir.is_dir() {
+                    let mut all_files = Vec::new();
+                    let mut extra = 0usize;
+                    for walk_res in walkdir::WalkDir::new(&dir).into_iter().filter_entry(|e| {
+                        let fname = e.file_name();
+                        fname != ".git" && fname != "node_modules"
+                    }) {
+                        let Ok(entry) = walk_res else {
+                            continue;
+                        };
+                        let ft = entry.file_type();
+                        if !ft.is_file() && !ft.is_symlink() {
+                            continue;
+                        }
+                        if all_files.len() >= MAX_WALK_FILES {
+                            extra += 1;
+                            break;
+                        }
+                        if let Ok(rel) = entry.path().strip_prefix(&dir) {
+                            let rel_str = rel
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            if rel_str == "SKILL.md" || rel_str.is_empty() {
+                                continue;
+                            }
+                            if ft.is_file()
+                                && is_script_file(&rel_str)
+                                && scanned_scripts.len() < MAX_SCRIPTS_TO_SCAN
+                                && let Ok(f) = std::fs::File::open(entry.path())
+                            {
+                                let mut buf = Vec::new();
+                                if f.take(MAX_SCRIPT_BYTES).read_to_end(&mut buf).is_ok() {
+                                    let text = String::from_utf8_lossy(&buf).into_owned();
+                                    scanned_scripts.push((rel_str.clone(), text));
+                                }
+                            }
+                            all_files.push(rel_str);
+                        }
+                    }
+                    all_files.sort();
+                    if all_files.len() > MAX_FILES_LIST || extra > 0 {
+                        files_truncated = all_files.len().saturating_sub(MAX_FILES_LIST) + extra;
+                        all_files.truncate(MAX_FILES_LIST);
+                    }
+                    supporting_files = all_files;
+                }
+            } else if let Some(raw_source) = &spec.source {
+                let parsed = crate::git::parse_source_shorthand(raw_source);
+                let ref_spec = spec.ref_name.as_deref().or(parsed.ref_name.as_deref());
+                let checkout = self
+                    .git
+                    .ensure_commit(&parsed.source, ref_spec, None, false)?;
+                resolved_commit = Some(checkout.resolved_commit.clone());
+
+                let tree_files = self.git.list_tree_files(
+                    &checkout.canonical_url,
+                    &checkout.resolved_commit,
+                    spec.subpath.as_deref(),
+                )?;
+                let sub_prefix = spec
+                    .subpath
+                    .as_deref()
+                    .map(|s| s.trim().trim_matches('/'))
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .map(|s| format!("{s}/"));
+
+                let mut skill_md_tree_path = None;
+                let mut script_tree_paths: Vec<(String, String)> = Vec::new();
+                let mut all_files = Vec::new();
+                for tree_path in tree_files {
+                    let rel = match &sub_prefix {
+                        Some(p) => match tree_path.strip_prefix(p.as_str()) {
+                            Some(r) => r.to_string(),
+                            None => continue,
+                        },
+                        None => tree_path.clone(),
+                    };
+                    if rel == "SKILL.md" {
+                        skill_md_tree_path = Some(tree_path);
+                        continue;
+                    }
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    if is_script_file(&rel) && script_tree_paths.len() < MAX_SCRIPTS_TO_SCAN {
+                        script_tree_paths.push((rel.clone(), tree_path));
+                    }
+                    all_files.push(rel);
+                }
+                all_files.sort();
+                if all_files.len() > MAX_FILES_LIST {
+                    files_truncated = all_files.len() - MAX_FILES_LIST;
+                    all_files.truncate(MAX_FILES_LIST);
+                }
+                supporting_files = all_files;
+
+                let mut to_read = Vec::new();
+                if let Some(md_p) = &skill_md_tree_path {
+                    to_read.push(md_p.clone());
+                }
+                for (_, tp) in &script_tree_paths {
+                    to_read.push(tp.clone());
+                }
+                if !to_read.is_empty()
+                    && let Ok(contents) = self.git.read_files_at_commit(
+                        &checkout.canonical_url,
+                        &checkout.resolved_commit,
+                        &to_read,
+                    )
+                {
+                    let mut idx = 0usize;
+                    if let Some(md_p) = &skill_md_tree_path
+                        && let Some(raw) = contents.get(idx)
+                    {
+                        idx += 1;
+                        if let Ok(parsed_md) = parse_skill_md_str(raw, Path::new(md_p)) {
+                            name = Some(parsed_md.frontmatter.name);
+                            description = parsed_md.frontmatter.description;
+                        }
+                        skill_md_raw = Some(raw.clone());
+                    }
+                    for (rel, _) in &script_tree_paths {
+                        if let Some(raw) = contents.get(idx) {
+                            idx += 1;
+                            scanned_scripts.push((rel.clone(), raw.clone()));
+                        }
+                    }
+                }
+            }
+
+            let source_display = spec
+                .path
+                .clone()
+                .or_else(|| spec.source.clone())
+                .unwrap_or_default();
+            let author = registry_entry
+                .and_then(|e| e.display_author())
+                .or_else(|| crate::registry::infer_author_from_source(&source_display));
+            let final_desc = description.or_else(|| {
+                registry_entry
+                    .and_then(|e| e.description.clone())
+                    .filter(|d| !d.trim().is_empty())
+            });
+            let risks =
+                scan_skill_contents(skill_md_raw.as_deref(), &supporting_files, &scanned_scripts);
+            let (skill_md_preview, skill_md_truncated) = match &skill_md_raw {
+                Some(raw) => {
+                    let (p, t) = build_skill_md_preview(raw);
+                    (Some(p), t)
+                }
+                None => (None, false),
+            };
+
+            previews.push(SkillInstallPreview {
+                skill_id: skill_id.clone(),
+                name,
+                description: final_desc,
+                source: source_display,
+                author,
+                registry: spec.registry.clone(),
+                is_public_registry,
+                ref_name: spec.ref_name.clone(),
+                subpath: spec.subpath.clone(),
+                resolved_commit,
+                installs: registry_entry.and_then(|e| e.installs),
+                skill_md_preview,
+                skill_md_truncated,
+                supporting_files,
+                files_truncated,
+                risks,
+            });
+        }
+        Ok(previews)
     }
 
     /// Writes a planned skill add. Unless `replace` is set, fails with

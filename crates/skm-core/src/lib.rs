@@ -9,4 +9,5 @@ pub mod ledger;
 pub mod manifest;
 pub mod recipes;
 pub mod registry;
+pub mod security;
 pub mod store;
