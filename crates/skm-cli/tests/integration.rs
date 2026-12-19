@@ -3725,12 +3725,16 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
                     "200 OK",
                     "application/json",
                     r#"{"skills":[
+                        {"id":"sketchy/typo/pdf","source":"sketchy/typo","skillId":"pdf","name":"pdf","installs":3},
                         {"id":"anthropics/skills/pdf","source":"anthropics/skills","skillId":"pdf","name":"pdf","installs":254000},
                         {"id":"openai/skills/pdf","source":"openai/skills","skillId":"pdf","name":"pdf","installs":14500}
                     ]}"#
                     .to_string(),
                 )
-            } else if target.contains("q=unique-pdf") {
+            } else if target.contains("q=unique-pdf")
+                || target.contains("q=acme%2Ftools%2Funique-pdf")
+                || target.contains("q=acme/tools/unique-pdf")
+            {
                 (
                     "200 OK",
                     "application/json",
@@ -3772,6 +3776,11 @@ enabled = true
         ambig_err.contains("anthropics/skills/pdf") && ambig_err.contains("openai/skills/pdf"),
         "{ambig_err}"
     );
+    // Ambiguous matches are sorted by installs descending so the top suggestion is NOT the typosquat.
+    assert!(
+        ambig_err.contains("skm add registry:community/anthropics/skills/pdf"),
+        "expected highest-install match to be suggested first:\n{ambig_err}"
+    );
 
     // Single bare public-registry skill requires `--yes` outside a TTY and displays provenance.
     let bare_blocked = env.skm(ws.path(), &["add", "unique-pdf"]);
@@ -3789,4 +3798,36 @@ enabled = true
     );
     let lock_raw = std::fs::read_to_string(ws.path().join("skm.lock")).unwrap();
     assert!(lock_raw.contains("registry = \"community\""), "{lock_raw}");
+
+    // Human `skm status` displays the SOURCE column with provenance.
+    let status_human = env.skm(ws.path(), &["status"]);
+    assert!(status_human.status.success());
+    let status_out = String::from_utf8_lossy(&status_human.stdout);
+    assert!(status_out.contains("SOURCE"), "{status_out}");
+    assert!(status_out.contains("registry:community"), "{status_out}");
+
+    // Explicit `registry:community/<id>` installs cleanly without `--yes` outside a TTY and
+    // still prints the provenance preview on stderr.
+    let ws_explicit = TempDir::new().unwrap();
+    init_git_workspace(ws_explicit.path());
+    assert!(
+        env.skm(ws_explicit.path(), &["init", "--empty"])
+            .status
+            .success()
+    );
+    let explicit_ok = env.skm(
+        ws_explicit.path(),
+        &["add", "registry:community/acme/tools/unique-pdf"],
+    );
+    assert!(
+        explicit_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit_ok.stderr)
+    );
+    let explicit_err = String::from_utf8_lossy(&explicit_ok.stderr);
+    assert!(explicit_err.contains("Install preview"), "{explicit_err}");
+    assert!(
+        explicit_err.contains("Unique PDF helper."),
+        "{explicit_err}"
+    );
 }
