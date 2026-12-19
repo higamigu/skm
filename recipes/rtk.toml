@@ -35,18 +35,16 @@ hook_status_message = "RTK"
 hook_command_prefix = "hook codex"
 
 [agents.cursor]
+global_only = true
 global_install_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--auto-patch"]
-project_install_cmd = ["rtk", "init", "--agent", "cursor", "--auto-patch"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--uninstall"]
-project_uninstall_cmd = ["rtk", "init", "--agent", "cursor", "--uninstall"]
 global_touches = ["~/.cursor/hooks.json"]
 status_ok_contains = "[ok] Cursor hook:"
 
 [agents.opencode]
+global_only = true
 global_install_cmd = ["rtk", "init", "--global", "--opencode", "--auto-patch"]
-project_install_cmd = ["rtk", "init", "--opencode", "--auto-patch"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--opencode", "--uninstall"]
-project_uninstall_cmd = ["rtk", "init", "--opencode", "--uninstall"]
 global_touches = ["~/.config/opencode/plugins/rtk.ts", "~/.claude/CLAUDE.md", "~/.claude/RTK.md", "~/.claude/settings.json", "~/.config/rtk/filters.toml"]
 status_ok_contains = "[ok] OpenCode:"
 
