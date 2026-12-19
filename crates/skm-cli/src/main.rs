@@ -162,6 +162,136 @@ impl Drop for ProgressLine {
     }
 }
 
+fn detect_terminal_width() -> Option<usize> {
+    if let Ok(cols) = std::env::var("COLUMNS")
+        && let Ok(parsed) = cols.trim().parse::<usize>()
+        && parsed >= 20
+    {
+        return Some(parsed);
+    }
+    if std::io::stdout().is_terminal()
+        && let Ok((cols, _)) = crossterm::terminal::size()
+        && cols >= 20
+    {
+        return Some(cols as usize);
+    }
+    None
+}
+
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_search_table(
+    hits: &[skm_core::registry::RegistrySearchHit],
+    term_width: Option<usize>,
+) -> String {
+    use skm_core::registry::format_install_count;
+    use std::fmt::Write;
+
+    let rows: Vec<(String, String, String, String, String)> = hits
+        .iter()
+        .map(|hit| {
+            let e = &hit.entry;
+            let author = e.display_author().unwrap_or_else(|| "-".to_string());
+            let installs = e
+                .installs
+                .map(format_install_count)
+                .unwrap_or_else(|| "-".to_string());
+            let leaf = e.id.rsplit('/').next().unwrap_or(&e.id);
+            let desc = match e
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(d) => d.to_string(),
+                None if !e.name.trim().is_empty() && !e.name.eq_ignore_ascii_case(leaf) => {
+                    e.name.trim().to_string()
+                }
+                None => "-".to_string(),
+            };
+            (
+                hit.provider_id.clone(),
+                author,
+                e.id.clone(),
+                installs,
+                desc,
+            )
+        })
+        .collect();
+
+    let mut w_provider = "PROVIDER".len();
+    let mut w_author = "AUTHOR".len();
+    let mut w_id = "SKILL ID".len();
+    let mut w_installs = "INSTALLS".len();
+    for (p, a, id, inst, _) in &rows {
+        w_provider = w_provider.max(p.chars().count());
+        w_author = w_author.max(a.chars().count());
+        w_id = w_id.max(id.chars().count());
+        w_installs = w_installs.max(inst.chars().count());
+    }
+
+    // Cap overly wide fixed columns so descriptions still get room.
+    w_provider = w_provider.min(16);
+    w_author = w_author.min(20);
+    w_id = w_id.min(44);
+    w_installs = w_installs.min(10);
+
+    // On known narrow terminals, shrink SKILL ID / AUTHOR before clipping descriptions to nothing.
+    let gap = 2usize;
+    let total_gaps = gap * 4;
+    if let Some(tw) = term_width {
+        let min_desc = 16usize;
+        let fixed_sum = w_provider + w_author + w_id + w_installs + total_gaps;
+        if fixed_sum + min_desc > tw {
+            let mut over = (fixed_sum + min_desc) - tw;
+            let shrink_id = over.min(w_id.saturating_sub(18));
+            w_id -= shrink_id;
+            over -= shrink_id;
+            let shrink_author = over.min(w_author.saturating_sub(10));
+            w_author -= shrink_author;
+        }
+    }
+
+    let max_desc = term_width
+        .map(|tw| tw.saturating_sub(w_provider + w_author + w_id + w_installs + total_gaps));
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<w_provider$}  {:<w_author$}  {:<w_id$}  {:>w_installs$}  DESCRIPTION",
+        "PROVIDER", "AUTHOR", "SKILL ID", "INSTALLS"
+    );
+    for (p, a, id, inst, desc) in &rows {
+        let p_cell = truncate_ellipsis(p, w_provider);
+        let a_cell = truncate_ellipsis(a, w_author);
+        let id_cell = truncate_ellipsis(id, w_id);
+        let inst_cell = truncate_ellipsis(inst, w_installs);
+        let desc_cell = match max_desc {
+            Some(limit) if limit > 0 => truncate_ellipsis(desc, limit),
+            Some(_) => String::new(),
+            None => desc.clone(),
+        };
+        let _ = writeln!(
+            out,
+            "{p_cell:<w_provider$}  {a_cell:<w_author$}  {id_cell:<w_id$}  {inst_cell:>w_installs$}  {desc_cell}"
+        );
+    }
+    out
+}
+
 fn shorten_source(source: &str) -> String {
     skm_core::git::strip_url_scheme_and_credentials(source)
 }
@@ -1343,19 +1473,8 @@ async fn run(cli: Cli) -> Result<i32> {
             } else if hits.is_empty() {
                 println!("No matching skills found.");
             } else {
-                println!(
-                    "{:<12} {:<28} {:<24} DESCRIPTION",
-                    "PROVIDER", "SKILL ID", "NAME"
-                );
-                for hit in &hits {
-                    println!(
-                        "{:<12} {:<28} {:<24} {}",
-                        hit.provider_id,
-                        hit.entry.id,
-                        hit.entry.name,
-                        hit.entry.description.clone().unwrap_or_default()
-                    );
-                }
+                let term_width = detect_terminal_width();
+                print!("{}", format_search_table(&hits, term_width));
             }
             Ok(0)
         }
@@ -2884,6 +3003,67 @@ mod tests {
             format_sync_progress(&SyncProgress::ApplyingOps { total: 12 }),
             "Applying 12 change(s)..."
         );
+    }
+
+    #[test]
+    fn format_search_table_aligns_and_truncates_long_columns() {
+        use skm_core::registry::{RegistryEntry, RegistrySearchHit};
+
+        let hits = vec![
+            RegistrySearchHit {
+                provider_id: "community".into(),
+                entry: RegistryEntry {
+                    id: "anthropics/skills/pdf".into(),
+                    name: "pdf".into(),
+                    author: Some("anthropics".into()),
+                    description: Some("Read, merge, and extract PDF files cleanly.".into()),
+                    installs: Some(254_393),
+                    tags: vec![],
+                    source: "github:anthropics/skills".into(),
+                    subpath: None,
+                    default_ref: None,
+                },
+            },
+            RegistrySearchHit {
+                provider_id: "community".into(),
+                entry: RegistryEntry {
+                    id: "very-long-org-name/very-long-repository-name-here/extremely-long-skill-name".into(),
+                    name: "extremely-long-skill-name".into(),
+                    author: None,
+                    description: Some("A really long description that must truncate nicely on narrow terminals.".into()),
+                    installs: None,
+                    tags: vec![],
+                    source: "github:very-long-org-name/very-long-repository-name-here".into(),
+                    subpath: None,
+                    default_ref: None,
+                },
+            },
+        ];
+
+        let table = format_search_table(&hits, Some(90));
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "{table}");
+        // Header and both rows share the exact same column start for INSTALLS and DESCRIPTION.
+        let desc_col = lines[0]
+            .split("DESCRIPTION")
+            .next()
+            .unwrap()
+            .chars()
+            .count();
+        assert_eq!(
+            lines[1].split("Read,").next().unwrap().chars().count(),
+            desc_col,
+            "{table}"
+        );
+        assert_eq!(
+            lines[2].split("A really").next().unwrap().chars().count(),
+            desc_col,
+            "{table}"
+        );
+        assert!(lines[1].contains("anthropics"), "{table}");
+        assert!(lines[1].contains("254.4k"), "{table}");
+        assert!(lines[2].contains('…'), "{table}");
+        assert!(lines[2].chars().count() <= 90, "{table}");
     }
 
     #[test]

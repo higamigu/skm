@@ -612,6 +612,9 @@ enabled = true
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("beta-skill"), "stdout: {stdout}");
+    assert!(stdout.contains("AUTHOR"), "stdout: {stdout}");
+    assert!(stdout.contains("INSTALLS"), "stdout: {stdout}");
+    assert!(stdout.contains("DESCRIPTION"), "stdout: {stdout}");
 
     let out = env.skm(ws.path(), &["search", "does-not-exist"]);
     assert!(out.status.success());
