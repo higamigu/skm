@@ -1181,6 +1181,17 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default().fg(Color::Cyan),
                     ));
                 }
+                if let Some(marker) = e.trust_marker() {
+                    let color = if marker == "official" {
+                        Color::Cyan
+                    } else {
+                        Color::Green
+                    };
+                    spans.push(Span::styled(
+                        format!("  [{marker}]"),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ));
+                }
                 if let Some(installs) = e.installs {
                     spans.push(Span::styled(
                         format!("  [{}]", skm_core::registry::format_install_count(installs)),
@@ -3864,10 +3875,23 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
 
     for preview in &pending.previews {
         let clean_id = sanitize_remote_text(&preview.skill_id);
-        lines.push(Line::from(Span::styled(
+        let mut title_spans = vec![Span::styled(
             clean_id,
             Style::default().add_modifier(Modifier::BOLD),
-        )));
+        )];
+        if let Some(marker) = preview.trust_marker() {
+            title_spans.push(Span::styled(
+                format!("  [{marker}]"),
+                Style::default()
+                    .fg(if marker == "official" {
+                        Color::Cyan
+                    } else {
+                        Color::Green
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(title_spans));
         if let Some(author) = preview.author.as_deref().map(sanitize_remote_text) {
             let mut txt = format!("  Author: {author}");
             if let Some(n) = preview.installs {

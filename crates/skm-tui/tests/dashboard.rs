@@ -859,6 +859,7 @@ async fn registry_live_search_and_add_marks_registry_badge() {
             "name": "Remote Skill",
             "description": "From static catalog",
             "tags": ["test"],
+            "official": true,
             "source": bare.to_string_lossy(),
             "subpath": "skills/remote-skill",
             "default_ref": "main"
@@ -910,6 +911,7 @@ enabled = true
     assert_eq!(app.discover.results.len(), 1);
     assert_eq!(app.discover.results[0].entry.id, "remote-skill");
     let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("[official]"), "{screen}");
     assert!(screen.contains("testcat"));
     assert!(screen.contains("remote-skill"));
     assert!(screen.contains("From static catalog"), "{screen}");

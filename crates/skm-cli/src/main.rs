@@ -298,16 +298,21 @@ fn format_search_table(
                 .map(format_install_count)
                 .unwrap_or_else(|| "-".to_string());
             let leaf = e.id.rsplit('/').next().unwrap_or(&e.id);
+            let marker = e
+                .trust_marker()
+                .map(|m| format!("[{m}] "))
+                .unwrap_or_default();
             let desc = match e
                 .description
                 .as_deref()
                 .map(sanitize_remote_text)
                 .filter(|s| !s.is_empty())
             {
-                Some(d) => d,
+                Some(d) => format!("{marker}{d}"),
                 None if !e.name.trim().is_empty() && !e.name.eq_ignore_ascii_case(leaf) => {
-                    sanitize_remote_text(&e.name)
+                    format!("{marker}{}", sanitize_remote_text(&e.name))
                 }
+                None if !marker.is_empty() => marker.trim_end().to_string(),
                 None => "-".to_string(),
             };
             (provider, author, id, installs, desc)
@@ -3930,14 +3935,18 @@ fn format_install_previews(
     );
     for p in previews {
         let id = sanitize_remote_text(&p.skill_id);
+        let marker = p
+            .trust_marker()
+            .map(|m| format!(" [{m}]"))
+            .unwrap_or_default();
         let title = match p
             .name
             .as_deref()
             .map(sanitize_remote_text)
             .filter(|n| !n.is_empty() && n != &id)
         {
-            Some(name) => format!("{name} ({id})"),
-            None => id,
+            Some(name) => format!("{name} ({id}){marker}"),
+            None => format!("{id}{marker}"),
         };
         let _ = writeln!(out, "\n  Skill:  {}", ansi.bold(&title));
         if let Some(author) = p.author.as_deref().map(sanitize_remote_text) {
@@ -6194,6 +6203,8 @@ mod tests {
                     source: "github:anthropics/skills".into(),
                     subpath: None,
                     default_ref: None,
+                    verified: None,
+                    official: None,
                 },
             },
             RegistrySearchHit {
@@ -6208,6 +6219,8 @@ mod tests {
                     source: "github:very-long-org-name/very-long-repository-name-here".into(),
                     subpath: None,
                     default_ref: None,
+                    verified: None,
+                    official: None,
                 },
             },
         ];
@@ -6261,6 +6274,8 @@ mod tests {
                     source: "github:anthropics/skills".into(),
                     subpath: None,
                     default_ref: None,
+                    verified: None,
+                    official: None,
                 },
             })
             .collect::<Vec<_>>();
@@ -6382,6 +6397,8 @@ mod tests {
             subpath: None,
             resolved_commit: None,
             installs: None,
+            verified: None,
+            official: None,
             skill_md_preview: Some("# Demo".into()),
             skill_md_truncated: false,
             supporting_files: Vec::new(),

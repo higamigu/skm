@@ -547,6 +547,7 @@ fn registry_search_and_add_uses_static_catalog_references() {
                 "name": "Alpha Skill",
                 "description": "Alpha from catalog",
                 "tags": ["deploy"],
+                "official": true,
                 "source": toml_path(&bare),
                 "subpath": "skills/alpha-skill",
                 "default_ref": "main"
@@ -556,6 +557,7 @@ fn registry_search_and_add_uses_static_catalog_references() {
                 "name": "Beta Skill",
                 "description": "Beta from catalog",
                 "tags": ["review"],
+                "verified": true,
                 "source": toml_path(&bare),
                 "subpath": "skills/beta-skill",
                 "default_ref": "main"
@@ -607,7 +609,14 @@ enabled = true
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["provider_id"], "company");
     assert_eq!(hits[0]["entry"]["id"], "alpha-skill");
+    assert_eq!(hits[0]["entry"]["official"], true);
 
+    let out = env.skm(ws.path(), &["search", "alpha"]);
+    assert!(out.status.success());
+    let alpha_out = String::from_utf8_lossy(&out.stdout);
+    assert!(alpha_out.contains("[official]"), "{alpha_out}");
+
+    // Missing catalog descriptions fall back to SKILL.md frontmatter; verified marker is shown.
     let out = env.skm(ws.path(), &["search", "review"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
