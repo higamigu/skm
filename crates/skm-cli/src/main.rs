@@ -14,7 +14,7 @@ use skm_core::engine::{
 use skm_core::error::{Result, SkmError};
 use skm_core::import::{
     ImportPreview, ImportReport, ImportSelection, apply_import, filter_import_preview,
-    preview_import,
+    import_sync_resolutions, preview_import,
 };
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
@@ -1728,6 +1728,15 @@ fn run_sync_command(
             no_sync,
             json,
         } => {
+            if !global
+                && workspace_root.is_none()
+                && let Some(project_root) = detect_uninitialized_project_dir(&cwd, None)
+            {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no skm.toml found, but {} looks like a project; run `skm init` first or pass `--global` to scan global agent configs",
+                    project_root.display()
+                )));
+            }
             let engine = Engine::open(paths)?;
             let (scope, ws_buf) = if global {
                 (LedgerScope::Global, None)
@@ -1789,7 +1798,11 @@ fn run_sync_command(
                 std::io::stdin().read_line(&mut line)?;
                 let answer = line.trim().to_ascii_lowercase();
                 if answer != "y" && answer != "yes" {
-                    println!("Cancelled.");
+                    if json {
+                        eprintln!("Cancelled.");
+                    } else {
+                        println!("Cancelled.");
+                    }
                     return Ok(0);
                 }
             } else if !json {
@@ -1800,12 +1813,13 @@ fn run_sync_command(
             let report = apply_import(&engine, scope, ws, &preview, &ImportSelection::all())?;
             let mut skipped_conflicts = 0;
             if !no_sync && report.total() > 0 {
+                let conflict_resolutions = import_sync_resolutions(&engine, scope, ws, &preview)?;
                 let sync_report = run_sync_with_progress(
                     &engine,
                     scope,
                     ws,
                     &SyncOptions {
-                        adopt: true,
+                        conflict_resolutions,
                         ..Default::default()
                     },
                     true,
