@@ -489,6 +489,8 @@ pub struct InitProjectPreview {
     #[serde(default)]
     pub discovered_skills: Vec<DiscoveredInitSkill>,
     #[serde(default)]
+    pub declared_skill_ids: Vec<String>,
+    #[serde(default)]
     pub planned_ops: Vec<InitPlannedOp>,
     #[serde(default)]
     pub invalid_skill_ids: Vec<String>,
@@ -3818,21 +3820,17 @@ impl Engine {
     pub fn preview_init_project(&self, workspace_root: &Path) -> Result<InitProjectPreview> {
         let manifest_path = workspace_root.join("skm.toml");
         let manifest_exists = manifest_path.is_file();
-        let existing_manifest = if manifest_exists {
-            Manifest::load(&manifest_path).ok()
-        } else {
-            None
-        };
-        let declared_skill_ids: HashSet<String> = existing_manifest
-            .as_ref()
-            .map(|m| m.skills.keys().cloned().collect())
-            .unwrap_or_default();
+        // Resolve base + local (and cached presets) so preview reports manifest errors and
+        // matches the effective link mode and declared IDs that sync will use.
+        let resolved = self.resolved_manifest_cached(LedgerScope::Project, Some(workspace_root))?;
+        let declared_skill_ids: Vec<String> = resolved.skills.keys().cloned().collect();
+        let declared_set: HashSet<String> = declared_skill_ids.iter().cloned().collect();
         // `skm init` writes `link_mode = "isolated"` into a new manifest, so preview must
         // use that instead of the global deploy default; an existing manifest wins when set.
         let effective_link_mode = if manifest_exists {
-            existing_manifest
-                .as_ref()
-                .and_then(|m| m.project.link_mode)
+            resolved
+                .project
+                .link_mode
                 .unwrap_or(self.config.deploy.link_mode)
         } else {
             LinkMode::Isolated
@@ -3877,7 +3875,7 @@ impl Engine {
                         invalid_skill_ids.insert(skill_id);
                         continue;
                     }
-                    if declared_skill_ids.contains(&skill_id) {
+                    if declared_set.contains(&skill_id) {
                         continue;
                     }
                     discovered_by_id
@@ -3965,6 +3963,7 @@ impl Engine {
             active_agents,
             active_agent_names,
             discovered_skills,
+            declared_skill_ids,
             planned_ops,
             invalid_skill_ids: invalid_skill_ids.into_iter().collect(),
         })
@@ -4012,7 +4011,10 @@ impl Engine {
             let missing: Vec<&str> = ids
                 .iter()
                 .map(String::as_str)
-                .filter(|id| !preview.discovered_skills.iter().any(|s| s.skill_id == *id))
+                .filter(|id| {
+                    !preview.discovered_skills.iter().any(|s| s.skill_id == *id)
+                        && !preview.declared_skill_ids.iter().any(|d| d == *id)
+                })
                 .collect();
             if !missing.is_empty() {
                 return Err(SkmError::InvalidArgument(format!(
@@ -9720,21 +9722,94 @@ agents = ["claude"]
         assert!(manifest_str.contains("[skills.alpha]"), "{manifest_str}");
         assert!(!manifest_str.contains("[skills.beta]"), "{manifest_str}");
 
-        // Re-preview skips already-declared skills and still validates selections up front.
+        // Re-preview skips already-declared skills and treats explicit declared IDs as a no-op.
         let after = engine.preview_init_project(&ws).unwrap();
         assert_eq!(after.discovered_skills.len(), 1);
         assert_eq!(after.discovered_skills[0].skill_id, "beta");
-        let err = engine
+        assert!(after.declared_skill_ids.iter().any(|id| id == "alpha"));
+        let already = engine
             .init_project_with_selection(
                 &ws,
                 GitMode::LocalExclude,
                 Some("adopt"),
                 Some(&["alpha".to_string()]),
             )
+            .unwrap();
+        assert!(already.is_empty(), "{already:?}");
+        // Unknown IDs still fail clearly.
+        let err = engine
+            .init_project_with_selection(
+                &ws,
+                GitMode::LocalExclude,
+                Some("adopt"),
+                Some(&["nope".to_string()]),
+            )
             .unwrap_err();
         assert!(
             err.to_string().contains("unknown skill(s) to adopt"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn init_preview_uses_local_manifest_link_mode_override() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(ws.join(".claude/skills/alpha")).unwrap();
+        std::fs::write(
+            ws.join(".claude/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha\n---\n# Alpha\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\nlink_mode = \"isolated\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n[project]\nlink_mode = \"shared_root\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        let ops: Vec<_> = preview
+            .planned_ops
+            .iter()
+            .filter(|op| op.skill_id == "alpha")
+            .collect();
+        assert_eq!(ops.len(), 1, "{:?}", preview.planned_ops);
+        assert_eq!(ops[0].target_path, "./.agents/skills/alpha");
+        assert_eq!(ops[0].agent_ids, vec!["codex"]);
+        assert!(
+            !preview
+                .planned_ops
+                .iter()
+                .any(|op| op.target_path.contains(".codex/skills")),
+            "{:?}",
+            preview.planned_ops
+        );
+    }
+
+    #[test]
+    fn init_preview_propagates_malformed_manifest_error() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n[project\n").unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let err = engine.preview_init_project(&ws).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("skm.toml") || msg.to_ascii_lowercase().contains("toml"),
+            "{msg}"
         );
     }
 

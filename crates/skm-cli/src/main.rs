@@ -5017,7 +5017,10 @@ fn resolve_requested_init_skills(
     let missing: Vec<&str> = requested
         .iter()
         .map(String::as_str)
-        .filter(|id| !preview.discovered_skills.iter().any(|s| s.skill_id == *id))
+        .filter(|id| {
+            !preview.discovered_skills.iter().any(|s| s.skill_id == *id)
+                && !preview.declared_skill_ids.iter().any(|d| d == *id)
+        })
         .collect();
     if !missing.is_empty() {
         let found: Vec<&str> = preview
@@ -5037,7 +5040,8 @@ fn resolve_requested_init_skills(
     }
     let mut deduped = Vec::new();
     for id in requested {
-        if !deduped.contains(id) {
+        // Already-declared skills are already present in skm.toml, so requesting them is a no-op.
+        if preview.discovered_skills.iter().any(|s| &s.skill_id == id) && !deduped.contains(id) {
             deduped.push(id.clone());
         }
     }

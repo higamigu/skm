@@ -1347,6 +1347,15 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let manifest_raw = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(manifest_raw.contains("[skills.preexisting]"));
 
+    // Explicitly requesting an already-declared skill is a no-op, not an unknown-skill error.
+    let init_again = env.skm(ws.path(), &["init", "--skill", "preexisting", "--yes"]);
+    assert!(
+        init_again.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_again.stdout),
+        String::from_utf8_lossy(&init_again.stderr)
+    );
+
     // 2. `skm i` alias with repeatable `-s` adds multiple skills in one command
     let add_out = env.skm(
         ws.path(),
