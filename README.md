@@ -77,7 +77,8 @@ PowerShell and Elvish are supported by `skm completions <shell>` as well.
 ## Quick start
 
 ```bash
-# 1. Initialize project skm.toml (auto-adopts & syncs any existing project skills; pass --empty to skip)
+# 1. Initialize project skm.toml (previews discovered project skills and asks before adopting;
+#    non-interactively pass --yes to adopt all, --skill <id> to choose, or --empty to skip adoption)
 skm init
 
 # 2. Add a skill from GitHub shorthand, a pasted GitHub tree URL, a local path, or a registry
@@ -135,7 +136,7 @@ Common keys:
 | `s` | Open Diff & Apply / Conflict Resolution modal |
 | `u` | Undo last edit (re-syncs disk in Instant mode) |
 | `U` | Check upstream updates; press `U` again to apply available updates in-TUI |
-| `g` | Toggle Global vs. Project scope (prompts to initialize `skm.toml` if none exists) |
+| `g` | Toggle Global vs. Project scope (if no `skm.toml` exists, previews existing project skills before initializing) |
 | `r` | Refresh filesystem scan and SyncPlan |
 | `Tab` / `Shift+Tab` / `1`–`6` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
@@ -321,7 +322,7 @@ Layout summary:
 | Command | Description |
 |---|---|
 | `skm` | Launch TUI (falls back to `status` when not a TTY) |
-| `skm init` | Initialize project `skm.toml`, auto-adopting & syncing existing skills; `--empty`, `--from-existing [adopt\|import]`, `--git-mode`, `--no-sync` |
+| `skm init` | Initialize project `skm.toml`: previews discovered skills and prompts before adopting/syncing; `--dry-run`, `--yes`, `--skill <id>` (repeatable), `--empty`, `--from-existing [adopt\|import]`, `--git-mode`, `--no-sync` |
 | `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `-g`/`--global`, `-l`/`--local`, `--no-sync`, `--replace` (overwrite a skill ID already defined from a different source; prompts instead in a TTY) |
 | `skm remove <id>` (`rm`) | Unlink managed targets and remove from manifest; `-g`/`--global`, `-l`/`--local`, `--purge-store`, `-f`/`--force` |
 | `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |
@@ -386,7 +387,7 @@ Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `sk
 
 ## Glossary
 
-* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`).
+* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`). In a project folder without `skm.toml`, write commands warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` explicitly to skip the prompt/warning.
 * **Preset:** A shareable bundle (`preset.toml` in a Git repo) declaring a curated set of skills, MCP servers, or hooks so a team can install and update the same setup together.
 * **Registry:** A searchable catalog of skills (such as the public community index on `skills.sh` or a private `catalog.json` / `catalog.toml`) so you can search and install by name instead of full Git URLs.
 * **Linked / Copy / Shared (`●` / `◐` / `⫘`):** How a skill is placed into an agent's directory. **Linked** (`●`) creates a symlink (or Windows directory junction) to `skm`'s central store. **Copy** (`◐`) writes a managed copy of the files (used in `vendored` projects or when symlinks aren't supported). **Shared** (`⫘`) means an agent automatically sees a skill placed in a shared project folder (like `.agents/skills`) by another agent.

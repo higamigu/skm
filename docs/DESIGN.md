@@ -410,7 +410,7 @@ Running `skm` with no subcommands on an interactive TTY opens the dashboard.
 | `Space` | Toggle skill for focused agent (stages change, or applies immediately if `tui.instant_apply = true`) |
 | `a` | Toggle all agents for focused skill (or toggle undetected agents in Agents tab) |
 | `Tab` / `1-4` | Switch top-level tabs |
-| `g` | Toggle Global vs. Project scope (when inside a workspace) |
+| `g` | Toggle Global vs. Project scope (when inside a workspace); outside one, previews existing project skills before creating `skm.toml` |
 | `s` | Open Diff & Apply modal for staged `SyncPlan` |
 | `u` | Undo last staged toggle (`U` to check upstream updates) |
 | `/` | Fuzzy filter active list |
@@ -436,7 +436,7 @@ Every TUI capability has a scriptable CLI counterpart executing the exact same `
 | `skm status` | Show desired vs. actual matrix and drift/conflict summary | `--scope`, `--json` |
 | `skm agents` | List agents, detection states, matched probes, and resolved paths | `--all`, `--pin <id>`, `--ignore <id>`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter validity, and duplicate roots | `--fix`, `--json` |
-| `skm init` | Scaffold a project-local `skm.toml` (optionally adopting existing skills) | `--from-existing`, `--git-mode <mode>` |
+| `skm init` | Scaffold a project-local `skm.toml` (previews and confirms adoption of existing skills) | `--from-existing`, `--dry-run`, `--yes`, `--skill <id>`, `--empty`, `--git-mode <mode>` |
 
 ### Exit Codes (CI & Automation Contract)
 * `0` — Success / in sync.
