@@ -199,7 +199,10 @@ pub fn validate_mcp_secrets(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
             }
             let (value_idx, value) = if let Some((vidx, value)) = inline_value {
                 (vidx, Some(value))
-            } else if let Some(next) = args.get(idx + 1).filter(|v| !v.starts_with('-')) {
+            } else if let Some(next) = args
+                .get(idx + 1)
+                .filter(|v| !v.starts_with('-') && !looks_like_non_secret_flag_value(v))
+            {
                 (idx + 1, Some(next.as_str()))
             } else {
                 (idx, None)
@@ -222,7 +225,35 @@ pub fn validate_mcp_secrets(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
 
 fn is_sensitive_flag(raw_flag: &str) -> bool {
     let flag = raw_flag.trim().trim_start_matches('-');
-    !flag.is_empty() && !flag.contains(char::is_whitespace) && is_sensitive_key(flag)
+    if flag.is_empty() || flag.contains(char::is_whitespace) {
+        return false;
+    }
+    let normalized = flag.to_ascii_lowercase().replace('_', "-");
+    if normalized.starts_with("no-") {
+        return false;
+    }
+    // Flags that point at a file/env/mode/type are not raw secret values themselves.
+    const NON_SECRET_SUFFIXES: &[&str] = &[
+        "-file", "-path", "-dir", "-env", "-var", "-stdin", "-cmd", "-mode", "-type", "-url-env",
+    ];
+    if NON_SECRET_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+    {
+        return false;
+    }
+    is_sensitive_key(flag)
+}
+
+fn looks_like_non_secret_flag_value(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with('/')
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('~')
+        || [".js", ".py", ".sh", ".mjs", ".cjs", ".ts"]
+            .iter()
+            .any(|ext| value.ends_with(ext))
 }
 
 /// Formats a stdio MCP command line for display with sensitive flag values and raw secret
@@ -240,7 +271,10 @@ pub fn redact_mcp_command_line(command: Option<&str>, args: Option<&[String]>) -
         if redact_next {
             redact_next = false;
             if !arg.starts_with('-') {
-                out.push(redact_arg_value(arg, true));
+                out.push(redact_arg_value(
+                    arg,
+                    !looks_like_non_secret_flag_value(arg),
+                ));
                 continue;
             }
         }
@@ -1374,6 +1408,26 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_mcp_spec("svc", &env_ref_arg_spec).is_ok());
+        for safe_args in [
+            vec!["--token-file", "/etc/creds/token"],
+            vec!["--password-file", "./secret.txt"],
+            vec!["--credentials-path", "~/.config/creds"],
+            vec!["--github-token-env", "GITHUB_TOKEN"],
+            vec!["--auth-mode", "oauth"],
+            vec!["--password-stdin", "server.js"],
+            vec!["--no-auth"],
+        ] {
+            let spec = McpServerSpec {
+                transport: Some(McpTransport::Stdio),
+                command: Some("my-server".into()),
+                args: Some(safe_args.iter().map(|s| s.to_string()).collect()),
+                ..Default::default()
+            };
+            assert!(
+                validate_mcp_spec("svc", &spec).is_ok(),
+                "safe flags rejected: {safe_args:?}"
+            );
+        }
         let redacted = redact_mcp_command_line(
             Some("my-server"),
             Some(&[

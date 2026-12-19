@@ -24,7 +24,7 @@ futures-util = "0.3"
 junction = "1"
 libc = "0.2"
 ratatui = "0.29"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yml = "0.0.12"

@@ -2134,6 +2134,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::registry::sanitize_remote_text;
     let block = Block::bordered().title(" Hook Details (p) ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2155,23 +2156,23 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             let badge = if matches!(kind.as_str(), "hook" | "hook recipe") {
                 "[recipe]".to_string()
             } else {
-                format!("[{kind}]")
+                format!("[{}]", sanitize_remote_text(&kind))
             };
             lines.push(Line::from(vec![
                 Span::styled(
-                    recipe.descriptor.display_name().to_string(),
+                    sanitize_remote_text(recipe.descriptor.display_name()),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
                 Span::styled(badge, Style::default().fg(Color::Magenta)),
             ]));
             if let Some(desc) = &recipe.descriptor.description {
-                lines.push(Line::from(desc.clone()));
+                lines.push(Line::from(sanitize_remote_text(desc)));
             }
             if !recipe.descriptor.provides.is_empty() {
                 lines.push(Line::from(format!(
                     "provides: {}",
-                    recipe.descriptor.provides.join(", ")
+                    sanitize_remote_text(&recipe.descriptor.provides.join(", "))
                 )));
             }
             let bin_line = match &recipe.binary_path {
@@ -2244,11 +2245,11 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                         row.recipe_category.as_deref(),
                         &row.recipe_provides,
                     );
-                    lines.push(Line::from(format!("kind: {kind}")));
+                    lines.push(Line::from(format!("kind: {}", sanitize_remote_text(&kind))));
                     if !row.recipe_provides.is_empty() {
                         lines.push(Line::from(format!(
                             "provides: {}",
-                            row.recipe_provides.join(", ")
+                            sanitize_remote_text(&row.recipe_provides.join(", "))
                         )));
                     }
                     if let Some(bin) = &row.binary {

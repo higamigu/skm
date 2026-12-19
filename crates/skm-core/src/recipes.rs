@@ -293,6 +293,9 @@ impl RecipeDescriptor {
 
     pub fn uninstall_command_for_agent(&self, scope: LedgerScope, agent_id: &str) -> Vec<String> {
         if let Some(cfg) = self.agents.get(agent_id) {
+            if cfg.global_only && scope != LedgerScope::Global {
+                return Vec::new();
+            }
             let cmd = cfg.uninstall_command_for(scope);
             if !cmd.is_empty() {
                 return cmd;

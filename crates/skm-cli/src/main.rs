@@ -2939,11 +2939,15 @@ fn run_sync_command(
                                 .as_deref()
                                 .or(h.detected_version.as_deref())
                                 .unwrap_or("-");
-                            let kind = r.descriptor.kind_label();
+                            let kind = skm_core::registry::sanitize_remote_text(
+                                &r.descriptor.kind_label(),
+                            );
                             let provides = if r.descriptor.provides.is_empty() {
                                 "-".to_string()
                             } else {
-                                r.descriptor.provides.join(", ")
+                                skm_core::registry::sanitize_remote_text(
+                                    &r.descriptor.provides.join(", "),
+                                )
                             };
                             println!(
                                 "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} {}",
@@ -4568,48 +4572,81 @@ fn confirm_new_recipe_installs(
             command,
             agent_ids,
             touches,
+            content_hash,
+            managed_key,
             ..
         } = op
         else {
             continue;
         };
-        let recorded = ledger
+        let legacy_key = format!("recipe:{hook_id}");
+        let entries: Vec<_> = ledger
             .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
             .into_iter()
-            .any(|entry| {
+            .filter(|entry| {
                 entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
-            });
+            })
+            .collect();
+        let recorded = entries.iter().any(|entry| {
+            if let Some(mk) = managed_key {
+                if entry.managed_key.as_deref() == Some(mk.as_str()) {
+                    return entry.content_hash == content_hash.as_str();
+                }
+                if mk != &legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
+                    return entry.agent_ids.is_empty()
+                        || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
+                }
+                false
+            } else {
+                entry.content_hash == content_hash.as_str()
+            }
+        });
         if recorded {
             continue;
         }
-        let mut preview = engine.preview_recipe_action(
+        let mut preview = skm_core::engine::RecipeActionPreview {
+            recipe_id: recipe_id.clone(),
+            display_name: recipe_id.clone(),
+            binary: binary.clone(),
+            action: RecipeAction::Install,
             scope,
-            workspace_root,
-            recipe_id,
-            RecipeAction::Install,
-        )?;
-        preview.binary = binary.clone();
-        preview.steps = vec![skm_core::engine::RecipeStepPreview {
-            agent_ids: agent_ids.clone(),
-            command: command.clone(),
+            steps: vec![skm_core::engine::RecipeStepPreview {
+                agent_ids: agent_ids.clone(),
+                command: command.clone(),
+                touches: touches.clone(),
+            }],
             touches: touches.clone(),
-        }];
-        preview.touches = touches.clone();
+            category: None,
+            provides: Vec::new(),
+            dry_run_output: None,
+            undo_note: "Note: this external program edits agent config directly. Removing the hook later (or pressing `u` in TUI Instant mode) runs the recipe's uninstall command, which may not revert manual edits.".to_string(),
+        };
+        if !yes
+            && let Ok(rich) = engine.preview_recipe_action(
+                scope,
+                workspace_root,
+                recipe_id,
+                RecipeAction::Install,
+            )
+        {
+            preview.display_name = rich.display_name;
+            preview.category = rich.category;
+            preview.provides = rich.provides;
+            preview.dry_run_output = rich.dry_run_output;
+        }
         previews.push(preview);
     }
     if previews.is_empty() || yes {
         return Ok(true);
     }
-    if !json {
-        let ansi = Ansi::stderr();
-        for preview in &previews {
-            eprint!("{}", format_recipe_action_preview(preview, &ansi));
-            eprintln!();
-        }
+    let ansi = Ansi::stderr();
+    for preview in &previews {
+        eprint!("{}", format_recipe_action_preview(preview, &ansi));
+        eprintln!();
     }
-    if !interactive {
+    if !interactive || json {
         return Err(SkmError::InvalidArgument(format!(
-            "confirmation required before sync runs {} newly configured recipe install(s); review the preview above and re-run with `--yes` to allow them",
+            "confirmation required before sync runs {} newly configured or changed recipe install(s); review the preview above and re-run with `--yes` to allow them",
             previews.len()
         )));
     }
