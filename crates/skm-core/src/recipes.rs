@@ -47,6 +47,9 @@ pub struct RecipeAgentCommands {
     /// labeling unrelated user hooks that invoke the same binary.
     #[serde(default)]
     pub hook_command_prefix: Option<String>,
+    /// Tool only supports global-scope installation for this agent; skip project-scope sync.
+    #[serde(default)]
+    pub global_only: bool,
 }
 
 impl RecipeAgentCommands {
@@ -189,6 +192,25 @@ impl RecipeDescriptor {
         !self.agents.is_empty()
     }
 
+    /// Whether this recipe can actually run for `agent_id` in `scope` (some tools only
+    /// support global installation for certain agents).
+    pub fn supports_agent_in_scope(&self, agent_id: &str, scope: LedgerScope) -> bool {
+        if !self.supports_agent(agent_id) {
+            return false;
+        }
+        if self.uses_per_agent_commands() {
+            !self.install_command_for_agent(scope, agent_id).is_empty()
+        } else {
+            true
+        }
+    }
+
+    /// True when the recipe supports an agent globally but has no project-scope command for it.
+    pub fn is_global_only_for_agent(&self, agent_id: &str) -> bool {
+        self.supports_agent_in_scope(agent_id, LedgerScope::Global)
+            && !self.supports_agent_in_scope(agent_id, LedgerScope::Project)
+    }
+
     pub fn install_command_for(&self, scope: LedgerScope) -> Vec<String> {
         match scope {
             LedgerScope::Global => self
@@ -206,6 +228,9 @@ impl RecipeDescriptor {
 
     pub fn install_command_for_agent(&self, scope: LedgerScope, agent_id: &str) -> Vec<String> {
         if let Some(cfg) = self.agents.get(agent_id) {
+            if cfg.global_only && scope != LedgerScope::Global {
+                return Vec::new();
+            }
             let cmd = cfg.install_command_for(scope);
             if !cmd.is_empty() {
                 return cmd;
@@ -985,6 +1010,18 @@ project_status_cmd = ["sh", "-c", "echo 'not installed in project'; exit 1"]
             rtk.install_command_for_agent(LedgerScope::Global, "opencode"),
             vec!["rtk", "init", "--global", "--opencode", "--auto-patch"]
         );
+        assert!(rtk.is_global_only_for_agent("opencode"));
+        assert!(rtk.is_global_only_for_agent("cursor"));
+        assert!(
+            rtk.install_command_for_agent(LedgerScope::Project, "opencode")
+                .is_empty()
+        );
+        assert!(
+            rtk.install_command_for_agent(LedgerScope::Project, "cursor")
+                .is_empty()
+        );
+        assert!(!rtk.supports_agent_in_scope("opencode", LedgerScope::Project));
+        assert!(!rtk.supports_agent_in_scope("cursor", LedgerScope::Project));
         assert_eq!(
             rtk.install_command_for_agent(LedgerScope::Global, "agy"),
             vec!["rtk", "init", "--global", "--agent", "antigravity"]

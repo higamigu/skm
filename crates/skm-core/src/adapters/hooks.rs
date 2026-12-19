@@ -414,9 +414,27 @@ impl ArtifactAdapter for HookAdapter {
                     let (desc, binary_path) =
                         resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
 
+                    if ctx.scope == LedgerScope::Project {
+                        for agent_id in matched_agents
+                            .iter()
+                            .filter(|id| desc.is_global_only_for_agent(id))
+                        {
+                            ops.push(SyncOp::Notice {
+                                artifact_kind: ArtifactKind::Hook,
+                                artifact_id: hook_id.clone(),
+                                agent_id: agent_id.clone(),
+                                code: "recipe_global_only".into(),
+                                message: format!(
+                                    "recipe '{}' is global-only for agent '{}'; skipping project-scope install (enable it in Global scope instead)",
+                                    desc.id, agent_id
+                                ),
+                            });
+                        }
+                    }
+
                     let all_supported_agents: Vec<String> = matched_agents
                         .iter()
-                        .filter(|id| desc.supports_agent(id))
+                        .filter(|id| desc.supports_agent_in_scope(id, ctx.scope))
                         .cloned()
                         .collect();
                     let mut supported_agents = all_supported_agents.clone();

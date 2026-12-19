@@ -2144,7 +2144,7 @@ impl Engine {
                         }
                         if resolved_recipe
                             .as_ref()
-                            .is_some_and(|(d, _)| !d.supports_agent(agent.id()))
+                            .is_some_and(|(d, _)| !d.supports_agent_in_scope(agent.id(), scope))
                         {
                             continue;
                         }
@@ -2175,9 +2175,9 @@ impl Engine {
                         for agent in &visible_agents {
                             if entry.agents.matches(agent.id())
                                 && agent.state.included_in_sync()
-                                && resolved_recipe
-                                    .as_ref()
-                                    .is_none_or(|(d, _)| d.supports_agent(agent.id()))
+                                && resolved_recipe.as_ref().is_none_or(|(d, _)| {
+                                    d.supports_agent_in_scope(agent.id(), scope)
+                                })
                             {
                                 desired_hook_keys.insert((
                                     target.clone(),
@@ -2196,7 +2196,7 @@ impl Engine {
                             HookCellStatus::Off
                         } else if resolved_recipe
                             .as_ref()
-                            .is_some_and(|(d, _)| !d.supports_agent(agent.id()))
+                            .is_some_and(|(d, _)| !d.supports_agent_in_scope(agent.id(), scope))
                         {
                             HookCellStatus::UnsupportedDriver
                         } else if recipe_conflict {
@@ -3064,7 +3064,9 @@ impl Engine {
         let probed = probe_agents(&self.paths, &self.config, workspace_root)?;
         let supported_active: Vec<String> = probed
             .iter()
-            .filter(|a| a.state.included_in_sync() && desc.supports_agent(&a.descriptor.id))
+            .filter(|a| {
+                a.state.included_in_sync() && desc.supports_agent_in_scope(&a.descriptor.id, scope)
+            })
             .map(|a| a.descriptor.id.clone())
             .collect();
 
@@ -10565,6 +10567,84 @@ agents = ["claude"]
         assert_eq!(
             global_prev.steps[0].command,
             vec![tool.to_string(), "uninstall-global".to_string()]
+        );
+    }
+
+    #[test]
+    fn project_sync_notices_global_only_recipe_agents_without_failing() {
+        let (tmp, paths) = test_env();
+        let recipes_dir = paths.user_recipes_dir();
+        std::fs::create_dir_all(&recipes_dir).unwrap();
+        std::fs::write(
+            recipes_dir.join("globalonly.toml"),
+            r#"
+schema_version = 1
+id = "globalonly"
+name = "Global Only Tool"
+binary = "sh"
+supported_agents = ["claude"]
+
+[agents.claude]
+global_install_cmd = ["sh", "-c", "true"]
+global_uninstall_cmd = ["sh", "-c", "true"]
+"#,
+        )
+        .unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[hooks.globalonly]\nkind = \"recipe\"\nrecipe = \"globalonly\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            report.plan.ops.iter().any(|op| matches!(
+                op,
+                SyncOp::Notice { code, agent_id, .. }
+                    if code == "recipe_global_only" && agent_id == "claude"
+            )),
+            "{:?}",
+            report.plan.ops
+        );
+        assert!(
+            !report
+                .plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::RunHookRecipe { .. })),
+            "{:?}",
+            report.plan.ops
+        );
+    }
+
+    #[test]
+    fn preview_recipe_action_excludes_project_global_only_rtk_agents() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"cursor\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"codex\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine
+            .preview_recipe_action(
+                LedgerScope::Project,
+                Some(&ws),
+                "rtk",
+                RecipeAction::Install,
+            )
+            .unwrap();
+        assert!(
+            preview.steps.is_empty(),
+            "global-only agents must not get project rtk steps: {:?}",
+            preview.steps
         );
     }
 
