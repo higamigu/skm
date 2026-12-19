@@ -272,6 +272,13 @@ pub enum Command {
         request_id: u64,
         query: String,
     },
+    PreviewRegistrySkill {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        provider_id: String,
+        entry: RegistryEntry,
+    },
     DiscoverSource {
         request_id: u64,
         scope: LedgerScope,
@@ -403,6 +410,10 @@ pub enum Event {
         query: String,
         result: Result<Vec<RegistrySearchHit>, String>,
     },
+    RegistrySkillPreviewed {
+        request_id: u64,
+        result: Result<skm_core::security::SkillInstallPreview, String>,
+    },
     SourceDiscovered {
         request_id: u64,
         source: String,
@@ -479,6 +490,7 @@ fn is_concurrent_read_command(cmd: &Command) -> bool {
     matches!(
         cmd,
         Command::SearchRegistries { .. }
+            | Command::PreviewRegistrySkill { .. }
             | Command::DiscoverSource { .. }
             | Command::CheckUpdates { .. }
             | Command::PreviewUpdates { .. }
@@ -872,6 +884,46 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 query: query_copy,
                 result,
             }]
+        }
+        Command::PreviewRegistrySkill {
+            request_id,
+            scope,
+            workspace_root,
+            provider_id,
+            entry,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths).map_err(|e| e.to_string())?;
+                let is_public = engine
+                    .config
+                    .registries
+                    .sources
+                    .iter()
+                    .find(|s| s.id == provider_id)
+                    .is_some_and(|s| {
+                        skm_core::registry::classify_provider_kind(s)
+                            == skm_core::registry::RegistryProviderKind::Community
+                    });
+                let mut plan = engine
+                    .plan_add_registry_skill(
+                        scope,
+                        workspace_root.as_deref(),
+                        &provider_id,
+                        &entry,
+                        false,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let previews = engine
+                    .preview_skill_add_plan(&mut plan, Some(&entry), is_public)
+                    .map_err(|e| e.to_string())?;
+                previews
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "no preview available".to_string())
+            })
+            .await;
+            vec![Event::RegistrySkillPreviewed { request_id, result }]
         }
         Command::DiscoverSource {
             request_id,

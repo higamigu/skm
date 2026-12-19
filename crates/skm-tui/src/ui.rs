@@ -1084,6 +1084,8 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(4),
     ])
     .split(area);
+    let body_split = split_with_preview(chunks[1], app.preview_visible);
+    let results_area = body_split.grid;
 
     let search_focused = app.discover.focus == DiscoverFocus::Search;
     let search_title = if area.width >= 76 {
@@ -1116,8 +1118,8 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
         results_title = format!(" Results — {} adding… ", spinner(app));
     }
     let results_block = Block::bordered().title(results_title);
-    let results_inner = results_block.inner(chunks[1]);
-    frame.render_widget(results_block, chunks[1]);
+    let results_inner = results_block.inner(results_area);
+    frame.render_widget(results_block, results_area);
     if let Some(err) = &app.discover.search_error {
         frame.render_widget(
             Paragraph::new(format!("Search error: {err}"))
@@ -1231,6 +1233,167 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Text::from(source_lines)).block(source_block),
         chunks[2],
     );
+    if let Some(preview_area) = body_split.preview {
+        render_discover_preview(frame, app, preview_area);
+    }
+    if let Some(hint_area) = body_split.hidden_hint {
+        render_preview_hidden_hint(frame, hint_area);
+    }
+}
+
+fn render_discover_preview(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::registry::sanitize_remote_text;
+    let block = Block::bordered().title(" Skill Preview (Ctrl+P) ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(hit) = app.discover.results.get(
+        app.discover
+            .selected_result
+            .min(app.discover.results.len().saturating_sub(1)),
+    ) else {
+        frame.render_widget(
+            Paragraph::new(
+                "No result selected.\nPick a starter search or type a keyword; metadata and SKILL.md preview appear here before installing.",
+            )
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    };
+    let e = &hit.entry;
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                sanitize_remote_text(&e.name),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            if let Some(marker) = e.trust_marker() {
+                Span::styled(
+                    format!("  [{marker}]"),
+                    Style::default()
+                        .fg(if marker == "official" {
+                            Color::Cyan
+                        } else {
+                            Color::Green
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("")
+            },
+        ]),
+        Line::from(Span::styled(
+            format!("id: {}", sanitize_remote_text(&e.id)),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(Span::styled(
+            format!("provider: {}", sanitize_remote_text(&hit.provider_id)),
+            Style::default().fg(Color::Magenta),
+        )),
+    ];
+    if let Some(author) = e.display_author() {
+        lines.push(Line::from(Span::styled(
+            format!("author: {}", sanitize_remote_text(&author)),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "source: {}",
+            sanitize_remote_text(&format_readable_source(&e.source))
+        ),
+        Style::default().fg(Color::Gray),
+    )));
+    if let Some(desc) = e
+        .description
+        .as_deref()
+        .map(sanitize_remote_text)
+        .filter(|d| !d.is_empty())
+    {
+        for line in wrap_text_lines(&desc, inner.width.saturating_sub(2) as usize, 4) {
+            lines.push(Line::from(line));
+        }
+    }
+    if app.discover.preview_loading {
+        lines.push(Line::from(Span::styled(
+            "Loading SKILL.md preview…",
+            Style::default().fg(Color::Yellow),
+        )));
+    } else if let Some(err) = &app.discover.preview_error {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "SKILL.md preview unavailable: {}",
+                sanitize_remote_text(err)
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if let Some(preview) = &app.discover.preview {
+        if let Some(md) = &preview.skill_md_preview {
+            lines.push(Line::from(Span::styled(
+                "── SKILL.md preview ──",
+                Style::default().fg(Color::DarkGray),
+            )));
+            for line in skm_core::registry::sanitize_terminal_multiline(md)
+                .lines()
+                .take(14)
+            {
+                lines.push(Line::from(line.to_string()));
+            }
+            if preview.skill_md_truncated {
+                lines.push(Line::from(Span::styled(
+                    "… (truncated; press Enter to install or inspect source)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        if !preview.risks.is_empty() {
+            let count = preview.risks.len() + preview.risks_truncated;
+            lines.push(Line::from(Span::styled(
+                format!("Security warnings: {count} (review on Enter)"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter: install selected result · Ctrl+P: toggle preview",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Undo: press u on Matrix after install (session-only history)",
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn wrap_text_lines(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    lines
 }
 
 fn focus_border(focused: bool) -> Style {
@@ -2362,6 +2525,7 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
                 "Type query/URL",
                 "↑/↓ select",
                 "Enter add",
+                "Ctrl+p preview",
                 "Ctrl+u source",
                 "Tab/Alt+1-6 tabs",
             ],
@@ -2570,6 +2734,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  m                  Toggle Instant apply vs Staged review mode"),
         Line::from("  s                  Open Diff & Apply / Conflict Resolution modal"),
         Line::from("  u / U              Undo last edit / check or apply upstream updates"),
+        Line::from(
+            "                     Undo history is in-memory for this session (cleared on quit)",
+        ),
         Line::from("  r                  Re-scan filesystem & recompute SyncPlan"),
         Line::from("  ? / q              Toggle this help overlay / quit"),
         Line::from(""),
@@ -2585,6 +2752,8 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
             "  Type + Enter       Search registries or paste owner/repo, URL, ./path, preset:<url>",
         ),
         Line::from("  Up/Down / Ctrl+u   Select result / toggle Search vs Direct Source input"),
+        Line::from("  Ctrl+p             Toggle pre-install preview (metadata + SKILL.md)"),
+        Line::from("  After install      Press u on Matrix to undo (session-only history)"),
         Line::from("  Esc                Clear input or return to Matrix"),
         Line::from("  Picker: j/k        Move through discovered skills"),
         Line::from("  Picker: Space / a  Toggle skill / select or deselect all"),
