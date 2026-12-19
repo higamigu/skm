@@ -4013,6 +4013,22 @@ ignored = ["agy", "cursor", "opencode", "pi"]
     init_git_workspace(ws.path());
     make_skill(ws.path(), "alpha");
     make_skill(ws.path(), "beta");
+
+    // `--dry-run` validates and filters --skill before returning, without writing.
+    let dry = env.skm(ws.path(), &["init", "--dry-run", "--skill", "alpha"]);
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("alpha"), "{dry_stdout}");
+    assert!(!dry_stdout.contains("beta"), "{dry_stdout}");
+    assert!(!ws.path().join("skm.toml").exists());
+    let dry_bad = env.skm(ws.path(), &["init", "--dry-run", "--skill", "nope"]);
+    assert_eq!(dry_bad.status.code(), Some(3));
+    assert!(!ws.path().join("skm.toml").exists());
+
     let out = env.skm(ws.path(), &["init", "--skill", "alpha"]);
     assert!(
         out.status.success(),
@@ -4035,11 +4051,15 @@ ignored = ["agy", "cursor", "opencode", "pi"]
         "unselected skill must not sync"
     );
 
-    // Unknown --skill IDs fail before writing anything.
-    let bad = env.skm(ws.path(), &["init", "--skill", "does-not-exist"]);
+    // Unknown --skill IDs fail before writing anything (fresh project, no skm.toml).
+    let ws_bad = TempDir::new().unwrap();
+    init_git_workspace(ws_bad.path());
+    make_skill(ws_bad.path(), "alpha");
+    let bad = env.skm(ws_bad.path(), &["init", "--skill", "does-not-exist"]);
     assert_eq!(bad.status.code(), Some(3));
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(bad_err.contains("unknown skill"), "{bad_err}");
+    assert!(!ws_bad.path().join("skm.toml").exists());
 
     // 2. `--empty` skips adoption but creates the manifest.
     let ws_empty = TempDir::new().unwrap();
@@ -4073,6 +4093,17 @@ ignored = ["agy", "cursor", "opencode", "pi"]
         manifest_explicit.contains("[skills.alpha]"),
         "{manifest_explicit}"
     );
+
+    // Re-running init skips already-declared skills and is a non-interactive no-op (no exit 3,
+    // no manifest rewrite or re-adoption).
+    let rerun = env.skm(ws_explicit.path(), &["init"]);
+    assert!(
+        rerun.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let manifest_rerun = std::fs::read_to_string(ws_explicit.path().join("skm.toml")).unwrap();
+    assert_eq!(manifest_rerun, manifest_explicit);
 }
 
 #[test]

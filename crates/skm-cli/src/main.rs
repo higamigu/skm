@@ -1173,6 +1173,8 @@ async fn run_add_command(
         workspace_root.as_deref(),
         &cwd,
         interactive,
+        true,
+        yes,
     )?
     else {
         println!("Cancelled.");
@@ -1467,9 +1469,25 @@ fn run_sync_command(
                 Some(engine.preview_init_project(&cwd)?)
             };
 
+            let requested_skills: Option<Vec<String>> = match &preview {
+                Some(p) if !skills.is_empty() => Some(resolve_requested_init_skills(p, &skills)?),
+                _ => None,
+            };
             if dry_run {
                 match &preview {
-                    Some(p) => print!("{}", format_init_preview(&engine, p, &ansi)),
+                    Some(p) => {
+                        let filtered;
+                        let shown = if let Some(ids) = &requested_skills {
+                            let mut f = p.clone();
+                            f.discovered_skills.retain(|s| ids.contains(&s.skill_id));
+                            f.planned_ops.retain(|op| ids.contains(&op.skill_id));
+                            filtered = f;
+                            &filtered
+                        } else {
+                            p
+                        };
+                        print!("{}", format_init_preview(shown, &ansi));
+                    }
                     None => println!(
                         "{}",
                         ansi.dim(&format!(
@@ -1482,63 +1500,32 @@ fn run_sync_command(
             }
 
             let mut skip_adoption = empty;
-            let mut selected_skills: Option<Vec<String>> = None;
+            let mut selected_skills: Vec<String> = Vec::new();
             if let Some(preview) = &preview {
                 if !preview.discovered_skills.is_empty() || !skills.is_empty() {
-                    print!("{}", format_init_preview(&engine, preview, &ansi));
+                    print!("{}", format_init_preview(preview, &ansi));
                 }
-                if !skills.is_empty() {
-                    let missing: Vec<&str> = skills
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|id| !preview.discovered_skills.iter().any(|s| s.skill_id == *id))
-                        .collect();
-                    if !missing.is_empty() {
-                        let found: Vec<&str> = preview
-                            .discovered_skills
-                            .iter()
-                            .map(|s| s.skill_id.as_str())
-                            .collect();
-                        return Err(SkmError::InvalidArgument(format!(
-                            "unknown skill(s) to adopt: {} (discovered: {})",
-                            missing.join(", "),
-                            if found.is_empty() {
-                                "none".to_string()
-                            } else {
-                                found.join(", ")
-                            }
-                        )));
-                    }
-                    let mut deduped = Vec::new();
-                    for id in &skills {
-                        if !deduped.contains(id) {
-                            deduped.push(id.clone());
-                        }
-                    }
-                    selected_skills = Some(deduped);
+                if let Some(ids) = requested_skills {
+                    selected_skills = ids;
                 } else if !preview.discovered_skills.is_empty() {
                     let explicit_from_existing = from_existing.is_some();
                     if yes || explicit_from_existing {
                         // Explicit opt-in: adopt the exact set shown in the preview.
-                        selected_skills = Some(
-                            preview
-                                .discovered_skills
-                                .iter()
-                                .map(|s| s.skill_id.clone())
-                                .collect(),
-                        );
+                        selected_skills = preview
+                            .discovered_skills
+                            .iter()
+                            .map(|s| s.skill_id.clone())
+                            .collect();
                     } else if interactive {
-                        match prompt_init_adoption(preview)? {
+                        match prompt_init_adoption(preview, !no_sync)? {
                             InitAdoption::AdoptAll => {
-                                selected_skills = Some(
-                                    preview
-                                        .discovered_skills
-                                        .iter()
-                                        .map(|s| s.skill_id.clone())
-                                        .collect(),
-                                );
+                                selected_skills = preview
+                                    .discovered_skills
+                                    .iter()
+                                    .map(|s| s.skill_id.clone())
+                                    .collect();
                             }
-                            InitAdoption::Adopt(ids) => selected_skills = Some(ids),
+                            InitAdoption::Adopt(ids) => selected_skills = ids,
                             InitAdoption::Empty => skip_adoption = true,
                             InitAdoption::Cancel => {
                                 println!("Cancelled.");
@@ -1554,19 +1541,16 @@ fn run_sync_command(
                 }
             }
 
-            let effective_existing = if skip_adoption {
-                None
+            let added = if skip_adoption {
+                engine.init_project(&cwd, git_mode.into(), None)?
             } else {
-                Some(from_existing.as_deref().unwrap_or("adopt"))
-            };
-            let added = match &selected_skills {
-                Some(ids) => engine.init_project_with_selection(
+                let mode = from_existing.as_deref().unwrap_or("adopt");
+                engine.init_project_with_selection(
                     &cwd,
                     git_mode.into(),
-                    effective_existing,
-                    Some(ids),
-                )?,
-                None => engine.init_project(&cwd, git_mode.into(), effective_existing)?,
+                    Some(mode),
+                    Some(&selected_skills),
+                )?
             };
             println!(
                 "{} {}",
@@ -1671,6 +1655,8 @@ fn run_sync_command(
                 workspace_root.as_deref(),
                 &cwd,
                 interactive,
+                false,
+                false,
             )?
             else {
                 println!("Cancelled.");
@@ -1729,6 +1715,8 @@ fn run_sync_command(
                 workspace_root.as_deref(),
                 &cwd,
                 interactive,
+                false,
+                false,
             )?
             else {
                 println!("Cancelled.");
@@ -1792,6 +1780,8 @@ fn run_sync_command(
                 workspace_root.as_deref(),
                 &cwd,
                 interactive,
+                false,
+                false,
             )?
             else {
                 println!("Cancelled.");
@@ -2228,6 +2218,8 @@ fn run_sync_command(
                         workspace_root.as_deref(),
                         &cwd,
                         interactive,
+                        true,
+                        false,
                     )?
                     else {
                         println!("Cancelled.");
@@ -2307,6 +2299,8 @@ fn run_sync_command(
                         workspace_root.as_deref(),
                         &cwd,
                         interactive,
+                        false,
+                        false,
                     )?
                     else {
                         println!("Cancelled.");
@@ -2460,6 +2454,8 @@ fn run_sync_command(
                         workspace_root.as_deref(),
                         &cwd,
                         interactive,
+                        true,
+                        yes,
                     )?
                     else {
                         println!("Cancelled.");
@@ -2529,6 +2525,8 @@ fn run_sync_command(
                         workspace_root.as_deref(),
                         &cwd,
                         interactive,
+                        true,
+                        false,
                     )?
                     else {
                         println!("Cancelled.");
@@ -2575,6 +2573,8 @@ fn run_sync_command(
                         workspace_root.as_deref(),
                         &cwd,
                         interactive,
+                        false,
+                        false,
                     )?
                     else {
                         println!("Cancelled.");
@@ -4602,6 +4602,40 @@ fn print_other_scope_shadow_note(
     println!("{}", ansi.dim(&msg));
 }
 
+fn resolve_requested_init_skills(
+    preview: &InitProjectPreview,
+    requested: &[String],
+) -> Result<Vec<String>> {
+    let missing: Vec<&str> = requested
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !preview.discovered_skills.iter().any(|s| s.skill_id == *id))
+        .collect();
+    if !missing.is_empty() {
+        let found: Vec<&str> = preview
+            .discovered_skills
+            .iter()
+            .map(|s| s.skill_id.as_str())
+            .collect();
+        return Err(SkmError::InvalidArgument(format!(
+            "unknown skill(s) to adopt: {} (discovered: {})",
+            missing.join(", "),
+            if found.is_empty() {
+                "none".to_string()
+            } else {
+                found.join(", ")
+            }
+        )));
+    }
+    let mut deduped = Vec::new();
+    for id in requested {
+        if !deduped.contains(id) {
+            deduped.push(id.clone());
+        }
+    }
+    Ok(deduped)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InitAdoption {
     AdoptAll,
@@ -4610,7 +4644,7 @@ enum InitAdoption {
     Cancel,
 }
 
-fn format_init_preview(engine: &Engine, preview: &InitProjectPreview, ansi: &Ansi) -> String {
+fn format_init_preview(preview: &InitProjectPreview, ansi: &Ansi) -> String {
     use skm_core::registry::sanitize_remote_text;
     use std::fmt::Write;
 
@@ -4658,58 +4692,31 @@ fn format_init_preview(engine: &Engine, preview: &InitProjectPreview, ansi: &Ans
         );
     }
 
-    let active_agents = probe_agents(&engine.paths, &engine.config, Some(&preview.workspace_root))
-        .unwrap_or_default();
-    let link_mode = engine.config.deploy.link_mode;
-    let mut ops = Vec::new();
-    for skill in &preview.discovered_skills {
-        let source_dir = preview
-            .workspace_root
-            .join(skill.rel_path.trim_start_matches("./"));
-        for agent in active_agents.iter().filter(|a| a.state.included_in_sync()) {
-            let Some(root) = agent.target_skills_dir(
-                LedgerScope::Project,
-                Some(&preview.workspace_root),
-                link_mode,
-            ) else {
-                continue;
-            };
-            let target = root.join(&skill.skill_id);
-            if same_existing_path(&target, &source_dir) {
-                continue;
-            }
-            let rel = target
-                .strip_prefix(&preview.workspace_root)
-                .unwrap_or(&target)
-                .to_string_lossy()
-                .replace('\\', "/");
-            ops.push(format!(
-                "+ install {} [{}] -> ./{}",
-                sanitize_remote_text(&skill.skill_id),
-                sanitize_remote_text(agent.id()),
-                sanitize_remote_text(&rel)
-            ));
-        }
-    }
     let _ = writeln!(out, "  Planned sync operations:");
-    if ops.is_empty() {
+    if preview.planned_ops.is_empty() {
         let _ = writeln!(
             out,
             "    (each skill is already in its own agent folder or no active agents target it)"
         );
     } else {
-        for op in ops {
-            let _ = writeln!(out, "    {op}");
+        for op in &preview.planned_ops {
+            let _ = writeln!(
+                out,
+                "    + install {} [{}] -> {}",
+                sanitize_remote_text(&op.skill_id),
+                sanitize_remote_text(&op.agent_ids.join(", ")),
+                sanitize_remote_text(&op.target_path),
+            );
         }
     }
-    out
-}
-
-fn same_existing_path(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    if !preview.invalid_skill_ids.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Skipped invalid skill folder(s): {}",
+            sanitize_remote_text(&preview.invalid_skill_ids.join(", "))
+        );
     }
+    out
 }
 
 fn parse_init_adoption(
@@ -4735,7 +4742,9 @@ fn parse_init_adoption(
         if token.is_empty() {
             continue;
         }
-        let found = if let Ok(idx) = token.parse::<usize>() {
+        let found = if let Some(exact) = skills.iter().find(|s| s.skill_id == token) {
+            Some(exact.skill_id.clone())
+        } else if let Ok(idx) = token.parse::<usize>() {
             if idx == 0 || idx > skills.len() {
                 return Err(format!(
                     "selection {idx} is out of range (choose 1..={})",
@@ -4744,10 +4753,22 @@ fn parse_init_adoption(
             }
             Some(skills[idx - 1].skill_id.clone())
         } else {
-            skills
+            let case_matches: Vec<&DiscoveredInitSkill> = skills
                 .iter()
-                .find(|s| s.skill_id == token || s.skill_id.eq_ignore_ascii_case(token))
-                .map(|s| s.skill_id.clone())
+                .filter(|s| s.skill_id.eq_ignore_ascii_case(token))
+                .collect();
+            match case_matches.as_slice() {
+                [one] => Some(one.skill_id.clone()),
+                [] => None,
+                _ => {
+                    let names: Vec<&str> =
+                        case_matches.iter().map(|s| s.skill_id.as_str()).collect();
+                    return Err(format!(
+                        "ambiguous skill '{token}' matches {} (use the exact name or number)",
+                        names.join(", ")
+                    ));
+                }
+            }
         };
         match found {
             Some(id) => {
@@ -4769,13 +4790,15 @@ fn parse_init_adoption(
     Ok(InitAdoption::Adopt(selected))
 }
 
-fn prompt_init_adoption(preview: &InitProjectPreview) -> Result<InitAdoption> {
+fn prompt_init_adoption(preview: &InitProjectPreview, sync_after: bool) -> Result<InitAdoption> {
     let mut err = std::io::stderr();
+    let prompt = if sync_after {
+        "Adopt and sync these skills? [y] adopt all, [e] initialize empty, [n] cancel, or numbers/names to select: "
+    } else {
+        "Adopt these skills? [y] adopt all, [e] initialize empty, [n] cancel, or numbers/names to select: "
+    };
     loop {
-        write!(
-            err,
-            "Adopt and sync these skills? [y] adopt all, [e] initialize empty, [n] cancel, or numbers/names to select: "
-        )?;
+        write!(err, "{prompt}")?;
         err.flush()?;
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line)? == 0 {
@@ -4796,6 +4819,35 @@ fn resolve_write_scope_guarded(
     workspace_root: Option<&Path>,
     cwd: &Path,
     interactive: bool,
+    offer_init: bool,
+    yes: bool,
+) -> Result<Option<(LedgerScope, Option<std::path::PathBuf>)>> {
+    let mut input = std::io::stdin().lock();
+    let mut err = std::io::stderr().lock();
+    resolve_write_scope_guarded_io(
+        engine,
+        global,
+        workspace_root,
+        cwd,
+        interactive,
+        offer_init,
+        yes,
+        &mut input,
+        &mut err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_write_scope_guarded_io<R: std::io::BufRead, W: Write>(
+    engine: &Engine,
+    global: bool,
+    workspace_root: Option<&Path>,
+    cwd: &Path,
+    interactive: bool,
+    offer_init: bool,
+    yes: bool,
+    input: &mut R,
+    err: &mut W,
 ) -> Result<Option<(LedgerScope, Option<std::path::PathBuf>)>> {
     if global {
         return Ok(Some((LedgerScope::Global, None)));
@@ -4806,8 +4858,7 @@ fn resolve_write_scope_guarded(
     let Some(project_root) = detect_uninitialized_project_dir(cwd, workspace_root) else {
         return Ok(Some((LedgerScope::Global, None)));
     };
-    if interactive {
-        let mut err = std::io::stderr();
+    if interactive && offer_init && !yes {
         writeln!(
             err,
             "No skm.toml found, but {} looks like a project.",
@@ -4820,7 +4871,9 @@ fn resolve_write_scope_guarded(
         )?;
         err.flush()?;
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
         if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             engine.init_project(&project_root, GitMode::LocalExclude, None)?;
             writeln!(
@@ -4833,16 +4886,19 @@ fn resolve_write_scope_guarded(
         write!(err, "Continue with Global scope instead? [y/N]: ")?;
         err.flush()?;
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
         if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             return Ok(Some((LedgerScope::Global, None)));
         }
         return Ok(None);
     }
-    eprintln!(
+    writeln!(
+        err,
         "Warning: no skm.toml found, but {} looks like a project; writing to Global scope instead. Run `skm init` to manage this project, or pass `--global` to acknowledge Global scope.",
         project_root.display()
-    );
+    )?;
     Ok(Some((LedgerScope::Global, None)))
 }
 
@@ -5443,5 +5499,200 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown skill")
         );
+
+        // Exact names win over numeric indices and case-insensitive matches.
+        let tricky = vec![
+            DiscoveredInitSkill {
+                skill_id: "2".into(),
+                rel_path: "./2".into(),
+                found_in_agents: vec!["claude".into()],
+                target_agents: vec!["claude".into()],
+            },
+            DiscoveredInitSkill {
+                skill_id: "Foo".into(),
+                rel_path: "./Foo".into(),
+                found_in_agents: vec!["claude".into()],
+                target_agents: vec!["claude".into()],
+            },
+            DiscoveredInitSkill {
+                skill_id: "foo".into(),
+                rel_path: "./foo".into(),
+                found_in_agents: vec!["claude".into()],
+                target_agents: vec!["claude".into()],
+            },
+        ];
+        assert_eq!(
+            parse_init_adoption("2", &tricky),
+            Ok(InitAdoption::Adopt(vec!["2".into()]))
+        );
+        assert_eq!(
+            parse_init_adoption("Foo", &tricky),
+            Ok(InitAdoption::Adopt(vec!["Foo".into()]))
+        );
+        assert_eq!(
+            parse_init_adoption("foo", &tricky),
+            Ok(InitAdoption::Adopt(vec!["foo".into()]))
+        );
+        // Ambiguous case-insensitive names need exact spelling.
+        assert!(
+            parse_init_adoption("FOO", &tricky)
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+        let two_same_case = vec![
+            DiscoveredInitSkill {
+                skill_id: "Foo".into(),
+                rel_path: "./Foo".into(),
+                found_in_agents: vec![],
+                target_agents: vec![],
+            },
+            DiscoveredInitSkill {
+                skill_id: "FOO".into(),
+                rel_path: "./FOO".into(),
+                found_in_agents: vec![],
+                target_agents: vec![],
+            },
+        ];
+        assert!(
+            parse_init_adoption("foo", &two_same_case)
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+        assert_eq!(
+            parse_init_adoption("Foo", &two_same_case),
+            Ok(InitAdoption::Adopt(vec!["Foo".into()]))
+        );
+    }
+
+    #[test]
+    fn resolve_write_scope_guarded_io_prompts_init_global_cancel_and_eof() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_file(), "schema_version = 1\n").unwrap();
+        let engine = Engine::open(paths).unwrap();
+
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        // Answer y -> create skm.toml and return Project scope.
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut err = Vec::new();
+        let out = resolve_write_scope_guarded_io(
+            &engine, false, None, &proj, true, true, false, &mut input, &mut err,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.0, LedgerScope::Project);
+        assert!(proj.join("skm.toml").is_file());
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("Initialize a project skm.toml"), "{err}");
+        assert!(err.contains("Initialized"), "{err}");
+
+        // Answer n then y -> stay Global without creating skm.toml.
+        let proj_global = tmp.path().join("proj-global");
+        std::fs::create_dir_all(&proj_global).unwrap();
+        std::fs::write(proj_global.join("Cargo.toml"), "x").unwrap();
+        let mut input = std::io::Cursor::new(b"n\ny\n".to_vec());
+        let mut err = Vec::new();
+        let out = resolve_write_scope_guarded_io(
+            &engine,
+            false,
+            None,
+            &proj_global,
+            true,
+            true,
+            false,
+            &mut input,
+            &mut err,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.0, LedgerScope::Global);
+        assert!(!proj_global.join("skm.toml").exists());
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("Continue with Global scope instead?"), "{err}");
+
+        // Answer n then n -> cancelled.
+        let mut input = std::io::Cursor::new(b"n\nn\n".to_vec());
+        let mut err = Vec::new();
+        let out = resolve_write_scope_guarded_io(
+            &engine,
+            false,
+            None,
+            &proj_global,
+            true,
+            true,
+            false,
+            &mut input,
+            &mut err,
+        )
+        .unwrap();
+        assert!(out.is_none());
+
+        // EOF cancels cleanly.
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut err = Vec::new();
+        let out = resolve_write_scope_guarded_io(
+            &engine,
+            false,
+            None,
+            &proj_global,
+            true,
+            true,
+            false,
+            &mut input,
+            &mut err,
+        )
+        .unwrap();
+        assert!(out.is_none());
+
+        // Commands that cannot initialize a project (offer_init=false) only warn.
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut err = Vec::new();
+        let out = resolve_write_scope_guarded_io(
+            &engine,
+            false,
+            None,
+            &proj_global,
+            true,
+            false,
+            false,
+            &mut input,
+            &mut err,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.0, LedgerScope::Global);
+        assert!(!proj_global.join("skm.toml").exists());
+        let err = String::from_utf8(err).unwrap();
+        assert!(!err.contains("Initialize a project skm.toml"), "{err}");
+        assert!(err.contains("writing to Global scope"), "{err}");
+
+        // --yes skips the scope prompt and proceeds with Global.
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut err = Vec::new();
+        let out = resolve_write_scope_guarded_io(
+            &engine,
+            false,
+            None,
+            &proj_global,
+            true,
+            true,
+            true,
+            &mut input,
+            &mut err,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.0, LedgerScope::Global);
+        assert!(!proj_global.join("skm.toml").exists());
+        let err = String::from_utf8(err).unwrap();
+        assert!(!err.contains("Initialize a project skm.toml"), "{err}");
     }
 }
