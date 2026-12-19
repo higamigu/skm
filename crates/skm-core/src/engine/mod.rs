@@ -5194,6 +5194,8 @@ impl Engine {
                 subpath: spec.subpath.clone(),
                 resolved_commit,
                 installs: registry_entry.and_then(|e| e.installs),
+                verified: registry_entry.and_then(|e| e.verified),
+                official: registry_entry.and_then(|e| e.official),
                 skill_md_preview,
                 skill_md_truncated,
                 supporting_files,
@@ -7002,6 +7004,8 @@ mod tests {
             source: "github:org/repo".into(),
             subpath: Some("skills/remote-one".into()),
             default_ref: Some("main".into()),
+            verified: None,
+            official: None,
         };
         let added = engine
             .add_registry_skill(
@@ -7079,6 +7083,8 @@ mod tests {
             source: bare_arg,
             subpath: None,
             default_ref: None,
+            verified: None,
+            official: None,
         };
         engine
             .add_registry_skill(
@@ -7963,6 +7969,8 @@ agents = ["claude", "claud"]
             source: "github:org/repo".into(),
             subpath: Some("skills/a".into()),
             default_ref: Some("v1".into()),
+            verified: None,
+            official: None,
         };
         engine
             .add_registry_skill(
