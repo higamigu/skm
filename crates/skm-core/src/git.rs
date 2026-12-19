@@ -884,6 +884,92 @@ pub fn git_install_guidance() -> &'static str {
     }
 }
 
+/// Returns the byte index of the `@` terminating embedded userinfo in the portion of a URL
+/// immediately following `scheme://` (up to the end of the URL token).
+///
+/// Handles both standard RFC 3986 userinfo and passwords containing unescaped `/`, `?`, or `#`
+/// (e.g. `bot:ab/cd@git.example.com/org/repo.git`), while preserving non-credential `@` in
+/// paths or `@ref` suffixes (e.g. `github.com/org/repo@main`, `example.com/@scope/repo`).
+fn find_url_userinfo_at(url_span: &str) -> Option<usize> {
+    let first_delim = url_span
+        .find(|c: char| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(url_span.len());
+    let prefix = &url_span[..first_delim];
+
+    let prefix_has_colon = prefix.find(':').is_some_and(|colon| {
+        let before = &prefix[..colon];
+        let after = &prefix[colon + 1..];
+        let after_is_port = !after.is_empty() && after.chars().all(|c| c.is_ascii_digit());
+        let before_is_host =
+            before.contains('.') || before == "localhost" || before.starts_with('[');
+        !(after_is_port && before_is_host)
+    });
+
+    if prefix_has_colon {
+        // Prefer the rightmost `@` followed by a host+path segment (handles passwords with `@`,
+        // `/`, `?`, or `#` without swallowing a trailing `@ref` on the repo path).
+        let with_path = url_span
+            .match_indices('@')
+            .filter(|(idx, _)| {
+                let after = &url_span[idx + 1..];
+                !after.is_empty() && !after.starts_with('/') && after.contains('/')
+            })
+            .next_back()
+            .map(|(idx, _)| idx);
+        if with_path.is_some() {
+            return with_path;
+        }
+        if let Some(at) = url_span.rfind('@') {
+            let after = &url_span[at + 1..];
+            if !after.is_empty() && !after.starts_with('/') {
+                return Some(at);
+            }
+        }
+    }
+
+    if let Some(at) = prefix.rfind('@') {
+        return Some(at);
+    }
+
+    // Bare token containing `/` without `:` (e.g. `tok/en@git.example.com/org/repo`)
+    if !prefix.is_empty()
+        && !prefix.contains('.')
+        && prefix != "localhost"
+        && !prefix.starts_with('[')
+        && let Some(at) = url_span.rfind('@')
+    {
+        let after = &url_span[at + 1..];
+        let host = after.split('/').next().unwrap_or("");
+        if host.contains('.') || host == "localhost" {
+            return Some(at);
+        }
+    }
+
+    None
+}
+
+/// Strips scheme and embedded credentials from a single URL/source string for concise display
+/// (e.g. `https://bot:ab/cd@git.example.com/org/repo.git` -> `git.example.com/org/repo`).
+pub fn strip_url_scheme_and_credentials(source: &str) -> String {
+    let without_scheme = if let Some(rest) = source
+        .strip_prefix("https://")
+        .or_else(|| source.strip_prefix("http://"))
+        .or_else(|| source.strip_prefix("ssh://"))
+    {
+        if let Some(at_pos) = find_url_userinfo_at(rest) {
+            &rest[at_pos + 1..]
+        } else {
+            rest
+        }
+    } else {
+        source
+    };
+    without_scheme
+        .strip_suffix(".git")
+        .unwrap_or(without_scheme)
+        .to_string()
+}
+
 /// Redacts embedded userinfo credentials from `scheme://user:pass@host/...` URLs
 /// inside text so secrets are never echoed in error or progress output.
 pub fn sanitize_git_text(input: &str) -> String {
@@ -894,18 +980,17 @@ pub fn sanitize_git_text(input: &str) -> String {
         out.push_str(&rest[..after_scheme]);
         rest = &rest[after_scheme..];
 
-        // Authority runs up to the first `/`, `?`, `#`, whitespace, or quote.
-        let auth_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"'))
+        let url_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>' | ')'))
             .unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at_pos) = authority.rfind('@') {
+        let url_span = &rest[..url_end];
+        if let Some(at_pos) = find_url_userinfo_at(url_span) {
             out.push_str("***@");
-            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(&url_span[at_pos + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(url_span);
         }
-        rest = &rest[auth_end..];
+        rest = &rest[url_end..];
     }
     out.push_str(rest);
     out
@@ -1677,6 +1762,32 @@ mod tests {
         assert_eq!(
             sanitize_git_text("git@github.com:org/repo.git"),
             "git@github.com:org/repo.git"
+        );
+        // Passwords containing unescaped `/`, `?`, or `#` must still be redacted
+        assert_eq!(
+            sanitize_git_text("https://bot:ab/cd@git.example.com/org/repo.git"),
+            "https://***@git.example.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_text("https://bot:ab?cd#ef@git.example.com/org/repo.git"),
+            "https://***@git.example.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_text("https://bot:p@ss/word@git.example.com/org/repo.git"),
+            "https://***@git.example.com/org/repo.git"
+        );
+        // Non-credential `@` in path or `@ref` must be preserved
+        assert_eq!(
+            sanitize_git_text("https://github.com/org/repo@main"),
+            "https://github.com/org/repo@main"
+        );
+        assert_eq!(
+            sanitize_git_text("https://example.com/@scope/repo.git"),
+            "https://example.com/@scope/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_text("http://localhost:8080/@scope/repo.git"),
+            "http://localhost:8080/@scope/repo.git"
         );
     }
 
