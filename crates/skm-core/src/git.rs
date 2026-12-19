@@ -676,6 +676,54 @@ impl GitClient {
         Ok(out)
     }
 
+    /// Lists file paths under `subpath` (or the repo root) at `commit` using `git ls-tree`.
+    pub fn list_tree_files(
+        &self,
+        canonical_url: &str,
+        commit: &str,
+        subpath: Option<&str>,
+    ) -> Result<Vec<String>> {
+        validate_git_ref(commit)?;
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        let bare_str = bare_dir.to_string_lossy().to_string();
+        let mut args = vec![
+            "--git-dir".to_string(),
+            bare_str,
+            "ls-tree".to_string(),
+            "-r".to_string(),
+            "--name-only".to_string(),
+            commit.to_string(),
+        ];
+        if let Some(sub) = subpath
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            let clean = validate_subpath(sub)?;
+            let rel_slash = clean
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_slash.is_empty() {
+                args.push("--".to_string());
+                args.push(rel_slash);
+            }
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_git(&arg_refs, None, &[])?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Reads a single file (e.g. `preset.toml`) at `commit:file_path` from the shared bare cache.
     pub fn show_file(&self, canonical_url: &str, commit: &str, file_path: &str) -> Result<String> {
         validate_git_ref(commit)?;
