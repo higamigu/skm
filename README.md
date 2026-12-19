@@ -201,6 +201,20 @@ agents = "all"
 * **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
 * **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code and Antigravity, `${env:VAR}` for Cursor, `{env:VAR}` for OpenCode). Codex does not interpolate values, so `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`; anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex. An invalid server is skipped on its own and never blocks the rest of the sync.
 * **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
+* **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`; for a tool run through a runtime, that is the runtime. Status checks can differ per scope, like install and uninstall commands:
+
+  ```toml
+  id = "agy-fast"
+  binary = "node"                                   # runtime prerequisite
+  min_version = "20.0.0"                            # checked against `node --version`
+  install_cmd = ["npx", "-y", "agy-fast", "install"]
+  project_install_cmd = ["npx", "-y", "agy-fast", "install", "--project", "."]
+  uninstall_cmd = ["npx", "-y", "agy-fast", "uninstall"]
+  project_uninstall_cmd = ["npx", "-y", "agy-fast", "uninstall", "--project", "."]
+  status_cmd = ["npx", "-y", "agy-fast", "status"]  # fallback for both scopes
+  project_status_cmd = ["npx", "-y", "agy-fast", "status", "--project", "."]
+  supported_agents = ["agy"]
+  ```
 
 ## Registries
 
@@ -316,7 +330,7 @@ Layout summary:
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
 | `skm mcp <list\|add\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`) |
-| `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`) |
+| `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`); `skm hooks recipes` checks global status, `--project` checks the current workspace |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Global option: pass `-v` / `--verbose` on any command to stream raw Git transfer output during network fetches and show extra diagnostic details (such as matched agent probes in `skm agents`).

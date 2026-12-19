@@ -87,6 +87,13 @@ pub struct RecipeDescriptor {
     pub project_uninstall_cmd: Option<Vec<String>>,
     #[serde(default)]
     pub status_cmd: Vec<String>,
+    /// Status command for global installs; falls back to `status_cmd` when unset or empty.
+    #[serde(default)]
+    pub global_status_cmd: Option<Vec<String>>,
+    /// Status command for project installs (run from the workspace root); falls back to
+    /// `status_cmd` when unset or empty.
+    #[serde(default)]
+    pub project_status_cmd: Option<Vec<String>>,
     /// Optional substrings where at least one must appear in `status_cmd` output for health to pass.
     #[serde(default)]
     pub status_ok_patterns: Vec<String>,
@@ -176,6 +183,17 @@ impl RecipeDescriptor {
         }
         self.uninstall_command_for(scope)
     }
+
+    pub fn status_command_for(&self, scope: LedgerScope) -> Vec<String> {
+        let scoped = match scope {
+            LedgerScope::Global => &self.global_status_cmd,
+            LedgerScope::Project => &self.project_status_cmd,
+        };
+        scoped
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| self.status_cmd.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,14 +263,19 @@ pub fn probe_recipes(paths: &AppPaths) -> Result<Vec<ResolvedRecipe>> {
 }
 
 /// Runs version and status checks for a recipe (used by `skm doctor` and `skm hooks recipes`).
-pub fn check_recipe_health(recipe: &ResolvedRecipe, working_dir: Option<&Path>) -> RecipeHealth {
-    check_recipe_health_for_agents(recipe, working_dir, &[])
+pub fn check_recipe_health(
+    recipe: &ResolvedRecipe,
+    scope: LedgerScope,
+    working_dir: Option<&Path>,
+) -> RecipeHealth {
+    check_recipe_health_for_agents(recipe, scope, working_dir, &[])
 }
 
 /// Runs version and status checks for a recipe, optionally verifying per-agent status markers
 /// for the specific agents that skm installed.
 pub fn check_recipe_health_for_agents(
     recipe: &ResolvedRecipe,
+    scope: LedgerScope,
     working_dir: Option<&Path>,
     installed_agents: &[String],
 ) -> RecipeHealth {
@@ -279,11 +302,13 @@ pub fn check_recipe_health_for_agents(
         (None, _) => true,
     };
 
-    let (status_ok, status_output) = if recipe.descriptor.status_cmd.is_empty() {
+    let desc = &recipe.descriptor;
+    let status_cmd = desc.status_command_for(scope);
+    let (status_ok, status_output) = if status_cmd.is_empty() {
         (None, None)
     } else {
-        match run_recipe_command(&recipe.descriptor.status_cmd, working_dir) {
-            Ok(out) => evaluate_recipe_status_output(&recipe.descriptor, installed_agents, out),
+        match run_recipe_command(&status_cmd, working_dir) {
+            Ok(out) => evaluate_recipe_status_output(desc, installed_agents, out),
             Err(err) => (Some(false), Some(err.to_string())),
         }
     };
@@ -507,6 +532,66 @@ status_cmd = ["custom-tool", "status"]
         let err = run_recipe_command(&cmd, None).unwrap_err().to_string();
         assert!(err.contains("exit status: 3"), "{err}");
         assert!(!err.contains("exit status exit status"), "{err}");
+    }
+
+    fn sh_recipe(extra: &str) -> ResolvedRecipe {
+        let descriptor: RecipeDescriptor = toml::from_str(&format!(
+            r#"
+id = "shtool"
+binary = "sh"
+version_args = ["-c", "echo runtime 26.1.0"]
+install_cmd = ["sh", "-c", "true"]
+{extra}
+"#
+        ))
+        .unwrap();
+        ResolvedRecipe {
+            binary_path: which::which("sh").ok(),
+            descriptor,
+            is_custom: true,
+        }
+    }
+
+    #[test]
+    fn status_command_for_prefers_scoped_and_falls_back_to_status_cmd() {
+        let desc = sh_recipe(
+            r#"
+status_cmd = ["tool", "status"]
+project_status_cmd = ["tool", "status", "--project", "."]
+global_status_cmd = []
+"#,
+        )
+        .descriptor;
+        assert_eq!(
+            desc.status_command_for(LedgerScope::Project),
+            vec!["tool", "status", "--project", "."]
+        );
+        // An empty scoped command falls back, like install/uninstall.
+        assert_eq!(
+            desc.status_command_for(LedgerScope::Global),
+            vec!["tool", "status"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_runs_the_status_command_for_the_given_scope() {
+        let rec = sh_recipe(
+            r#"
+status_cmd = ["sh", "-c", "exit 0"]
+project_status_cmd = ["sh", "-c", "echo 'not installed in project'; exit 1"]
+"#,
+        );
+        let global = check_recipe_health(&rec, LedgerScope::Global, None);
+        assert_eq!(global.status_ok, Some(true));
+        let project = check_recipe_health(&rec, LedgerScope::Project, None);
+        assert_eq!(project.status_ok, Some(false));
+        assert!(
+            project
+                .status_output
+                .unwrap()
+                .contains("not installed in project")
+        );
     }
 
     #[cfg(unix)]

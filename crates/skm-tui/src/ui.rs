@@ -2136,11 +2136,9 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             if !uninstall.is_empty() {
                 lines.push(Line::from(format!("uninstall: {}", uninstall.join(" "))));
             }
-            if !recipe.descriptor.status_cmd.is_empty() {
-                lines.push(Line::from(format!(
-                    "status: {}",
-                    recipe.descriptor.status_cmd.join(" ")
-                )));
+            let status = recipe.descriptor.status_command_for(app.scope);
+            if !status.is_empty() {
+                lines.push(Line::from(format!("status: {}", status.join(" "))));
             }
             lines.push(Line::from(""));
             if staged_uninstall {

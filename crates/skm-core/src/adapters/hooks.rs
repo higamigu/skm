@@ -95,6 +95,8 @@ pub fn resolve_recipe_for_hook(
         }
         if let Some(cmd) = &spec.status_cmd {
             desc.status_cmd = cmd.clone();
+            desc.global_status_cmd = None;
+            desc.project_status_cmd = None;
             // The built-in output markers describe the built-in status command only.
             desc.status_ok_patterns.clear();
             desc.status_fail_patterns.clear();
@@ -137,6 +139,8 @@ pub fn resolve_recipe_for_hook(
         global_uninstall_cmd: None,
         project_uninstall_cmd: None,
         status_cmd: spec.status_cmd.clone().unwrap_or_default(),
+        global_status_cmd: None,
+        project_status_cmd: None,
         status_ok_patterns: Vec::new(),
         status_fail_patterns: Vec::new(),
         supported_agents: Vec::new(),
@@ -1219,6 +1223,28 @@ mod tests {
         assert_eq!(
             desc.uninstall_command_for_agent(LedgerScope::Global, "opencode"),
             vec!["rtk", "init", "--uninstall"]
+        );
+    }
+
+    #[test]
+    fn status_override_drops_scoped_status_commands() {
+        let mut recipes = builtin_rtk();
+        let d = &mut recipes[0].descriptor;
+        d.global_status_cmd = Some(vec!["rtk".into(), "init".into(), "--show".into()]);
+        d.project_status_cmd = Some(vec!["rtk".into(), "init".into(), "--show".into()]);
+        let spec = HookSpec {
+            kind: Some(HookKind::Recipe),
+            status_cmd: Some(vec!["rtk".into(), "gain".into()]),
+            ..Default::default()
+        };
+        let (desc, _) = resolve_recipe_for_hook("rtk", &spec, &recipes).unwrap();
+        assert_eq!(
+            desc.status_command_for(LedgerScope::Project),
+            vec!["rtk", "gain"]
+        );
+        assert_eq!(
+            desc.status_command_for(LedgerScope::Global),
+            vec!["rtk", "gain"]
         );
     }
 

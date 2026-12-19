@@ -2998,3 +2998,143 @@ supported_agents = ["claude", "opencode"]
     );
     assert_eq!(guard_agents(), None);
 }
+
+/// A tool whose status command checks one scope at a time (agy-fast: `status` vs
+/// `status --project .`): project-scope health runs `project_status_cmd` instead of the global
+/// `status_cmd`.
+#[cfg(unix)]
+#[test]
+fn recipe_checks_status_per_scope() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("tool.toml"),
+        r#"
+schema_version = 1
+id = "tool"
+binary = "fakenode"
+min_version = "20.0.0"
+install_cmd = ["fakenode", "install"]
+project_install_cmd = ["fakenode", "install", "--project"]
+uninstall_cmd = ["fakenode", "uninstall"]
+status_cmd = ["fakenode", "status"]
+project_status_cmd = ["fakenode", "status", "--project"]
+supported_agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    // Global installs mark $HOME, project installs mark the working directory.
+    let fake_bin = TempDir::new().unwrap();
+    let bin = fake_bin.path().join("fakenode");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo "v26.1.0" ;;
+  install) if [ "$2" = "--project" ]; then touch ./tool-installed; else touch "$HOME/tool-installed"; fi ;;
+  status)
+    if [ "$2" = "--project" ]; then marker=./tool-installed; else marker="$HOME/tool-installed"; fi
+    if [ -f "$marker" ]; then printf 'Node : v26.1.0\n- Version : v0.4.0\n'; else echo "tool is not installed at $marker"; exit 1; fi ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ws = TempDir::new().unwrap();
+    let skm = |args: &[&str]| env.skm_with_env(ws.path(), args, &[("PATH", &path_env)]);
+    let tool_health = |args: &[&str]| {
+        let out = skm(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["recipe_id"] == "tool")
+            .cloned()
+            .unwrap()
+    };
+    let status_failures = |out: &Output| -> Vec<String> {
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "recipe_status_failed")
+            .map(|d| d["message"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+
+    // Not installed yet: the reason reaches the user; versions are still probed.
+    let h = tool_health(&["hooks", "recipes", "--json"]);
+    assert_eq!(h["status_ok"], false, "{h}");
+    assert!(
+        h["status_output"]
+            .as_str()
+            .unwrap()
+            .contains("not installed"),
+        "{h}"
+    );
+    assert_eq!(h["detected_version"], "26.1.0", "{h}");
+
+    // `--project` needs a workspace.
+    assert!(!skm(&["hooks", "recipes", "--project"]).status.success());
+
+    // Global install passes the global check.
+    assert!(skm(&["hooks", "enable", "tool", "-g"]).status.success());
+    let h = tool_health(&["hooks", "recipes", "--json"]);
+    assert_eq!(h["status_ok"], true, "{h}");
+
+    // In a project without a project install, the project-scope check fails.
+    std::fs::write(ws.path().join("skm.toml"), "schema_version = 1\n").unwrap();
+    let h = tool_health(&["hooks", "recipes", "--project", "--json"]);
+    assert_eq!(h["status_ok"], false, "{h}");
+
+    // Project install: doctor checks each scope with its own status command.
+    assert!(skm(&["hooks", "enable", "tool"]).status.success());
+    assert!(ws.path().join("tool-installed").is_file());
+    let doc = skm(&["doctor", "--json"]);
+    assert!(
+        status_failures(&doc).is_empty(),
+        "{}",
+        String::from_utf8_lossy(&doc.stdout)
+    );
+
+    // Project install broken while the global one is fine: only the project check fails.
+    // (The fake tool names the marker it checked: `./tool-installed` for project scope.)
+    std::fs::remove_file(ws.path().join("tool-installed")).unwrap();
+    let failures = status_failures(&skm(&["doctor", "--json"]));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("at ./tool-installed"), "{failures:?}");
+
+    // And the reverse: only the global check fails.
+    std::fs::write(ws.path().join("tool-installed"), "").unwrap();
+    std::fs::remove_file(env.home_dir.join("tool-installed")).unwrap();
+    let failures = status_failures(&skm(&["doctor", "--json"]));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains(&env.home_dir.join("tool-installed").display().to_string()),
+        "{failures:?}"
+    );
+}
