@@ -12,6 +12,10 @@ use skm_core::engine::{
     SyncProgress, detect_uninitialized_project_dir,
 };
 use skm_core::error::{Result, SkmError};
+use skm_core::import::{
+    ImportPreview, ImportReport, ImportSelection, apply_import, filter_import_preview,
+    preview_import,
+};
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
@@ -942,6 +946,33 @@ enum Commands {
         #[arg(long)]
         nested: bool,
     },
+    /// Import existing unmanaged agent skills, MCP servers, and native command hooks
+    Import {
+        /// Scan Global scope (~ agent configs) instead of the current project
+        #[arg(short, long)]
+        global: bool,
+        /// Preview discovered existing items without writing manifest changes
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Confirm importing the previewed items without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Import only specific skill ID(s); using any filter limits unspecified kinds to none
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        /// Import only specific MCP server ID(s)
+        #[arg(long = "mcp")]
+        mcp: Vec<String>,
+        /// Import only specific hook ID(s)
+        #[arg(long = "hook")]
+        hooks: Vec<String>,
+        /// Skip syncing after writing the manifest
+        #[arg(long)]
+        no_sync: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Add skill(s) or a preset from owner/repo, GitHub URL, Git URL, local path, or registry
     #[command(visible_aliases = ["install", "i"])]
     Add(AddArgs),
@@ -1686,6 +1717,119 @@ fn run_sync_command(
                 );
             }
             Ok(0)
+        }
+        Commands::Import {
+            global,
+            dry_run,
+            yes,
+            skills,
+            mcp,
+            hooks,
+            no_sync,
+            json,
+        } => {
+            let engine = Engine::open(paths)?;
+            let (scope, ws_buf) = if global {
+                (LedgerScope::Global, None)
+            } else if let Some(ws) = workspace_root.as_deref() {
+                (LedgerScope::Project, Some(ws.to_path_buf()))
+            } else {
+                (LedgerScope::Global, None)
+            };
+            let ws = ws_buf.as_deref();
+            let has_filter = !skills.is_empty() || !mcp.is_empty() || !hooks.is_empty();
+            let selection = if has_filter {
+                ImportSelection {
+                    skills: Some(skills),
+                    mcp: Some(mcp),
+                    hooks: Some(hooks),
+                }
+            } else {
+                ImportSelection::all()
+            };
+            let preview = filter_import_preview(&preview_import(&engine, scope, ws)?, &selection)?;
+            let ansi = Ansi::stdout();
+            if dry_run {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&preview)
+                            .map_err(|e| SkmError::Other(e.into()))?
+                    );
+                } else {
+                    print!("{}", format_import_preview(&preview, &ansi));
+                }
+                return Ok(0);
+            }
+            if preview.total_items() == 0 {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&ImportReport::default())
+                            .map_err(|e| SkmError::Other(e.into()))?
+                    );
+                } else {
+                    print!("{}", format_import_preview(&preview, &ansi));
+                    println!("Nothing to import.");
+                }
+                return Ok(0);
+            }
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            if !yes && !interactive {
+                return Err(SkmError::InvalidArgument(format!(
+                    "found {} importable item(s) but stdin is not a terminal; confirmation required. Re-run with --yes to import, --skill/--mcp/--hook to select, or --dry-run to preview.",
+                    preview.total_items()
+                )));
+            }
+            if !yes {
+                print!("{}", format_import_preview(&preview, &Ansi::stderr()));
+                eprint!("Import these items into {}? [y/N]: ", scope_desc(scope, ws));
+                let _ = std::io::stderr().flush();
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                let answer = line.trim().to_ascii_lowercase();
+                if answer != "y" && answer != "yes" {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+            } else if !json {
+                print!("{}", format_import_preview(&preview, &ansi));
+            } else {
+                eprint!("{}", format_import_preview(&preview, &Ansi::stderr()));
+            }
+            let report = apply_import(&engine, scope, ws, &preview, &ImportSelection::all())?;
+            let mut skipped_conflicts = 0;
+            if !no_sync && report.total() > 0 {
+                let sync_report = run_sync_with_progress(
+                    &engine,
+                    scope,
+                    ws,
+                    &SyncOptions {
+                        adopt: true,
+                        ..Default::default()
+                    },
+                    true,
+                )?;
+                skipped_conflicts = sync_report.skipped_conflicts;
+                if !json {
+                    print_sync_human(&sync_report);
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| SkmError::Other(e.into()))?
+                );
+            } else {
+                println!(
+                    "Imported {} skill(s), {} MCP server(s), {} hook(s) into {}",
+                    report.skills.len(),
+                    report.mcp.len(),
+                    report.hooks.len(),
+                    scope_desc(scope, ws)
+                );
+            }
+            Ok(if skipped_conflicts > 0 { 2 } else { 0 })
         }
         Commands::Enable(EnableArgs {
             id,
@@ -5059,6 +5203,108 @@ fn prompt_init_adoption(preview: &InitProjectPreview, sync_after: bool) -> Resul
             Err(msg) => writeln!(err, "{msg}")?,
         }
     }
+}
+
+fn format_import_preview(preview: &ImportPreview, ansi: &Ansi) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        ansi.bold(&format!(
+            "Import preview ({})",
+            scope_desc(preview.scope, preview.workspace_root.as_deref())
+        ))
+    );
+    let _ = writeln!(out, "  Scanned existing agent sources:");
+    if preview.scanned.is_empty() {
+        let _ = writeln!(out, "    (none found)");
+    } else {
+        for source in &preview.scanned {
+            let _ = writeln!(
+                out,
+                "    - {} {}: {}",
+                sanitize_remote_text(&source.agent_id),
+                source.kind.as_str(),
+                sanitize_remote_text(&source.path.to_string_lossy())
+            );
+        }
+    }
+    let _ = writeln!(out, "  Skills to import ({}):", preview.skills.len());
+    for skill in &preview.skills {
+        let _ = writeln!(
+            out,
+            "    - {}  (source: {}; agents: {})",
+            sanitize_remote_text(&skill.id),
+            sanitize_remote_text(&skill.display_path),
+            sanitize_remote_text(&skill.agents.join(", "))
+        );
+    }
+    let _ = writeln!(out, "  MCP servers to import ({}):", preview.mcp.len());
+    for server in &preview.mcp {
+        let transport = server.spec.transport.unwrap_or(McpTransport::Stdio);
+        let target = match transport {
+            McpTransport::Stdio => {
+                let mut cmd = vec![
+                    server
+                        .spec
+                        .command
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_string(),
+                ];
+                if let Some(args) = &server.spec.args {
+                    cmd.extend(args.iter().cloned());
+                }
+                format!("stdio: {}", sanitize_remote_text(&cmd.join(" ")))
+            }
+            McpTransport::Http | McpTransport::Sse => format!(
+                "{}: {}",
+                transport.as_str(),
+                sanitize_remote_text(&redact_mcp_url(server.spec.url.as_deref().unwrap_or("")))
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "    - {}  ({target}; agents: {}; from: {})",
+            sanitize_remote_text(&server.id),
+            sanitize_remote_text(&server.agents.join(", ")),
+            sanitize_remote_text(&server.sources.join(", "))
+        );
+    }
+    let _ = writeln!(out, "  Hooks to import ({}):", preview.hooks.len());
+    for hook in &preview.hooks {
+        let event = hook.spec.event.map(|e| e.as_str()).unwrap_or("unknown");
+        let matcher = hook
+            .spec
+            .matcher
+            .as_deref()
+            .map(|m| format!(" matcher={m}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "    - {}  ({event}{matcher}: {}; agents: {}; from: {})",
+            sanitize_remote_text(&hook.id),
+            sanitize_remote_text(hook.spec.command.as_deref().unwrap_or_default()),
+            sanitize_remote_text(&hook.agents.join(", ")),
+            sanitize_remote_text(&hook.sources.join(", "))
+        );
+    }
+    let _ = writeln!(out, "  Skipped ({}):", preview.skipped.len());
+    for skip in &preview.skipped {
+        let id = skip.id.as_deref().unwrap_or("?");
+        let _ = writeln!(
+            out,
+            "    - [{}] {} ({}): {}",
+            skip.kind.as_str(),
+            sanitize_remote_text(id),
+            sanitize_remote_text(&skip.source),
+            sanitize_remote_text(&skip.reason)
+        );
+    }
+    out
 }
 
 fn print_add_onboarding(
