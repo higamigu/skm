@@ -16,16 +16,122 @@ use skm_core::manifest::HookKind;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+pub const MIN_TERMINAL_WIDTH: u16 = 60;
+pub const MIN_TERMINAL_HEIGHT: u16 = 14;
+const SIDE_BY_SIDE_MIN_WIDTH: u16 = 100;
+const STACKED_PREVIEW_MIN_BODY_HEIGHT: u16 = 16;
+
 fn spinner(app: &App) -> &'static str {
     let idx = ((app.tick / 4) as usize) % SPINNER_FRAMES.len();
     SPINNER_FRAMES[idx]
 }
 
+fn display_width(text: &str) -> usize {
+    Line::from(text).width()
+}
+
+fn truncate_end_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let target = max_width - 1;
+    let mut used = 0;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let w = display_width(ch.encode_utf8(&mut buf));
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn pick_fitting_str<'a>(max_width: usize, candidates: &[&'a str]) -> &'a str {
+    for &candidate in candidates {
+        if display_width(candidate) <= max_width {
+            return candidate;
+        }
+    }
+    candidates.last().copied().unwrap_or("")
+}
+
+fn shorten_right_label(text: &str, max_width: usize) -> String {
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if let Some(base) = text.rsplit(['/', '\\']).find(|segment| !segment.is_empty()) {
+        let compact = format!("…/{base}");
+        if display_width(&compact) <= max_width {
+            return compact;
+        }
+        return truncate_end_ellipsis(&compact, max_width);
+    }
+    truncate_end_ellipsis(text, max_width)
+}
+
+fn split_with_preview(area: Rect, preview_visible: bool) -> (Rect, Option<Rect>) {
+    if !preview_visible {
+        return (area, None);
+    }
+    if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
+        let chunks = Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else if area.height >= STACKED_PREVIEW_MIN_BODY_HEIGHT {
+        let rows =
+            Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)]).split(area);
+        (rows[0], Some(rows[1]))
+    } else {
+        (area, None)
+    }
+}
+
+fn render_too_small(frame: &mut Frame, area: Rect) {
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "This window is too small — please make the terminal bigger (currently {}x{}, minimum {}x{}).",
+                area.width, area.height, MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Press q to quit.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let paragraph = Paragraph::new(Text::from(lines))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    let content_h = paragraph
+        .line_count(area.width.max(1))
+        .min(area.height as usize) as u16;
+    let top_pad = area.height.saturating_sub(content_h) / 2;
+    let target = Rect {
+        x: area.x,
+        y: area.y + top_pad,
+        width: area.width,
+        height: area.height.saturating_sub(top_pad),
+    };
+    frame.render_widget(paragraph, target);
+}
+
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    if area.width < 20 || area.height < 6 {
-        let msg = Paragraph::new("Terminal too small for skm dashboard").wrap(Wrap { trim: true });
-        frame.render_widget(msg, area);
+    if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
+        render_too_small(frame, area);
         return;
     }
     let chunks = Layout::vertical([
@@ -54,15 +160,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 }
 
 fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::horizontal([
-        Constraint::Length(34),
-        Constraint::Min(16),
-        Constraint::Length(38),
-    ])
-    .split(area);
-
-    let scope_text = match app.scope {
-        LedgerScope::Global => "[G] Global".to_string(),
+    let (scope_full, scope_short) = match app.scope {
+        LedgerScope::Global => ("[G] Global".to_string(), "[G] Global".to_string()),
         LedgerScope::Project => {
             let name = app
                 .workspace_root
@@ -70,7 +169,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
-            format!("[P] Project: {name}")
+            (format!("[P] Project: {name}"), format!("[P] {name}"))
         }
     };
     let scope_style = match app.scope {
@@ -83,75 +182,56 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             .bg(Color::Green)
             .add_modifier(Modifier::BOLD),
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(scope_text, scope_style))),
-        chunks[0],
-    );
 
+    let total_agents = app.all_agents.len();
     let syncing = app
         .all_agents
         .iter()
         .filter(|a| a.state.included_in_sync())
         .count();
-    let not_synced = app.all_agents.len().saturating_sub(syncing);
-    let agents_summary = if not_synced == 0 {
+    let not_synced = total_agents.saturating_sub(syncing);
+    let agents_full = if not_synced == 0 {
         format!("{syncing} syncing")
     } else {
         format!("{syncing} syncing · {not_synced} not synced")
     };
-    let mut middle = vec![Span::styled(
-        agents_summary,
-        Style::default().fg(Color::Gray),
-    )];
-    if app.refreshing {
-        middle.push(Span::raw("  "));
-        middle.push(Span::styled(
-            format!("{} refreshing", spinner(app)),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if app.applying {
-        middle.push(Span::raw("  "));
-        middle.push(Span::styled(
-            format!("{} applying", spinner(app)),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if app.checking_updates {
-        middle.push(Span::raw("  "));
-        middle.push(Span::styled(
-            format!("{} checking updates", spinner(app)),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if app.updating {
-        middle.push(Span::raw("  "));
-        middle.push(Span::styled(
-            format!("{} updating", spinner(app)),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if app.initializing {
-        middle.push(Span::raw("  "));
-        middle.push(Span::styled(
-            format!("{} initializing", spinner(app)),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if app.fixing_doctor {
-        middle.push(Span::raw("  "));
-        middle.push(Span::styled(
-            format!("{} repairing", spinner(app)),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(middle)), chunks[1]);
-
-    let mode_tag = if app.instant_apply {
-        "Instant"
+    let agents_short = if not_synced == 0 {
+        format!("{syncing} syncing")
     } else {
-        "Staged"
+        format!("{syncing}/{total_agents} syncing")
     };
+
+    let activity_full: Vec<String> = [
+        (app.refreshing, "refreshing"),
+        (app.applying, "applying"),
+        (app.checking_updates, "checking updates"),
+        (app.updating, "updating"),
+        (app.initializing, "initializing"),
+        (app.fixing_doctor, "repairing"),
+    ]
+    .into_iter()
+    .filter(|&(active, _)| active)
+    .map(|(_, label)| format!("{} {label}", spinner(app)))
+    .collect();
+    let activity_short: Vec<String> = [
+        (app.refreshing, "refresh"),
+        (app.applying, "apply"),
+        (app.checking_updates, "check"),
+        (app.updating, "update"),
+        (app.initializing, "init"),
+        (app.fixing_doctor, "fix"),
+    ]
+    .into_iter()
+    .filter(|&(active, _)| active)
+    .map(|(_, label)| format!("{} {label}", spinner(app)))
+    .collect();
+
+    let mode_full = if app.instant_apply {
+        "[Instant] "
+    } else {
+        "[Staged] "
+    };
+    let mode_short = if app.instant_apply { "[I] " } else { "[S] " };
     let mode_style = if app.instant_apply {
         Style::default().fg(Color::Cyan)
     } else {
@@ -174,18 +254,103 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
     };
+
+    let middle_width = |agents: Option<&str>, acts: &[String]| -> usize {
+        let mut w = agents.map(display_width).unwrap_or(0);
+        for act in acts {
+            if w > 0 {
+                w += 2;
+            }
+            w += display_width(act);
+        }
+        w
+    };
+
+    let total_w = area.width as usize;
+    let combos: [(&str, Option<&str>, &[String], &str); 5] = [
+        (&scope_full, Some(&agents_full), &activity_full, mode_full),
+        (&scope_full, Some(&agents_short), &activity_full, mode_full),
+        (&scope_short, Some(&agents_short), &activity_full, mode_full),
+        (
+            &scope_short,
+            Some(&agents_short),
+            &activity_short,
+            mode_short,
+        ),
+        (
+            &scope_short,
+            if activity_short.is_empty() {
+                Some(&agents_short)
+            } else {
+                None
+            },
+            &activity_short,
+            mode_short,
+        ),
+    ];
+
+    let mut chosen = combos[4];
+    for combo in combos {
+        let lw = display_width(combo.0);
+        let mw = middle_width(combo.1, combo.2);
+        let rw = display_width(combo.3) + display_width(&badge_text);
+        if lw + 1 + mw + 1 + rw <= total_w {
+            chosen = combo;
+            break;
+        }
+    }
+
+    let (raw_left, chosen_agents, chosen_acts, chosen_mode) = chosen;
+    let right_w = (display_width(chosen_mode) + display_width(&badge_text)).min(total_w);
+    let mid_needed = middle_width(chosen_agents, chosen_acts);
+    let max_left = total_w.saturating_sub(right_w + mid_needed + 2).max(8);
+    let left_text = truncate_end_ellipsis(raw_left, max_left);
+    let left_w = display_width(&left_text).min(total_w) as u16;
+    let right_w = right_w as u16;
+
+    let chunks = Layout::horizontal([
+        Constraint::Length(left_w),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(right_w),
+    ])
+    .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(left_text, scope_style))),
+        chunks[0],
+    );
+
+    let mut middle = Vec::new();
+    if let Some(agents) = chosen_agents {
+        middle.push(Span::styled(
+            agents.to_string(),
+            Style::default().fg(Color::Gray),
+        ));
+    }
+    for act in chosen_acts {
+        if !middle.is_empty() {
+            middle.push(Span::raw("  "));
+        }
+        middle.push(Span::styled(
+            act.clone(),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(middle)), chunks[2]);
+
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!("[{mode_tag}] "), mode_style),
+            Span::styled(chosen_mode, mode_style),
             Span::styled(badge_text, badge_style),
         ]))
         .alignment(Alignment::Right),
-        chunks[2],
+        chunks[4],
     );
 }
 
 fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
-    let mut spans = Vec::new();
     let doctor_issues = app
         .doctor
         .as_ref()
@@ -203,37 +368,73 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
         })
         .unwrap_or(0);
     let update_count = app.update_available.len();
-    for (idx, tab) in Tab::ALL.iter().enumerate() {
-        let (num, base_label) = match tab {
-            Tab::Matrix => ("1", "Matrix"),
-            Tab::Discover => ("2", "Discover"),
-            Tab::Agents => ("3", "Agents"),
-            Tab::Doctor => ("4", "Doctor"),
-            Tab::Mcp => ("5", "MCP"),
-            Tab::Hooks => ("6", "Hooks"),
-        };
-        let label = match tab {
-            Tab::Matrix if update_count > 0 => format!("{base_label} ↑{update_count}"),
-            Tab::Doctor if doctor_issues > 0 => format!("{base_label} ({doctor_issues})"),
-            _ => base_label.to_string(),
-        };
-        let active = app.tab == *tab;
-        let style = if active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if *tab == Tab::Doctor && doctor_issues > 0 {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        if idx > 0 {
-            spans.push(Span::raw("  "));
+
+    let tab_specs: Vec<(Tab, &str, String, String)> = Tab::ALL
+        .iter()
+        .map(|&tab| {
+            let (num, full_base, short_base) = match tab {
+                Tab::Matrix => ("1", "Matrix", "Mat"),
+                Tab::Discover => ("2", "Discover", "Disc"),
+                Tab::Agents => ("3", "Agents", "Agnt"),
+                Tab::Doctor => ("4", "Doctor", "Doc"),
+                Tab::Mcp => ("5", "MCP", "MCP"),
+                Tab::Hooks => ("6", "Hooks", "Hook"),
+            };
+            let full = match tab {
+                Tab::Matrix if update_count > 0 => format!("{full_base} ↑{update_count}"),
+                Tab::Doctor if doctor_issues > 0 => format!("{full_base} ({doctor_issues})"),
+                _ => full_base.to_string(),
+            };
+            let short = match tab {
+                Tab::Matrix if update_count > 0 => format!("{short_base}↑{update_count}"),
+                Tab::Doctor if doctor_issues > 0 => format!("{short_base}({doctor_issues})"),
+                _ => short_base.to_string(),
+            };
+            (tab, num, full, short)
+        })
+        .collect();
+
+    let build_spans = |mode: u8| -> (Vec<Span<'static>>, usize) {
+        let sep = if mode == 0 { "  " } else { " " };
+        let mut spans = Vec::new();
+        let mut total_width = 0usize;
+        for (idx, (tab, num, full, short)) in tab_specs.iter().enumerate() {
+            let text = match mode {
+                0 | 1 => format!(" {num}: {full} "),
+                2 => format!("{num}:{full}"),
+                _ => format!("{num}:{short}"),
+            };
+            let active = app.tab == *tab;
+            let style = if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if *tab == Tab::Doctor && doctor_issues > 0 {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            if idx > 0 {
+                total_width += sep.len();
+                spans.push(Span::raw(sep));
+            }
+            total_width += display_width(&text);
+            spans.push(Span::styled(text, style));
         }
-        spans.push(Span::styled(format!(" {num}: {label} "), style));
+        (spans, total_width)
+    };
+
+    let avail = area.width as usize;
+    let mut chosen_spans = Vec::new();
+    for mode in 0..=3 {
+        let (spans, width) = build_spans(mode);
+        chosen_spans = spans;
+        if width <= avail {
+            break;
+        }
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(chosen_spans)), area);
 }
 
 // ---------------------------------------------------------------------------
@@ -241,22 +442,10 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_matrix_tab(frame: &mut Frame, app: &App, area: Rect) {
-    if app.preview_visible {
-        if area.width >= 100 {
-            let chunks =
-                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
-                    .split(area);
-            render_matrix_grid(frame, app, chunks[0]);
-            render_preview(frame, app, chunks[1]);
-        } else {
-            // Narrow terminals: bottom drawer keeps the matrix readable
-            let rows = Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
-                .split(area);
-            render_matrix_grid(frame, app, rows[0]);
-            render_preview(frame, app, rows[1]);
-        }
-    } else {
-        render_matrix_grid(frame, app, area);
+    let (grid_area, preview_area) = split_with_preview(area, app.preview_visible);
+    render_matrix_grid(frame, app, grid_area);
+    if let Some(p_area) = preview_area {
+        render_preview(frame, app, p_area);
     }
 }
 
@@ -348,10 +537,15 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("  (Esc clears)", Style::default().fg(Color::DarkGray)),
         ])
     } else {
-        Line::from(Span::styled(
-            "/ filter · + add skill · Space toggle · a all · d remove · m mode",
-            Style::default().fg(Color::DarkGray),
-        ))
+        let hint = pick_fitting_str(
+            chunks[0].width as usize,
+            &[
+                "/ filter · + add skill · Space toggle · a all · d remove · m mode",
+                "/ filter · + add · Space toggle · a all · d remove",
+                "/ filter · + add · Space toggle",
+            ],
+        );
+        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray)))
     };
     frame.render_widget(Paragraph::new(filter_line), chunks[0]);
 
@@ -441,8 +635,16 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
                 .wrap(Wrap { trim: true }),
             empty_chunks[1],
         );
+        let legend_text = pick_fitting_str(
+            chunks[2].width as usize,
+            &[
+                "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
+                "● link  ◐ copy  ⫘ shared  ◇ pend  × del  ⚠ conf  ○ off",
+                "● link ◐ copy ⫘ shr ◇ + × - ⚠ ! ○ off",
+            ],
+        );
         let legend = Line::from(vec![Span::styled(
-            "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
+            legend_text,
             Style::default().fg(Color::DarkGray),
         )]);
         frame.render_widget(Paragraph::new(legend), chunks[2]);
@@ -515,8 +717,16 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         .column_spacing(1);
     frame.render_widget(table, chunks[1]);
 
+    let legend_text = pick_fitting_str(
+        chunks[2].width as usize,
+        &[
+            "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
+            "● link  ◐ copy  ⫘ shared  ◇ pend  × del  ⚠ conf  ○ off",
+            "● link ◐ copy ⫘ shr ◇ + × - ⚠ ! ○ off",
+        ],
+    );
     let legend = Line::from(vec![Span::styled(
-        "● linked  ◐ copy  ⫘ shared  ◇ pending  × remove  ⚠ conflict  ○ off",
+        legend_text,
         Style::default().fg(Color::DarkGray),
     )]);
     frame.render_widget(Paragraph::new(legend), chunks[2]);
@@ -793,8 +1003,13 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
     .split(area);
 
     let search_focused = app.discover.focus == DiscoverFocus::Search;
+    let search_title = if area.width >= 76 {
+        " Search registries or paste owner/repo · GitHub URL · ./path · preset:<url> "
+    } else {
+        " Search registries or paste URL / ./path "
+    };
     let search_block = Block::bordered()
-        .title(" Search registries or paste owner/repo · GitHub URL · ./path · preset:<url> ")
+        .title(search_title)
         .border_style(focus_border(search_focused));
     let query_line = Line::from(vec![
         Span::styled("Add / Search: ", Style::default().fg(Color::Gray)),
@@ -980,11 +1195,19 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
     let chunks =
         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area);
     let agents = app.agent_rows();
-    let title = format!(
-        " Agents — {} of {} shown (a: toggle undetected) ",
-        agents.len(),
-        app.all_agents.len()
-    );
+    let title = if area.width >= 58 {
+        format!(
+            " Agents — {} of {} shown (a: toggle undetected) ",
+            agents.len(),
+            app.all_agents.len()
+        )
+    } else {
+        format!(
+            " Agents ({}/{}) (a: undetected) ",
+            agents.len(),
+            app.all_agents.len()
+        )
+    };
     let block = Block::bordered().title(title);
     let inner = block.inner(chunks[0]);
     frame.render_widget(block, chunks[0]);
@@ -1029,17 +1252,24 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
             row
         })
         .collect();
-    let table = Table::new(
-        rows,
+    let col_widths = if inner.width >= 72 {
         [
             Constraint::Length(10),
             Constraint::Length(20),
             Constraint::Length(21),
             Constraint::Min(16),
-        ],
-    )
-    .header(header)
-    .column_spacing(1);
+        ]
+    } else {
+        [
+            Constraint::Length(9),
+            Constraint::Length(14),
+            Constraint::Min(18),
+            Constraint::Min(10),
+        ]
+    };
+    let table = Table::new(rows, col_widths)
+        .header(header)
+        .column_spacing(1);
     frame.render_widget(table, inner);
 
     let detail_block = Block::bordered().title(" Agent Details ");
@@ -1162,7 +1392,12 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Doctor (j/k select · f repair · r re-run) ");
+    let title = if area.width >= 48 {
+        " Doctor (j/k select · f repair · r re-run) "
+    } else {
+        " Doctor (j/k · f repair · r) "
+    };
+    let block = Block::bordered().title(title);
     if let Some(err) = &app.doctor_error {
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1297,21 +1532,10 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_mcp_tab(frame: &mut Frame, app: &App, area: Rect) {
-    if app.preview_visible {
-        if area.width >= 100 {
-            let chunks =
-                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
-                    .split(area);
-            render_mcp_grid(frame, app, chunks[0]);
-            render_mcp_preview(frame, app, chunks[1]);
-        } else {
-            let rows = Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
-                .split(area);
-            render_mcp_grid(frame, app, rows[0]);
-            render_mcp_preview(frame, app, rows[1]);
-        }
-    } else {
-        render_mcp_grid(frame, app, area);
+    let (grid_area, preview_area) = split_with_preview(area, app.preview_visible);
+    render_mcp_grid(frame, app, grid_area);
+    if let Some(p_area) = preview_area {
+        render_mcp_preview(frame, app, p_area);
     }
 }
 
@@ -1441,9 +1665,16 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, chunks[0]);
+    let mcp_legend = pick_fitting_str(
+        chunks[1].width as usize,
+        &[
+            "● synced  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
+            "● sync  ◇ pend  × del  ⚠ conf  — n/a  ○ off",
+        ],
+    );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "● synced  ◇ pending  × remove  ⚠ conflict  — n/a  ○ off",
+            mcp_legend,
             Style::default().fg(Color::DarkGray),
         ))),
         chunks[1],
@@ -1540,21 +1771,10 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_hooks_tab(frame: &mut Frame, app: &App, area: Rect) {
-    if app.preview_visible {
-        if area.width >= 100 {
-            let chunks =
-                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
-                    .split(area);
-            render_hooks_grid(frame, app, chunks[0]);
-            render_hooks_preview(frame, app, chunks[1]);
-        } else {
-            let rows = Layout::vertical([Constraint::Percentage(64), Constraint::Percentage(36)])
-                .split(area);
-            render_hooks_grid(frame, app, rows[0]);
-            render_hooks_preview(frame, app, rows[1]);
-        }
-    } else {
-        render_hooks_grid(frame, app, area);
+    let (grid_area, preview_area) = split_with_preview(area, app.preview_visible);
+    render_hooks_grid(frame, app, grid_area);
+    if let Some(p_area) = preview_area {
+        render_hooks_preview(frame, app, p_area);
     }
 }
 
@@ -1736,9 +1956,16 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         .header(header)
         .column_spacing(1);
     frame.render_widget(table, chunks[0]);
+    let hooks_legend = pick_fitting_str(
+        chunks[1].width as usize,
+        &[
+            "● synced  ◇ pending  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
+            "● sync  ◇ pend  × del  ⚠ conf  ⊘ plugin  ○ off",
+        ],
+    );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "● synced  ◇ pending  × remove  ⚠ conflict  ⊘ plugin-only  ○ off",
+            hooks_legend,
             Style::default().fg(Color::DarkGray),
         ))),
         chunks[1],
@@ -1911,11 +2138,153 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
 // Footer + modals
 // ---------------------------------------------------------------------------
 
+fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String {
+    let (leading, tail): (&[&str], &[&str]) = match tab {
+        Tab::Matrix if has_updates => (
+            &[
+                "Space toggle",
+                "+ add",
+                "d remove",
+                "u undo",
+                "U apply updates",
+                "s diff",
+                "m mode",
+            ],
+            &["? help", "q quit"],
+        ),
+        Tab::Matrix => (
+            &[
+                "Space toggle",
+                "+ add",
+                "a all",
+                "d remove",
+                "u undo",
+                "U updates",
+                "s diff",
+                "m mode",
+            ],
+            &["? help", "q quit"],
+        ),
+        Tab::Discover => (
+            &[
+                "Type query/URL",
+                "↑/↓ select",
+                "Enter add",
+                "Ctrl+u source",
+                "Tab/Alt+1-6 tabs",
+            ],
+            &["Esc back"],
+        ),
+        Tab::Agents => (
+            &[
+                "j/k select",
+                "p pin/unpin",
+                "i ignore",
+                "o open TOML",
+                "a toggle undetected",
+            ],
+            &["? help", "q quit"],
+        ),
+        Tab::Doctor => (
+            &["j/k select", "f repair", "r re-run"],
+            &["? help", "q quit"],
+        ),
+        Tab::Mcp => (
+            &[
+                "Space toggle",
+                "a all",
+                "d remove",
+                "u undo",
+                "s diff",
+                "m mode",
+            ],
+            &["? help", "q quit"],
+        ),
+        Tab::Hooks => (
+            &[
+                "Space toggle/enable",
+                "a all",
+                "d remove",
+                "u undo",
+                "s diff",
+                "m mode",
+            ],
+            &["? help", "q quit"],
+        ),
+    };
+
+    const SEP: &str = " · ";
+    let sep_w = display_width(SEP);
+
+    // Choose the fullest tail that fits; always keep at least `? help` (or `Esc back` on Discover)
+    let full_tail = tail.join(SEP);
+    let chosen_tail = if display_width(&full_tail) <= max_width {
+        full_tail
+    } else if let Some(&first) = tail.first()
+        && display_width(first) <= max_width
+    {
+        first.to_string()
+    } else {
+        return truncate_end_ellipsis(tail.first().copied().unwrap_or("?"), max_width);
+    };
+    let tail_w = display_width(&chosen_tail);
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut kept_w = 0usize;
+    for &chip in leading {
+        let chip_w = display_width(chip);
+        let needed = if kept.is_empty() {
+            chip_w + sep_w + tail_w
+        } else {
+            kept_w + sep_w + chip_w + sep_w + tail_w
+        };
+        if needed <= max_width {
+            if !kept.is_empty() {
+                kept_w += sep_w;
+            }
+            kept.push(chip);
+            kept_w += chip_w;
+        } else {
+            break;
+        }
+    }
+
+    if kept.is_empty() {
+        chosen_tail
+    } else {
+        format!("{}{SEP}{chosen_tail}", kept.join(SEP))
+    }
+}
+
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::horizontal([Constraint::Min(20), Constraint::Length(34)]).split(area);
+    let raw_right = match app.status.as_ref() {
+        Some(status) if status.conflicts > 0 => format!("{} conflict(s)", status.conflicts),
+        _ => app
+            .workspace_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "global".to_string()),
+    };
+
+    let max_right = if area.width >= 110 {
+        34usize
+    } else {
+        ((area.width as usize) / 4).clamp(12, 24)
+    };
+    let right_text = shorten_right_label(&raw_right, max_right);
+    let right_w = (display_width(&right_text) as u16).min(area.width.saturating_sub(16));
+    let left_w = area.width.saturating_sub(right_w + 1);
+
+    let chunks = Layout::horizontal([
+        Constraint::Length(left_w),
+        Constraint::Length(1),
+        Constraint::Length(right_w),
+    ])
+    .split(area);
+
     let left = if let Some(toast) = &app.toast {
         Line::from(Span::styled(
-            toast.message.clone(),
+            truncate_end_ellipsis(&toast.message, left_w as usize),
             if toast.is_error {
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
             } else {
@@ -1929,51 +2298,22 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             .or(app.detail_error.as_deref())
             .unwrap_or("error");
         Line::from(Span::styled(
-            format!("Error: {err}"),
+            truncate_end_ellipsis(&format!("Error: {err}"), left_w as usize),
             Style::default().fg(Color::Red),
         ))
     } else {
-        let hints = match app.tab {
-            Tab::Matrix => {
-                if !app.update_available.is_empty() {
-                    "Space toggle · + add · d remove · u undo · U apply updates · s diff · m mode · ? help · q quit"
-                } else {
-                    "Space toggle · + add · a all · d remove · u undo · U updates · s diff · m mode · ? help · q quit"
-                }
-            }
-            Tab::Discover => {
-                "Type query/URL · ↑/↓ select · Enter add · Ctrl+u source · Tab/Alt+1-6 tabs · Esc back"
-            }
-            Tab::Agents => {
-                "j/k select · p pin/unpin · i ignore · o open TOML · a toggle undetected · ? help · q quit"
-            }
-            Tab::Doctor => "j/k select · f repair · r re-run · ? help · q quit",
-            Tab::Mcp => {
-                "Space toggle · a all · d remove · u undo · s diff · m mode · ? help · q quit"
-            }
-            Tab::Hooks => {
-                "Space toggle/enable · a all · d remove · u undo · s diff · m mode · ? help · q quit"
-            }
-        };
+        let hints = format_footer_hints(app.tab, !app.update_available.is_empty(), left_w as usize);
         Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
     };
-    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: true }), chunks[0]);
+    frame.render_widget(Paragraph::new(left), chunks[0]);
 
-    let right_text = match app.status.as_ref() {
-        Some(status) if status.conflicts > 0 => format!("{} conflict(s)", status.conflicts),
-        _ => app
-            .workspace_root
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "global".to_string()),
-    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             right_text,
             Style::default().fg(Color::DarkGray),
         )))
         .alignment(Alignment::Right),
-        chunks[1],
+        chunks[2],
     );
 }
 
@@ -2114,9 +2454,24 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
             (true, false) => "↑ top",
             (false, false) => "",
         };
-        format!("Lines {first}-{last}/{total_lines} ({dir}) · j/k PgUp/PgDn scroll · ?/Esc/q close")
+        let full = format!(
+            "Lines {first}-{last}/{total_lines} ({dir}) · j/k PgUp/PgDn scroll · ?/Esc/q close"
+        );
+        let compact = format!("Lines {first}-{last}/{total_lines} ({dir}) · j/k · ?/Esc close");
+        if display_width(&full) <= chunks[1].width as usize {
+            full
+        } else {
+            compact
+        }
     } else {
-        "All keybindings shown · ? / Esc / Enter / q to close".to_string()
+        pick_fitting_str(
+            chunks[1].width as usize,
+            &[
+                "All keybindings shown · ? / Esc / Enter / q to close",
+                "All shown · ? / Esc / q close",
+            ],
+        )
+        .to_string()
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -2442,9 +2797,17 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
         render_conflict_guidance(frame, g_area, app, artifact_id, agent_ids, target, reason);
     }
 
+    let diff_footer = pick_fitting_str(
+        footer_area.width as usize,
+        &[
+            "j/k move · a Adopt · r Replace · s Skip · Ctrl+R re-scan · Enter apply · Esc cancel",
+            "j/k · a Adopt · r Replace · s Skip · Ctrl+R · Enter apply · Esc",
+            "j/k · a/r/s resolve · Enter apply · Esc cancel",
+        ],
+    );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "j/k move · a Adopt · r Replace · s Skip · Ctrl+R re-scan · Enter apply · Esc cancel",
+            diff_footer,
             Style::default().fg(Color::Yellow),
         ))),
         footer_area,
@@ -2626,9 +2989,16 @@ fn render_source_picker(frame: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, chunks[0], &mut state);
+    let picker_footer = pick_fitting_str(
+        chunks[1].width as usize,
+        &[
+            "j/k move · Space toggle · a select/deselect all · Enter add selected · Esc cancel",
+            "j/k · Space toggle · a all · Enter add · Esc cancel",
+        ],
+    );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "j/k move · Space toggle · a select/deselect all · Enter add selected · Esc cancel",
+            picker_footer,
             Style::default().fg(Color::Yellow),
         ))),
         chunks[1],
@@ -2716,7 +3086,10 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::format_readable_source;
+    use super::{
+        Tab, display_width, format_footer_hints, format_readable_source, shorten_right_label,
+        truncate_end_ellipsis,
+    };
 
     #[test]
     fn readable_source_turns_shorthands_into_working_links() {
@@ -2754,5 +3127,34 @@ mod tests {
         ] {
             assert_eq!(format_readable_source(raw), raw);
         }
+    }
+
+    #[test]
+    fn footer_hints_fit_width_and_keep_help_indicator() {
+        for width in [20, 35, 50, 68, 120] {
+            for tab in [Tab::Matrix, Tab::Agents, Tab::Doctor, Tab::Mcp, Tab::Hooks] {
+                let hints = format_footer_hints(tab, false, width);
+                assert!(
+                    display_width(&hints) <= width,
+                    "hints exceeded {width} on {tab:?}: {hints:?}"
+                );
+                assert!(
+                    hints.contains("? help"),
+                    "hints missing '? help' at width {width} on {tab:?}: {hints:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shorten_right_label_prefers_ellipsis_basename_for_paths() {
+        assert_eq!(shorten_right_label("global", 12), "global");
+        assert_eq!(
+            shorten_right_label("/home/user/projects/my-app", 16),
+            "…/my-app"
+        );
+        let tiny = truncate_end_ellipsis("alpha-beta-gamma", 6);
+        assert!(display_width(&tiny) <= 6);
+        assert!(tiny.ends_with('…'));
     }
 }

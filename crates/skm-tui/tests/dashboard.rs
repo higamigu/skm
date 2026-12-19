@@ -1929,3 +1929,151 @@ async fn doctor_tab_leads_with_plain_language_findings_and_next_action() {
         "technical code should remain available as secondary detail:\n{screen}"
     );
 }
+
+#[tokio::test]
+async fn tiny_terminals_show_minimum_size_guidance_with_dimensions() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Demo");
+    env.write_manifest(&demo_manifest("[\"claude\"]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    for (w, h) in [(40, 10), (120, 8), (59, 24), (80, 13)] {
+        let screen = render_text(&app, w, h);
+        // Normalize line wraps to check the full sentence cleanly
+        let flat: String = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("This window is too small"),
+            "expected too-small guidance at {w}x{h}:\n{screen}"
+        );
+        assert!(
+            flat.contains("please make the terminal bigger"),
+            "expected resize guidance at {w}x{h}:\n{screen}"
+        );
+        assert!(
+            flat.contains(&format!("currently {w}x{h}")),
+            "expected current dimensions {w}x{h}:\n{screen}"
+        );
+        assert!(
+            !screen.contains("1: Matrix"),
+            "dashboard chrome should not render below minimum size at {w}x{h}:\n{screen}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncation() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Demo body");
+    env.write_manifest(&demo_manifest("[]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    let screen = render_text(&app, 80, 24);
+    let lines: Vec<&str> = screen.lines().collect();
+    assert_eq!(lines.len(), 24);
+
+    // Top bar at 80x24 must show complete scope, agent summary, and mode/sync status
+    let top_bar = lines[0];
+    assert!(
+        top_bar.contains("[P] Project: workspace"),
+        "scope truncated at 80x24: {top_bar:?}"
+    );
+    assert!(
+        top_bar.contains("1 syncing · 5 not synced"),
+        "agent summary truncated mid-phrase at 80x24: {top_bar:?}"
+    );
+    assert!(
+        top_bar.contains("[Instant] Synced"),
+        "sync badge truncated at 80x24: {top_bar:?}"
+    );
+
+    // Tab bar must fit all 6 tabs cleanly at 80x24
+    let tab_bar = lines[1];
+    for expected in [
+        "1: Matrix",
+        "2: Discover",
+        "3: Agents",
+        "4: Doctor",
+        "5: MCP",
+        "6: Hooks",
+    ] {
+        assert!(
+            tab_bar.contains(expected),
+            "tab '{expected}' missing or clipped at 80x24: {tab_bar:?}"
+        );
+    }
+
+    // Stacked preview drawer still shows at 80x24 along with the skill grid
+    assert!(screen.contains("demo-skill"), "{screen}");
+    assert!(screen.contains("Preview (p)"), "{screen}");
+
+    // Footer on every non-text-input tab must keep `? help` visible without cutting mid-word
+    for tab in [Tab::Matrix, Tab::Agents, Tab::Doctor, Tab::Mcp, Tab::Hooks] {
+        app.set_tab(tab);
+        let tab_screen = render_text(&app, 80, 24);
+        let footer = tab_screen.lines().last().unwrap();
+        assert!(
+            footer.contains("? help"),
+            "footer missing '? help' indicator on {tab:?} at 80x24: {footer:?}"
+        );
+        assert!(
+            footer.contains("q quit"),
+            "footer missing 'q quit' on {tab:?} at 80x24: {footer:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compact_above_minimum_hides_stacked_preview_and_shortens_labels_cleanly() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill("demo-skill", "demo-skill", "Demo", "# Demo body");
+    env.write_manifest(&demo_manifest("[]", "vendored"));
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // 60x14 is right at the minimum usable size: dashboard renders, stacked preview auto-hides,
+    // top bar shortens labels cleanly, and footer keeps `? help` visible.
+    let screen = render_text(&app, 60, 14);
+    assert!(
+        !screen.contains("This window is too small"),
+        "60x14 should render dashboard:\n{screen}"
+    );
+    assert!(
+        screen.contains("demo-skill"),
+        "skill row should remain visible at 60x14:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Preview (p)"),
+        "stacked preview should auto-hide on short narrow 60x14 terminal:\n{screen}"
+    );
+
+    let lines: Vec<&str> = screen.lines().collect();
+    let top_bar = lines[0];
+    assert!(
+        top_bar.contains("Synced"),
+        "sync status missing at 60x14: {top_bar:?}"
+    );
+    assert!(
+        top_bar.contains("syncing"),
+        "agent syncing count missing at 60x14: {top_bar:?}"
+    );
+
+    let tab_bar = lines[1];
+    assert!(
+        tab_bar.contains("1:") && tab_bar.contains("6:"),
+        "all 6 tabs should remain reachable at 60x14: {tab_bar:?}"
+    );
+
+    let footer = lines[13];
+    assert!(
+        footer.contains("? help"),
+        "footer must always keep '? help' at 60x14: {footer:?}"
+    );
+}
