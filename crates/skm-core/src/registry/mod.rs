@@ -1096,6 +1096,64 @@ struct CommunityCacheFile {
     descriptions: BTreeMap<String, CachedDescription>,
 }
 
+fn cached_descriptions_sync(
+    path: &PathBuf,
+    ttl_secs: i64,
+    keys: &[String],
+) -> BTreeMap<String, Option<String>> {
+    let mut found = BTreeMap::new();
+    if ttl_secs <= 0 {
+        return found;
+    }
+    let cache = CommunityIndexProvider::read_cache_file(path);
+    let now = Utc::now().timestamp();
+    let absent_ttl = ttl_secs.min(ABSENT_DESCRIPTION_TTL_SECS);
+    for key in keys {
+        if let Some(entry) = cache.descriptions.get(key) {
+            let effective_ttl = if entry.description.is_some() {
+                ttl_secs
+            } else {
+                absent_ttl
+            };
+            if now.saturating_sub(entry.fetched_at) <= effective_ttl {
+                found.insert(key.clone(), entry.description.clone());
+            }
+        }
+    }
+    found
+}
+
+fn store_descriptions_sync(path: &PathBuf, updates: &[(String, Option<String>)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut cache = CommunityIndexProvider::read_cache_file(path);
+    let now = Utc::now().timestamp();
+    for (key, desc) in updates {
+        cache.descriptions.insert(
+            key.clone(),
+            CachedDescription {
+                fetched_at: now,
+                description: desc.clone(),
+            },
+        );
+    }
+    while cache.descriptions.len() > MAX_CACHED_DESCRIPTIONS {
+        let Some(oldest) = cache
+            .descriptions
+            .iter()
+            .min_by_key(|(_, v)| v.fetched_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.descriptions.remove(&oldest);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&cache) {
+        let _ = atomic_write(path, raw.as_bytes());
+    }
+}
+
 impl CommunityIndexProvider {
     pub fn new(provider_id: String, base_url: String, enabled: bool) -> Result<Self> {
         let client = build_http_client(8)?;
@@ -1191,57 +1249,11 @@ impl CommunityIndexProvider {
         ttl_secs: i64,
         keys: &[String],
     ) -> BTreeMap<String, Option<String>> {
-        let mut found = BTreeMap::new();
-        if ttl_secs <= 0 {
-            return found;
-        }
-        let cache = Self::read_cache_file(path);
-        let now = Utc::now().timestamp();
-        let absent_ttl = ttl_secs.min(ABSENT_DESCRIPTION_TTL_SECS);
-        for key in keys {
-            if let Some(entry) = cache.descriptions.get(key) {
-                let effective_ttl = if entry.description.is_some() {
-                    ttl_secs
-                } else {
-                    absent_ttl
-                };
-                if now.saturating_sub(entry.fetched_at) <= effective_ttl {
-                    found.insert(key.clone(), entry.description.clone());
-                }
-            }
-        }
-        found
+        cached_descriptions_sync(path, ttl_secs, keys)
     }
 
     fn store_descriptions_sync(path: &PathBuf, updates: &[(String, Option<String>)]) {
-        if updates.is_empty() {
-            return;
-        }
-        let mut cache = Self::read_cache_file(path);
-        let now = Utc::now().timestamp();
-        for (key, desc) in updates {
-            cache.descriptions.insert(
-                key.clone(),
-                CachedDescription {
-                    fetched_at: now,
-                    description: desc.clone(),
-                },
-            );
-        }
-        while cache.descriptions.len() > MAX_CACHED_DESCRIPTIONS {
-            let Some(oldest) = cache
-                .descriptions
-                .iter()
-                .min_by_key(|(_, v)| v.fetched_at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            cache.descriptions.remove(&oldest);
-        }
-        if let Ok(raw) = serde_json::to_string_pretty(&cache) {
-            let _ = atomic_write(path, raw.as_bytes());
-        }
+        store_descriptions_sync(path, updates);
     }
 
     /// Populates missing descriptions on up to `max_fetch` entries from cached or live
@@ -1472,6 +1484,62 @@ pub struct RegistryManager {
     client: reqwest::Client,
 }
 
+const STATIC_DESCRIPTION_TTL_SECS: i64 = 86_400;
+/// Serializes git-backed description fallback fetches so concurrent/aborted searches cannot
+/// race on the same bare cache repository (`remote add` / `shallow.lock`).
+static STATIC_DESCRIPTION_GIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+type StaticDescriptionCandidate = (usize, String, Option<String>);
+type StaticDescriptionGroupKey = (String, Option<String>);
+type StaticDescriptionGroups = BTreeMap<StaticDescriptionGroupKey, Vec<StaticDescriptionCandidate>>;
+
+fn static_description_cache_path(paths: &AppPaths) -> PathBuf {
+    paths
+        .registry_cache_dir()
+        .join("static-skill-descriptions.json")
+}
+
+fn static_description_cache_key(
+    source: &str,
+    default_ref: Option<&str>,
+    subpath: Option<&str>,
+) -> String {
+    let subpath = subpath
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty() && *s != ".")
+        .unwrap_or("");
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        source.trim(),
+        default_ref.map(str::trim).unwrap_or(""),
+        subpath
+    )
+}
+
+fn parse_skill_md_description(raw_md: &str) -> Option<String> {
+    let parsed =
+        crate::discovery::parse_skill_md_str(raw_md, std::path::Path::new("SKILL.md")).ok()?;
+    let desc = sanitize_remote_text(parsed.frontmatter.description.as_deref()?.trim());
+    (!desc.is_empty()).then_some(desc)
+}
+
+fn local_source_dir(raw_source: &str) -> Option<PathBuf> {
+    let raw_source = raw_source.trim();
+    if raw_source.starts_with("github:")
+        || raw_source.starts_with("gitlab:")
+        || raw_source.starts_with("git@")
+    {
+        return None;
+    }
+    let candidate = if raw_source.starts_with("file://") {
+        PathBuf::from(strip_file_url_prefix(raw_source))
+    } else {
+        expand_path(raw_source)
+    };
+    (candidate.is_dir() && !candidate.join("HEAD").is_file()).then_some(candidate)
+}
+
 impl RegistryManager {
     pub fn new(paths: AppPaths, config: &GlobalConfig) -> Self {
         let client = build_http_client(10).unwrap_or_else(|_| reqwest::Client::new());
@@ -1527,11 +1595,156 @@ impl RegistryManager {
                 Ok(entries)
             }
             RegistryProviderKind::Static => {
-                materialize_static_catalog_with_client(&self.paths, source, &self.client)
-                    .await?
-                    .search(query, limit)
-                    .await
+                let mut entries =
+                    materialize_static_catalog_with_client(&self.paths, source, &self.client)
+                        .await?
+                        .search_filtered(query, tag, limit)?;
+                self.enrich_static_descriptions(&mut entries).await;
+                Ok(entries)
             }
+        }
+    }
+
+    /// Fills missing descriptions from cached or live `SKILL.md` frontmatter.
+    ///
+    /// Entries sharing a source/ref are grouped so git-fetched repositories are synced once,
+    /// and results (including absent descriptions) are cached to keep live search responsive.
+    async fn enrich_static_descriptions(&self, entries: &mut [RegistryEntry]) {
+        let candidates: Vec<StaticDescriptionCandidate> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry
+                    .description
+                    .as_deref()
+                    .is_none_or(|d| d.trim().is_empty())
+            })
+            .take(MAX_ENRICH_ENTRIES)
+            .map(|(idx, entry)| {
+                let subpath = entry
+                    .subpath
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|s| s.trim_matches('/'))
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .map(str::to_string);
+                let key = static_description_cache_key(
+                    &entry.source,
+                    entry.default_ref.as_deref(),
+                    subpath.as_deref(),
+                );
+                (idx, key, subpath)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+
+        let cache_path = static_description_cache_path(&self.paths);
+        let keys: Vec<String> = candidates.iter().map(|(_, key, _)| key.clone()).collect();
+        let cached = {
+            let path = cache_path.clone();
+            tokio::task::spawn_blocking(move || {
+                cached_descriptions_sync(&path, STATIC_DESCRIPTION_TTL_SECS, &keys)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let mut groups = StaticDescriptionGroups::new();
+        for (idx, key, subpath) in candidates {
+            if let Some(desc) = cached.get(&key) {
+                if desc.is_some() {
+                    entries[idx].description = desc.clone();
+                }
+                continue;
+            }
+            let entry = &entries[idx];
+            let source = entry.source.trim().to_string();
+            let ref_name = entry
+                .default_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            groups
+                .entry((source, ref_name))
+                .or_default()
+                .push((idx, key, subpath));
+        }
+
+        for ((source, ref_name), unresolved) in groups {
+            let updates = if let Some(dir) = local_source_dir(&source) {
+                tokio::task::spawn_blocking(move || {
+                    unresolved
+                        .into_iter()
+                        .map(|(idx, key, subpath)| {
+                            let md = match subpath {
+                                Some(sub) => dir.join(sub).join("SKILL.md"),
+                                None => dir.join("SKILL.md"),
+                            };
+                            let desc = std::fs::read_to_string(md)
+                                .ok()
+                                .and_then(|raw| parse_skill_md_description(&raw));
+                            (idx, key, desc)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                let git_cache_dir = self.paths.git_cache_dir();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = STATIC_DESCRIPTION_GIT_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let git = GitClient::new(git_cache_dir);
+                    let Ok(checkout) = git.ensure_commit(&source, ref_name.as_deref(), None, false)
+                    else {
+                        return unresolved
+                            .into_iter()
+                            .map(|(idx, key, _)| (idx, key, None))
+                            .collect();
+                    };
+                    unresolved
+                        .into_iter()
+                        .map(|(idx, key, subpath)| {
+                            let md_path = match subpath {
+                                Some(sub) => format!("{sub}/SKILL.md"),
+                                None => "SKILL.md".to_string(),
+                            };
+                            let desc = git
+                                .show_file(
+                                    &checkout.canonical_url,
+                                    &checkout.resolved_commit,
+                                    &md_path,
+                                )
+                                .ok()
+                                .and_then(|raw| parse_skill_md_description(&raw));
+                            (idx, key, desc)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            };
+            if updates.is_empty() {
+                continue;
+            }
+            let cache_updates: Vec<(String, Option<String>)> = updates
+                .iter()
+                .map(|(_, key, desc)| (key.clone(), desc.clone()))
+                .collect();
+            for (idx, _, desc) in updates {
+                if let Some(desc) = desc {
+                    entries[idx].description = Some(desc);
+                }
+            }
+            let path = cache_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_descriptions_sync(&path, &cache_updates);
+            })
+            .await;
         }
     }
 
@@ -2271,6 +2484,198 @@ default_ref = "main"
         let msg = err.to_string();
         assert!(msg.contains("static_gti"), "{msg}");
         assert!(msg.contains("did you mean 'static_git'"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn static_description_fallback_reads_skill_md_frontmatter() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let skill_dir = tmp.path().join("skills/described");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: described\ndescription: Frontmatter description fallback\n---\n# Described\n",
+        )
+        .unwrap();
+        let catalog_path = tmp.path().join("catalog.json");
+        std::fs::write(
+            &catalog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "Description Catalog",
+                "skills": [{
+                    "id": "described",
+                    "name": "Described",
+                    "source": tmp.path().to_string_lossy(),
+                    "subpath": "skills/described"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "company",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let described = mgr.search("described", 5).await.unwrap();
+        assert_eq!(
+            described[0].entry.description.as_deref(),
+            Some("Frontmatter description fallback")
+        );
+    }
+
+    #[tokio::test]
+    async fn static_description_fallback_groups_shared_repo_and_caches_results() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let work = tmp.path().join("skills-work");
+        let bare = tmp.path().join("skills.git");
+        std::fs::create_dir_all(work.join("skills/one")).unwrap();
+        std::fs::create_dir_all(work.join("skills/two")).unwrap();
+        std::fs::write(
+            work.join("skills/one/SKILL.md"),
+            "---\nname: one\ndescription: First shared repo skill\n---\n# One\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("skills/two/SKILL.md"),
+            "---\nname: two\ndescription: Second shared repo skill\n---\n# Two\n",
+        )
+        .unwrap();
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.email", "test@example.com"]);
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "skills"]);
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().replace('\\', "/").as_str(),
+                bare.to_string_lossy().replace('\\', "/").as_str(),
+            ],
+        );
+        let bare_str = bare.to_string_lossy().replace('\\', "/");
+        let catalog_path = tmp.path().join("catalog.json");
+        std::fs::write(
+            &catalog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "Repo Catalog",
+                "skills": [
+                    {
+                        "id": "one",
+                        "name": "One",
+                        "source": bare_str,
+                        "subpath": "skills/one",
+                        "default_ref": "main"
+                    },
+                    {
+                        "id": "two",
+                        "name": "Two",
+                        "source": bare_str,
+                        "subpath": "skills/two",
+                        "default_ref": "main"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "repocat",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let hits = mgr.search("", 5).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        let descriptions: BTreeMap<&str, &str> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.entry.id.as_str(),
+                    hit.entry.description.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(descriptions["one"], "First shared repo skill");
+        assert_eq!(descriptions["two"], "Second shared repo skill");
+        assert!(static_description_cache_path(&paths).is_file());
+
+        // Cached descriptions let a second search succeed even when the repo is unreachable.
+        std::fs::remove_dir_all(&bare).unwrap();
+        let cached = mgr.search("", 5).await.unwrap();
+        assert_eq!(cached.len(), 2);
+        assert!(
+            cached
+                .iter()
+                .all(|hit| hit.entry.description.as_deref().is_some())
+        );
+
+        // Bare-id resolution does not pay for extra description fetches.
+        let resolved = mgr
+            .resolve_reference(RegistryReference::Bare {
+                skill_id: "one".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.entry.id, "one");
+        assert!(resolved.entry.description.is_none());
+    }
+
+    #[tokio::test]
+    async fn static_description_fallback_caches_fetch_failures() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let missing = tmp.path().join("missing-repo");
+        let catalog_path = tmp.path().join("catalog.json");
+        std::fs::write(
+            &catalog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "Offline Catalog",
+                "skills": [{
+                    "id": "offline",
+                    "name": "Offline",
+                    "source": missing.to_string_lossy(),
+                    "subpath": "skills/offline"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "offlinecat",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let hits = mgr.search("offline", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].entry.description.is_none());
+
+        let cache_raw = std::fs::read_to_string(static_description_cache_path(&paths)).unwrap();
+        let cache: serde_json::Value = serde_json::from_str(&cache_raw).unwrap();
+        let descriptions = cache["descriptions"].as_object().unwrap();
+        assert_eq!(descriptions.len(), 1);
+        assert!(
+            descriptions
+                .values()
+                .all(|entry| entry["description"].is_null())
+        );
     }
 
     #[tokio::test]

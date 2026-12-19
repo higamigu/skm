@@ -278,7 +278,7 @@ skm add registry:company/internal-deploy
 skm add internal-deploy
 ```
 
-Bare `<skill-id>` references resolve against enabled registry sources in configured priority order. `--ref` can override a catalog entry's `default_ref` during `skm add`.
+The public community index requires a keyword of at least 2 characters; browsing without a keyword (`skm search --list` or bare `skm search`) searches enabled team/static catalogs only. Tag filters apply to static catalogs because community index entries currently expose no tags. Search results show `[official]` / `[verified]` markers when a registry exposes those flags. When a static catalog entry omits `description`, skm falls back to the skill's `SKILL.md` frontmatter description (cached after first read). Bare `<skill-id>` references resolve against enabled registry sources in configured priority order. `--ref` can override a catalog entry's `default_ref` during `skm add`.
 
 ## Presets
 
