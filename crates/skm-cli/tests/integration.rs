@@ -2509,8 +2509,8 @@ case " $* " in
   *" --uninstall "*)
     case " $* " in
       *" --opencode "*) rm -f "$HOME/.rtk-opencode-hook"; echo "rtk: removed opencode plugin" ;;
-      *" --agent pi"*) rm -f "$HOME/.rtk-pi-hook"; echo "rtk: removed pi extension" ;;
-      *" --agent antigravity"*) rm -f "$HOME/.rtk-agy-hook"; echo "rtk: removed antigravity plugin" ;;
+      *" --agent pi "*) rm -f "$HOME/.rtk-pi-hook"; echo "rtk: removed pi extension" ;;
+      *" --agent antigravity "*) rm -f "$HOME/.rtk-agy-hook"; echo "rtk: removed antigravity plugin" ;;
       *) rm -f "$HOME/.rtk-claude-hook"; echo "rtk: removed claude hook" ;;
     esac
     exit 0
@@ -2553,7 +2553,7 @@ exit 0
 
 #[cfg(unix)]
 #[test]
-fn rtk_recipe_runs_per_agent_auto_patch_respects_supported_agents_and_checks_status_output() {
+fn rtk_recipe_runs_per_agent_install_uninstall_and_checks_status_output() {
     let env = TestEnv::new();
     env.write_config(
         r#"
@@ -2653,6 +2653,116 @@ ignored = ["codex", "cursor"]
             .iter()
             .any(|d| d["code"] == "recipe_status_failed"),
         "missing hook in status_cmd output must trigger recipe_status_failed even on exit 0: {doc_fail_json}"
+    );
+
+    // 5. Disabling rtk runs each agent's uninstall command and removes the installed markers.
+    let disable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "disable", "rtk", "-g"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        disable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disable.stderr)
+    );
+    let log_after = std::fs::read_to_string(env.home_dir.join("rtk.log")).unwrap();
+    let log_after_lines: Vec<&str> = log_after.lines().collect();
+    assert!(
+        log_after_lines.contains(&"init --global --uninstall"),
+        "{log_after}"
+    );
+    assert!(
+        log_after_lines.contains(&"init --global --opencode --uninstall"),
+        "{log_after}"
+    );
+    assert!(
+        log_after_lines.contains(&"init --global --agent pi --uninstall --auto-patch"),
+        "{log_after}"
+    );
+    assert!(
+        log_after_lines.contains(&"init --global --agent antigravity --uninstall"),
+        "{log_after}"
+    );
+    assert!(!env.home_dir.join(".rtk-opencode-hook").exists());
+    assert!(!env.home_dir.join(".rtk-pi-hook").exists());
+    assert!(!env.home_dir.join(".rtk-agy-hook").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn recipe_hooks_list_marks_agents_outside_supported_agents_as_unsupported_driver() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor"]
+"#,
+    );
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("limited.toml"),
+        r#"
+schema_version = 1
+id = "limited"
+binary = "limitedbin"
+install_cmd = ["limitedbin", "install"]
+uninstall_cmd = ["limitedbin", "uninstall"]
+supported_agents = ["claude", "opencode"]
+"#,
+    )
+    .unwrap();
+    let fake_bin = TempDir::new().unwrap();
+    let bin = fake_bin.path().join("limitedbin");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo \"limitedbin 1.0.0\"; exit 0; }\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ws = TempDir::new().unwrap();
+
+    let enable = env.skm_with_env(
+        ws.path(),
+        &["hooks", "enable", "limited", "-g"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        enable.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+
+    let list_json = env.skm_with_env(
+        ws.path(),
+        &["hooks", "list", "-g", "--json"],
+        &[("PATH", &path_env)],
+    );
+    assert!(list_json.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook_id"] == "limited")
+        .expect("limited row expected");
+    assert_eq!(row["cells"]["claude"], "synced", "{row}");
+    assert_eq!(row["cells"]["opencode"], "synced", "{row}");
+    assert_eq!(
+        row["cells"]["pi"], "unsupported_driver",
+        "unsupported agent pi must report unsupported_driver: {row}"
     );
 }
 

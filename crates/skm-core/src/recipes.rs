@@ -530,6 +530,7 @@ status_cmd = ["custom-tool", "status"]
         assert!(rtk.supports_agent("codex"));
         assert!(rtk.supports_agent("pi"));
         assert!(rtk.supports_agent("agy"));
+        assert!(!rtk.supports_agent("unknown"));
 
         assert_eq!(
             rtk.install_command_for_agent(LedgerScope::Global, "claude"),
