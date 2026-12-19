@@ -343,8 +343,13 @@ pub fn apply_import(
     preview: &ImportPreview,
     selection: &ImportSelection,
 ) -> Result<ImportReport> {
-    let (manifest_path, _, _) = engine.manifest_paths(scope, workspace_root)?;
+    let (manifest_path, local_manifest_path, _) = engine.manifest_paths(scope, workspace_root)?;
     let current_manifest = Manifest::load(&manifest_path)?;
+    let current_local = if local_manifest_path.is_file() {
+        Some(Manifest::load(&local_manifest_path)?)
+    } else {
+        None
+    };
     let selected_skills = select_import_ids(
         "skill",
         preview.skills.iter().map(|s| s.id.as_str()),
@@ -360,17 +365,50 @@ pub fn apply_import(
         preview.hooks.iter().map(|h| h.id.as_str()),
         selection.hooks.as_deref(),
     )?;
+    // Validate every selected ID against both manifest layers before writing anything.
+    let stale_in = |label: &str, id: &str| -> Option<SkmError> {
+        let in_base = match label {
+            "skill" => current_manifest.skills.contains_key(id),
+            "MCP server" => current_manifest.mcp.contains_key(id),
+            _ => current_manifest.hooks.contains_key(id),
+        };
+        let in_local = current_local.as_ref().is_some_and(|m| match label {
+            "skill" => m.skills.contains_key(id),
+            "MCP server" => m.mcp.contains_key(id),
+            _ => m.hooks.contains_key(id),
+        });
+        (in_base || in_local).then(|| {
+            SkmError::InvalidArgument(format!(
+                "{label} '{id}' was added to the manifest since preview; re-run `skm import`"
+            ))
+        })
+    };
+    for skill in &preview.skills {
+        if selected_skills.contains(skill.id.as_str())
+            && let Some(err) = stale_in("skill", &skill.id)
+        {
+            return Err(err);
+        }
+    }
+    for server in &preview.mcp {
+        if selected_mcp.contains(server.id.as_str())
+            && let Some(err) = stale_in("MCP server", &server.id)
+        {
+            return Err(err);
+        }
+    }
+    for hook in &preview.hooks {
+        if selected_hooks.contains(hook.id.as_str())
+            && let Some(err) = stale_in("hook", &hook.id)
+        {
+            return Err(err);
+        }
+    }
 
     let mut report = ImportReport::default();
     for skill in &preview.skills {
         if !selected_skills.contains(skill.id.as_str()) {
             continue;
-        }
-        if current_manifest.skills.contains_key(&skill.id) {
-            return Err(SkmError::InvalidArgument(format!(
-                "skill '{}' was added to the manifest since preview; re-run `skm import`",
-                skill.id
-            )));
         }
         upsert_skill_in_manifest(
             &manifest_path,
@@ -388,24 +426,12 @@ pub fn apply_import(
         if !selected_mcp.contains(server.id.as_str()) {
             continue;
         }
-        if current_manifest.mcp.contains_key(&server.id) {
-            return Err(SkmError::InvalidArgument(format!(
-                "MCP server '{}' was added to the manifest since preview; re-run `skm import`",
-                server.id
-            )));
-        }
         upsert_mcp_in_manifest(&manifest_path, &server.id, &server.spec)?;
         report.mcp.push(server.id.clone());
     }
     for hook in &preview.hooks {
         if !selected_hooks.contains(hook.id.as_str()) {
             continue;
-        }
-        if current_manifest.hooks.contains_key(&hook.id) {
-            return Err(SkmError::InvalidArgument(format!(
-                "hook '{}' was added to the manifest since preview; re-run `skm import`",
-                hook.id
-            )));
         }
         upsert_hook_in_manifest(&manifest_path, &hook.id, &hook.spec)?;
         report.hooks.push(hook.id.clone());
@@ -1239,11 +1265,20 @@ fn scan_hooks(
                                 }
                             };
                         if &rendered != group {
+                            let reason = if group_obj
+                                .get("matcher")
+                                .and_then(JsonValue::as_str)
+                                .is_none()
+                            {
+                                "hook group has no matcher; add \"matcher\": \"*\" to import this hook safely"
+                            } else {
+                                "hook group has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)"
+                            };
                             skipped.push(ImportSkip {
                                 kind: ImportKind::Hook,
                                 id: None,
                                 source: source.clone(),
-                                reason: "hook group has extra fields or a shape skm cannot preserve losslessly (importing could duplicate it)".into(),
+                                reason: reason.into(),
                             });
                             continue;
                         }
@@ -1909,9 +1944,7 @@ mod tests {
             .collect();
         assert!(reasons.iter().any(|r| r.contains("2 hooks")), "{reasons:?}");
         assert!(
-            reasons
-                .iter()
-                .any(|r| r.contains("extra fields or a shape")),
+            reasons.iter().any(|r| r.contains("no matcher")),
             "{reasons:?}"
         );
     }
