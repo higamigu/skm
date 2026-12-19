@@ -97,6 +97,10 @@ pub fn resolve_recipe_for_hook(
             desc.status_cmd = cmd.clone();
             desc.global_status_cmd = None;
             desc.project_status_cmd = None;
+            // A version marker read from status output described the replaced command.
+            if desc.tool_version_cmd.is_none() {
+                desc.tool_version_marker = None;
+            }
             // The built-in output markers describe the built-in status command only.
             desc.status_ok_patterns.clear();
             desc.status_fail_patterns.clear();
@@ -141,6 +145,8 @@ pub fn resolve_recipe_for_hook(
         status_cmd: spec.status_cmd.clone().unwrap_or_default(),
         global_status_cmd: None,
         project_status_cmd: None,
+        tool_version_cmd: None,
+        tool_version_marker: None,
         status_ok_patterns: Vec::new(),
         status_fail_patterns: Vec::new(),
         supported_agents: Vec::new(),
@@ -1227,11 +1233,12 @@ mod tests {
     }
 
     #[test]
-    fn status_override_drops_scoped_status_commands() {
+    fn status_override_drops_scoped_status_commands_and_status_version_marker() {
         let mut recipes = builtin_rtk();
         let d = &mut recipes[0].descriptor;
         d.global_status_cmd = Some(vec!["rtk".into(), "init".into(), "--show".into()]);
         d.project_status_cmd = Some(vec!["rtk".into(), "init".into(), "--show".into()]);
+        d.tool_version_marker = Some("Version".into());
         let spec = HookSpec {
             kind: Some(HookKind::Recipe),
             status_cmd: Some(vec!["rtk".into(), "gain".into()]),
@@ -1246,6 +1253,16 @@ mod tests {
             desc.status_command_for(LedgerScope::Global),
             vec!["rtk", "gain"]
         );
+        // The marker described the replaced status output.
+        assert_eq!(desc.tool_version_marker, None);
+
+        // A marker paired with its own `tool_version_cmd` does not depend on status output.
+        let mut recipes = builtin_rtk();
+        let d = &mut recipes[0].descriptor;
+        d.tool_version_cmd = Some(vec!["rtk".into(), "--version".into()]);
+        d.tool_version_marker = Some("rtk".into());
+        let (desc, _) = resolve_recipe_for_hook("rtk", &spec, &recipes).unwrap();
+        assert_eq!(desc.tool_version_marker.as_deref(), Some("rtk"));
     }
 
     #[test]

@@ -490,6 +490,7 @@ Because coding agents use incompatible hook runtimes (JSON stdio hooks, TypeScri
 1. **External Tool Recipes (e.g., `rtk`):**
    * Wraps tools that ship and maintain their own per-agent installers.
    * Recipe TOML defines `binary`, `min_version`, `install_cmd` (e.g., `rtk init --global`), `status_cmd` (`rtk init --show`), and `uninstall_cmd`, with optional `global_*` / `project_*` variants of each command (including `global_status_cmd` / `project_status_cmd`, so health checks look at the install for the scope being checked).
+   * `binary` + `min_version` describe the prerequisite on `PATH`; for tools run through a runtime (`binary = "node"` for an `npx` package), the optional `tool_version_marker` / `tool_version_cmd` read the tool's own version for display, without affecting the `min_version` check.
    * `skm` detects binary presence, runs health checks in `skm doctor`, surfaces toggle state in the Hooks tab, and invokes install/uninstall through the `SyncPlan` modal without duplicating `rtk`'s per-agent JSON/TS plumbing.
 2. **Declarative Native Command Hooks:**
    * For simple custom lifecycle hooks (e.g., `pre_tool_use` shell checks), translates a minimal portable spec into target JSON/TOML entries for agents whose `[hooks].driver` declares compatibility (`claude`, `codex`, `cursor`, `agy`), while emitting a clear `UnsupportedDriver` notice for plugin-only runtimes (`opencode`, `pi`) rather than failing silently.
