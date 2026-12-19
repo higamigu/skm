@@ -215,7 +215,7 @@ pub enum Command {
     InitProject {
         request_id: u64,
         dir: PathBuf,
-        adopt: bool,
+        selected_skills: Option<Vec<String>>,
     },
     DoctorFix {
         request_id: u64,
@@ -604,15 +604,21 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
         Command::InitProject {
             request_id,
             dir,
-            adopt,
+            selected_skills,
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                let mode = if adopt { Some("adopt") } else { None };
-                let adopted = engine
-                    .init_project(&dir, GitMode::LocalExclude, mode)
-                    .map_err(|e| e.to_string())?;
+                let adopted = match &selected_skills {
+                    Some(ids) => engine.init_project_with_selection(
+                        &dir,
+                        GitMode::LocalExclude,
+                        Some("adopt"),
+                        Some(ids.as_slice()),
+                    ),
+                    None => engine.init_project(&dir, GitMode::LocalExclude, None),
+                }
+                .map_err(|e| e.to_string())?;
                 if !adopted.is_empty() {
                     let _ = engine
                         .sync(

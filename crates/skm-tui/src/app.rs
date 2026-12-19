@@ -602,7 +602,7 @@ impl App {
         self.init_preview_request.is_some()
     }
 
-    fn request_init_project(&mut self, adopt: bool) {
+    fn request_init_project(&mut self, selected_skills: Option<Vec<String>>) {
         if self.initializing {
             return;
         }
@@ -612,7 +612,7 @@ impl App {
         self.commands.push_back(Command::InitProject {
             request_id: id,
             dir: self.cwd.clone(),
-            adopt,
+            selected_skills,
         });
     }
 
@@ -2667,14 +2667,24 @@ impl App {
             },
             ModalState::InitProject => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter
-                    if !self.init_preview_loading() =>
+                    if !self.init_preview_loading() && self.init_preview.is_some() =>
                 {
+                    let ids: Vec<String> = self
+                        .init_preview
+                        .as_ref()
+                        .map(|p| {
+                            p.discovered_skills
+                                .iter()
+                                .map(|s| s.skill_id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     self.modal = None;
-                    self.request_init_project(true);
+                    self.request_init_project(Some(ids));
                 }
                 KeyCode::Char('e') | KeyCode::Char('E') if !self.init_preview_loading() => {
                     self.modal = None;
-                    self.request_init_project(false);
+                    self.request_init_project(None);
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.modal = None;

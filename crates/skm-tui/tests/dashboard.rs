@@ -1549,6 +1549,66 @@ async fn project_init_modal_e_initializes_empty_without_adopting() {
 }
 
 #[tokio::test]
+async fn project_init_adopts_only_previewed_skills_even_if_new_appears() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let existing = env.ws.join(".claude/skills/existing-skill");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(
+        existing.join("SKILL.md"),
+        "---\nname: existing-skill\ndescription: Preexisting\n---\n# Existing\n",
+    )
+    .unwrap();
+
+    let mut app = App::with_cwd(env.paths.clone(), env.ws.clone(), None, None);
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    assert!(render_text(&app, 140, 35).contains("existing-skill"));
+
+    // A skill created after the preview scan must not be adopted by pressing y/Enter.
+    let late = env.ws.join(".claude/skills/late-skill");
+    std::fs::create_dir_all(&late).unwrap();
+    std::fs::write(
+        late.join("SKILL.md"),
+        "---\nname: late-skill\ndescription: Late\n---\n# Late\n",
+    )
+    .unwrap();
+
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.scope, LedgerScope::Project);
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[skills.existing-skill]"), "{manifest}");
+    assert!(!manifest.contains("[skills.late-skill]"), "{manifest}");
+    assert!(
+        !app.matrix_skill_rows()
+            .iter()
+            .any(|r| r.skill_id == "late-skill")
+    );
+}
+
+#[tokio::test]
+async fn project_init_modal_keeps_footer_visible_in_short_terminal() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let existing = env.ws.join(".claude/skills/existing-skill");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(
+        existing.join("SKILL.md"),
+        "---\nname: existing-skill\ndescription: Preexisting\n---\n# Existing\n",
+    )
+    .unwrap();
+
+    let mut app = App::with_cwd(env.paths.clone(), env.ws.clone(), None, None);
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('g'));
+    pump(&mut app, &mut worker).await;
+    let screen = render_text(&app, 120, 14);
+    assert!(screen.contains("[n / Esc] Cancel"), "{screen}");
+}
+
+#[tokio::test]
 async fn discover_keeps_digits_in_input_and_switches_tabs_with_alt_digits() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n");
