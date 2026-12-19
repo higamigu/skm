@@ -32,6 +32,8 @@ pub struct StoredRecipeMetadata {
     pub binary: String,
     pub uninstall_cmd: Vec<String>,
     pub working_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +152,9 @@ pub fn resolve_recipe_for_hook(
         status_ok_patterns: Vec::new(),
         status_fail_patterns: Vec::new(),
         supported_agents: Vec::new(),
+        touches: Vec::new(),
+        global_touches: None,
+        project_touches: None,
         agents: BTreeMap::new(),
     };
     let binary_path = which::which(&binary).ok();
@@ -502,11 +507,13 @@ impl ArtifactAdapter for HookAdapter {
                             }
                             let uninstall_cmd =
                                 desc.uninstall_command_for_agent(ctx.scope, agent_id);
+                            let touches = desc.touches_for_agent(ctx.scope, agent_id);
                             let meta = StoredRecipeMetadata {
                                 recipe_id: desc.id.clone(),
                                 binary: desc.binary.clone(),
                                 uninstall_cmd,
                                 working_dir: working_dir.clone(),
+                                touches: touches.clone(),
                             };
                             let meta_json = serde_json::to_string(&meta).unwrap_or_default();
                             let content_hash =
@@ -536,6 +543,7 @@ impl ArtifactAdapter for HookAdapter {
                                         .agents
                                         .get(agent_id)
                                         .and_then(|c| c.hook_command_prefix.clone()),
+                                    touches,
                                 });
                             }
                         }
@@ -559,11 +567,13 @@ impl ArtifactAdapter for HookAdapter {
                             )));
                         }
                         let uninstall_cmd = desc.uninstall_command_for(ctx.scope);
+                        let touches = desc.touches_for(ctx.scope);
                         let meta = StoredRecipeMetadata {
                             recipe_id: desc.id.clone(),
                             binary: desc.binary.clone(),
                             uninstall_cmd,
                             working_dir: working_dir.clone(),
+                            touches: touches.clone(),
                         };
                         let meta_json = serde_json::to_string(&meta).unwrap_or_default();
                         let content_hash = recipe_content_hash_for_agent(&desc, ctx.scope, None);
@@ -593,6 +603,7 @@ impl ArtifactAdapter for HookAdapter {
                                 uninstall_metadata_json: Some(meta_json),
                                 hook_status_message: None,
                                 hook_command_prefix: None,
+                                touches,
                             });
                         }
                     }
@@ -1038,6 +1049,24 @@ impl ArtifactAdapter for HookAdapter {
                             })
                             .unwrap_or_default()
                     };
+                    let touches = meta
+                        .as_ref()
+                        .map(|m| m.touches.clone())
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| {
+                            ctx.recipes
+                                .iter()
+                                .find(|r| r.descriptor.id == recipe_id)
+                                .map(|r| {
+                                    if entry.agent_ids.len() == 1 {
+                                        r.descriptor
+                                            .touches_for_agent(ctx.scope, &entry.agent_ids[0])
+                                    } else {
+                                        r.descriptor.touches_for(ctx.scope)
+                                    }
+                                })
+                        })
+                        .unwrap_or_default();
                     let working_dir = meta.and_then(|m| m.working_dir).or_else(|| {
                         if ctx.scope == LedgerScope::Project {
                             ctx.workspace_root.clone()
@@ -1058,6 +1087,7 @@ impl ArtifactAdapter for HookAdapter {
                         uninstall_metadata_json: None,
                         hook_status_message: None,
                         hook_command_prefix: None,
+                        touches,
                     });
                 }
                 DeployedStrategy::ConfigPatch => {

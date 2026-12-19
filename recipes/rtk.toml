@@ -20,6 +20,8 @@ global_install_cmd = ["rtk", "init", "--global", "--auto-patch"]
 project_install_cmd = ["rtk", "init", "--auto-patch"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--uninstall"]
+global_touches = ["~/.claude/CLAUDE.md", "~/.claude/RTK.md", "~/.claude/hooks/rtk-rewrite.sh", "~/.claude/settings.json"]
+project_touches = ["./CLAUDE.md", "./.claude/hooks/rtk-rewrite.sh", "./.claude/settings.json"]
 status_ok_contains = "[ok] Hook:"
 
 [agents.codex]
@@ -27,6 +29,8 @@ global_install_cmd = ["rtk", "init", "--global", "--codex"]
 project_install_cmd = ["rtk", "init", "--codex"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--codex", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--codex", "--uninstall"]
+global_touches = ["~/.codex/hooks.json (or $CODEX_HOME/hooks.json)", "~/.codex/AGENTS.md", "~/.codex/RTK.md"]
+project_touches = ["./.codex/hooks.json", "./AGENTS.md"]
 hook_status_message = "RTK"
 hook_command_prefix = "hook codex"
 
@@ -35,6 +39,8 @@ global_install_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--auto-pa
 project_install_cmd = ["rtk", "init", "--agent", "cursor", "--auto-patch"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--agent", "cursor", "--uninstall"]
+global_touches = ["~/.cursor/hooks.json", "~/.cursor/hooks/rtk-rewrite.sh"]
+project_touches = ["./.cursor/hooks.json", "./.cursor/hooks/rtk-rewrite.sh"]
 status_ok_contains = "[ok] Cursor hook:"
 
 [agents.opencode]
@@ -42,6 +48,8 @@ global_install_cmd = ["rtk", "init", "--global", "--opencode", "--auto-patch"]
 project_install_cmd = ["rtk", "init", "--opencode", "--auto-patch"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--opencode", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--opencode", "--uninstall"]
+global_touches = ["~/.config/opencode/plugins/rtk.ts"]
+project_touches = ["./.opencode/plugins/rtk.ts"]
 status_ok_contains = "[ok] OpenCode:"
 
 [agents.agy]
@@ -49,9 +57,13 @@ global_install_cmd = ["rtk", "init", "--global", "--agent", "antigravity"]
 project_install_cmd = ["rtk", "init", "--agent", "antigravity"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "antigravity", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--agent", "antigravity", "--uninstall"]
+global_touches = ["~/.gemini/GEMINI.md", "~/.gemini/RTK.md"]
+project_touches = ["./.agent/rules/rtk.md"]
 
 [agents.pi]
 global_install_cmd = ["rtk", "init", "--global", "--agent", "pi"]
 project_install_cmd = ["rtk", "init", "--agent", "pi"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--agent", "pi", "--uninstall", "--auto-patch"]
 project_uninstall_cmd = ["rtk", "init", "--agent", "pi", "--uninstall", "--auto-patch"]
+global_touches = ["~/.pi/agent/extensions/rtk.ts"]
+project_touches = ["./.pi/extensions/rtk.ts"]
