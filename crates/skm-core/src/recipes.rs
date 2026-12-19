@@ -363,6 +363,11 @@ pub fn probe_binary_version(binary: &str, version_args: &[String]) -> Option<Str
         version_args.to_vec()
     };
     let output = Command::new(binary).args(&args).output().ok()?;
+    // A failing version command (e.g. a broken shim) prints someone else's error text; any
+    // version in it is not this binary's.
+    if !output.status.success() {
+        return None;
+    }
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -491,6 +496,18 @@ status_cmd = ["custom-tool", "status"]
         let err = run_recipe_command(&cmd, None).unwrap_err().to_string();
         assert!(err.contains("exit status: 3"), "{err}");
         assert!(!err.contains("exit status exit status"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_binary_version_ignores_failed_version_command() {
+        let fail = vec![
+            "-c".to_string(),
+            "echo 'Version: 9.9.9'; exit 1".to_string(),
+        ];
+        assert_eq!(probe_binary_version("sh", &fail), None);
+        let ok = vec!["-c".to_string(), "echo 'tool 1.2.3'".to_string()];
+        assert_eq!(probe_binary_version("sh", &ok), Some("1.2.3".into()));
     }
 
     #[test]
