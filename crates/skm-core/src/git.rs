@@ -892,9 +892,7 @@ pub fn git_install_guidance() -> &'static str {
 /// (e.g. `bot:ab/cd@git.example.com/org/repo.git`), while preserving non-credential `@` in
 /// paths or `@ref` suffixes (e.g. `github.com/org/repo@main`, `example.com/@scope/repo`).
 fn find_url_userinfo_at(url_span: &str) -> Option<usize> {
-    let first_delim = url_span
-        .find(|c: char| matches!(c, '/' | '?' | '#'))
-        .unwrap_or(url_span.len());
+    let first_delim = url_span.find(['/', '?', '#']).unwrap_or(url_span.len());
     let prefix = &url_span[..first_delim];
 
     let prefix_has_colon = prefix.find(':').is_some_and(|colon| {
@@ -911,11 +909,10 @@ fn find_url_userinfo_at(url_span: &str) -> Option<usize> {
         // `/`, `?`, or `#` without swallowing a trailing `@ref` on the repo path).
         let with_path = url_span
             .match_indices('@')
-            .filter(|(idx, _)| {
+            .rfind(|(idx, _)| {
                 let after = &url_span[idx + 1..];
                 !after.is_empty() && !after.starts_with('/') && after.contains('/')
             })
-            .next_back()
             .map(|(idx, _)| idx);
         if with_path.is_some() {
             return with_path;
