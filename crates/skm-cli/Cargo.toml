@@ -19,6 +19,7 @@ skm-core = { path = "../skm-core" }
 skm-tui = { path = "../skm-tui" }
 tokio.workspace = true
 unicode-width.workspace = true
+which.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
