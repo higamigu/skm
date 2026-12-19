@@ -467,6 +467,9 @@ async fn sse_initialize(
                 let endpoint = base_url
                     .join(endpoint_data)
                     .map_err(|_| "SSE endpoint event contained an invalid URL".to_string())?;
+                if endpoint.origin() != base_url.origin() {
+                    return Err("SSE endpoint event pointed to a different origin".to_string());
+                }
                 let post = apply_mcp_headers(
                     client
                         .post(endpoint)
