@@ -3413,7 +3413,81 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Style::default().fg(Color::Yellow),
             )));
-            footer = "[y / Enter] Import all    [n / Esc] Cancel";
+            footer = "[y / Enter] Import selected    [n / Esc] Cancel";
+        }
+        if preview.total_items() > 0 {
+            let mut items: Vec<(String, String)> = Vec::new();
+            for skill in &preview.skills {
+                items.push((
+                    format!("skill:{}", skill.id),
+                    format!(
+                        "skill {} — {} (agents: {})",
+                        sanitize_remote_text(&skill.id),
+                        sanitize_remote_text(&skill.display_path),
+                        sanitize_remote_text(&skill.agents.join(", "))
+                    ),
+                ));
+            }
+            for server in &preview.mcp {
+                let transport = server.spec.transport.unwrap_or(McpTransport::Stdio);
+                let endpoint = match transport {
+                    McpTransport::Stdio => {
+                        let mut cmd = vec![
+                            server
+                                .spec
+                                .command
+                                .as_deref()
+                                .unwrap_or_default()
+                                .to_string(),
+                        ];
+                        if let Some(args) = &server.spec.args {
+                            cmd.extend(args.iter().cloned());
+                        }
+                        format!("stdio: {}", sanitize_remote_text(&cmd.join(" ")))
+                    }
+                    McpTransport::Http | McpTransport::Sse => format!(
+                        "{}: {}",
+                        transport.as_str(),
+                        sanitize_remote_text(&skm_core::adapters::mcp::redact_mcp_url(
+                            server.spec.url.as_deref().unwrap_or("")
+                        ))
+                    ),
+                };
+                items.push((
+                    format!("mcp:{}", server.id),
+                    format!(
+                        "mcp {} — {endpoint} (agents: {})",
+                        sanitize_remote_text(&server.id),
+                        sanitize_remote_text(&server.agents.join(", "))
+                    ),
+                ));
+            }
+            for hook in &preview.hooks {
+                items.push((
+                    format!("hook:{}", hook.id),
+                    format!(
+                        "hook {} — [{}] command: {} (agents: {})",
+                        sanitize_remote_text(&hook.id),
+                        hook.spec.event.map(|e| e.as_str()).unwrap_or("?"),
+                        sanitize_remote_text(hook.spec.command.as_deref().unwrap_or("")),
+                        sanitize_remote_text(&hook.agents.join(", "))
+                    ),
+                ));
+            }
+            detail.push(format!(
+                "Select items ({} of {}; j/k move · Space toggle · a all):",
+                app.selected_import_count(),
+                items.len()
+            ));
+            for (idx, (key, label)) in items.iter().enumerate() {
+                let mark = if app.import_selected.contains(key) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let cursor = if idx == app.import_cursor { ">" } else { " " };
+                detail.push(format!("{cursor} {mark} {label}"));
+            }
         }
         detail.push("Scanned files:".to_string());
         for source in &preview.scanned {
@@ -3423,39 +3497,6 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                 source.kind.as_str(),
                 sanitize_remote_text(&source.path.to_string_lossy())
             ));
-        }
-        if !preview.skills.is_empty() {
-            detail.push(format!("Skills to import ({}):", preview.skills.len()));
-            for skill in &preview.skills {
-                detail.push(format!(
-                    "  - {} (agents: {})",
-                    sanitize_remote_text(&skill.id),
-                    sanitize_remote_text(&skill.agents.join(", "))
-                ));
-            }
-        }
-        if !preview.mcp.is_empty() {
-            detail.push(format!("MCP servers to import ({}):", preview.mcp.len()));
-            for server in &preview.mcp {
-                let transport = server.spec.transport.unwrap_or(McpTransport::Stdio);
-                detail.push(format!(
-                    "  - {} [{}] (agents: {})",
-                    sanitize_remote_text(&server.id),
-                    transport.as_str(),
-                    sanitize_remote_text(&server.agents.join(", "))
-                ));
-            }
-        }
-        if !preview.hooks.is_empty() {
-            detail.push(format!("Hooks to import ({}):", preview.hooks.len()));
-            for hook in &preview.hooks {
-                detail.push(format!(
-                    "  - {} [{}] (agents: {})",
-                    sanitize_remote_text(&hook.id),
-                    hook.spec.event.map(|e| e.as_str()).unwrap_or("?"),
-                    sanitize_remote_text(&hook.agents.join(", "))
-                ));
-            }
         }
         if !preview.skipped.is_empty() {
             detail.push(format!("Skipped ({}):", preview.skipped.len()));
