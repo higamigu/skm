@@ -3125,9 +3125,6 @@ fn warn_if_external_local_source(scope: LedgerScope, local: bool, ws: Option<&Pa
     }
 }
 
-/// Runs `op(replace)`; on a skill ID conflict in an interactive session, asks before
-/// running `op(true)`. `op` must only write an already-resolved plan, so the second
-/// call writes what the prompt showed instead of re-resolving the source.
 fn format_status_provenance(row: &skm_core::engine::SkillStatusRow) -> String {
     use skm_core::registry::sanitize_remote_text;
     let mut parts = Vec::new();
@@ -3229,17 +3226,22 @@ fn format_install_previews(
                 .collect();
             let extra = p.supporting_files.len().saturating_sub(shown.len()) + p.files_truncated;
             let suffix = if extra > 0 {
-                format!(" (+{extra} more)")
+                if p.files_truncated_lower_bound {
+                    format!(" (+at least {extra} more)")
+                } else {
+                    format!(" (+{extra} more)")
+                }
             } else {
                 String::new()
             };
             let _ = writeln!(out, "  Files:  {}{suffix}", shown.join(", "));
         }
         if !p.risks.is_empty() {
+            let total_risks = p.risks.len() + p.risks_truncated;
             let _ = writeln!(
                 out,
                 "  {}",
-                ansi.yellow(&format!("Security warnings ({}):", p.risks.len()))
+                ansi.yellow(&format!("Security warnings ({total_risks}):"))
             );
             for risk in &p.risks {
                 let badge = match risk.severity {
@@ -3260,6 +3262,13 @@ fn format_install_previews(
                 if let Some(snip) = &risk.snippet {
                     let _ = writeln!(out, "      {}", ansi.dim(&sanitize_remote_text(snip)));
                 }
+            }
+            if p.risks_truncated > 0 {
+                let _ = writeln!(
+                    out,
+                    "    {}",
+                    ansi.dim(&format!("… +{} more finding(s) omitted", p.risks_truncated))
+                );
             }
         }
         // Show bounded SKILL.md preview for single-skill installs or any flagged skill.
@@ -3282,6 +3291,72 @@ fn format_install_previews(
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallConsentDecision {
+    Proceed { show_preview: bool },
+    PromptInteractive { has_blocking_risks: bool },
+    RequireYes(String),
+}
+
+fn evaluate_install_consent(
+    previews: &[SkillInstallPreview],
+    interactive: bool,
+    yes: bool,
+    is_bare_public: bool,
+    is_bulk_all: bool,
+) -> InstallConsentDecision {
+    if previews.is_empty() {
+        return InstallConsentDecision::Proceed {
+            show_preview: false,
+        };
+    }
+    let blocking_risk_count: usize = previews
+        .iter()
+        .map(|p| {
+            p.risks
+                .iter()
+                .filter(|r| matches!(r.severity, RiskSeverity::High | RiskSeverity::Medium))
+                .count()
+        })
+        .sum();
+    let has_blocking_risks = blocking_risk_count > 0;
+    let is_public = previews.iter().any(|p| p.is_public_registry);
+    let needs_consent =
+        !yes && (interactive || is_bare_public || has_blocking_risks || is_bulk_all);
+
+    if !needs_consent {
+        return InstallConsentDecision::Proceed {
+            show_preview: has_blocking_risks || is_public,
+        };
+    }
+    if interactive {
+        return InstallConsentDecision::PromptInteractive { has_blocking_risks };
+    }
+
+    let mut reasons = Vec::new();
+    if is_bare_public {
+        reasons.push(
+            "bare skill ID resolved via a public registry (pass `--yes` or use the explicit `registry:community/<id>` form)"
+                .to_string(),
+        );
+    }
+    if has_blocking_risks {
+        reasons.push(format!(
+            "skill content triggered {blocking_risk_count} security warning(s) (review the preview above and re-run with `--yes` to install)"
+        ));
+    }
+    if is_bulk_all {
+        reasons.push(format!(
+            "bulk `--all` install adds {} skills at once (pass `--yes` or select specific skills with `-s <skill>`)",
+            previews.len()
+        ));
+    }
+    InstallConsentDecision::RequireYes(format!(
+        "confirmation required before installing: {}",
+        reasons.join("; ")
+    ))
+}
+
 fn confirm_skill_install(
     previews: &[SkillInstallPreview],
     scope_label: &str,
@@ -3290,66 +3365,40 @@ fn confirm_skill_install(
     is_bare_public: bool,
     is_bulk_all: bool,
 ) -> Result<bool> {
-    if previews.is_empty() {
-        return Ok(true);
-    }
-    let blocking_risk_count: usize = previews
-        .iter()
-        .flat_map(|p| &p.risks)
-        .filter(|r| matches!(r.severity, RiskSeverity::High | RiskSeverity::Medium))
-        .count();
-    let has_blocking_risks = blocking_risk_count > 0;
-    let is_public = previews.iter().any(|p| p.is_public_registry);
-    let needs_consent =
-        !yes && (interactive || is_bare_public || has_blocking_risks || is_bulk_all);
-
-    if needs_consent || has_blocking_risks || is_public {
-        let ansi = Ansi::stderr();
-        eprint!("{}", format_install_previews(previews, scope_label, &ansi));
-    }
-
-    if !needs_consent {
-        return Ok(true);
-    }
-
-    if !interactive {
-        let mut reasons = Vec::new();
-        if is_bare_public {
-            reasons.push(
-                "bare skill ID resolved via a public registry (pass `--yes` or use the explicit `registry:community/<id>` form)"
-                    .to_string(),
-            );
+    match evaluate_install_consent(previews, interactive, yes, is_bare_public, is_bulk_all) {
+        InstallConsentDecision::Proceed { show_preview } => {
+            if show_preview {
+                let ansi = Ansi::stderr();
+                eprint!("{}", format_install_previews(previews, scope_label, &ansi));
+            }
+            Ok(true)
         }
-        if has_blocking_risks {
-            reasons.push(format!(
-                "skill content triggered {blocking_risk_count} security warning(s) (review the preview above and re-run with `--yes` to install)"
-            ));
+        InstallConsentDecision::RequireYes(msg) => {
+            let ansi = Ansi::stderr();
+            eprint!("{}", format_install_previews(previews, scope_label, &ansi));
+            Err(SkmError::InvalidArgument(msg))
         }
-        if is_bulk_all {
-            reasons.push(format!(
-                "bulk `--all` install adds {} skills at once (pass `--yes` or select specific skills with `-s <skill>`)",
-                previews.len()
-            ));
+        InstallConsentDecision::PromptInteractive { has_blocking_risks } => {
+            let ansi = Ansi::stderr();
+            eprint!("{}", format_install_previews(previews, scope_label, &ansi));
+            let prompt = if has_blocking_risks {
+                "Review the warnings above. Install anyway? [y/N]: "
+            } else {
+                "Install? [y/N]: "
+            };
+            eprint!("\n{prompt}");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let answer = line.trim().to_ascii_lowercase();
+            Ok(answer == "y" || answer == "yes")
         }
-        return Err(SkmError::InvalidArgument(format!(
-            "confirmation required before installing: {}",
-            reasons.join("; ")
-        )));
     }
-
-    let prompt = if has_blocking_risks {
-        "Review the warnings above. Install anyway? [y/N]: "
-    } else {
-        "Install? [y/N]: "
-    };
-    eprint!("\n{prompt}");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
 }
 
+/// Runs `op(replace)`; on a skill ID conflict in an interactive session, asks before
+/// running `op(true)`. `op` must only write an already-resolved plan, so the second
+/// call writes what the prompt showed instead of re-resolving the source.
 fn run_with_replace_confirm<T, F>(interactive: bool, replace: bool, mut op: F) -> Result<Option<T>>
 where
     F: FnMut(bool) -> Result<T>,
@@ -4232,5 +4281,118 @@ mod tests {
         let size = std::mem::size_of_val(&fut);
         // Windows default main-thread stack is 1 MiB; keep the top-level Future tiny.
         assert!(size <= 16 * 1024, "run() future is too large: {size} bytes");
+    }
+
+    #[test]
+    fn evaluate_install_consent_covers_tty_non_tty_yes_public_and_risk_cases() {
+        use skm_core::security::{RiskCategory, RiskFinding, RiskSeverity, SkillInstallPreview};
+
+        let make_preview = |public: bool, risks: Vec<RiskFinding>| SkillInstallPreview {
+            skill_id: "demo".into(),
+            name: Some("demo".into()),
+            description: None,
+            source: "github:acme/demo".into(),
+            author: Some("acme".into()),
+            registry: public.then(|| "community".into()),
+            is_public_registry: public,
+            ref_name: None,
+            subpath: None,
+            resolved_commit: None,
+            installs: None,
+            skill_md_preview: Some("# Demo".into()),
+            skill_md_truncated: false,
+            supporting_files: Vec::new(),
+            files_truncated: 0,
+            files_truncated_lower_bound: false,
+            risks,
+            risks_truncated: 0,
+        };
+
+        let clean = vec![make_preview(false, vec![])];
+        // Clean non-TTY: silent proceed.
+        assert_eq!(
+            evaluate_install_consent(&clean, false, false, false, false),
+            InstallConsentDecision::Proceed {
+                show_preview: false
+            }
+        );
+        // Clean TTY: interactive prompt.
+        assert_eq!(
+            evaluate_install_consent(&clean, true, false, false, false),
+            InstallConsentDecision::PromptInteractive {
+                has_blocking_risks: false
+            }
+        );
+        // Clean TTY with --yes: proceed.
+        assert_eq!(
+            evaluate_install_consent(&clean, true, true, false, false),
+            InstallConsentDecision::Proceed {
+                show_preview: false
+            }
+        );
+
+        // Explicit public registry non-TTY: proceeds but shows preview!
+        let explicit_public = vec![make_preview(true, vec![])];
+        assert_eq!(
+            evaluate_install_consent(&explicit_public, false, false, false, false),
+            InstallConsentDecision::Proceed { show_preview: true }
+        );
+        // Bare public registry non-TTY: requires --yes.
+        assert!(matches!(
+            evaluate_install_consent(&explicit_public, false, false, true, false),
+            InstallConsentDecision::RequireYes(msg) if msg.contains("bare skill ID")
+        ));
+
+        // Info-only script finding does NOT block non-TTY.
+        let info_only = vec![make_preview(
+            false,
+            vec![RiskFinding {
+                category: RiskCategory::ExecutableScript,
+                severity: RiskSeverity::Info,
+                file: "scripts/run.sh".into(),
+                line: None,
+                summary: "script".into(),
+                snippet: None,
+            }],
+        )];
+        assert_eq!(
+            evaluate_install_consent(&info_only, false, false, false, false),
+            InstallConsentDecision::Proceed {
+                show_preview: false
+            }
+        );
+
+        // High/Medium risk requires --yes non-TTY and prompts with warning on TTY.
+        let risky = vec![make_preview(
+            false,
+            vec![RiskFinding {
+                category: RiskCategory::RemoteCodeExecution,
+                severity: RiskSeverity::High,
+                file: "SKILL.md".into(),
+                line: Some(4),
+                summary: "rce".into(),
+                snippet: None,
+            }],
+        )];
+        assert!(matches!(
+            evaluate_install_consent(&risky, false, false, false, false),
+            InstallConsentDecision::RequireYes(msg) if msg.contains("security warning")
+        ));
+        assert_eq!(
+            evaluate_install_consent(&risky, true, false, false, false),
+            InstallConsentDecision::PromptInteractive {
+                has_blocking_risks: true
+            }
+        );
+        assert_eq!(
+            evaluate_install_consent(&risky, false, true, false, false),
+            InstallConsentDecision::Proceed { show_preview: true }
+        );
+
+        // Bulk --all non-TTY requires --yes.
+        assert!(matches!(
+            evaluate_install_consent(&clean, false, false, false, true),
+            InstallConsentDecision::RequireYes(msg) if msg.contains("bulk `--all`")
+        ));
     }
 }
