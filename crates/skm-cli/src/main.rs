@@ -666,7 +666,7 @@ enum HookCommands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
-        /// Skip interactive confirmation before running the external recipe command
+        /// Skip interactive confirmation on a TTY before running the external recipe command
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -716,7 +716,7 @@ enum HookCommands {
         /// Skip syncing after updating the manifest
         #[arg(long)]
         no_sync: bool,
-        /// Skip interactive confirmation before running an external recipe uninstall command
+        /// Skip interactive confirmation on a TTY before running an external recipe uninstall command
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -2268,13 +2268,17 @@ fn run_sync_command(
                     let hook_id = id.unwrap_or_else(|| recipe.clone());
                     let interactive =
                         std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-                    if !no_sync
-                        && let Ok(preview) =
-                            engine.preview_recipe_action(scope, ws, &recipe, RecipeAction::Install)
-                        && !confirm_recipe_action(&preview, interactive, yes)?
-                    {
-                        println!("Cancelled enabling hook recipe '{hook_id}'.");
-                        return Ok(0);
+                    if !no_sync {
+                        let preview = engine.preview_recipe_action(
+                            scope,
+                            ws,
+                            &recipe,
+                            RecipeAction::Install,
+                        )?;
+                        if !confirm_recipe_action(&preview, interactive, yes)? {
+                            println!("Cancelled enabling hook recipe '{hook_id}'.");
+                            return Ok(0);
+                        }
                     }
                     let spec = HookSpec {
                         kind: Some(HookKind::Recipe),
@@ -2355,13 +2359,7 @@ fn run_sync_command(
                     let interactive =
                         std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
                     if !no_sync
-                        && let Some(recipe_id) = lookup_recipe_id_for_hook(&engine, scope, ws, &id)
-                        && let Ok(preview) = engine.preview_recipe_action(
-                            scope,
-                            ws,
-                            &recipe_id,
-                            RecipeAction::Uninstall,
-                        )
+                        && let Some(preview) = engine.preview_hook_recipe_removal(scope, ws, &id)?
                         && !confirm_recipe_action(&preview, interactive, yes)?
                     {
                         println!("Cancelled removing hook recipe '{id}'.");
@@ -2896,6 +2894,7 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                 action,
                 agent_ids,
                 command,
+                touches,
                 ..
             } => {
                 if command.is_empty() {
@@ -2915,6 +2914,19 @@ fn print_sync_human(report: &skm_core::engine::SyncExecutionReport) {
                     ansi.cyan("> recipe  "),
                     command.join(" ")
                 );
+                if report.dry_run && !touches.is_empty() {
+                    println!(
+                        "    {}",
+                        ansi.dim(&format!(
+                            "may modify: {}",
+                            touches
+                                .iter()
+                                .map(|t| skm_core::registry::sanitize_remote_text(t))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                    );
+                }
             }
             SyncOp::Notice {
                 artifact_id,
@@ -3385,12 +3397,11 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
         if !d.file_changes.is_empty() {
             let _ = writeln!(out, "  Files changed:");
             for ch in d.file_changes.iter().take(15) {
-                let (sym, colored) = match ch.kind {
-                    FileChangeKind::Added => ("+", ansi.green("+ added   ")),
-                    FileChangeKind::Modified => ("~", ansi.yellow("~ modified")),
-                    FileChangeKind::Removed => ("-", ansi.red("- removed ")),
+                let colored = match ch.kind {
+                    FileChangeKind::Added => ansi.green("+ added   "),
+                    FileChangeKind::Modified => ansi.yellow("~ modified"),
+                    FileChangeKind::Removed => ansi.red("- removed "),
                 };
-                let _ = sym;
                 let _ = writeln!(out, "    {colored} {}", sanitize_remote_text(&ch.path));
             }
             let extra = d.file_changes.len().saturating_sub(15) + d.file_changes_truncated;
@@ -3458,6 +3469,15 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
                     ansi.dim("… (diff truncated; see upstream compare link or `skm show <id>`)")
                 );
             }
+        } else if let Some(err) = &d.local_diff_error {
+            let _ = writeln!(
+                out,
+                "  {}",
+                ansi.yellow(&format!(
+                    "Local diff unavailable: {}",
+                    sanitize_remote_text(err)
+                ))
+            );
         } else {
             let unchanged = if d.is_preset {
                 "(preset manifest unchanged)"
@@ -3466,7 +3486,11 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
             };
             let _ = writeln!(out, "  {}", ansi.dim(unchanged));
         }
-        let _ = writeln!(out, "  {}", ansi.dim(&d.recovery_note));
+        let _ = writeln!(
+            out,
+            "  {}",
+            ansi.dim(&sanitize_remote_text(&d.recovery_note))
+        );
     }
     out
 }
@@ -3611,9 +3635,9 @@ fn run_update_command(
         return Ok(if has_updates { 2 } else { 0 });
     }
 
-    // Preview readable diffs before applying (used for --dry-run, --diff, interactive TTY, or
-    // blocking security risk checks).
-    if !args.json {
+    // Always preview updates before applying (even with `--json`) so security risk checks
+    // cannot be bypassed. Skip human-readable stderr rendering when `--json` is set.
+    if !args.dry_run || !args.json {
         let mut all_diffs = Vec::new();
         for sc in &scopes {
             let ws = if *sc == LedgerScope::Project {
@@ -3641,9 +3665,10 @@ fn run_update_command(
             }
         }
         if !all_diffs.is_empty() {
-            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let interactive =
+                !args.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
             let has_risks = all_diffs.iter().any(|d| d.has_blocking_risks());
-            if args.dry_run || args.diff || interactive || has_risks {
+            if !args.json && (args.dry_run || args.diff || interactive || has_risks) {
                 let ansi = Ansi::stderr();
                 eprint!("{}", format_update_diffs(&all_diffs, &ansi));
             }
@@ -3735,24 +3760,6 @@ fn run_update_command(
         }
     }
     Ok(if has_conflicts { 2 } else { 0 })
-}
-
-fn lookup_recipe_id_for_hook(
-    engine: &Engine,
-    scope: LedgerScope,
-    workspace_root: Option<&Path>,
-    hook_id: &str,
-) -> Option<String> {
-    let status = engine.status(scope, workspace_root).ok()?;
-    let row = status
-        .hook_rows
-        .into_iter()
-        .find(|h| h.hook_id == hook_id)?;
-    if row.kind == HookKind::Recipe {
-        Some(row.recipe_id.unwrap_or_else(|| hook_id.to_string()))
-    } else {
-        None
-    }
 }
 
 fn format_recipe_action_preview(
@@ -4849,6 +4856,7 @@ mod tests {
             compare_url: Some("https://github.com/acme/skills/compare/1111..2222".into()),
             skill_md_diff: Some("@@ -1 +1 @@\n-old\n+new".into()),
             skill_md_diff_truncated: false,
+            local_diff_error: None,
             file_changes: vec![FileChange {
                 path: "scripts/new.sh".into(),
                 kind: FileChangeKind::Added,

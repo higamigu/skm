@@ -3916,7 +3916,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert_eq!(parsed[0]["skill_id"], "updater");
     assert!(!parsed[0]["risks"].as_array().unwrap().is_empty());
 
-    // Applying risky update without `--yes` fails non-interactively and prints the diff on stderr.
+    // Applying risky update without `--yes` fails non-interactively (including with `--json`).
     let blocked = env.skm(ws.path(), &["update"]);
     assert!(!blocked.status.success());
     let blocked_err = String::from_utf8_lossy(&blocked.stderr);
@@ -3926,8 +3926,25 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{blocked_err}"
     );
 
-    // Passing `--yes` applies the update.
-    let applied = env.skm(ws.path(), &["update", "--yes"]);
+    let blocked_json = env.skm(ws.path(), &["update", "--json"]);
+    assert!(
+        !blocked_json.status.success(),
+        "skm update --json must not bypass risk gate without --yes"
+    );
+    let blocked_json_err = String::from_utf8_lossy(&blocked_json.stderr);
+    assert!(blocked_json_err.contains("--yes"), "{blocked_json_err}");
+
+    // Unknown recipe fails closed before touching skm.toml.
+    let bad_recipe = env.skm(ws.path(), &["hooks", "enable", "no-such-recipe-xyz"]);
+    assert!(!bad_recipe.status.success());
+    assert!(
+        !std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("no-such-recipe-xyz")
+    );
+
+    // Passing `--yes` applies the update (even with `--json`).
+    let applied = env.skm(ws.path(), &["update", "--json", "--yes"]);
     assert!(
         applied.status.success(),
         "stderr: {}",
