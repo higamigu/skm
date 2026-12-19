@@ -3439,10 +3439,9 @@ impl App {
                 DiscoverFocus::Search => {
                     if !self.discover.query.is_empty() {
                         self.discover.query.clear();
-                        self.discover.results.clear();
-                        self.discover.search_error = None;
                         self.discover.last_sent_query.clear();
                         self.discover.last_edit = None;
+                        self.invalidate_discover_query_change();
                     } else {
                         self.set_tab(Tab::Matrix);
                     }
@@ -3466,9 +3465,8 @@ impl App {
             KeyCode::Backspace => match self.discover.focus {
                 DiscoverFocus::Search => {
                     self.discover.query.pop();
-                    self.discover.results.clear();
-                    self.discover.search_error = None;
                     self.discover.last_edit = Some(Instant::now());
+                    self.invalidate_discover_query_change();
                 }
                 DiscoverFocus::Source => {
                     self.discover.source_input.pop();
@@ -3479,7 +3477,7 @@ impl App {
                 DiscoverFocus::Search => {
                     self.discover.query.push(c);
                     self.discover.last_edit = Some(Instant::now());
-                    self.discover.search_error = None;
+                    self.invalidate_discover_query_change();
                 }
                 DiscoverFocus::Source => {
                     self.discover.source_input.push(c);
@@ -3928,7 +3926,6 @@ impl App {
             && !q.is_empty()
             && !is_direct_source
             && self.discover.last_sent_query != self.discover.query
-            && !self.discover.search_loading
             && self
                 .discover
                 .last_edit

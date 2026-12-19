@@ -7,7 +7,7 @@ use skm_core::engine::{CellStatus, ConflictKey, ConflictResolution};
 use skm_core::ledger::LedgerScope;
 use skm_tui::app::{App, CellGlyph, ModalState, Tab};
 use skm_tui::ui;
-use skm_tui::worker::{Command, Worker};
+use skm_tui::worker::{Command, Event, Worker};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -1182,6 +1182,207 @@ async fn agents_tab_key_actions_pin_ignore_and_open_toml() {
         cmd,
         Command::OpenAgentToml { agent_id, .. } if agent_id == "claude"
     )));
+}
+
+#[tokio::test]
+async fn discover_search_cancels_stale_inflight_query_and_allows_new_search_while_loading() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_srv = Arc::clone(&counter);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let counter = Arc::clone(&counter_srv);
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+                let body = r#"{"skills":[{"id":"org/repo/slow","source":"github:org/repo","skillId":"slow","name":"slow"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+[registries]
+enable_public = true
+[[registries.sources]]
+id = "community"
+provider = "skills_sh"
+url = "http://{addr}"
+enabled = true
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut worker = Worker::spawn(env.paths.clone());
+    worker
+        .send(Command::SearchRegistries {
+            request_id: 1,
+            query: "old".into(),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    worker
+        .send(Command::SearchRegistries {
+            request_id: 2,
+            query: "new".into(),
+        })
+        .await;
+    let evt = tokio::time::timeout(Duration::from_millis(500), worker.recv())
+        .await
+        .expect("new query should return without waiting for stale query")
+        .expect("worker event");
+    match evt {
+        Event::RegistrySearched { request_id, .. } => assert_eq!(request_id, 2),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    // The stale task was aborted and must not later emit an event for request 1.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1000), worker.recv())
+            .await
+            .is_err(),
+        "stale search event should have been cancelled"
+    );
+
+    // App-side debounce must allow queuing a replacement search while an old query is loading.
+    let mut app = env.new_app();
+    press(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "old");
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    let first = app.take_commands();
+    let old_request_id = first
+        .iter()
+        .find_map(|cmd| match cmd {
+            Command::SearchRegistries { request_id, query } if query == "old" => Some(*request_id),
+            _ => None,
+        })
+        .expect("old search queued");
+    app.discover.search_loading = true;
+    press(&mut app, KeyCode::Esc);
+    assert!(app.discover.search_request.is_none());
+    assert!(!app.discover.search_loading);
+    app.handle_event(Event::RegistrySearched {
+        request_id: old_request_id,
+        query: "old".into(),
+        result: Err("stale failure".into()),
+    });
+    assert!(app.discover.search_error.is_none());
+    type_text(&mut app, "new");
+    app.on_tick_at(std::time::Instant::now() + Duration::from_millis(300));
+    let second = app.take_commands();
+    assert!(
+        second
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SearchRegistries { query, .. } if query == "new")),
+        "new query should not wait for old search_loading to finish"
+    );
+}
+
+#[tokio::test]
+async fn discover_source_and_registry_search_do_not_cancel_each_other() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, _work) = create_bare_skill_repo(&root, "remote-skill");
+    let catalog = root.join("catalog.json");
+    std::fs::write(
+        &catalog,
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "Test Catalog",
+            "skills": [{
+                "id": "remote-skill",
+                "name": "Remote Skill",
+                "description": "From static catalog",
+                "source": toml_path(&bare),
+                "subpath": "skills/remote-skill",
+                "default_ref": "main"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.paths.config_file(),
+        format!(
+            r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+[registries]
+enable_public = false
+[[registries.sources]]
+id = "testcat"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+            toml_path(&catalog)
+        ),
+    )
+    .unwrap();
+
+    let mut worker = Worker::spawn(env.paths.clone());
+    worker
+        .send(Command::DiscoverSource {
+            request_id: 1,
+            scope: LedgerScope::Project,
+            workspace_root: Some(env.ws.clone()),
+            source: toml_path(&bare),
+            ref_name: None,
+        })
+        .await;
+    worker
+        .send(Command::SearchRegistries {
+            request_id: 2,
+            query: "remote".into(),
+        })
+        .await;
+
+    let mut got_source = false;
+    let mut got_search = false;
+    for _ in 0..2 {
+        let evt = tokio::time::timeout(Duration::from_secs(15), worker.recv())
+            .await
+            .expect("worker event timed out")
+            .expect("worker closed");
+        match evt {
+            Event::SourceDiscovered { request_id, .. } => {
+                assert_eq!(request_id, 1);
+                got_source = true;
+            }
+            Event::RegistrySearched { request_id, .. } => {
+                assert_eq!(request_id, 2);
+                got_search = true;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(got_source, "DiscoverSource event was cancelled");
+    assert!(got_search, "SearchRegistries event was cancelled");
 }
 
 #[tokio::test]
