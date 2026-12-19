@@ -3650,6 +3650,37 @@ ignored = ["agy", "codex", "cursor", "pi"]
     assert!(!refuse_edit.status.success());
     let refuse_err = String::from_utf8_lossy(&refuse_edit.stderr);
     assert!(refuse_err.contains("--force"), "{refuse_err}");
+    assert!(refuse_err.contains("skm fork remoteone"), "{refuse_err}");
+
+    // `skm fork` copies the remote skill locally, updates skm.toml, and syncs deploy targets.
+    let fork_out = env.skm(ws.path(), &["fork", "remoteone", "--to", "forked-remote"]);
+    assert!(
+        fork_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fork_out.stdout),
+        String::from_utf8_lossy(&fork_out.stderr)
+    );
+    assert!(ws.path().join("forked-remote/SKILL.md").is_file());
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(
+        manifest.contains("path = \"./forked-remote\""),
+        "{manifest}"
+    );
+    let deployed = env.skm(ws.path(), &["show", "remoteone", "--json"]);
+    assert!(deployed.status.success());
+    let inspected: serde_json::Value = serde_json::from_slice(&deployed.stdout).unwrap();
+    assert_eq!(inspected["origin"], "local", "{inspected}");
+    assert_eq!(inspected["source"], "./forked-remote", "{inspected}");
+    let edit_fork = env.skm_with_env(
+        ws.path(),
+        &["edit", "remoteone"],
+        &[("VISUAL", ""), ("EDITOR", "true")],
+    );
+    assert!(
+        edit_fork.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&edit_fork.stderr)
+    );
 }
 
 #[test]
