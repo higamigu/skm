@@ -2915,8 +2915,8 @@ fn run_sync_command(
                         println!("No hook recipes found.");
                     } else {
                         println!(
-                            "{:<14} {:<20} {:<10} {:<12} DESCRIPTION",
-                            "RECIPE", "BINARY", "STATUS", "VERSION"
+                            "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} DESCRIPTION",
+                            "RECIPE", "BINARY", "STATUS", "VERSION", "KIND", "PROVIDES"
                         );
                         for (r, h) in recipes.iter().zip(health.iter()) {
                             let st = if !h.binary_found {
@@ -2939,12 +2939,20 @@ fn run_sync_command(
                                 .as_deref()
                                 .or(h.detected_version.as_deref())
                                 .unwrap_or("-");
+                            let kind = r.descriptor.kind_label();
+                            let provides = if r.descriptor.provides.is_empty() {
+                                "-".to_string()
+                            } else {
+                                r.descriptor.provides.join(", ")
+                            };
                             println!(
-                                "{:<14} {:<20} {:<10} {:<12} {}",
+                                "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} {}",
                                 r.descriptor.id,
                                 binary,
                                 st,
                                 version,
+                                kind,
+                                provides,
                                 r.descriptor.description.as_deref().unwrap_or("")
                             );
                         }
@@ -3507,7 +3515,17 @@ fn print_hooks_section(report: &skm_core::engine::StatusReport, show_all_agents:
     println!();
     for row in &report.hook_rows {
         let label = match row.kind {
-            HookKind::Recipe => format!("{} [recipe]", row.hook_id),
+            HookKind::Recipe => {
+                let kind = skm_core::recipes::recipe_kind_label(
+                    row.recipe_category.as_deref(),
+                    &row.recipe_provides,
+                );
+                if matches!(kind.as_str(), "hook" | "hook recipe") {
+                    format!("{} [recipe]", row.hook_id)
+                } else {
+                    format!("{} [{}]", row.hook_id, kind)
+                }
+            }
             HookKind::Command => format!(
                 "{} [{}]",
                 row.hook_id,
@@ -4622,14 +4640,28 @@ fn format_recipe_action_preview(
         LedgerScope::Global => "Global",
         LedgerScope::Project => "Project",
     };
+    let kind_label =
+        skm_core::recipes::recipe_kind_label(preview.category.as_deref(), &preview.provides);
+    let noun = if matches!(kind_label.as_str(), "hook" | "hook recipe") {
+        "external hook recipe".to_string()
+    } else {
+        format!("external {kind_label}")
+    };
     let _ = writeln!(
         out,
         "{} ({scope_name} scope):",
         ansi.bold(&format!(
-            "{verb} external hook recipe '{}'",
+            "{verb} {noun} '{}'",
             sanitize_remote_text(&preview.display_name)
         ))
     );
+    if !preview.provides.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Provides: {}",
+            sanitize_remote_text(&preview.provides.join(", "))
+        );
+    }
     let _ = writeln!(out, "  Program: {}", sanitize_remote_text(&preview.binary));
     for step in &preview.steps {
         let agents = if step.agent_ids.is_empty() {
@@ -6426,6 +6458,8 @@ mod tests {
                 touches: vec!["~/.claude/CLAUDE.md".into()],
             }],
             touches: vec!["~/.claude/CLAUDE.md".into()],
+            category: None,
+            provides: Vec::new(),
             dry_run_output: None,
             undo_note: "Runs uninstall on undo.".into(),
         };

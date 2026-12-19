@@ -210,6 +210,10 @@ pub struct HookStatusRow {
     pub matcher: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipe_provides: Vec<String>,
     pub from_preset: Option<String>,
     pub is_local_override: bool,
     pub cells: BTreeMap<String, HookCellStatus>,
@@ -463,6 +467,11 @@ pub struct RecipeActionPreview {
     pub steps: Vec<RecipeStepPreview>,
     #[serde(default)]
     pub touches: Vec<String>,
+    /// Optional category/provides metadata for non-hook external recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<String>,
     /// Optional output from the recipe's `dry_run_cmd`, shown alongside static `touches`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run_output: Option<String>,
@@ -2237,6 +2246,10 @@ impl Engine {
                             pending_ops += 1;
                         }
                     }
+                    let (recipe_category, recipe_provides) = resolved_recipe
+                        .as_ref()
+                        .map(|(d, _)| (d.category.clone(), d.provides.clone()))
+                        .unwrap_or_default();
                     hook_rows.push(HookStatusRow {
                         hook_id: hook_id.clone(),
                         kind,
@@ -2249,6 +2262,8 @@ impl Engine {
                         command: resolved_recipe
                             .as_ref()
                             .map(|(d, _)| d.install_command_for(scope).join(" ")),
+                        recipe_category,
+                        recipe_provides,
                         from_preset: entry.from_preset.clone(),
                         is_local_override: entry.is_local_override,
                         cells,
@@ -2360,6 +2375,8 @@ impl Engine {
                         event: entry.spec.event,
                         matcher: entry.spec.matcher.clone(),
                         command: entry.spec.command.clone(),
+                        recipe_category: None,
+                        recipe_provides: Vec::new(),
                         from_preset: entry.from_preset.clone(),
                         is_local_override: entry.is_local_override,
                         cells,
@@ -3196,6 +3213,8 @@ impl Engine {
             scope,
             steps,
             touches: all_touches.into_iter().collect(),
+            category: desc.category.clone(),
+            provides: desc.provides.clone(),
             dry_run_output,
             undo_note,
         })
@@ -3328,6 +3347,8 @@ impl Engine {
             scope,
             steps,
             touches: all_touches.into_iter().collect(),
+            category: None,
+            provides: Vec::new(),
             dry_run_output: None,
             undo_note: "Note: this runs the recipe's external uninstall command to remove its changes from agent config.".to_string(),
         }))
@@ -3854,7 +3875,7 @@ impl Engine {
                                 severity: DiagnosticSeverity::Info,
                                 code: "recipe_inline_untrusted".into(),
                                 message: format!(
-                                    "hook recipe '{hook_id}' defines inline commands in the shared skm.toml; health check skipped (sync requires --trust-recipes)"
+                                    "recipe '{hook_id}' defines inline commands in the shared skm.toml; health check skipped (sync requires --trust-recipes)"
                                 ),
                                 path: Some(mpath.clone()),
                                 fixed: false,
@@ -3908,7 +3929,7 @@ impl Engine {
                                     severity: DiagnosticSeverity::Error,
                                     code: "recipe_binary_missing".into(),
                                     message: format!(
-                                        "hook recipe '{hook_id}' requires binary '{}' which was not found on PATH",
+                                        "recipe '{hook_id}' requires binary '{}' which was not found on PATH",
                                         desc.binary
                                     ),
                                     path: Some(mpath.clone()),
@@ -3919,7 +3940,7 @@ impl Engine {
                                     severity: DiagnosticSeverity::Warning,
                                     code: "recipe_version_too_low".into(),
                                     message: format!(
-                                        "hook recipe '{hook_id}' binary '{}' version {} is below required {}",
+                                        "recipe '{hook_id}' binary '{}' version {} is below required {}",
                                         desc.binary,
                                         health.detected_version.as_deref().unwrap_or("unknown"),
                                         desc.min_version.as_deref().unwrap_or("?")
@@ -3932,7 +3953,7 @@ impl Engine {
                                     severity: DiagnosticSeverity::Warning,
                                     code: "recipe_status_failed".into(),
                                     message: format!(
-                                        "hook recipe '{hook_id}' health check failed: {}",
+                                        "recipe '{hook_id}' health check failed: {}",
                                         health.status_output.as_deref().unwrap_or("non-zero exit")
                                     ),
                                     path: health.binary_path,
