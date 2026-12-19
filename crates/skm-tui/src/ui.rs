@@ -1738,6 +1738,17 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::Yellow),
                 ));
             }
+            if let Some(test) = &row.last_test {
+                let color = match test.status {
+                    skm_core::mcp_health::McpHealthStatus::Healthy => Color::Green,
+                    skm_core::mcp_health::McpHealthStatus::Warning => Color::Yellow,
+                    skm_core::mcp_health::McpHealthStatus::Unhealthy => Color::Red,
+                };
+                name_spans.push(Span::styled(
+                    format!(" [test:{}]", test.status.label()),
+                    Style::default().fg(color),
+                ));
+            }
             if row.is_removed {
                 name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
             }
@@ -1833,6 +1844,25 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Gray),
         )),
     ];
+    match &row.last_test {
+        Some(test) => {
+            let when = row.last_tested_at.as_deref().unwrap_or("unknown time");
+            lines.push(Line::from(Span::styled(
+                format!("last test: {} at {when}", test.status.label()),
+                Style::default().fg(Color::Cyan),
+            )));
+            for line in skm_core::registry::sanitize_terminal_multiline(&test.summary).lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+        None => lines.push(Line::from(Span::styled(
+            "last test: not run (config only)",
+            Style::default().fg(Color::DarkGray),
+        ))),
+    }
     if let Some(detail) = app.mcp_details.get(&row.mcp_id) {
         if !detail.env.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1885,7 +1915,7 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
     lines.push(Line::from(Span::styled(
-        "Note: synced means the config was written; run `skm mcp test` in a shell to verify startup/connectivity.",
+        "Note: synced means the config was written; last test is cached from `skm mcp test`. Run it in a shell to refresh.",
         Style::default().fg(Color::DarkGray),
     )));
     frame.render_widget(
