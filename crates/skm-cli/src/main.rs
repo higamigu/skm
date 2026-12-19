@@ -399,6 +399,10 @@ enum HookCommands {
     },
     /// List available external hook recipes and their binary/health status
     Recipes {
+        /// Check status with each recipe's project-scope command in the current workspace
+        /// (default: global scope)
+        #[arg(short, long)]
+        project: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -1716,11 +1720,21 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                     Ok(0)
                 }
-                HookCommands::Recipes { json } => {
+                HookCommands::Recipes { project, json } => {
+                    let scope = if project {
+                        if workspace_root.is_none() {
+                            return Err(SkmError::InvalidArgument(
+                                "`--project` needs a project workspace: run it inside one".into(),
+                            ));
+                        }
+                        LedgerScope::Project
+                    } else {
+                        LedgerScope::Global
+                    };
                     let recipes = probe_recipes(&engine.paths)?;
                     let health: Vec<_> = recipes
                         .iter()
-                        .map(|r| check_recipe_health(r, workspace_root.as_deref()))
+                        .map(|r| check_recipe_health(r, scope, workspace_root.as_deref()))
                         .collect();
                     if json {
                         println!(

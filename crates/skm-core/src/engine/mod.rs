@@ -2509,6 +2509,7 @@ impl Engine {
                                 .collect();
                             let health = check_recipe_health_for_agents(
                                 &resolved_rec,
+                                sc,
                                 wd,
                                 &installed_agents,
                             );
