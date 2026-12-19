@@ -336,7 +336,7 @@ fn format_search_table(
         if fixed_before_desc + 6 > tw {
             // Last resort on very narrow terminals: middle-truncate SKILL ID so leaves stay distinct.
             let over = (fixed_before_desc + 6) - tw;
-            w_id = w_id.saturating_sub(over).max(16);
+            w_id = w_id.saturating_sub(over).max(16.min(w_id));
         }
         let fixed_final = w_provider + author_part + w_id + w_installs + gaps;
         Some(tw.saturating_sub(fixed_final))
