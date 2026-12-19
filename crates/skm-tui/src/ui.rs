@@ -3248,6 +3248,18 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
                 "No existing project skills found.",
                 Style::default().fg(Color::Gray),
             )));
+            if !preview.invalid_skill_ids.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    truncate_end_ellipsis(
+                        &format!(
+                            "Skipped invalid skill folder(s): {}",
+                            sanitize_remote_text(&preview.invalid_skill_ids.join(", "))
+                        ),
+                        max_w,
+                    ),
+                    Style::default().fg(Color::Red),
+                )));
+            }
             "[y / Enter] Initialize project    [e] Initialize empty    [n / Esc] Stay in Global"
         } else {
             lines.push(Line::from(Span::styled(
