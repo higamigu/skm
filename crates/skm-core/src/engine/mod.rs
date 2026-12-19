@@ -3925,10 +3925,11 @@ impl Engine {
         // `skm init` writes `link_mode = "isolated"` into a new manifest, so preview must
         // use that instead of the global deploy default; an existing manifest/local override wins.
         let effective_link_mode = if manifest_exists || local_manifest_exists {
-            resolved
-                .project
-                .link_mode
-                .unwrap_or(self.config.deploy.link_mode)
+            resolved.project.link_mode.unwrap_or(if manifest_exists {
+                self.config.deploy.link_mode
+            } else {
+                LinkMode::Isolated
+            })
         } else {
             LinkMode::Isolated
         };
@@ -3992,6 +3993,10 @@ impl Engine {
                         .resolved_dir
                         .clone()
                         .unwrap_or_else(|| skill.leaf_dir.clone());
+                    if validate_leaf_tree_no_escape(&source_dir).is_err() {
+                        invalid_skill_ids.insert(skill_id);
+                        continue;
+                    }
                     discovered_by_id
                         .entry(skill_id)
                         .and_modify(|(_, ags)| {
@@ -4028,7 +4033,13 @@ impl Engine {
                     continue;
                 };
                 let target = root.join(&skill.skill_id);
-                if same_path_for_init_preview(&target, &source_dir) {
+                let target_is_link = std::fs::symlink_metadata(&target)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                let target_is_managed =
+                    managed_skill_targets.contains(&canonical_parent_join(&target));
+                if same_path_for_init_preview(&target, &source_dir)
+                    && !(target_is_link && !target_is_managed)
+                {
                     continue;
                 }
                 let target_path = match target.strip_prefix(workspace_root) {
@@ -10200,6 +10211,38 @@ agents = ["claude"]
     }
 
     #[test]
+    fn init_preview_local_only_without_link_mode_falls_back_to_isolated() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        write_skill(&ws.join(".claude/skills/alpha"), "alpha", "# Alpha");
+        std::fs::write(ws.join("skm.local.toml"), "schema_version = 1\n").unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert!(
+            preview
+                .planned_ops
+                .iter()
+                .any(|op| op.skill_id == "alpha" && op.target_path == "./.codex/skills/alpha"),
+            "new manifest should use isolated link mode: {:?}",
+            preview.planned_ops
+        );
+        assert!(
+            !preview
+                .planned_ops
+                .iter()
+                .any(|op| op.target_path.contains(".agents/skills")),
+            "{:?}",
+            preview.planned_ops
+        );
+    }
+
+    #[test]
     fn init_preview_uses_local_link_mode_even_without_base_manifest() {
         let (tmp, paths) = test_env();
         std::fs::create_dir_all(&paths.config_dir).unwrap();
@@ -10247,6 +10290,109 @@ agents = ["claude"]
         );
         assert_eq!(preview.discovered_skills[0].skill_id, "linked");
         assert_eq!(preview.discovered_skills[0].rel_path, "./shared/real-dir");
+        assert!(
+            preview.planned_ops.iter().any(|op| op.skill_id == "linked"
+                && op.agent_ids == vec!["claude"]
+                && op.target_path == "./.claude/skills/linked"),
+            "symlinked target should be previewed for adoption: {:?}",
+            preview.planned_ops
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_preview_accepts_in_folder_symlinked_skill_md_and_syncs() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("proj");
+        let skill_dir = ws.join(".claude/skills/alpha");
+        let real_dir = skill_dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(
+            real_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha\n---\n# Alpha\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real/SKILL.md", skill_dir.join("SKILL.md")).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert_eq!(
+            preview.discovered_skills.len(),
+            1,
+            "{:?}",
+            preview.discovered_skills
+        );
+        assert_eq!(preview.discovered_skills[0].skill_id, "alpha");
+
+        let adopted = engine
+            .init_project_with_selection(
+                &ws,
+                GitMode::LocalExclude,
+                Some("adopt"),
+                Some(&["alpha".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(adopted, vec!["alpha"]);
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    adopt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_preview_rejects_escaping_symlinked_skill_md_and_invalid_leaf_trees() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("proj");
+        let outside = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: escaping\ndescription: Escapes\n---\n# Escape\n",
+        )
+        .unwrap();
+        let escaping = ws.join(".claude/skills/escaping");
+        std::fs::create_dir_all(&escaping).unwrap();
+        std::os::unix::fs::symlink(outside.join("SKILL.md"), escaping.join("SKILL.md")).unwrap();
+
+        let bad_leaf = ws.join(".claude/skills/bad-leaf");
+        std::fs::create_dir_all(bad_leaf.join("scripts")).unwrap();
+        std::fs::write(
+            bad_leaf.join("SKILL.md"),
+            "---\nname: bad-leaf\ndescription: Bad leaf\n---\n# Bad leaf\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("SKILL.md"), bad_leaf.join("scripts/escape.md"))
+            .unwrap();
+
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert!(
+            !preview
+                .discovered_skills
+                .iter()
+                .any(|s| s.skill_id == "escaping"),
+            "escaping SKILL.md must not be discovered: {:?}",
+            preview.discovered_skills
+        );
+        assert!(
+            !preview
+                .discovered_skills
+                .iter()
+                .any(|s| s.skill_id == "bad-leaf"),
+            "leaf with escaping symlink must not be discovered: {:?}",
+            preview.discovered_skills
+        );
+        assert!(
+            preview.invalid_skill_ids.iter().any(|id| id == "bad-leaf"),
+            "invalid leaf should be reported: {:?}",
+            preview.invalid_skill_ids
+        );
     }
 
     #[test]
