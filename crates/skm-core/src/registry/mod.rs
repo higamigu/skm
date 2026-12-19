@@ -616,13 +616,16 @@ impl SkillsShSearchSkill {
         } else {
             format!("{source_trimmed}/{leaf_id}")
         };
+        let id = sanitize_remote_text(&id);
+        if id.is_empty() {
+            return None;
+        }
         let name = self
             .name
             .as_deref()
-            .map(str::trim)
+            .map(sanitize_remote_text)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(leaf_id))
-            .to_string();
+            .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(leaf_id).to_string());
         let source = if has_scheme {
             source_trimmed.to_string()
         } else {
@@ -656,18 +659,21 @@ const ABSENT_DESCRIPTION_TTL_SECS: i64 = 300;
 const MAX_DETAIL_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CACHED_DESCRIPTIONS: usize = 512;
 
-fn is_bidi_override(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
-/// Strips control characters and bidi overrides, then collapses whitespace to single spaces.
+/// Strips control, bidi, and zero-width formatting characters, then collapses whitespace.
 pub fn sanitize_remote_text(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter_map(|c| {
             if c.is_whitespace() {
                 Some(' ')
-            } else if c.is_control() || is_bidi_override(c) {
+            } else if c.is_control() || is_bidi_or_zero_width(c) {
                 None
             } else {
                 Some(c)
@@ -882,11 +888,17 @@ async fn read_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Opt
         return None;
     }
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if buf.len() + chunk.len() > max_bytes {
-            return None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > max_bytes {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
         }
-        buf.extend_from_slice(&chunk);
     }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
