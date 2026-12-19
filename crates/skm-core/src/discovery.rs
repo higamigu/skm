@@ -152,40 +152,44 @@ fn discover_skills_impl(
 
     for entry in walker {
         let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
-        let (skill_md_path, leaf_dir, resolved_dir) = if entry.file_type().is_file() {
-            if entry.file_name() != "SKILL.md" {
-                continue;
-            }
-            let skill_md_path = entry.path().to_path_buf();
-            let leaf_dir = skill_md_path.parent().unwrap_or(root).to_path_buf();
-            (skill_md_path, leaf_dir, None)
-        } else if follow_symlinked_leaves && entry.file_type().is_symlink() {
-            let logical = entry.path().to_path_buf();
-            let Ok(target_meta) = std::fs::metadata(&logical) else {
+        let is_symlinked_skill_md = entry.file_type().is_symlink()
+            && entry.file_name() == "SKILL.md"
+            && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file());
+        let (skill_md_path, leaf_dir, resolved_dir) =
+            if entry.file_type().is_file() || is_symlinked_skill_md {
+                if entry.file_name() != "SKILL.md" {
+                    continue;
+                }
+                let skill_md_path = entry.path().to_path_buf();
+                let leaf_dir = skill_md_path.parent().unwrap_or(root).to_path_buf();
+                (skill_md_path, leaf_dir, None)
+            } else if follow_symlinked_leaves && entry.file_type().is_symlink() {
+                let logical = entry.path().to_path_buf();
+                let Ok(target_meta) = std::fs::metadata(&logical) else {
+                    continue;
+                };
+                if !target_meta.is_dir() {
+                    continue;
+                }
+                let Ok(canonical) = std::fs::canonicalize(&logical) else {
+                    continue;
+                };
+                // Guard against symlinks resolving to the filesystem root or back to the scan root.
+                if canonical.parent().is_none()
+                    || std::fs::canonicalize(root)
+                        .ok()
+                        .is_some_and(|root_canon| root_canon == canonical)
+                {
+                    continue;
+                }
+                let skill_md = canonical.join("SKILL.md");
+                if !skill_md.is_file() {
+                    continue;
+                }
+                (skill_md, logical, Some(canonical))
+            } else {
                 continue;
             };
-            if !target_meta.is_dir() {
-                continue;
-            }
-            let Ok(canonical) = std::fs::canonicalize(&logical) else {
-                continue;
-            };
-            // Guard against symlinks resolving to the filesystem root or back to the scan root.
-            if canonical.parent().is_none()
-                || std::fs::canonicalize(root)
-                    .ok()
-                    .is_some_and(|root_canon| root_canon == canonical)
-            {
-                continue;
-            }
-            let skill_md = canonical.join("SKILL.md");
-            if !skill_md.is_file() {
-                continue;
-            }
-            (skill_md, logical, Some(canonical))
-        } else {
-            continue;
-        };
 
         let parsed = match parse_skill_md(&skill_md_path) {
             Ok(p) => p,
@@ -447,6 +451,45 @@ mod tests {
         assert!(!err.contains("manifest error"), "{err}");
         assert!(err.contains("needs a header at the top"), "{err}");
         assert!(err.contains("name: badskill"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_follows_skill_folder_symlinks_and_symlinked_skill_md() {
+        let tmp = TempDir::new().unwrap();
+        let linked_target = tmp.path().join("shared/real-dir");
+        std::fs::create_dir_all(&linked_target).unwrap();
+        std::fs::write(
+            linked_target.join("SKILL.md"),
+            "---\nname: linked\ndescription: Linked\n---\n# Linked\n",
+        )
+        .unwrap();
+        let scan_root = tmp.path().join("agent/skills");
+        std::fs::create_dir_all(&scan_root).unwrap();
+        std::os::unix::fs::symlink(&linked_target, scan_root.join("alias")).unwrap();
+
+        let found = discover_skills_following_symlinks(&scan_root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "linked");
+        assert_eq!(
+            found[0].resolved_dir.as_deref(),
+            Some(linked_target.as_path())
+        );
+
+        let symlink_md_dir = scan_root.join("symlink-md");
+        std::fs::create_dir_all(&symlink_md_dir).unwrap();
+        let real_md = tmp.path().join("elsewhere/SKILL.md");
+        std::fs::create_dir_all(real_md.parent().unwrap()).unwrap();
+        std::fs::write(
+            &real_md,
+            "---\nname: symlink-md\ndescription: Symlink md\n---\n# Symlink\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_md, symlink_md_dir.join("SKILL.md")).unwrap();
+
+        let found = discover_skills(&scan_root).unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["symlink-md"]);
     }
 
     #[test]

@@ -17,7 +17,10 @@ use crate::adapters::patcher::{
 };
 use crate::agents::{AgentState, ResolvedAgent, load_descriptors, probe_agents};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig, LinkMode};
-use crate::discovery::{discover_skills, discover_skills_git, parse_skill_md, parse_skill_md_str};
+use crate::discovery::{
+    discover_skills, discover_skills_following_symlinks, discover_skills_git, parse_skill_md,
+    parse_skill_md_str,
+};
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
     remove_managed_target,
@@ -500,11 +503,46 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| crate::config::normalize_lexical_path(path))
 }
 
+/// Normalizes a path without following the final component, so a symlinked managed deploy
+/// target compares equal to itself rather than resolving to the unmanaged source it points at.
+fn canonical_parent_join(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        return canonical_parent.join(name);
+    }
+    crate::config::normalize_lexical_path(path)
+}
+
 fn same_path_for_init_preview(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => crate::config::normalize_lexical_path(a) == crate::config::normalize_lexical_path(b),
     }
+}
+
+fn format_init_source_path(workspace_root: &Path, source_dir: &Path) -> String {
+    if let Some(rel) = crate::config::strip_workspace_prefix(workspace_root, source_dir) {
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = norm.trim_matches('/');
+        return if trimmed.is_empty() {
+            ".".to_string()
+        } else {
+            format!("./{trimmed}")
+        };
+    }
+    if let Some(home) = crate::config::home_dir()
+        && let Ok(rel) = source_dir.strip_prefix(&home)
+    {
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = norm.trim_matches('/');
+        return if trimmed.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{trimmed}")
+        };
+    }
+    source_dir.to_string_lossy().replace('\\', "/")
 }
 
 fn is_home_or_fs_root(path: &Path, home: Option<&Path>) -> bool {
@@ -3863,15 +3901,30 @@ impl Engine {
     /// Scans `workspace_root` read-only to preview what `skm init` would adopt and sync.
     pub fn preview_init_project(&self, workspace_root: &Path) -> Result<InitProjectPreview> {
         let manifest_path = workspace_root.join("skm.toml");
+        let local_manifest_path = workspace_root.join("skm.local.toml");
         let manifest_exists = manifest_path.is_file();
+        let local_manifest_exists = local_manifest_path.is_file();
+        let base_manifest = Manifest::load(&manifest_path)?;
+        let local_manifest = if local_manifest_exists {
+            Some(Manifest::load(&local_manifest_path)?)
+        } else {
+            None
+        };
         // Resolve base + local (and cached presets) so preview reports manifest errors and
         // matches the effective link mode and declared IDs that sync will use.
         let resolved = self.resolved_manifest_cached(LedgerScope::Project, Some(workspace_root))?;
-        let declared_skill_ids: Vec<String> = resolved.skills.keys().cloned().collect();
-        let declared_set: HashSet<String> = declared_skill_ids.iter().cloned().collect();
+        // Disabled skills are dropped from the resolved manifest, but their raw declarations
+        // must still protect their existing upstream source from being re-adopted locally.
+        let mut declared_set: HashSet<String> = resolved.skills.keys().cloned().collect();
+        declared_set.extend(base_manifest.skills.keys().cloned());
+        if let Some(local) = &local_manifest {
+            declared_set.extend(local.skills.keys().cloned());
+        }
+        let mut declared_skill_ids: Vec<String> = declared_set.iter().cloned().collect();
+        declared_skill_ids.sort();
         // `skm init` writes `link_mode = "isolated"` into a new manifest, so preview must
-        // use that instead of the global deploy default; an existing manifest wins when set.
-        let effective_link_mode = if manifest_exists {
+        // use that instead of the global deploy default; an existing manifest/local override wins.
+        let effective_link_mode = if manifest_exists || local_manifest_exists {
             resolved
                 .project
                 .link_mode
@@ -3904,7 +3957,7 @@ impl Engine {
                 ArtifactKind::Skill,
             )
             .into_iter()
-            .map(|entry| canonical_or_lexical(&entry.target_path))
+            .map(|entry| canonical_parent_join(&entry.target_path))
             .collect();
         let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
         let mut invalid_skill_ids: BTreeSet<String> = BTreeSet::new();
@@ -3918,7 +3971,7 @@ impl Engine {
                 if !dir.is_dir() {
                     continue;
                 }
-                for skill in discover_skills(&dir)? {
+                for skill in discover_skills_following_symlinks(&dir)? {
                     let skill_id = skill
                         .leaf_dir
                         .file_name()
@@ -3932,9 +3985,13 @@ impl Engine {
                     if declared_set.contains(&skill_id) {
                         continue;
                     }
-                    if managed_skill_targets.contains(&canonical_or_lexical(&skill.leaf_dir)) {
+                    if managed_skill_targets.contains(&canonical_parent_join(&skill.leaf_dir)) {
                         continue;
                     }
+                    let source_dir = skill
+                        .resolved_dir
+                        .clone()
+                        .unwrap_or_else(|| skill.leaf_dir.clone());
                     discovered_by_id
                         .entry(skill_id)
                         .and_modify(|(_, ags)| {
@@ -3942,23 +3999,14 @@ impl Engine {
                                 ags.push(agent.id().to_string());
                             }
                         })
-                        .or_insert_with(|| (skill.leaf_dir, vec![agent.id().to_string()]));
+                        .or_insert_with(|| (source_dir, vec![agent.id().to_string()]));
                 }
             }
         }
 
         let mut discovered_skills = Vec::with_capacity(discovered_by_id.len());
         for (skill_id, (leaf_dir, found_in_agents)) in discovered_by_id {
-            let rel = leaf_dir
-                .strip_prefix(workspace_root)
-                .unwrap_or(&leaf_dir)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let rel_path = if rel.starts_with("./") {
-                rel
-            } else {
-                format!("./{rel}")
-            };
+            let rel_path = format_init_source_path(workspace_root, &leaf_dir);
             discovered_skills.push(DiscoveredInitSkill {
                 skill_id,
                 rel_path,
@@ -3969,7 +4017,7 @@ impl Engine {
 
         let mut planned_ops: Vec<InitPlannedOp> = Vec::new();
         for skill in &discovered_skills {
-            let source_dir = workspace_root.join(skill.rel_path.trim_start_matches("./"));
+            let source_dir = resolve_local_path(workspace_root, &skill.rel_path);
             let mut by_target: Vec<(String, Vec<String>)> = Vec::new();
             for agent in &active_resolved {
                 let Some(root) = agent.target_skills_dir(
@@ -10071,6 +10119,134 @@ agents = ["claude"]
             .expect("import apply did not finish after releasing the operation lock");
         assert!(result.is_ok(), "{result:?}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn init_preview_skips_managed_symlink_targets_without_hiding_real_source() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        let source = ws.join(".claude/skills/alpha");
+        write_skill(&source, "alpha", "# Alpha");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\nlink_mode = \"isolated\"\n[skills.alpha]\npath = \"./.claude/skills/alpha\"\nlink_mode = \"direct\"\nagents = \"all\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            std::fs::symlink_metadata(ws.join(".codex/skills/alpha"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert_eq!(
+            preview.discovered_skills.len(),
+            1,
+            "real source must remain discoverable: {:?}",
+            preview.discovered_skills
+        );
+        let skill = &preview.discovered_skills[0];
+        assert_eq!(skill.skill_id, "alpha");
+        assert_eq!(skill.rel_path, "./.claude/skills/alpha");
+        assert_eq!(skill.found_in_agents, vec!["claude"]);
+    }
+
+    #[test]
+    fn init_preview_does_not_readopt_disabled_git_sourced_skill() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("proj");
+        write_skill(&ws.join(".claude/skills/alpha"), "alpha", "# Local copy");
+        let manifest = "schema_version = 1\n[skills.alpha]\nsource = \"https://example.com/org/repo.git\"\nsubpath = \"skills/alpha\"\nagents = \"all\"\nenabled = false\n";
+        std::fs::write(ws.join("skm.toml"), manifest).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert!(
+            preview.discovered_skills.is_empty(),
+            "{:?}",
+            preview.discovered_skills
+        );
+        assert!(preview.declared_skill_ids.iter().any(|id| id == "alpha"));
+        let added = engine
+            .init_project_with_selection(
+                &ws,
+                GitMode::LocalExclude,
+                Some("adopt"),
+                Some(&["alpha".to_string()]),
+            )
+            .unwrap();
+        assert!(added.is_empty(), "{added:?}");
+        let after = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
+        assert!(
+            after.contains("source = \"https://example.com/org/repo.git\""),
+            "{after}"
+        );
+        assert!(after.contains("enabled = false"), "{after}");
+        assert!(
+            !after.contains("path = \"./.claude/skills/alpha\""),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn init_preview_uses_local_link_mode_even_without_base_manifest() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        write_skill(&ws.join(".claude/skills/alpha"), "alpha", "# Alpha");
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n[project]\nlink_mode = \"shared_root\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert!(
+            preview
+                .planned_ops
+                .iter()
+                .any(|op| op.skill_id == "alpha" && op.target_path == "./.agents/skills/alpha"),
+            "{:?}",
+            preview.planned_ops
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_preview_discovers_unmanaged_symlink_with_resolved_source() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("proj");
+        let resolved = ws.join("shared/real-dir");
+        write_skill(&resolved, "linked", "# Linked");
+        let skills_dir = ws.join(".claude/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::os::unix::fs::symlink(&resolved, skills_dir.join("linked")).unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert_eq!(
+            preview.discovered_skills.len(),
+            1,
+            "{:?}",
+            preview.discovered_skills
+        );
+        assert_eq!(preview.discovered_skills[0].skill_id, "linked");
+        assert_eq!(preview.discovered_skills[0].rel_path, "./shared/real-dir");
     }
 
     #[test]

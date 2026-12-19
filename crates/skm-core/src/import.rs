@@ -2140,4 +2140,55 @@ agents = ["claude"]
         let bar = std::fs::read_to_string(ws.join(".claude/skills/bar/SKILL.md")).unwrap();
         assert!(bar.contains("# Hand"), "bar was overwritten: {bar}");
     }
+
+    #[test]
+    fn claude_project_mcp_servers_matches_workspace_path_variants() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let file = tmp.path().join("claude.json");
+
+        let write = |key: &str| {
+            std::fs::write(
+                &file,
+                serde_json::json!({
+                    "projects": {
+                        key: {
+                            "mcpServers": {
+                                "srv": { "command": "probe" }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let ws_str = ws.to_string_lossy().replace('\\', "/");
+
+        write(&format!("{ws_str}/"));
+        let entries = claude_project_mcp_servers(&file, Some(&ws))
+            .unwrap()
+            .expect("trailing slash should match");
+        assert!(entries.contains_key("srv"), "{entries:?}");
+
+        write(&ws_str.replace('/', "\\"));
+        let entries = claude_project_mcp_servers(&file, Some(&ws))
+            .unwrap()
+            .expect("backslash key should match");
+        assert!(entries.contains_key("srv"), "{entries:?}");
+
+        // A symlinked workspace path still matches the canonical key.
+        #[cfg(unix)]
+        {
+            let canonical = ws.canonicalize().unwrap();
+            let link = tmp.path().join("ws-link");
+            std::os::unix::fs::symlink(&ws, &link).unwrap();
+            write(&canonical.to_string_lossy());
+            let entries = claude_project_mcp_servers(&file, Some(&link))
+                .unwrap()
+                .expect("canonical key should match symlinked workspace");
+            assert!(entries.contains_key("srv"), "{entries:?}");
+        }
+    }
 }
