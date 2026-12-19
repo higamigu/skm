@@ -1311,9 +1311,42 @@ agents = ["claude", "opencode"]
         "unsupported driver glyph missing: {hooks_screen}"
     );
 
-    // Navigate down to available `rtk` recipe and press Space to stage enabling it, then undo with `u`
+    // Navigate down to available `rtk` recipe and press Space -> opens RecipeConfirm modal
+    // showing program, command, declared files it may modify, and undo note.
     press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
+    let confirm_screen = render_text(&app, 110, 26);
+    assert!(
+        confirm_screen.contains("Confirm External Hook Recipe"),
+        "expected RecipeConfirm modal:\n{confirm_screen}"
+    );
+    assert!(confirm_screen.contains("Program: rtk"), "{confirm_screen}");
+    assert!(
+        confirm_screen.contains("rtk init --auto-patch"),
+        "{confirm_screen}"
+    );
+    assert!(confirm_screen.contains("./CLAUDE.md"), "{confirm_screen}");
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[hooks.rtk]"),
+        "skm.toml must not be edited before confirming"
+    );
+
+    // Pressing `n` cancels cleanly without writing skm.toml.
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.modal.is_none());
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[hooks.rtk]")
+    );
+
+    // Open again and press `y` to confirm staging it, then undo with `u`.
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
+    press(&mut app, KeyCode::Char('y'));
     pump(&mut app, &mut worker).await;
     assert!(
         std::fs::read_to_string(env.ws.join("skm.toml"))
@@ -1394,8 +1427,25 @@ agents = ["claude"]
     pump(&mut app, &mut worker).await;
     assert!(app.update_available.contains("remote-skill"));
 
+    // Second `U` opens the readable UpdateReview modal instead of blindly applying.
     press(&mut app, KeyCode::Char('U'));
     pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::UpdateReview));
+    let review_screen = render_text(&app, 110, 28);
+    assert!(
+        review_screen.contains("Review Upstream Updates"),
+        "expected UpdateReview modal:\n{review_screen}"
+    );
+    assert!(review_screen.contains("remote-skill"), "{review_screen}");
+    assert!(review_screen.contains("claude"), "{review_screen}");
+    assert!(review_screen.contains("-# Remote"), "{review_screen}");
+    assert!(review_screen.contains("+# Remote v2"), "{review_screen}");
+    assert!(review_screen.contains("Recovery:"), "{review_screen}");
+
+    // Confirming with `y` closes UpdateReview and applies the update.
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    assert_ne!(app.modal, Some(ModalState::UpdateReview));
     assert!(app.update_available.is_empty());
     let deployed =
         std::fs::read_to_string(env.ws.join(".claude/skills/remote-skill/SKILL.md")).unwrap();
@@ -2246,5 +2296,46 @@ async fn install_confirm_modal_renders_warnings_scrolls_cancels_and_preserves_sc
     assert!(
         manifest_after_confirm.contains("risky-src"),
         "confirmed install should write to Project skm.toml:\n{manifest_after_confirm}"
+    );
+}
+
+#[tokio::test]
+async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    app.instant_apply = true;
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Switch to Hooks tab and press Space on available `rtk` recipe in Instant mode.
+    press(&mut app, KeyCode::Char('6'));
+    assert_eq!(app.tab, Tab::Hooks);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
+
+    let screen = render_text(&app, 110, 26);
+    assert!(screen.contains("Confirm External Hook Recipe"), "{screen}");
+    assert!(screen.contains("Program: rtk"), "{screen}");
+    assert!(screen.contains("./CLAUDE.md"), "{screen}");
+    assert!(
+        screen.contains("Instant mode is ON"),
+        "Instant mode undo warning missing:\n{screen}"
+    );
+    assert!(screen.contains("Run & Enable"), "{screen}");
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[hooks.rtk]"),
+        "Instant mode must NOT write skm.toml or run recipe before confirmation"
+    );
+
+    // Cancelling with Esc closes modal and leaves skm.toml untouched.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[hooks.rtk]")
     );
 }
