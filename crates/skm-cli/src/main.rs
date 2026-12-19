@@ -730,6 +730,84 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(clap::Args, Debug)]
+struct EnableArgs {
+    /// Skill ID to enable
+    id: String,
+    /// Agent ID(s) to enable the skill for (repeatable; omit for all agents)
+    #[arg(long = "agent")]
+    agents: Vec<String>,
+    /// Enable for all agents (default when no --agent is provided)
+    #[arg(short, long, conflicts_with = "agents")]
+    all: bool,
+    /// Edit global skm.toml
+    #[arg(short, long)]
+    global: bool,
+    /// Write override to gitignored skm.local.toml
+    #[arg(short, long)]
+    local: bool,
+    /// Skip syncing after updating the manifest
+    #[arg(long)]
+    no_sync: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct DisableArgs {
+    /// Skill ID to disable
+    id: String,
+    /// Agent ID(s) to disable the skill for (repeatable; omit to disable for all agents)
+    #[arg(long = "agent")]
+    agents: Vec<String>,
+    /// Disable for all agents (default when no --agent is provided)
+    #[arg(short, long, conflicts_with = "agents")]
+    all: bool,
+    /// Edit global skm.toml
+    #[arg(short, long)]
+    global: bool,
+    /// Write override to gitignored skm.local.toml
+    #[arg(short, long)]
+    local: bool,
+    /// Skip syncing after updating the manifest
+    #[arg(long)]
+    no_sync: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ShowArgs {
+    /// Skill ID to inspect
+    id: String,
+    /// Inspect in global scope instead of checking project scope first
+    #[arg(short, long)]
+    global: bool,
+    /// Show metadata and file list without printing SKILL.md contents
+    #[arg(long)]
+    no_content: bool,
+    /// Output structured JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct OpenArgs {
+    /// Skill ID to open
+    id: String,
+    /// Look up in global scope instead of checking project scope first
+    #[arg(short, long)]
+    global: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct EditArgs {
+    /// Skill ID to edit
+    id: String,
+    /// Look up in global scope instead of checking project scope first
+    #[arg(short, long)]
+    global: bool,
+    /// Allow editing a skill stored in skm's shared content cache (not recommended)
+    #[arg(short, long)]
+    force: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Initialize a project skm.toml (auto-adopts existing agent skills unless --empty)
@@ -787,45 +865,9 @@ enum Commands {
         replace: bool,
     },
     /// Enable a skill for specific agent(s) or all agents
-    Enable {
-        /// Skill ID to enable
-        id: String,
-        /// Agent ID(s) to enable the skill for (repeatable; omit for all agents)
-        #[arg(long = "agent")]
-        agents: Vec<String>,
-        /// Enable for all agents (default when no --agent is provided)
-        #[arg(short, long, conflicts_with = "agents")]
-        all: bool,
-        /// Edit global skm.toml
-        #[arg(short, long)]
-        global: bool,
-        /// Write override to gitignored skm.local.toml
-        #[arg(short, long)]
-        local: bool,
-        /// Skip syncing after updating the manifest
-        #[arg(long)]
-        no_sync: bool,
-    },
+    Enable(EnableArgs),
     /// Disable a skill for specific agent(s) or all agents without removing it
-    Disable {
-        /// Skill ID to disable
-        id: String,
-        /// Agent ID(s) to disable the skill for (repeatable; omit to disable for all agents)
-        #[arg(long = "agent")]
-        agents: Vec<String>,
-        /// Disable for all agents (default when no --agent is provided)
-        #[arg(short, long, conflicts_with = "agents")]
-        all: bool,
-        /// Edit global skm.toml
-        #[arg(short, long)]
-        global: bool,
-        /// Write override to gitignored skm.local.toml
-        #[arg(short, long)]
-        local: bool,
-        /// Skip syncing after updating the manifest
-        #[arg(long)]
-        no_sync: bool,
-    },
+    Disable(DisableArgs),
     /// Remove a skill from the manifest and unlink managed targets
     #[command(visible_alias = "rm")]
     Remove {
@@ -846,38 +888,11 @@ enum Commands {
     },
     /// Inspect a skill's metadata, supporting files, and SKILL.md contents
     #[command(visible_alias = "info")]
-    Show {
-        /// Skill ID to inspect
-        id: String,
-        /// Inspect in global scope instead of checking project scope first
-        #[arg(short, long)]
-        global: bool,
-        /// Show metadata and file list without printing SKILL.md contents
-        #[arg(long)]
-        no_content: bool,
-        /// Output structured JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Show(ShowArgs),
     /// Open a skill's folder in the system file manager
-    Open {
-        /// Skill ID to open
-        id: String,
-        /// Look up in global scope instead of checking project scope first
-        #[arg(short, long)]
-        global: bool,
-    },
+    Open(OpenArgs),
     /// Open a skill's SKILL.md in $VISUAL or $EDITOR
-    Edit {
-        /// Skill ID to edit
-        id: String,
-        /// Look up in global scope instead of checking project scope first
-        #[arg(short, long)]
-        global: bool,
-        /// Allow editing a skill stored in skm's shared content cache (not recommended)
-        #[arg(short, long)]
-        force: bool,
-    },
+    Edit(EditArgs),
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
         /// Target scope (default: project if inside one, else global)
@@ -1438,14 +1453,14 @@ fn run_sync_command(
             }
             Ok(0)
         }
-        Commands::Enable {
+        Commands::Enable(EnableArgs {
             id,
             agents,
             all: _,
             global,
             local,
             no_sync,
-        } => {
+        }) => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
@@ -1484,14 +1499,14 @@ fn run_sync_command(
             }
             Ok(0)
         }
-        Commands::Disable {
+        Commands::Disable(DisableArgs {
             id,
             agents,
             all: _,
             global,
             local,
             no_sync,
-        } => {
+        }) => {
             let engine = Engine::open(paths)?;
             let (scope, ws) = resolve_write_scope(global, workspace_root.as_deref())?;
             let scope_label = scope_desc(scope, ws);
@@ -1572,12 +1587,12 @@ fn run_sync_command(
             );
             Ok(0)
         }
-        Commands::Show {
+        Commands::Show(ShowArgs {
             id,
             global,
             no_content,
             json,
-        } => {
+        }) => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
@@ -1596,7 +1611,7 @@ fn run_sync_command(
             }
             Ok(0)
         }
-        Commands::Open { id, global } => {
+        Commands::Open(OpenArgs { id, global }) => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
@@ -1615,7 +1630,7 @@ fn run_sync_command(
             println!("Opened {}{fallback_note}", dir.display());
             Ok(0)
         }
-        Commands::Edit { id, global, force } => {
+        Commands::Edit(EditArgs { id, global, force }) => {
             let engine = Engine::open(paths)?;
             let inspected =
                 inspect_skill_resolved(&engine, &id, global, workspace_root.as_deref())?;
