@@ -3248,15 +3248,20 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
             parts.push(format!("subpath: {}", sanitize_remote_text(sub)));
         }
         if let Some(commit) = &info.locked_commit {
-            let short = &commit[..commit.len().min(10)];
-            parts.push(format!("commit: {}", sanitize_remote_text(short)));
+            let short: String = commit.chars().take(10).collect();
+            parts.push(format!("commit: {}", sanitize_remote_text(&short)));
         }
         let _ = writeln!(out, "Source:      {}", parts.join("  "));
     }
 
-    let mut agents_text = format_agent_selection(&info.agents);
+    let mut agents_text = sanitize_remote_text(&format_agent_selection(&info.agents));
     if !info.active_agents.is_empty() {
-        agents_text.push_str(&format!(" (active: {})", info.active_agents.join(", ")));
+        let clean_active: Vec<String> = info
+            .active_agents
+            .iter()
+            .map(|a| sanitize_remote_text(a))
+            .collect();
+        agents_text.push_str(&format!(" (active: {})", clean_active.join(", ")));
     }
     let _ = writeln!(out, "Agents:      {agents_text}");
 
@@ -3308,34 +3313,41 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
 
 fn open_path_in_os(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(path);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        // `explorer.exe` frequently exits with status 1 even on success; `cmd /C start ""`
-        // opens the directory via the shell association and reports actual launch failures.
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(path);
-        c
-    };
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(path);
-        c
-    };
-    let status = cmd
-        .status()
-        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch file manager: {e}")))?;
-    if !status.success() {
-        return Err(SkmError::Other(anyhow::anyhow!(
-            "file manager exited with {status}"
-        )));
+    {
+        let status = std::process::Command::new("open")
+            .arg(path)
+            .status()
+            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch file manager: {e}")))?;
+        if !status.success() {
+            return Err(SkmError::Other(anyhow::anyhow!(
+                "file manager exited with {status}"
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        // `explorer.exe` launches without shell metacharacter interpretation, and commonly exits
+        // with status 1 even when the window opened successfully, so only report spawn failures.
+        std::process::Command::new("explorer")
+            .arg(path)
+            .status()
+            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch explorer: {e}")))?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch file manager: {e}")))?;
+        if !status.success() {
+            return Err(SkmError::Other(anyhow::anyhow!(
+                "file manager exited with {status}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn open_file_in_editor(path: &Path) -> Result<()> {
@@ -3357,19 +3369,12 @@ fn open_file_in_editor(path: &Path) -> Result<()> {
     let Some((prog, args)) = parts.split_first() else {
         return Err(SkmError::InvalidArgument("empty $EDITOR value".into()));
     };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(prog).args(args).arg(path);
-        c
-    };
-    #[cfg(not(target_os = "windows"))]
-    let mut cmd = {
-        let mut c = std::process::Command::new(prog);
-        c.args(args).arg(path);
-        c
-    };
-    let status = cmd
+    // Resolve via `which` so Windows `.cmd`/`.bat` shims (e.g. `code.cmd`) are found without
+    // routing arguments through `cmd /C` (which breaks on quoted paths and shell metacharacters).
+    let resolved_prog = which::which(prog).unwrap_or_else(|_| std::path::PathBuf::from(prog));
+    let status = std::process::Command::new(&resolved_prog)
+        .args(args)
+        .arg(path)
         .status()
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to launch editor '{prog}': {e}")))?;
     if !status.success() {
