@@ -23,8 +23,8 @@ project_uninstall_cmd = ["rtk", "init", "--uninstall"]
 status_ok_contains = "[ok] Hook:"
 
 [agents.codex]
-global_install_cmd = ["rtk", "init", "--global", "--codex", "--auto-patch"]
-project_install_cmd = ["rtk", "init", "--codex", "--auto-patch"]
+global_install_cmd = ["rtk", "init", "--global", "--codex"]
+project_install_cmd = ["rtk", "init", "--codex"]
 global_uninstall_cmd = ["rtk", "init", "--global", "--codex", "--uninstall"]
 project_uninstall_cmd = ["rtk", "init", "--codex", "--uninstall"]
 
