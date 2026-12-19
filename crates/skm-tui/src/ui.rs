@@ -2450,6 +2450,7 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::SourcePicker => render_source_picker(frame, app, area),
         ModalState::InitProject => render_init_modal(frame, app, area),
         ModalState::ReplaceConfirm => render_replace_modal(frame, app, area),
+        ModalState::InstallConfirm => render_install_confirm_modal(frame, app, area),
     }
 }
 
@@ -3207,6 +3208,165 @@ fn render_init_modal(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
         inner,
+    );
+}
+
+fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::registry::{
+        format_install_count, sanitize_remote_text, sanitize_terminal_multiline,
+    };
+    use skm_core::security::RiskSeverity;
+
+    let Some(pending) = &app.pending_install else {
+        return;
+    };
+    let has_warnings = pending.previews.iter().any(|p| p.has_blocking_risks());
+    let rect = centered_rect(80, 78, area);
+    frame.render_widget(Clear, rect);
+    let title = if has_warnings {
+        " Review Security Warnings & Confirm Install "
+    } else {
+        " Confirm Skill Install "
+    };
+    let border_color = if has_warnings {
+        Color::Red
+    } else {
+        Color::Yellow
+    };
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
+    let scope_label = match pending.scope {
+        LedgerScope::Global => "Global (applies to all projects)".to_string(),
+        LedgerScope::Project => match app.workspace_root.as_deref() {
+            Some(ws) => format!("Project ({})", ws.display()),
+            None => "Project".to_string(),
+        },
+    };
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled("Scope: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                scope_label,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    for preview in &pending.previews {
+        let clean_id = sanitize_remote_text(&preview.skill_id);
+        lines.push(Line::from(Span::styled(
+            clean_id,
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        if let Some(author) = preview.author.as_deref().map(sanitize_remote_text) {
+            let mut txt = format!("  Author: {author}");
+            if let Some(n) = preview.installs {
+                txt.push_str(&format!(" ({} installs)", format_install_count(n)));
+            }
+            lines.push(Line::from(Span::styled(
+                txt,
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        let mut src_txt = format!("  Source: {}", sanitize_remote_text(&preview.source));
+        if let Some(reg) = &preview.registry {
+            src_txt.push_str(&format!("  [registry: {}]", sanitize_remote_text(reg)));
+        }
+        if let Some(commit) = &preview.resolved_commit {
+            let short: String = commit.chars().take(10).collect();
+            src_txt.push_str(&format!("  @{short}"));
+        }
+        lines.push(Line::from(Span::styled(
+            src_txt,
+            Style::default().fg(Color::Gray),
+        )));
+        if let Some(desc) = preview
+            .description
+            .as_deref()
+            .map(sanitize_remote_text)
+            .filter(|d| !d.is_empty())
+        {
+            lines.push(Line::from(format!("  {desc}")));
+        }
+        if !preview.supporting_files.is_empty() {
+            let shown: Vec<String> = preview
+                .supporting_files
+                .iter()
+                .take(5)
+                .map(|f| sanitize_remote_text(f))
+                .collect();
+            let extra = preview.supporting_files.len().saturating_sub(shown.len())
+                + preview.files_truncated;
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  Files: {}{suffix}", shown.join(", ")),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        if !preview.risks.is_empty() {
+            for risk in &preview.risks {
+                let (badge, color) = match risk.severity {
+                    RiskSeverity::High => ("[HIGH]", Color::Red),
+                    RiskSeverity::Medium => ("[WARN]", Color::Yellow),
+                    RiskSeverity::Info => ("[INFO]", Color::DarkGray),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {badge} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{}: {}",
+                            risk.category.label(),
+                            sanitize_remote_text(&risk.summary)
+                        ),
+                        Style::default().fg(color),
+                    ),
+                ]));
+            }
+        }
+        if (pending.previews.len() == 1 || preview.has_blocking_risks())
+            && let Some(md) = &preview.skill_md_preview
+        {
+            lines.push(Line::from(Span::styled(
+                "  --- SKILL.md preview ---",
+                Style::default().fg(Color::DarkGray),
+            )));
+            for line in sanitize_terminal_multiline(md).lines().take(12) {
+                lines.push(Line::from(format!("  {line}")));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "[y] Install    [n / Enter / Esc] Cancel",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        chunks[1],
     );
 }
 
