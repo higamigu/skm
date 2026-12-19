@@ -4351,6 +4351,29 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "URL path leaked: {redacted_err}"
     );
 
+    // Whole-URL env placeholders are accepted for add/sync/doctor instead of rejected.
+    let whole_env = env.skm(
+        ws.path(),
+        &["mcp", "add", "--no-sync", "wholeurl", "--url", "${MCP_URL}"],
+    );
+    assert!(
+        whole_env.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&whole_env.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(ws.path().join("skm.toml"))
+            .unwrap()
+            .contains("url = \"${MCP_URL}\""),
+        "whole-URL env placeholder should be preserved"
+    );
+    let doctor_after_env = env.skm(ws.path(), &["doctor"]);
+    assert!(
+        !String::from_utf8_lossy(&doctor_after_env.stdout).contains("Invalid MCP server URL"),
+        "{}",
+        String::from_utf8_lossy(&doctor_after_env.stdout)
+    );
+
     // Unknown agent IDs fail before any preview prompt/output.
     let bad_agent = env.skm(
         ws.path(),
@@ -4440,7 +4463,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert_eq!(refused.status.code(), Some(3));
     let refused_err = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        refused_err.contains("refusing to execute project MCP command"),
+        refused_err.contains("refusing to execute MCP command"),
         "{refused_err}"
     );
     assert!(refused_err.contains("--yes"), "{refused_err}");
