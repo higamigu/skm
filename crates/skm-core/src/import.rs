@@ -343,6 +343,7 @@ pub fn apply_import(
     preview: &ImportPreview,
     selection: &ImportSelection,
 ) -> Result<ImportReport> {
+    let _operation_lock = engine.acquire_operation_lock(scope, workspace_root)?;
     let (manifest_path, local_manifest_path, _) = engine.manifest_paths(scope, workspace_root)?;
     let current_manifest = Manifest::load(&manifest_path)?;
     let current_local = if local_manifest_path.is_file() {
