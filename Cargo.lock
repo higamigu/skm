@@ -1502,6 +1502,7 @@ dependencies = [
  "skm-core",
  "tempfile",
  "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]
