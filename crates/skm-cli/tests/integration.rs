@@ -4810,3 +4810,106 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(blocked_err.contains("skm init"), "{blocked_err}");
     assert!(blocked_err.contains("--global"), "{blocked_err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn project_import_scans_symlinked_skills_claude_project_mcp_and_settings_local_hooks() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("skm.toml"), "schema_version = 1\n").unwrap();
+
+    let resolved_source = ws.path().join("shared/real-dir");
+    std::fs::create_dir_all(&resolved_source).unwrap();
+    std::fs::write(
+        resolved_source.join("SKILL.md"),
+        "---\nname: linked-skill\ndescription: Linked\n---\n# Linked\n",
+    )
+    .unwrap();
+    let skills_dir = ws.path().join(".claude/skills");
+    std::fs::create_dir_all(&skills_dir).unwrap();
+    std::os::unix::fs::symlink(&resolved_source, skills_dir.join("linked-skill")).unwrap();
+    // A loop must be skipped safely rather than hanging or failing the preview.
+    std::os::unix::fs::symlink("loop-b", skills_dir.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink("loop-a", skills_dir.join("loop-b")).unwrap();
+
+    let claude_json = env.home_dir.join(".claude.json");
+    std::fs::write(
+        &claude_json,
+        serde_json::json!({
+            "mcpServers": {
+                "global-only": { "command": "global-srv" }
+            },
+            "projects": {
+                ws.path().to_string_lossy().to_string(): {
+                    "mcpServers": {
+                        "projdb": {
+                            "command": "npx",
+                            "args": ["-y", "@example/projdb"],
+                            "env": { "DATABASE_URL": "${PROJECT_DB_URL}" }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let settings_local = ws.path().join(".claude/settings.local.json");
+    std::fs::write(
+        &settings_local,
+        r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "./local-check.sh", "timeout": 5 } ] }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let dry = env.skm(ws.path(), &["import", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&dry.stderr),
+        String::from_utf8_lossy(&dry.stdout)
+    );
+    let out = String::from_utf8_lossy(&dry.stdout);
+    assert!(out.contains("linked-skill"), "{out}");
+    assert!(out.contains("./shared/real-dir"), "{out}");
+    assert!(out.contains(".claude.json"), "{out}");
+    assert!(out.contains("projdb"), "{out}");
+    assert!(!out.contains("global-only"), "{out}");
+    assert!(out.contains(".claude/settings.local.json"), "{out}");
+    assert!(out.contains("local-check.sh"), "{out}");
+
+    let applied = env.skm(ws.path(), &["import", "--yes"]);
+    assert!(
+        applied.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&applied.stderr),
+        String::from_utf8_lossy(&applied.stdout)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[skills.linked-skill]"), "{manifest}");
+    assert!(
+        manifest.contains("path = \"./shared/real-dir\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("[mcp.projdb]"), "{manifest}");
+    assert!(!manifest.contains("global-only"), "{manifest}");
+    assert!(
+        manifest.contains("[hooks.imported-pre-tool-use-"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("./local-check.sh"), "{manifest}");
+}
