@@ -430,7 +430,7 @@ Every TUI capability has a scriptable CLI counterpart executing the exact same `
 |---|---|---|
 | `skm` | Launch interactive TUI (falls back to `status` if stdout is not a TTY) | `--scope global\|project` |
 | `skm sync` | Reconcile disk state against manifest + lockfile for detected agents | `--dry-run`, `--agent <id>`, `--all`, `--adopt`, `--json` |
-| `skm add <source>` | Add a skill, multi-skill pack, or preset from Git/registry/local | `--skill <name>`, `--ref <ref>`, `--preset`, `--global`, `--no-sync` |
+| `skm add <source>` | Add a skill, multi-skill pack, or preset from Git/registry/local (prints agent-specific next steps after deployment) | `--skill <name>`, `--ref <ref>`, `--preset`, `--global`, `--no-sync` |
 | `skm remove <id>` | Remove skill from manifest and unlink managed targets | `--global`, `--purge-store` |
 | `skm update [id]` | Fetch upstream changes, update `skm.lock`, and re-sync | `--check`, `--dry-run`, `--json` |
 | `skm status` | Show desired vs. actual matrix and drift/conflict summary | `--scope`, `--json` |
