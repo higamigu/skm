@@ -45,6 +45,9 @@ jobs:
       - name: Test release script
         if: runner.os == 'Linux'
         run: python3 tests/release_script_test.py
+      - name: Test release notes generator
+        if: runner.os == 'Linux'
+        run: python3 tests/release_notes_test.py
 
   # GitHub-hosted macOS runners often wait a long time for a free machine, so
   # macOS runs on demand: on pushes to main/master, manual runs
