@@ -42,7 +42,7 @@ Under the hood, `skm` uses a content-addressed store, declarative manifests (`sk
 curl -fsSL https://raw.githubusercontent.com/higamigu/skm/main/install.sh | bash
 ```
 
-Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.4.0`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and prints a `PATH` hint if needed.
+Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.5.0`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and prints a `PATH` hint if needed.
 
 ### Windows
 
@@ -430,7 +430,7 @@ CI runs the workspace test suite plus clippy with warnings denied ([`.github/wor
 
 ### Releasing
 
-Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.4.0`) builds Linux `x86_64` / `aarch64` and Windows `x86_64` archives, publishes them immediately with checksums and automatically generated release notes, then builds both macOS `aarch64` / `x86_64` archives sequentially in one `macos-latest` job and uploads them in a second wave with a complete `SHA256SUMS`. While the latest release lacks a compatible archive or checksum entry, `install.sh` falls back to the newest published release that has one. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml): pushing a `v*` tag matching `[workspace.package].version` (for example `v0.5.0`) builds Linux `x86_64` / `aarch64` and Windows `x86_64` archives, publishes them immediately with checksums and automatically generated release notes, then builds both macOS `aarch64` / `x86_64` archives sequentially in one `macos-latest` job and uploads them in a second wave with a complete `SHA256SUMS`. While the latest release lacks a compatible archive or checksum entry, `install.sh` falls back to the newest published release that has one. Release note categories are configured in [`.github/release.yml`](.github/release.yml); note that GitHub's auto-generated notes list merged pull requests, so changes pushed directly to `main` appear via the full changelog link.
 
 To prepare a release locally, run `scripts/release.sh <version>` from a clean working tree. It bumps the workspace version in `Cargo.toml`, updates `Cargo.lock` and the version references in this README, commits `chore: release v<version>`, and creates the annotated tag `v<version>`; add `--push` to push the current branch and tag to `origin`.
 
