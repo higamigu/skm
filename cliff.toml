@@ -7,7 +7,7 @@ header = ""
 body = """
 ## What's Changed
 {% for group, commits in commits | group_by(attribute="group") %}
-### {{ group }}
+### {{ group | striptags | trim }}
 {%- for commit in commits %}
 * {% if commit.scope %}`{{ commit.scope }}`: {% endif %}{{ commit.message | split(pat="\n") | first | trim }}
 {%- endfor %}
@@ -32,12 +32,13 @@ skip_tags = ""
 ignore_tags = ""
 commit_preprocessors = []
 commit_parsers = [
-  { message = "^[a-zA-Z]+(\\([^)]*\\))?!:", group = "Breaking Changes" },
-  { message = "^feat", group = "Features" },
-  { message = "^fix", group = "Fixes" },
-  { message = "^docs", group = "Documentation" },
-  { message = "^ci", group = "CI & Release" },
-  { message = "^chore\\(deps\\)|^build\\(deps\\)", group = "Dependencies" },
+  { field = "breaking", pattern = "true", group = "<!-- 0 --> Breaking Changes" },
+  { message = "^[a-zA-Z]+(\\([^)]*\\))?!:", group = "<!-- 0 --> Breaking Changes" },
+  { message = "^feat", group = "<!-- 1 --> Features" },
+  { message = "^fix", group = "<!-- 2 --> Fixes" },
+  { message = "^docs", group = "<!-- 3 --> Documentation" },
+  { message = "^ci", group = "<!-- 4 --> CI & Release" },
+  { message = "^(chore|build)\\(deps", group = "<!-- 5 --> Dependencies" },
   { message = "^chore: release|^release:", skip = true },
-  { message = ".*", group = "Other Changes" },
+  { message = ".*", group = "<!-- 6 --> Other Changes" },
 ]
