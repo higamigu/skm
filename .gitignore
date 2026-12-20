@@ -4,3 +4,5 @@
 .DS_Store
 Thumbs.db
 skm.local.toml
+__pycache__/
+*.pyc
