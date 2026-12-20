@@ -82,6 +82,10 @@ jobs:
     needs: [preflight, build-fast]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/download-artifact@v8
         with:
           pattern: skm-*-*
@@ -93,6 +97,30 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
+      - name: Install git-cliff
+        env:
+          GIT_CLIFF_VERSION: 2.14.2
+        run: |
+          set -euo pipefail
+          archive="git-cliff-${GIT_CLIFF_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/${archive}" -o "/tmp/${archive}"
+          curl -fsSL "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/${archive}.sha512" -o "/tmp/${archive}.sha512"
+          (cd /tmp && sha512sum -c "${archive}.sha512")
+          tar -xzf "/tmp/${archive}" -C /tmp
+          echo "/tmp/git-cliff-${GIT_CLIFF_VERSION}" >> "$GITHUB_PATH"
+      - name: Generate release notes with git-cliff
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if previous="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null)"; then
+            echo "Generating release notes for ${previous}..${TAG}"
+            git-cliff --config cliff.toml --strip header "${previous}..${TAG}" > release-notes.md
+          else
+            echo "Generating release notes for ${TAG} (no previous tag)"
+            git-cliff --config cliff.toml --strip header --tag "${TAG}" > release-notes.md
+          fi
+          cat release-notes.md
       - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -100,9 +128,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="$TAG" \
-            --jq .body > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
             gh release edit "$TAG" --title "skm $TAG" --notes-file release-notes.md
