@@ -260,6 +260,24 @@ pub fn check_mcp_server_health_in(
     timeout: Duration,
     working_dir: Option<&std::path::Path>,
 ) -> McpHealthReport {
+    let scope = if working_dir.is_some() {
+        LedgerScope::Project
+    } else {
+        LedgerScope::Global
+    };
+    check_mcp_server_health_in_scope(mcp_id, spec, timeout, working_dir, scope, Path::new("."))
+}
+
+/// Scope-aware health probe used by CLI/TUI so global `env_file` paths resolve against the
+/// global config directory instead of the current working directory.
+pub fn check_mcp_server_health_in_scope(
+    mcp_id: &str,
+    spec: &McpServerSpec,
+    timeout: Duration,
+    workspace_root: Option<&std::path::Path>,
+    scope: LedgerScope,
+    config_dir: &std::path::Path,
+) -> McpHealthReport {
     let transport = spec.transport.unwrap_or(McpTransport::Stdio);
     let report = |status: McpHealthStatus, summary: String| McpHealthReport {
         mcp_id: mcp_id.to_string(),
@@ -277,13 +295,8 @@ pub fn check_mcp_server_health_in(
     }
 
     let env_file_path = match spec.env_file.as_deref() {
-        Some(raw) => match working_dir {
-            Some(base) => match crate::mcp_env::resolve_env_file_path(
-                crate::ledger::LedgerScope::Project,
-                Some(base),
-                base,
-                raw,
-            ) {
+        Some(raw) => {
+            match crate::mcp_env::resolve_env_file_path(scope, workspace_root, config_dir, raw) {
                 Ok(path) => Some(path),
                 Err(err) => {
                     return report(
@@ -295,11 +308,8 @@ pub fn check_mcp_server_health_in(
                             .to_string(),
                     );
                 }
-            },
-            None => crate::mcp_env::validate_env_file_ref(raw)
-                .ok()
-                .map(|_| PathBuf::from(raw.trim())),
-        },
+            }
+        }
         None => None,
     };
     let mut env_file_vars = BTreeMap::new();
@@ -336,7 +346,7 @@ pub fn check_mcp_server_health_in(
                 spec.command.as_deref().map(str::trim).unwrap_or_default(),
                 &probe_env,
             );
-            let candidate = match (working_dir, std::path::Path::new(&cmd)) {
+            let candidate = match (workspace_root, std::path::Path::new(&cmd)) {
                 (Some(base), rel)
                     if rel.is_relative() && (cmd.contains('/') || cmd.contains('\\')) =>
                 {
@@ -355,7 +365,7 @@ pub fn check_mcp_server_health_in(
                 };
                 return report(McpHealthStatus::Unhealthy, message);
             };
-            match probe_stdio_initialize(spec, &resolved_cmd, timeout, working_dir, &probe_env) {
+            match probe_stdio_initialize(spec, &resolved_cmd, timeout, workspace_root, &probe_env) {
                 Ok(()) => match env_warning {
                     Some(warn) => report(
                         McpHealthStatus::Warning,
@@ -1524,6 +1534,53 @@ mod tests {
             health.summary
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn check_mcp_health_resolves_global_env_file_against_config_dir() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::TempDir::new().unwrap();
+        let config_dir = home.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let script = home.path().join("global-env-mcp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nIFS= read -r line || exit 1\nif [ \"$CLICKUP_API_KEY\" = \"global-file-value\" ]; then echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; else exit 2; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            config_dir.join(".env.global"),
+            "CLICKUP_API_KEY=global-file-value\n",
+        )
+        .unwrap();
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some(script.to_string_lossy().to_string()),
+            env: Some(BTreeMap::from([(
+                "CLICKUP_API_KEY".to_string(),
+                "${CLICKUP_API_KEY}".to_string(),
+            )])),
+            env_file: Some(".env.global".into()),
+            ..Default::default()
+        };
+        let health = check_mcp_server_health_in_scope(
+            "global-env-file",
+            &spec,
+            Duration::from_secs(3),
+            None,
+            LedgerScope::Global,
+            &config_dir,
+        );
+        assert_eq!(
+            health.status,
+            McpHealthStatus::Healthy,
+            "{}",
+            health.summary
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn check_mcp_health_loads_env_file_for_stdio_probe() {
