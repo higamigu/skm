@@ -142,8 +142,33 @@ fi
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    echo "Add ${INSTALL_DIR} to your PATH to run 'skm' directly:"
-    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    PATH_LINE="export PATH=\"${INSTALL_DIR}:\$PATH\""
+    case "$(basename "${SHELL:-sh}")" in
+      zsh) PATH_PROFILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
+      fish)
+        PATH_PROFILE="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+        PATH_LINE="fish_add_path \"${INSTALL_DIR}\""
+        ;;
+      bash)
+        if [ "$(uname -s)" = "Darwin" ] && [ -f "$HOME/.bash_profile" ]; then
+          PATH_PROFILE="$HOME/.bash_profile"
+        else
+          PATH_PROFILE="$HOME/.bashrc"
+        fi
+        ;;
+      *) PATH_PROFILE="$HOME/.profile" ;;
+    esac
+    if [ "${SKM_MODIFY_PATH:-}" = "1" ]; then
+      mkdir -p "$(dirname "$PATH_PROFILE")"
+      if ! grep -Fqs "${INSTALL_DIR}" "$PATH_PROFILE" 2>/dev/null; then
+        printf '\n# Added by skm installer\n%s\n' "${PATH_LINE}" >> "${PATH_PROFILE}"
+      fi
+      echo "Added ${INSTALL_DIR} to PATH in ${PATH_PROFILE}. Restart your shell or run: source \"${PATH_PROFILE}\""
+    else
+      echo "Add ${INSTALL_DIR} to your PATH by appending this line to ${PATH_PROFILE}:"
+      echo "  ${PATH_LINE}"
+      echo "Or re-run the installer with SKM_MODIFY_PATH=1 to append it automatically."
+    fi
     ;;
 esac
 "${INSTALL_DIR}/skm" --version || true
