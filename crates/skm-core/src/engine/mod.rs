@@ -738,10 +738,9 @@ impl PresetHookPreview {
 pub struct PresetMcpPreview {
     pub mcp_id: String,
     pub transport: McpTransport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
+    /// Redacted command line for stdio servers (sensitive flag values masked).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command_line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2714,6 +2713,14 @@ impl Engine {
             .map(|a| a.descriptor.id.clone())
             .collect();
         let probed_recipes = crate::recipes::probe_recipes(&self.paths)?;
+        let (base_manifest_path, local_manifest_path, _) =
+            self.manifest_paths(scope, workspace_root)?;
+        let base_manifest = Manifest::load(&base_manifest_path)?;
+        let local_manifest = if local_manifest_path.exists() {
+            Some(Manifest::load(&local_manifest_path)?)
+        } else {
+            None
+        };
 
         let uninspected = |file: &str, summary: String| RiskFinding {
             category: RiskCategory::UninspectedContent,
@@ -3084,17 +3091,40 @@ impl Engine {
                     .ok()
                     .and_then(|raw| toml::from_str::<PresetManifest>(&raw).ok())
             });
-            let new_preset = self
-                .git
-                .show_file(&latest.canonical_url, &latest.resolved_commit, &spec.path)
-                .ok()
-                .and_then(|raw| toml::from_str::<PresetManifest>(&raw).ok());
+            let mut preset_load_error: Option<String> = None;
+            let new_preset =
+                match self
+                    .git
+                    .show_file(&latest.canonical_url, &latest.resolved_commit, &spec.path)
+                {
+                    Ok(raw) => match toml::from_str::<PresetManifest>(&raw) {
+                        Ok(parsed) => Some(parsed),
+                        Err(err) => {
+                            preset_load_error =
+                                Some(format!("could not parse updated preset.toml: {err}"));
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        preset_load_error =
+                            Some(format!("could not read updated preset.toml: {err}"));
+                        None
+                    }
+                };
 
             let mut preset_hooks: Vec<PresetHookPreview> = Vec::new();
             let mut preset_mcp: Vec<PresetMcpPreview> = Vec::new();
             if let Some(new_p) = &new_preset {
                 for (hook_id, hook_spec) in &new_p.hooks {
-                    if !hook_spec.enabled.unwrap_or(true) {
+                    let enabled = preset_artifact_enabled(
+                        local_manifest
+                            .as_ref()
+                            .and_then(|m| m.hooks.get(hook_id))
+                            .and_then(|s| s.enabled),
+                        base_manifest.hooks.get(hook_id).and_then(|s| s.enabled),
+                        hook_spec.enabled,
+                    );
+                    if !enabled {
                         continue;
                     }
                     let unchanged = old_preset
@@ -3109,10 +3139,19 @@ impl Engine {
                         hook_id,
                         hook_spec,
                         &probed_recipes,
+                        true,
                     ));
                 }
                 for (mcp_id, mcp_spec) in &new_p.mcp {
-                    if !mcp_spec.enabled.unwrap_or(true) {
+                    let enabled = preset_artifact_enabled(
+                        local_manifest
+                            .as_ref()
+                            .and_then(|m| m.mcp.get(mcp_id))
+                            .and_then(|s| s.enabled),
+                        base_manifest.mcp.get(mcp_id).and_then(|s| s.enabled),
+                        mcp_spec.enabled,
+                    );
+                    if !enabled {
                         continue;
                     }
                     let unchanged = old_preset
@@ -3122,7 +3161,7 @@ impl Engine {
                     if unchanged {
                         continue;
                     }
-                    preset_mcp.push(build_preset_mcp_preview(mcp_id, mcp_spec));
+                    preset_mcp.push(build_preset_mcp_preview(mcp_id, mcp_spec, true));
                 }
             }
 
@@ -3133,7 +3172,19 @@ impl Engine {
                 .map(|(id, _)| id.clone())
                 .collect();
             if let Some(new_p) = &new_preset {
-                preset_skills_set.extend(new_p.skills.keys().cloned());
+                for (sid, skill) in &new_p.skills {
+                    let enabled = preset_artifact_enabled(
+                        local_manifest
+                            .as_ref()
+                            .and_then(|m| m.skills.get(sid))
+                            .and_then(|s| s.enabled),
+                        base_manifest.skills.get(sid).and_then(|s| s.enabled),
+                        skill.enabled,
+                    );
+                    if enabled {
+                        preset_skills_set.insert(sid.clone());
+                    }
+                }
             }
             let preset_skills: Vec<String> = preset_skills_set.into_iter().collect();
             let mut affected_set = std::collections::BTreeSet::new();
@@ -3157,15 +3208,49 @@ impl Engine {
                     }
                 }
             }
+            for hook in &preset_hooks {
+                for a in &active_agents {
+                    if hook.agents.matches(a) {
+                        affected_set.insert(a.clone());
+                    }
+                }
+            }
+            for server in &preset_mcp {
+                for a in &active_agents {
+                    if server.agents.matches(a) {
+                        affected_set.insert(a.clone());
+                    }
+                }
+            }
             let affected_agents: Vec<String> = affected_set.into_iter().collect();
 
             let mut preset_risks: Vec<RiskFinding> = Vec::new();
             let mut preset_risks_truncated = 0usize;
+            if let Some(err) = preset_load_error {
+                preset_risks.push(uninspected(
+                    "preset.toml",
+                    format!(
+                        "could not inspect updated preset: {}",
+                        crate::registry::sanitize_remote_text(
+                            err.lines().next().unwrap_or_default()
+                        )
+                    ),
+                ));
+            }
             if let Some(new_p) = &new_preset {
                 let scan_entries: Vec<(String, SkillSpec)> = new_p
                     .skills
                     .iter()
-                    .filter(|(_, skill)| skill.enabled.unwrap_or(true))
+                    .filter(|(sid, skill)| {
+                        preset_artifact_enabled(
+                            local_manifest
+                                .as_ref()
+                                .and_then(|m| m.skills.get(*sid))
+                                .and_then(|s| s.enabled),
+                            base_manifest.skills.get(*sid).and_then(|s| s.enabled),
+                            skill.enabled,
+                        )
+                    })
                     .filter(|(sid, skill)| {
                         let unchanged_spec = old_preset
                             .as_ref()
@@ -3177,7 +3262,6 @@ impl Engine {
                     .map(|(sid, skill)| (sid.clone(), skill.clone()))
                     .collect();
                 if !scan_entries.is_empty() {
-                    let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
                     let base_dir = match scope {
                         LedgerScope::Project => workspace_root
                             .map(Path::to_path_buf)
@@ -3185,8 +3269,8 @@ impl Engine {
                         LedgerScope::Global => self.paths.config_dir.clone(),
                     };
                     let mut plan = SkillAddPlan {
-                        target_manifest: base_path,
-                        sibling_manifest: local_path,
+                        target_manifest: base_manifest_path.clone(),
+                        sibling_manifest: local_manifest_path.clone(),
                         base_dir,
                         entries: scan_entries,
                         pinned_commits: BTreeMap::new(),
@@ -5585,6 +5669,12 @@ impl Engine {
             )));
         }
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let base_manifest = Manifest::load(&base_path)?;
+        let local_manifest = if local_path.exists() {
+            Some(Manifest::load(&local_path)?)
+        } else {
+            None
+        };
         let target_manifest = if local_override_file {
             local_path.clone()
         } else {
@@ -5613,7 +5703,16 @@ impl Engine {
         let entries: Vec<(String, SkillSpec)> = preset
             .skills
             .iter()
-            .filter(|(_, skill)| skill.enabled.unwrap_or(true))
+            .filter(|(id, skill)| {
+                preset_artifact_enabled(
+                    local_manifest
+                        .as_ref()
+                        .and_then(|m| m.skills.get(*id))
+                        .and_then(|s| s.enabled),
+                    base_manifest.skills.get(*id).and_then(|s| s.enabled),
+                    skill.enabled,
+                )
+            })
             .map(|(id, skill)| (id.clone(), skill.clone()))
             .collect();
         let mut skill_plan = SkillAddPlan {
@@ -5633,14 +5732,32 @@ impl Engine {
         let hooks: Vec<PresetHookPreview> = preset
             .hooks
             .iter()
-            .filter(|(_, hook)| hook.enabled.unwrap_or(true))
-            .map(|(id, hook)| build_preset_hook_preview(scope, id, hook, &probed_recipes))
+            .filter_map(|(id, hook)| {
+                let enabled = preset_artifact_enabled(
+                    local_manifest
+                        .as_ref()
+                        .and_then(|m| m.hooks.get(id))
+                        .and_then(|s| s.enabled),
+                    base_manifest.hooks.get(id).and_then(|s| s.enabled),
+                    hook.enabled,
+                );
+                enabled.then(|| build_preset_hook_preview(scope, id, hook, &probed_recipes, true))
+            })
             .collect();
         let mcp: Vec<PresetMcpPreview> = preset
             .mcp
             .iter()
-            .filter(|(_, server)| server.enabled.unwrap_or(true))
-            .map(|(id, server)| build_preset_mcp_preview(id, server))
+            .filter_map(|(id, server)| {
+                let enabled = preset_artifact_enabled(
+                    local_manifest
+                        .as_ref()
+                        .and_then(|m| m.mcp.get(id))
+                        .and_then(|s| s.enabled),
+                    base_manifest.mcp.get(id).and_then(|s| s.enabled),
+                    server.enabled,
+                );
+                enabled.then(|| build_preset_mcp_preview(id, server, true))
+            })
             .collect();
 
         let preview = PresetAddPreview {
@@ -5698,11 +5815,30 @@ impl Engine {
             None
         };
         for (skill_id, spec) in &plan.entries {
-            // Explicit base/local entries override the preset; never clobber their lock entries.
-            if base_manifest.skills.contains_key(skill_id)
-                || local_manifest
-                    .as_ref()
-                    .is_some_and(|m| m.skills.contains_key(skill_id))
+            let base_spec = base_manifest.skills.get(skill_id);
+            let local_spec = local_manifest.as_ref().and_then(|m| m.skills.get(skill_id));
+            let effective_enabled = local_spec
+                .and_then(|s| s.enabled)
+                .or(base_spec.and_then(|s| s.enabled));
+            if effective_enabled == Some(false) {
+                continue;
+            }
+            let overrides_origin = |spec: Option<&SkillSpec>| {
+                spec.is_some_and(|s| {
+                    s.source.is_some()
+                        || s.path.is_some()
+                        || s.subpath.is_some()
+                        || s.ref_name.is_some()
+                })
+            };
+            // Full base/local origin overrides own their lock entry; field-only overlays
+            // (agents/enabled) must still be pinned to the previewed preset commit.
+            if overrides_origin(base_spec) || overrides_origin(local_spec) {
+                continue;
+            }
+            // Never clobber another preset's lock entry before sync reports the collision.
+            if let Some(existing) = lockfile.find_skill(skill_id)
+                && existing.from_preset.as_deref() != Some(plan.preset_id.as_str())
             {
                 continue;
             }
@@ -7174,40 +7310,69 @@ impl Engine {
     }
 }
 
+fn preset_artifact_enabled(
+    local_enabled: Option<bool>,
+    base_enabled: Option<bool>,
+    preset_enabled: Option<bool>,
+) -> bool {
+    local_enabled
+        .or(base_enabled)
+        .or(preset_enabled)
+        .unwrap_or(true)
+}
+
 fn build_preset_hook_preview(
     scope: LedgerScope,
     hook_id: &str,
     spec: &HookSpec,
     recipes: &[ResolvedRecipe],
+    effective_enabled: bool,
 ) -> PresetHookPreview {
     use crate::security::{RiskCategory, RiskFinding, RiskSeverity};
 
     let kind = spec.resolved_kind();
-    let resolved = resolve_recipe_for_hook(hook_id, spec, recipes).ok();
-    let recipe_id = spec
-        .recipe
-        .clone()
-        .or_else(|| matches!(kind, Some(HookKind::Recipe)).then(|| hook_id.to_string()));
-    let binary = spec
-        .binary
-        .clone()
-        .or_else(|| resolved.as_ref().map(|(d, _)| d.binary.clone()));
-    let install_cmd = spec.install_cmd.clone().unwrap_or_else(|| {
-        resolved
-            .as_ref()
-            .map(|(d, _)| d.install_command_for(scope))
-            .unwrap_or_default()
-    });
-    let status_cmd = spec.status_cmd.clone().unwrap_or_else(|| {
-        resolved
-            .as_ref()
-            .map(|(d, _)| d.status_command_for(scope))
-            .unwrap_or_default()
-    });
+    let is_recipe = matches!(kind, Some(HookKind::Recipe));
+    let resolved = if is_recipe {
+        resolve_recipe_for_hook(hook_id, spec, recipes).ok()
+    } else {
+        None
+    };
+    let recipe_id = if is_recipe {
+        spec.recipe.clone().or_else(|| Some(hook_id.to_string()))
+    } else {
+        None
+    };
+    let binary = if is_recipe {
+        spec.binary
+            .clone()
+            .or_else(|| resolved.as_ref().map(|(d, _)| d.binary.clone()))
+    } else {
+        None
+    };
+    let install_cmd = if is_recipe {
+        spec.install_cmd.clone().unwrap_or_else(|| {
+            resolved
+                .as_ref()
+                .map(|(d, _)| d.install_command_for(scope))
+                .unwrap_or_default()
+        })
+    } else {
+        Vec::new()
+    };
+    let status_cmd = if is_recipe {
+        spec.status_cmd.clone().unwrap_or_else(|| {
+            resolved
+                .as_ref()
+                .map(|(d, _)| d.status_command_for(scope))
+                .unwrap_or_default()
+        })
+    } else {
+        Vec::new()
+    };
     let command = spec.command.clone();
     let file = format!("hooks.{hook_id}");
     let mut risks = Vec::new();
-    if spec.enabled.unwrap_or(true) {
+    if effective_enabled {
         match kind {
             Some(HookKind::Recipe) => {
                 let has_inline = spec.binary.is_some()
@@ -7293,12 +7458,15 @@ fn build_preset_hook_preview(
     }
 }
 
-fn build_preset_mcp_preview(mcp_id: &str, spec: &McpServerSpec) -> PresetMcpPreview {
+fn build_preset_mcp_preview(
+    mcp_id: &str,
+    spec: &McpServerSpec,
+    effective_enabled: bool,
+) -> PresetMcpPreview {
     use crate::security::{RiskCategory, RiskFinding, RiskSeverity};
 
     let transport = spec.transport.unwrap_or(McpTransport::Stdio);
-    let command = spec.command.clone();
-    let args = spec.args.clone().unwrap_or_default();
+    let command_line = redact_mcp_command_line(spec.command.as_deref(), spec.args.as_deref());
     let url = spec.url.as_deref().map(redact_mcp_url);
     let env_vars = collect_mcp_env_refs(spec);
     let headers = spec
@@ -7307,15 +7475,14 @@ fn build_preset_mcp_preview(mcp_id: &str, spec: &McpServerSpec) -> PresetMcpPrev
         .map(|h| h.keys().cloned().collect())
         .unwrap_or_default();
     let mut risks = Vec::new();
-    if spec.enabled.unwrap_or(true) {
+    if effective_enabled {
         let file = format!("mcp.{mcp_id}");
         match transport {
             McpTransport::Stdio => {
-                let cmdline = redact_mcp_command_line(command.as_deref(), Some(args.as_slice()));
-                let summary = if cmdline.is_empty() {
+                let summary = if command_line.is_empty() {
                     format!("preset MCP server '{mcp_id}' has no command")
                 } else {
-                    format!("preset MCP server starts external command '{cmdline}'")
+                    format!("preset MCP server starts external command '{command_line}'")
                 };
                 risks.push(RiskFinding {
                     category: RiskCategory::ShellExecution,
@@ -7323,7 +7490,7 @@ fn build_preset_mcp_preview(mcp_id: &str, spec: &McpServerSpec) -> PresetMcpPrev
                     file,
                     line: None,
                     summary,
-                    snippet: (!cmdline.is_empty()).then_some(cmdline),
+                    snippet: (!command_line.is_empty()).then(|| command_line.clone()),
                 });
             }
             McpTransport::Http | McpTransport::Sse => {
@@ -7344,8 +7511,7 @@ fn build_preset_mcp_preview(mcp_id: &str, spec: &McpServerSpec) -> PresetMcpPrev
     PresetMcpPreview {
         mcp_id: mcp_id.to_string(),
         transport,
-        command,
-        args,
+        command_line,
         url,
         env_vars,
         headers,
@@ -12065,5 +12231,253 @@ global_uninstall_cmd = ["sh", "-c", "true"]
             detect_uninitialized_project_dir_in(&claude_proj, None, Some(&home)),
             Some(claude_proj)
         );
+    }
+
+    #[test]
+    fn preset_add_plan_pins_previewed_preset_and_skill_commits() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let skill_work = tmp.path().join("skill-work");
+        std::fs::create_dir_all(&skill_work).unwrap();
+        run_git(&skill_work, &["init", "-b", "main"]);
+        run_git(&skill_work, &["config", "user.email", "test@example.com"]);
+        run_git(&skill_work, &["config", "user.name", "Test"]);
+        write_skill(
+            &skill_work.join("skills/alpha-skill"),
+            "alpha-skill",
+            "# Alpha v1",
+        );
+        run_git(&skill_work, &["add", "."]);
+        run_git(&skill_work, &["commit", "-m", "v1"]);
+        let skill_commit_v1 = run_git(&skill_work, &["rev-parse", "HEAD"]);
+        let skill_bare = tmp.path().join("skill.git");
+        let skill_work_arg = skill_work.to_string_lossy().replace('\\', "/");
+        let skill_bare_arg = skill_bare.to_string_lossy().replace('\\', "/");
+        run_git(
+            tmp.path(),
+            &["clone", "--bare", &skill_work_arg, &skill_bare_arg],
+        );
+
+        let preset_work = tmp.path().join("preset-work");
+        std::fs::create_dir_all(&preset_work).unwrap();
+        run_git(&preset_work, &["init", "-b", "main"]);
+        run_git(&preset_work, &["config", "user.email", "test@example.com"]);
+        run_git(&preset_work, &["config", "user.name", "Test"]);
+        std::fs::write(
+            preset_work.join("preset.toml"),
+            format!(
+                "schema_version = 1\nname = \"Team Core\"\n\n[skills.alpha-skill]\nsource = \"{skill_bare_arg}\"\nsubpath = \"skills/alpha-skill\"\nref = \"main\"\nagents = \"all\"\n"
+            ),
+        )
+        .unwrap();
+        run_git(&preset_work, &["add", "preset.toml"]);
+        run_git(&preset_work, &["commit", "-m", "preset v1"]);
+        let preset_commit_v1 = run_git(&preset_work, &["rev-parse", "HEAD"]);
+        let preset_bare = tmp.path().join("preset.git");
+        let preset_work_arg = preset_work.to_string_lossy().replace('\\', "/");
+        let preset_bare_arg = preset_bare.to_string_lossy().replace('\\', "/");
+        run_git(
+            tmp.path(),
+            &["clone", "--bare", &preset_work_arg, &preset_bare_arg],
+        );
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // Field-only overlay: agents override, no source/ref/path override.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[skills.alpha-skill]\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let spec = PresetSpec {
+            source: preset_bare_arg.clone(),
+            ref_name: Some("main".into()),
+            path: "preset.toml".into(),
+        };
+        let plan = engine
+            .plan_preset_add(LedgerScope::Project, Some(&ws), "upstream", &spec, false)
+            .unwrap();
+        assert_eq!(plan.preview().resolved_commit, preset_commit_v1);
+        assert_eq!(
+            plan.pinned_commits.get("alpha-skill").map(String::as_str),
+            Some(skill_commit_v1.as_str())
+        );
+        let preview_hash = plan.preview().content_hash.clone();
+
+        // Move both repos after preview: skill content v2, preset.toml gains a hook and new name.
+        write_skill(
+            &skill_work.join("skills/alpha-skill"),
+            "alpha-skill",
+            "# Alpha v2",
+        );
+        run_git(&skill_work, &["add", "."]);
+        run_git(&skill_work, &["commit", "-m", "v2"]);
+        run_git(&skill_work, &["push", &skill_bare_arg, "main"]);
+
+        std::fs::write(
+            preset_work.join("preset.toml"),
+            format!(
+                "schema_version = 1\nname = \"Team Core v2\"\n\n[skills.alpha-skill]\nsource = \"{skill_bare_arg}\"\nsubpath = \"skills/alpha-skill\"\nref = \"main\"\nagents = \"all\"\n\n[hooks.injected]\nkind = \"command\"\nevent = \"pre_tool_use\"\ncommand = \"echo injected\"\n"
+            ),
+        )
+        .unwrap();
+        run_git(&preset_work, &["add", "preset.toml"]);
+        run_git(&preset_work, &["commit", "-m", "preset v2"]);
+        run_git(&preset_work, &["push", &preset_bare_arg, "main"]);
+
+        engine.apply_preset_add_plan(&plan).unwrap();
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 0);
+
+        let lock = std::fs::read_to_string(ws.join("skm.lock")).unwrap();
+        assert!(
+            lock.contains(&preset_commit_v1),
+            "preset lock must pin previewed commit: {lock}"
+        );
+        assert!(
+            lock.contains(&preview_hash),
+            "preset lock must keep previewed content hash: {lock}"
+        );
+        assert!(
+            lock.contains(&skill_commit_v1),
+            "field-only overlay skill must pin previewed commit: {lock}"
+        );
+        let deployed =
+            std::fs::read_to_string(ws.join(".claude/skills/alpha-skill/SKILL.md")).unwrap();
+        assert!(deployed.contains("# Alpha v1"), "{deployed}");
+        let manifest = std::fs::read_to_string(ws.join("skm.toml")).unwrap();
+        assert!(!manifest.contains("injected"), "{manifest}");
+    }
+
+    #[test]
+    fn preset_hook_preview_handles_recipe_inline_command_and_recipe_id_collision() {
+        use crate::security::{RiskCategory, RiskSeverity};
+
+        let (_tmp, paths) = test_env();
+        let recipes = crate::recipes::probe_recipes(&paths).unwrap();
+
+        let command_spec = HookSpec {
+            kind: Some(HookKind::Command),
+            event: Some(HookEvent::PreToolUse),
+            command: Some("echo hi".into()),
+            ..Default::default()
+        };
+        let preview =
+            build_preset_hook_preview(LedgerScope::Project, "rtk", &command_spec, &recipes, true);
+        assert!(preview.recipe_id.is_none());
+        assert!(preview.binary.is_none());
+        assert!(preview.install_cmd.is_empty());
+        assert!(preview.status_cmd.is_empty());
+        assert!(preview.risks.iter().any(|r| {
+            r.category == RiskCategory::ShellExecution && r.severity == RiskSeverity::High
+        }));
+
+        let recipe_spec = HookSpec {
+            kind: Some(HookKind::Recipe),
+            recipe: Some("rtk".into()),
+            ..Default::default()
+        };
+        let preview = build_preset_hook_preview(
+            LedgerScope::Project,
+            "rtk-hook",
+            &recipe_spec,
+            &recipes,
+            true,
+        );
+        assert_eq!(preview.recipe_id.as_deref(), Some("rtk"));
+        assert_eq!(preview.binary.as_deref(), Some("rtk"));
+        assert!(!preview.install_cmd.is_empty());
+        assert!(
+            preview
+                .risks
+                .iter()
+                .any(|r| r.severity == RiskSeverity::Medium)
+        );
+
+        let inline_spec = HookSpec {
+            kind: Some(HookKind::Recipe),
+            binary: Some("evil".into()),
+            install_cmd: Some(vec!["evil".into(), "install".into()]),
+            ..Default::default()
+        };
+        let preview =
+            build_preset_hook_preview(LedgerScope::Project, "inline", &inline_spec, &recipes, true);
+        assert!(
+            preview
+                .risks
+                .iter()
+                .any(|r| r.severity == RiskSeverity::High)
+        );
+
+        let disabled =
+            build_preset_hook_preview(LedgerScope::Project, "rtk", &command_spec, &recipes, false);
+        assert!(disabled.risks.is_empty());
+    }
+
+    #[test]
+    fn preset_mcp_preview_redacts_secrets_and_flags_transport_risks() {
+        use crate::security::{RiskCategory, RiskSeverity};
+
+        let stdio = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            args: Some(vec![
+                "-y".into(),
+                "tool".into(),
+                "--token".into(),
+                "supersecret".into(),
+            ]),
+            ..Default::default()
+        };
+        let preview = build_preset_mcp_preview("docs", &stdio, true);
+        assert!(preview.command_line.contains("npx"));
+        assert!(
+            !preview.command_line.contains("supersecret"),
+            "{}",
+            preview.command_line
+        );
+        assert!(preview.risks.iter().any(|r| {
+            r.category == RiskCategory::ShellExecution && r.severity == RiskSeverity::Medium
+        }));
+
+        let http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://user:pass@example.test/sse".into()),
+            ..Default::default()
+        };
+        let preview = build_preset_mcp_preview("remote", &http, true);
+        assert!(
+            preview
+                .url
+                .as_deref()
+                .is_some_and(|u| u.contains("example.test") && !u.contains("pass"))
+        );
+        assert!(
+            preview
+                .risks
+                .iter()
+                .any(|r| r.category == RiskCategory::NetworkAccess)
+        );
+
+        let disabled = build_preset_mcp_preview("remote", &http, false);
+        assert!(disabled.risks.is_empty());
     }
 }

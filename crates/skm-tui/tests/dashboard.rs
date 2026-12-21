@@ -1702,6 +1702,94 @@ agents = "all"
 }
 
 #[tokio::test]
+async fn discover_single_safe_skill_preset_requires_confirmation() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "safe-skill");
+    let bare_arg = toml_path(&bare);
+    let preset = format!(
+        r#"schema_version = 1
+name = "Safe Bundle"
+
+[skills.safe-skill]
+source = "{bare_arg}"
+subpath = "skills/safe-skill"
+ref = "main"
+agents = "all"
+"#
+    );
+    std::fs::write(work.join("preset.toml"), preset).unwrap();
+    git_success(&work, &["add", "preset.toml"]);
+    git_success(&work, &["commit", "-m", "preset"]);
+    git_success(&work, &["push", &bare_arg, "main"]);
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, &format!("preset:{bare_arg}"));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    assert_eq!(app.modal, Some(ModalState::InstallConfirm));
+    let screen = render_text(&app, 140, 40);
+    assert!(screen.contains("Confirm Preset Install"), "{screen}");
+    assert!(screen.contains("Safe Bundle"), "{screen}");
+    assert!(screen.contains(&bare_arg), "{screen}");
+    assert!(
+        !std::fs::read_to_string(env.ws.join("skm.toml"))
+            .unwrap()
+            .contains("[presets."),
+        "preset must not be written before confirmation"
+    );
+
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(
+        manifest.contains("[presets.upstream]"),
+        "manifest: {manifest}"
+    );
+}
+
+#[tokio::test]
+async fn discover_empty_preset_modal_explains_no_enabled_artifacts() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "unused-skill");
+    let bare_arg = toml_path(&bare);
+    std::fs::write(
+        work.join("preset.toml"),
+        "schema_version = 1\nname = \"Empty Bundle\"\n",
+    )
+    .unwrap();
+    git_success(&work, &["add", "preset.toml"]);
+    git_success(&work, &["commit", "-m", "empty preset"]);
+    git_success(&work, &["push", &bare_arg, "main"]);
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, &format!("preset:{bare_arg}"));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    assert_eq!(app.modal, Some(ModalState::InstallConfirm));
+    let screen = render_text(&app, 140, 40);
+    assert!(
+        screen.contains("(no enabled skills, hooks, or MCP servers)"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
 async fn discover_preset_with_multiple_skills_requires_confirmation() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");

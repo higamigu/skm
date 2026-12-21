@@ -4166,9 +4166,12 @@ fn format_preset_mcp_entry(m: &PresetMcpPreview, ansi: &Ansi, indent: &str) -> S
         m.transport.as_str()
     );
     let detail = format!("{indent}  ");
-    let cmdline = redact_mcp_command_line(m.command.as_deref(), Some(m.args.as_slice()));
-    if !cmdline.is_empty() {
-        let _ = writeln!(out, "{detail}Command: {}", sanitize_remote_text(&cmdline));
+    if !m.command_line.is_empty() {
+        let _ = writeln!(
+            out,
+            "{detail}Command: {}",
+            sanitize_remote_text(&m.command_line)
+        );
     }
     if let Some(url) = &m.url {
         let _ = writeln!(out, "{detail}URL: {}", sanitize_remote_text(url));
@@ -4254,6 +4257,11 @@ fn evaluate_preset_consent(
     yes: bool,
 ) -> InstallConsentDecision {
     if preview.artifact_count() == 0 {
+        if interactive && !yes {
+            return InstallConsentDecision::PromptInteractive {
+                has_blocking_risks: false,
+            };
+        }
         return InstallConsentDecision::Proceed {
             show_preview: false,
         };
@@ -4278,7 +4286,7 @@ fn evaluate_preset_consent(
     }
     if is_bulk {
         reasons.push(format!(
-            "bulk preset install adds {} skills at once (pass `--yes` or select specific skills with `-s <skill>`)",
+            "bulk preset install adds {} skills at once (pass `--yes` to install the preset, or add individual skills without `--preset`)",
             preview.skills.len()
         ));
     }
@@ -7154,5 +7162,120 @@ mod tests {
         let mut out = Vec::new();
         let mut input = std::io::Cursor::new(b"n\n".to_vec());
         assert!(confirm_mcp_add_io("Preview\n", true, true, &mut input, &mut out).unwrap());
+    }
+
+    #[test]
+    fn evaluate_preset_consent_handles_empty_safe_bulk_and_risky_presets() {
+        use skm_core::engine::{PresetAddPreview, PresetHookPreview};
+        use skm_core::manifest::{AgentSelection, HookEvent, HookKind};
+        use skm_core::security::{RiskCategory, RiskFinding, RiskSeverity, SkillInstallPreview};
+
+        let base =
+            |skills: Vec<SkillInstallPreview>, hooks: Vec<PresetHookPreview>| PresetAddPreview {
+                preset_id: "upstream".into(),
+                name: None,
+                source: "github:org/repo".into(),
+                ref_name: Some("main".into()),
+                path: "preset.toml".into(),
+                resolved_commit: "abc".into(),
+                content_hash: "blake3:00".into(),
+                skills,
+                hooks,
+                mcp: Vec::new(),
+            };
+        let safe_skill = |id: &str| SkillInstallPreview {
+            skill_id: id.into(),
+            name: None,
+            description: None,
+            source: "github:org/repo".into(),
+            author: None,
+            registry: None,
+            is_public_registry: false,
+            ref_name: None,
+            subpath: None,
+            resolved_commit: None,
+            installs: None,
+            verified: None,
+            official: None,
+            skill_md_preview: None,
+            skill_md_truncated: false,
+            supporting_files: Vec::new(),
+            files_truncated: 0,
+            files_truncated_lower_bound: false,
+            risks: Vec::new(),
+            risks_truncated: 0,
+        };
+
+        let empty = base(vec![], vec![]);
+        assert_eq!(
+            evaluate_preset_consent(&empty, false, false),
+            InstallConsentDecision::Proceed {
+                show_preview: false
+            }
+        );
+        assert_eq!(
+            evaluate_preset_consent(&empty, true, false),
+            InstallConsentDecision::PromptInteractive {
+                has_blocking_risks: false
+            }
+        );
+        assert_eq!(
+            evaluate_preset_consent(&empty, true, true),
+            InstallConsentDecision::Proceed {
+                show_preview: false
+            }
+        );
+
+        let single = base(vec![safe_skill("alpha")], vec![]);
+        assert_eq!(
+            evaluate_preset_consent(&single, false, false),
+            InstallConsentDecision::Proceed {
+                show_preview: false
+            }
+        );
+        assert_eq!(
+            evaluate_preset_consent(&single, true, false),
+            InstallConsentDecision::PromptInteractive {
+                has_blocking_risks: false
+            }
+        );
+
+        let bulk = base(vec![safe_skill("alpha"), safe_skill("beta")], vec![]);
+        assert!(matches!(
+            evaluate_preset_consent(&bulk, false, false),
+            InstallConsentDecision::RequireYes(msg)
+                if msg.contains("confirmation required before installing")
+                    && msg.contains("without `--preset`")
+        ));
+
+        let risky_hook = PresetHookPreview {
+            hook_id: "guard".into(),
+            kind: Some(HookKind::Command),
+            recipe_id: None,
+            binary: None,
+            install_cmd: Vec::new(),
+            status_cmd: Vec::new(),
+            event: Some(HookEvent::PreToolUse),
+            matcher: None,
+            command: Some("echo hi".into()),
+            agents: AgentSelection::All,
+            risks: vec![RiskFinding {
+                category: RiskCategory::ShellExecution,
+                severity: RiskSeverity::High,
+                file: "hooks.guard".into(),
+                line: None,
+                summary: "shell".into(),
+                snippet: None,
+            }],
+        };
+        let risky = base(vec![], vec![risky_hook]);
+        assert!(matches!(
+            evaluate_preset_consent(&risky, false, false),
+            InstallConsentDecision::RequireYes(msg) if msg.contains("security warning")
+        ));
+        assert_eq!(
+            evaluate_preset_consent(&risky, false, true),
+            InstallConsentDecision::Proceed { show_preview: true }
+        );
     }
 }
