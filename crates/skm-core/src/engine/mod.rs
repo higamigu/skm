@@ -43,9 +43,9 @@ use crate::manifest::{
     LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
     PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec, init_manifest_file,
     merged_preset_specs, remove_hook_from_manifest, remove_mcp_from_manifest,
-    remove_recipe_from_manifest, replace_legacy_hook_with_recipe_in_manifest, resolve_manifest,
-    resolve_manifest_including_disabled, upsert_hook_in_manifest, upsert_mcp_in_manifest,
-    upsert_recipe_in_manifest, upsert_skill_in_manifest,
+    remove_recipe_from_manifest, resolve_manifest, resolve_manifest_including_disabled,
+    upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook,
+    upsert_skill_in_manifest,
 };
 use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
@@ -2510,20 +2510,22 @@ impl Engine {
                                 let mk = recipe_agent_managed_key(hook_id, agent_id);
                                 let led = ledger.find_by_target_and_key(&target, &mk);
                                 let current = led.is_some_and(|l| {
-                                    l.content_hash
-                                        == recipe_content_hash_for_agent(
-                                            desc,
-                                            scope,
-                                            Some(agent_id),
-                                        )
+                                    l.artifact_kind == *artifact_kind
+                                        && l.content_hash
+                                            == recipe_content_hash_for_agent(
+                                                desc,
+                                                scope,
+                                                Some(agent_id),
+                                            )
                                 });
                                 (led.is_some(), current)
                             }
                             Some((desc, _)) => {
                                 let led = ledger.find_by_target_and_key(&target, &legacy_mkey);
                                 let current = led.is_some_and(|l| {
-                                    l.content_hash
-                                        == recipe_content_hash_for_agent(desc, scope, None)
+                                    l.artifact_kind == *artifact_kind
+                                        && l.content_hash
+                                            == recipe_content_hash_for_agent(desc, scope, None)
                                         && (l.agent_ids.is_empty()
                                             || l.agent_ids.iter().any(|id| id == agent_id))
                                 });
@@ -7235,29 +7237,7 @@ impl Engine {
             (base_path, local_path)
         };
         let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
-        let target = Manifest::load(&target_manifest)?;
-        let legacy_in_target = target
-            .hooks
-            .get(recipe_id)
-            .is_some_and(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)));
-        if !legacy_in_target && other_manifest.is_file() {
-            let other = Manifest::load(&other_manifest)?;
-            if other
-                .hooks
-                .get(recipe_id)
-                .is_some_and(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)))
-            {
-                return Err(SkmError::InvalidArgument(format!(
-                    "recipe '{recipe_id}' already exists as a legacy [hooks.{recipe_id}] kind = \"recipe\" entry in {}; remove that entry first (or run `skm recipes enable {recipe_id}` against that manifest to migrate it)",
-                    other_manifest.display()
-                )));
-            }
-        }
-        if legacy_in_target {
-            replace_legacy_hook_with_recipe_in_manifest(&target_manifest, recipe_id, spec)
-        } else {
-            upsert_recipe_in_manifest(&target_manifest, recipe_id, spec)
-        }
+        upsert_recipe_migrating_legacy_hook(&target_manifest, &other_manifest, recipe_id, spec)
     }
 
     /// Removes `[recipes.<id>]` from the target manifest (falling back to a legacy

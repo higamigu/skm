@@ -3584,7 +3584,6 @@ fn run_sync_command(
                     }
                     let spec = RecipeSpec {
                         recipe: Some(recipe),
-                        agents: Some(AgentSelection::All),
                         ..Default::default()
                     };
                     engine.add_recipe(scope, ws, &recipe_id, &spec, local)?;

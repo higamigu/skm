@@ -20,7 +20,7 @@ use skm_core::manifest::{
     remove_skill_from_manifest, set_hook_agents_in_manifest, set_hook_enabled_in_manifest,
     set_mcp_agents_in_manifest, set_mcp_enabled_in_manifest, set_recipe_enabled_in_manifest,
     set_skill_agents_in_manifest, set_skill_enabled_in_manifest, upsert_hook_in_manifest,
-    upsert_mcp_in_manifest, upsert_recipe_in_manifest,
+    upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook,
 };
 use skm_core::recipes::ResolvedRecipe;
 use std::cell::Cell;
@@ -2456,6 +2456,28 @@ impl App {
         let mut items = Vec::new();
         let mut configured_recipe_ids: HashSet<String> = HashSet::new();
         let mut configured_ids: HashSet<String> = HashSet::new();
+        let mut declared_ids: HashSet<String> = HashSet::new();
+        for path in [self.base_manifest_path(), self.local_manifest_path()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(manifest) = Manifest::load(&path) {
+                for (id, spec) in &manifest.recipes {
+                    declared_ids.insert(id.clone());
+                    if let Some(recipe) = &spec.recipe {
+                        declared_ids.insert(recipe.clone());
+                    }
+                }
+                for (id, spec) in &manifest.hooks {
+                    if matches!(spec.resolved_kind(), Some(HookKind::Recipe)) {
+                        declared_ids.insert(id.clone());
+                        if let Some(recipe) = &spec.recipe {
+                            declared_ids.insert(recipe.clone());
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(status) = &self.status {
             for row in status.recipe_rows.iter().chain(
@@ -2522,6 +2544,7 @@ impl App {
             for recipe in &status.recipes {
                 if !configured_recipe_ids.contains(&recipe.descriptor.id)
                     && !configured_ids.contains(&recipe.descriptor.id)
+                    && !declared_ids.contains(&recipe.descriptor.id)
                 {
                     let staged_uninstall = uninstalling_recipes.contains(&recipe.descriptor.id);
                     items.push(HookListItem::AvailableRecipe {
@@ -2621,6 +2644,11 @@ impl App {
                 | SyncOp::UpdateGitExclude { .. }
                 | SyncOp::PatchConfig { .. } => updates += 1,
                 SyncOp::Remove { .. } => removes += 1,
+                SyncOp::RunHookRecipe {
+                    action: RecipeAction::Install,
+                    command,
+                    ..
+                } if command.is_empty() => updates += 1,
                 SyncOp::RunHookRecipe {
                     action: RecipeAction::Install,
                     ..
@@ -4006,10 +4034,22 @@ impl App {
                 let res = if pending.use_recipes_section {
                     let spec = RecipeSpec {
                         recipe: Some(pending.recipe_id.clone()),
-                        agents: Some(AgentSelection::All),
                         ..Default::default()
                     };
-                    upsert_recipe_in_manifest(&pending.manifest_path, &pending.hook_id, &spec)
+                    let other_manifest = if self.base_manifest_path().as_deref()
+                        == Some(pending.manifest_path.as_path())
+                    {
+                        self.local_manifest_path()
+                    } else {
+                        self.base_manifest_path()
+                    }
+                    .unwrap_or_else(|| pending.manifest_path.clone());
+                    upsert_recipe_migrating_legacy_hook(
+                        &pending.manifest_path,
+                        &other_manifest,
+                        &pending.hook_id,
+                        &spec,
+                    )
                 } else {
                     let spec = HookSpec {
                         kind: Some(HookKind::Recipe),
@@ -5694,9 +5734,11 @@ fn summarize_applied_ops(plan: &SyncPlan) -> Option<String> {
                 hook_id,
                 action,
                 agent_ids,
+                command,
                 ..
             } => {
                 let verb = match action {
+                    RecipeAction::Install if command.is_empty() => "Re-tagged recipe",
                     RecipeAction::Install => "Installed recipe",
                     RecipeAction::Uninstall => "Uninstalled recipe",
                 };
