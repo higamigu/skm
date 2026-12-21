@@ -146,6 +146,8 @@ impl Default for HookAddForm {
 pub struct PendingUpdateReview {
     pub scope: LedgerScope,
     pub diffs: Vec<skm_core::engine::SkillUpdateDiff>,
+    /// Subagent IDs with upstream updates applied alongside the previewed skill diffs.
+    pub subagent_updates: Vec<String>,
     pub scroll: u16,
     pub max_scroll: Cell<Option<u16>>,
     pub page_height: Cell<u16>,
@@ -1553,6 +1555,16 @@ impl App {
                                 self.toast_info(
                                     "All Git-sourced skills and subagents are up to date",
                                 );
+                            } else if self.update_available.is_empty() {
+                                self.toast_info(format!(
+                                    "{count} subagent(s) have upstream updates — press U again to apply"
+                                ));
+                            } else if !self.update_available_subagents.is_empty() {
+                                self.toast_info(format!(
+                                    "{} skill update(s) and {} subagent update(s) available — press U again to review & apply",
+                                    self.update_available.len(),
+                                    self.update_available_subagents.len()
+                                ));
                             } else {
                                 self.toast_info(format!(
                                     "{count} item(s) have upstream updates — press U again to review & apply"
@@ -1582,22 +1594,27 @@ impl App {
                 self.checking_updates = false;
                 match result {
                     Ok(diffs) if diffs.is_empty() => {
+                        let had_subagents = !self.update_available_subagents.is_empty();
                         self.update_available.clear();
-                        self.update_available_subagents.clear();
                         self.updates_checked = true;
                         self.updates_last_checked = Some(Instant::now());
                         self.update_check_error = None;
-                        if !self.update_available_subagents.is_empty() {
+                        if had_subagents {
                             self.toast_info("Applying subagent updates…");
                             self.request_apply_updates_for_scope(scope);
                         } else {
+                            self.update_available_subagents.clear();
                             self.toast_info("All Git-sourced skills are already up to date");
                         }
                     }
                     Ok(diffs) => {
+                        let mut subagent_updates: Vec<String> =
+                            self.update_available_subagents.iter().cloned().collect();
+                        subagent_updates.sort();
                         self.pending_update_review = Some(PendingUpdateReview {
                             scope,
                             diffs,
+                            subagent_updates,
                             scroll: 0,
                             max_scroll: Cell::new(None),
                             page_height: Cell::new(10),

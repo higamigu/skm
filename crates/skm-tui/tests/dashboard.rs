@@ -4255,6 +4255,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
             preset_mcp: Vec::new(),
             recovery_note: "Recovery: pin ref.".into(),
         }],
+        subagent_updates: Vec::new(),
         scroll: 0,
         max_scroll: std::cell::Cell::new(None),
         page_height: std::cell::Cell::new(10),

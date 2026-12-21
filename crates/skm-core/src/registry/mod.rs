@@ -2118,6 +2118,11 @@ impl RegistryManager {
                                 continue;
                             }
                             if entries.len() > 1 {
+                                // A higher-priority catalog that already matched wins; only ask
+                                // for disambiguation when this is the first catalog match.
+                                if skill_match.is_some() || subagent_match.is_some() {
+                                    continue;
+                                }
                                 let hits = entries
                                     .into_iter()
                                     .take(10)
@@ -2518,6 +2523,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(resolved, RegistryResolveOutcome::Single(_)));
+    }
+
+    #[tokio::test]
+    async fn static_catalog_priority_wins_over_later_ambiguous_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let primary = tmp.path().join("primary.json");
+        let secondary = tmp.path().join("secondary.json");
+        write_catalog(
+            &primary,
+            &[RegistryEntry {
+                id: "shared-skill".into(),
+                name: "shared-skill".into(),
+                ..entry("primary-shared", "github:org/primary")
+            }],
+        );
+        write_catalog(
+            &secondary,
+            &[
+                RegistryEntry {
+                    id: "acme/a/shared-skill".into(),
+                    name: "shared-skill".into(),
+                    ..entry("secondary-a", "github:org/a")
+                },
+                RegistryEntry {
+                    id: "acme/b/shared-skill".into(),
+                    name: "shared-skill".into(),
+                    ..entry("secondary-b", "github:org/b")
+                },
+            ],
+        );
+        let mgr = manager(
+            &paths,
+            vec![
+                source("primary", "static", primary.to_string_lossy().as_ref()),
+                source("secondary", "static", secondary.to_string_lossy().as_ref()),
+            ],
+            false,
+        );
+        let outcome = mgr
+            .resolve_source_detailed_for("shared-skill", Some(RegistryEntryKind::Skill))
+            .await
+            .unwrap()
+            .unwrap();
+        match outcome {
+            RegistryResolveOutcome::Single(resolved) => {
+                assert_eq!(resolved.provider_id, "primary");
+                assert_eq!(resolved.entry.id, "shared-skill");
+            }
+            RegistryResolveOutcome::Ambiguous { .. } => {
+                panic!("higher-priority exact match should win")
+            }
+        }
     }
 
     #[tokio::test]

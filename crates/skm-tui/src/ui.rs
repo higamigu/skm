@@ -5878,18 +5878,40 @@ fn render_update_review_modal(frame: &mut Frame, app: &App, area: Rect) {
             None => "Project".to_string(),
         },
     };
-    let mut lines: Vec<Line> = vec![
-        Line::from(vec![
-            Span::styled("Scope: ", Style::default().fg(Color::Gray)),
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled("Scope: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            scope_label,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    if !pending.subagent_updates.is_empty() {
+        let names = pending
+            .subagent_updates
+            .iter()
+            .map(|id| sanitize_remote_text(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(Line::from(vec![
+            Span::styled("Subagents: ", Style::default().fg(Color::Gray)),
             Span::styled(
-                scope_label,
+                names,
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-        ]),
-        Line::from(""),
-    ];
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {} subagent update(s) will also be applied on confirm (no content diff preview).",
+                pending.subagent_updates.len()
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(""));
 
     for diff in &pending.diffs {
         let cur: String = diff
