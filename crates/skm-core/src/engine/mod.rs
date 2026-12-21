@@ -15228,7 +15228,7 @@ link_mode = "snapshot"
             "System design",
         );
         write_subagent_file(&work.join("docs/中文.md"), "Unicode", "Invalid id");
-        write_subagent_file(&work.join("personas/con.md"), "Reserved", "Reserved id");
+        write_subagent_file(&work.join("personas/_.md"), "Underscore", "Invalid id");
         std::fs::write(work.join("README.md"), "# Collection\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "subagents"]);
@@ -15271,8 +15271,8 @@ link_mode = "snapshot"
             plan.skipped()
         );
         assert!(
-            skipped_paths.contains(&"personas/con.md"),
-            "reserved id should be skipped: {:?}",
+            skipped_paths.contains(&"personas/_.md"),
+            "empty slug id should be skipped: {:?}",
             plan.skipped()
         );
         let added = engine.apply_subagent_add_plan(&plan, false).unwrap();
