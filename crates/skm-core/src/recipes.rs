@@ -731,16 +731,7 @@ pub fn ensure_codex_hook_status_message(
     if msg.is_empty() || binary.trim().is_empty() || !hooks_file.exists() {
         return Ok(false);
     }
-    let write_target =
-        std::fs::canonicalize(hooks_file).unwrap_or_else(|_| hooks_file.to_path_buf());
-    #[cfg(unix)]
-    let existing_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&write_target)
-            .ok()
-            .map(|m| m.permissions().mode())
-    };
-    let raw = std::fs::read_to_string(&write_target)?;
+    let raw = std::fs::read_to_string(hooks_file)?;
     let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Ok(false);
     };
@@ -787,16 +778,11 @@ pub fn ensure_codex_hook_status_message(
     let mut rendered = serde_json::to_string_pretty(&doc).map_err(|e| {
         SkmError::Other(anyhow::anyhow!(
             "failed to serialize {}: {e}",
-            write_target.display()
+            hooks_file.display()
         ))
     })?;
     rendered.push('\n');
-    crate::config::atomic_write(&write_target, rendered.as_bytes())?;
-    #[cfg(unix)]
-    if let Some(mode) = existing_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&write_target, std::fs::Permissions::from_mode(mode));
-    }
+    crate::config::atomic_write_preserving_metadata(hooks_file, rendered.as_bytes())?;
     Ok(true)
 }
 
@@ -1352,5 +1338,48 @@ project_status_cmd = ["sh", "-c", "echo 'not installed in project'; exit 1"]
                 "RTK"
             );
         }
+    }
+
+    #[test]
+    fn ensure_codex_hook_status_message_preserves_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_file = dir.path().join("hooks.json");
+        let original = r#"{
+  "zeta": 1,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "command": "rtk hook codex", "type": "command", "timeout": 5 }
+        ]
+      }
+    ]
+  },
+  "alpha": 2
+}
+"#;
+        std::fs::write(&hooks_file, original).unwrap();
+        assert!(
+            ensure_codex_hook_status_message(&hooks_file, "rtk", Some("hook codex"), "RTK")
+                .unwrap()
+        );
+        let raw = std::fs::read_to_string(&hooks_file).unwrap();
+        let zeta = raw.find("\"zeta\"").unwrap();
+        let hooks = raw.find("\"hooks\"").unwrap();
+        let alpha = raw.find("\"alpha\"").unwrap();
+        assert!(
+            zeta < hooks && hooks < alpha,
+            "top-level order changed:\n{raw}"
+        );
+        let command = raw.find("\"command\"").unwrap();
+        let ty = raw.find("\"type\"").unwrap();
+        let timeout = raw.find("\"timeout\"").unwrap();
+        let status = raw.find("\"statusMessage\"").unwrap();
+        assert!(
+            command < ty && ty < timeout && timeout < status,
+            "handler key order changed:\n{raw}"
+        );
+        assert!(raw.contains("\"statusMessage\": \"RTK\""), "{raw}");
     }
 }
