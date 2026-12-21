@@ -160,7 +160,7 @@ case ":${PATH}:" in
     esac
     if [ "${SKM_MODIFY_PATH:-}" = "1" ]; then
       mkdir -p "$(dirname "$PATH_PROFILE")"
-      if ! grep -Fqs "${INSTALL_DIR}" "$PATH_PROFILE" 2>/dev/null; then
+      if ! grep -Fqsx -- "${PATH_LINE}" "$PATH_PROFILE" 2>/dev/null; then
         printf '\n# Added by skm installer\n%s\n' "${PATH_LINE}" >> "${PATH_PROFILE}"
       fi
       echo "Added ${INSTALL_DIR} to PATH in ${PATH_PROFILE}. Restart your shell or run: source \"${PATH_PROFILE}\""

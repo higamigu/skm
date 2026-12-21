@@ -2,7 +2,7 @@ class Skm < Formula
   desc "Agent-agnostic skills manager for AI coding agents"
   homepage "https://github.com/higamigu/skm"
   version "{{VERSION}}"
-  license "MIT OR Apache-2.0"
+  license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
