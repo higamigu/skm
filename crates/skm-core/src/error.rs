@@ -143,7 +143,7 @@ fn format_subagent_id_conflict(conflicts: &[SkillSourceConflict]) -> String {
     if conflicts.len() == 1 {
         let c = &conflicts[0];
         format!(
-            "subagent '{}' already exists from a different source:\n  current: {}\n  new:     {}\n\nRe-run with `--replace` to use the new source instead, or keep both by renaming one subagent in the manifest (for example `[subagents.{}-2]`).",
+            "subagent '{}' already exists from a different source:\n  current: {}\n  new:     {}\n\nRe-run with `--replace` to use the new source instead, or keep both by renaming one with `--as <id>` (for example `--as {}-2`).",
             c.skill_id, c.existing_source, c.new_source, c.skill_id
         )
     } else {

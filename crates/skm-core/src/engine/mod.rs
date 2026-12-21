@@ -2464,16 +2464,10 @@ impl Engine {
                 }
             }
         }
-        let skill_update_filter = if matches!(opts.update_kind, Some(ArtifactKind::Subagent)) {
-            None
-        } else {
-            opts.update_filter.as_deref()
-        };
-        let subagent_update_filter = if matches!(opts.update_kind, Some(ArtifactKind::Skill)) {
-            None
-        } else {
-            opts.update_filter.as_deref()
-        };
+        let skill_force_fetch =
+            opts.force_fetch && !matches!(opts.update_kind, Some(ArtifactKind::Subagent));
+        let subagent_force_fetch =
+            opts.force_fetch && !matches!(opts.update_kind, Some(ArtifactKind::Skill));
         let local_lock_path = self.local_lockfile_path(scope, workspace_root)?;
         let mut local_lockfile = Lockfile::load(&local_lock_path)?;
         let (materialized, skill_lock_dirty, skill_local_lock_dirty) = self
@@ -2483,8 +2477,8 @@ impl Engine {
                 &resolved,
                 &mut lockfile,
                 &mut local_lockfile,
-                opts.force_fetch,
-                skill_update_filter,
+                skill_force_fetch,
+                opts.update_filter.as_deref(),
                 opts.dry_run,
                 &mut on_progress,
             )?;
@@ -2495,8 +2489,8 @@ impl Engine {
                 &resolved,
                 &mut lockfile,
                 &mut local_lockfile,
-                opts.force_fetch,
-                subagent_update_filter,
+                subagent_force_fetch,
+                opts.update_filter.as_deref(),
                 opts.dry_run,
                 &mut on_progress,
             )?;
@@ -6194,19 +6188,50 @@ impl Engine {
             for original in matching_entries {
                 let expected_ws = ws_owned.clone();
                 if !resolved.subagents.contains_key(&original.artifact_id) {
+                    let mut fixed = false;
+                    let mut drifted = false;
+                    if fix {
+                        if original.strategy == DeployedStrategy::Copy
+                            && original.target_path.exists()
+                        {
+                            let file_name = original
+                                .target_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or_default();
+                            drifted = std::fs::read(&original.target_path)
+                                .map(|bytes| {
+                                    hash_single_file_entry(file_name, &bytes)
+                                        != original.content_hash
+                                })
+                                .unwrap_or(true);
+                        }
+                        if !drifted
+                            && remove_managed_target(&original.target_path, original.strategy)
+                                .is_ok()
+                        {
+                            orphan_targets.push(original.target_path.clone());
+                            fixed = true;
+                        }
+                    }
                     diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
                         code: "subagent_orphan_ledger".into(),
-                        message: format!(
-                            "ledger tracks subagent '{}' which is no longer in the manifest",
-                            original.artifact_id
-                        ),
+                        message: if drifted {
+                            format!(
+                                "ledger tracks subagent '{}' which is no longer in the manifest; its managed copy at {} has local modifications and was kept",
+                                original.artifact_id,
+                                original.target_path.display()
+                            )
+                        } else {
+                            format!(
+                                "ledger tracks subagent '{}' which is no longer in the manifest",
+                                original.artifact_id
+                            )
+                        },
                         path: Some(original.target_path.clone()),
-                        fixed: fix,
+                        fixed,
                     });
-                    if fix {
-                        orphan_targets.push(original.target_path.clone());
-                    }
                     continue;
                 }
                 let target = original.target_path.clone();
@@ -6318,6 +6343,8 @@ impl Engine {
                         && let Some((_source_path, parsed)) =
                             parsed_by_id.get(&original.artifact_id)
                     {
+                        // A subagent target path belongs to one agent's format; use the first
+                        // owning agent ID's descriptor (all sharing a target share the format).
                         let format = original.agent_ids.first().and_then(|agent_id| {
                             all_agents
                                 .iter()
@@ -17997,6 +18024,8 @@ link_mode = "snapshot"
             .expect("orphan diagnostic");
         assert_eq!(orphan.severity, DiagnosticSeverity::Warning);
         assert!(!orphan.fixed);
+        let target = ws.join(".claude/agents/reviewer.md");
+        assert!(target.exists());
         let fixed = engine.doctor(Some(&ws), true).unwrap();
         assert!(
             fixed
@@ -18004,6 +18033,7 @@ link_mode = "snapshot"
                 .iter()
                 .any(|d| d.code == "subagent_orphan_ledger" && d.fixed)
         );
+        assert!(!target.exists(), "orphan fix should remove managed target");
         assert!(
             OwnershipLedger::load(&paths.ledger_file())
                 .unwrap()
@@ -18032,6 +18062,221 @@ link_mode = "snapshot"
             .expect("shadowed diagnostic");
         assert_eq!(shadowed.severity, DiagnosticSeverity::Info);
         assert!(!shadowed.fixed);
+    }
+
+    #[test]
+    fn doctor_fix_repairs_only_fixable_subagent_findings() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude", "cursor"], true);
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("personas")).unwrap();
+        write_subagent_file(&ws.join("personas/good.md"), "Good", "Good agent");
+        std::fs::write(
+            ws.join("personas/bad.md"),
+            "---\nname: Bad\ndescription: Bad\n---\n \n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("personas/implementer.md"),
+            "---\nname: Implementer\ndescription: Implements\ntools: Read, Write\n---\n# Implementer\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.good]\npath = \"./personas/good.md\"\n[subagents.bad]\npath = \"./personas/bad.md\"\n[subagents.implementer]\npath = \"./personas/implementer.md\"\n",
+        )
+        .unwrap();
+        assert!(
+            engine
+                .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+                .is_err()
+        );
+        // Sync only the valid entries by temporarily removing the invalid one.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.good]\npath = \"./personas/good.md\"\n[subagents.implementer]\npath = \"./personas/implementer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        // Restore invalid manifest entry and break the good target.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.good]\npath = \"./personas/good.md\"\n[subagents.bad]\npath = \"./personas/bad.md\"\n[subagents.implementer]\npath = \"./personas/implementer.md\"\n",
+        )
+        .unwrap();
+        std::fs::remove_file(ws.join(".claude/agents/good.md")).unwrap();
+
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        let diag = |code: &str| {
+            fixed
+                .diagnostics
+                .iter()
+                .find(|d| d.code == code)
+                .unwrap_or_else(|| panic!("missing diagnostic {code}"))
+        };
+        assert!(diag("subagent_broken_link").fixed);
+        assert!(!diag("subagent_invalid_source").fixed);
+        assert!(!diag("subagent_restriction_dropped").fixed);
+        assert!(ws.join(".claude/agents/good.md").is_file());
+    }
+
+    #[test]
+    fn update_kind_filters_fetch_only_the_requested_artifact_kind() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let work = tmp.path().join("kind-work");
+        std::fs::create_dir_all(work.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(work.join("personas")).unwrap();
+        std::fs::write(
+            work.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n# Skill v1\n",
+        )
+        .unwrap();
+        write_subagent_file(&work.join("personas/reviewer.md"), "Reviewer", "v1");
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "v1"], Some(&work), &[]).unwrap();
+        let commit1 = crate::git::run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let bare = tmp.path().join("kind-bare.git");
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                bare.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let manifest = format!(
+            "schema_version = 1\n[skills.demo]\nsource = \"{bare_arg}\"\nsubpath = \"skills/demo\"\nref = \"main\"\n[subagents.reviewer]\nsource = \"{bare_arg}\"\nsubpath = \"personas/reviewer.md\"\nref = \"main\"\n"
+        );
+        let ws_sub = tmp.path().join("ws-sub");
+        let ws_skill = tmp.path().join("ws-skill");
+        for ws in [&ws_sub, &ws_skill] {
+            std::fs::create_dir_all(ws).unwrap();
+            std::fs::write(ws.join("skm.toml"), &manifest).unwrap();
+            engine
+                .sync(LedgerScope::Project, Some(ws), &SyncOptions::default())
+                .unwrap();
+        }
+
+        std::fs::write(
+            work.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n# Skill v2\n",
+        )
+        .unwrap();
+        write_subagent_file(&work.join("personas/reviewer.md"), "Reviewer", "v2");
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "v2"], Some(&work), &[]).unwrap();
+        let commit2 = crate::git::run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::git::run_git(
+            &["push", bare.to_string_lossy().as_ref(), "main"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws_sub),
+                &SyncOptions {
+                    force_fetch: true,
+                    update_filter: Some("reviewer".into()),
+                    update_kind: Some(ArtifactKind::Subagent),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let lock_sub = Lockfile::load(&ws_sub.join("skm.lock")).unwrap();
+        assert_eq!(
+            lock_sub
+                .find_skill("demo")
+                .unwrap()
+                .resolved_commit
+                .as_deref(),
+            Some(commit1.as_str())
+        );
+        assert_eq!(
+            lock_sub
+                .find_subagent("reviewer")
+                .unwrap()
+                .resolved_commit
+                .as_deref(),
+            Some(commit2.as_str())
+        );
+        assert!(
+            std::fs::read_to_string(ws_sub.join(".claude/skills/demo/SKILL.md"))
+                .unwrap()
+                .contains("# Skill v1")
+        );
+
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws_skill),
+                &SyncOptions {
+                    force_fetch: true,
+                    update_filter: Some("demo".into()),
+                    update_kind: Some(ArtifactKind::Skill),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let lock_skill = Lockfile::load(&ws_skill.join("skm.lock")).unwrap();
+        assert_eq!(
+            lock_skill
+                .find_skill("demo")
+                .unwrap()
+                .resolved_commit
+                .as_deref(),
+            Some(commit2.as_str())
+        );
+        assert_eq!(
+            lock_skill
+                .find_subagent("reviewer")
+                .unwrap()
+                .resolved_commit
+                .as_deref(),
+            Some(commit1.as_str())
+        );
+        let rendered_v1 = {
+            let parsed = {
+                let path = tmp.path().join("old-reviewer.md");
+                let raw = "---\nname: Reviewer\ndescription: v1\n---\n# Reviewer\nSystem prompt.\n";
+                std::fs::write(&path, raw).unwrap();
+                crate::discovery::parse_subagent_md(&path).unwrap()
+            };
+            crate::subagents::render(&parsed, "reviewer", crate::agents::SubagentFormat::ClaudeMd)
+                .unwrap()
+                .files[0]
+                .contents
+                .clone()
+        };
+        assert_eq!(
+            std::fs::read_to_string(ws_skill.join(".claude/agents/reviewer.md")).unwrap(),
+            rendered_v1
+        );
     }
 
     #[test]

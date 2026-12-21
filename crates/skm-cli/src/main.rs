@@ -706,8 +706,11 @@ enum SubagentsCommands {
         #[arg(long, value_enum)]
         scope: Option<ScopeArg>,
         /// Shortcut for --scope global
-        #[arg(short, long, conflicts_with = "scope")]
+        #[arg(short, long, conflicts_with_all = ["scope", "project"])]
         global: bool,
+        /// Shortcut for --scope project
+        #[arg(long, conflicts_with = "scope")]
+        project: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -966,7 +969,7 @@ struct UpdateArgs {
     /// Optional specific skill or subagent ID to update
     id: Option<String>,
     /// Disambiguate an ID that exists as both a skill and a subagent
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, requires = "id")]
     kind: Option<UpdateKindArg>,
     /// Target scope (default: project if inside one, else global)
     #[arg(long, value_enum)]
@@ -3489,10 +3492,13 @@ fn run_sync_command(
                 SubagentsCommands::List {
                     scope,
                     global,
+                    project,
                     json,
                 } => {
                     let effective_scope = if global {
                         Some(ScopeArg::Global)
+                    } else if project {
+                        Some(ScopeArg::Project)
                     } else {
                         scope
                     };
@@ -3507,13 +3513,20 @@ fn run_sync_command(
                         reports.push(engine.status(sc, ws)?);
                     }
                     if json {
-                        let rows: Vec<_> =
-                            reports.iter().flat_map(|r| r.subagents.clone()).collect();
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&rows)
-                                .map_err(|e| SkmError::Other(e.into()))?
-                        );
+                        if reports.len() == 1 {
+                            let rows = &reports[0].subagents;
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(rows)
+                                    .map_err(|e| SkmError::Other(e.into()))?
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&reports)
+                                    .map_err(|e| SkmError::Other(e.into()))?
+                            );
+                        }
                     } else {
                         for report in &reports {
                             print_subagents_section(report, false);
@@ -3633,7 +3646,7 @@ fn run_sync_command(
                                 );
                             }
                         }
-                        print_add_target_agents(&engine, ws, None);
+                        print_add_subagent_target_agents(&engine, ws);
                     }
                     let mut skipped_conflicts = 0usize;
                     let mut sync_report = None;
@@ -6081,14 +6094,9 @@ fn run_update_command(
 
     if args.check && is_subagent_update {
         let id = args.id.as_deref().unwrap_or_default();
-        if args.json {
-            println!("[]");
-        } else {
-            println!(
-                "Subagent '{id}' update checks run during `skm update {id}` (use `skm status` to inspect deployed state)."
-            );
-        }
-        return Ok(0);
+        return Err(SkmError::InvalidArgument(format!(
+            "`skm update --check` is not supported for subagents; run `skm update {id}` to refresh its lock/render and inspect the sync plan"
+        )));
     }
 
     if args.check {
@@ -8123,6 +8131,23 @@ fn warn_if_inactive_agents(engine: &Engine, workspace_root: Option<&Path>, reque
                 inactive.join(", ")
             );
         }
+    }
+}
+
+fn print_add_subagent_target_agents(engine: &Engine, workspace_root: Option<&Path>) {
+    let active: Vec<String> = probe_agents(&engine.paths, &engine.config, workspace_root)
+        .map(|agents| {
+            agents
+                .into_iter()
+                .filter(|a| a.state.included_in_sync() && a.descriptor.subagents.is_some())
+                .map(|a| a.descriptor.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    if active.is_empty() {
+        println!("Target agents: none support subagents");
+    } else {
+        println!("Target agents: all detected ({})", active.join(", "));
     }
 }
 
