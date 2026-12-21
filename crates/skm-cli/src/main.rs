@@ -2615,7 +2615,7 @@ fn run_sync_command(
                             && !reports.iter().any(|r| r.scope == LedgerScope::Global)
                             && global_has_mcp_entries(&engine)
                         {
-                            let ansi = Ansi::stdout();
+                            let ansi = Ansi::stderr();
                             eprintln!(
                                 "{}",
                                 ansi.dim(
@@ -3031,7 +3031,7 @@ fn run_sync_command(
                             && !reports.iter().any(|r| r.scope == LedgerScope::Global)
                             && global_has_hook_entries(&engine)
                         {
-                            let ansi = Ansi::stdout();
+                            let ansi = Ansi::stderr();
                             eprintln!(
                                 "{}",
                                 ansi.dim(
@@ -3603,7 +3603,7 @@ fn cmd_status(
     if project_only && global_has_entries(engine) {
         eprintln!(
             "{}",
-            ansi.dim(
+            Ansi::stderr().dim(
                 "Note: project and global scopes are independent manifests. Global skills, MCP servers, and hooks (if synced) stay active in agents' own config; project entries shadow global ones on ID collisions. Run `skm status --scope all` to include global entries."
             )
         );

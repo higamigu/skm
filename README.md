@@ -342,7 +342,8 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 "github.enterprise.example" = "github"          # /compare/<old>..<new>
 "gitlab.internal.example" = "gitlab"            # /-/compare/<old>...<new>
 "code.internal.example" = "https://code.internal.example/{repo}/diff/{old}...{new}"
-# Placeholders: {host}, {repo}, {old}, {new}
+# Placeholders: {host}, {repo}, {old}, {new}. Keys match hostnames (optionally with a web
+# port); SSH sources produce https links, and "github" entries require exactly owner/repo.
 ```
 
 ## CLI reference
