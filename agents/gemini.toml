@@ -1,0 +1,29 @@
+schema_version = 1
+id = "gemini"
+name = "Gemini CLI"
+
+[detect]
+binaries = ["gemini"]
+config_dirs = ["~/.gemini"]
+env_home = "GEMINI_CLI_HOME"
+env_home_subdir = ".gemini"
+
+[detect.app_paths]
+macos = []
+windows = []
+linux = []
+
+[skills]
+global_dir = "~/.gemini/skills"
+project_dir = ".gemini/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+[mcp]
+global_file = "~/.gemini/settings.json"
+project_file = ".gemini/settings.json"
+format = "json"
+root_key = "mcpServers"
+adapter = "standard_mcp"

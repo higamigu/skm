@@ -43,11 +43,18 @@ skm/
 ├── agents/                     # Embedded built-in agent TOML descriptors
 │   ├── agy.toml
 │   ├── claude.toml
+│   ├── claude-desktop.toml
+│   ├── cline.toml
 │   ├── codex.toml
+│   ├── copilot.toml
 │   ├── cursor.toml
+│   ├── gemini.toml
 │   ├── grok.toml
 │   ├── opencode.toml
-│   └── pi.toml
+│   ├── pi.toml
+│   ├── roo.toml
+│   ├── windsurf.toml
+│   └── zed.toml
 └── crates/
     ├── skm-core/               # Pure domain logic, I/O traits, and engine
     │   └── src/
@@ -279,17 +286,26 @@ global_dir = "~/.gemini/config/plugins"
 project_dir = ".agents/plugins"
 ```
 
+> **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `copilot_mcp`, and `vscode_mcp`. Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
+
 ### Built-In v1 Agent Matrix
 
 | ID | Agent | Detect Probes (Summary) | Global Skills Dir | Project Skills Dir | Shared Root |
 |---|---|---|---|---|---|
-| `agy` | Google Antigravity | `agy` bin, `~/.gemini/config`, OS app | `~/.gemini/config/skills` | `.agents/skills` | Project only |
-| `claude` | Claude Code | `claude` bin, `~/.claude` | `~/.claude/skills` | `.claude/skills` | No |
-| `opencode` | OpenCode | `opencode` bin, `~/.config/opencode` | `~/.config/opencode/skills` | `.opencode/skills` | Optional (`.agents/skills`) |
-| `cursor` | Cursor (legacy) | `cursor` bin, `~/.cursor`, OS app | `~/.cursor/skills` | `.cursor/skills` | No |
+| `agy` | Google Antigravity | `agy` bin, `$AGY_HOME` / `~/.gemini/config`, OS app | `~/.gemini/config/skills` | `.agents/skills` | Project only |
+| `claude` | Claude Code | `claude` bin, `$CLAUDE_CONFIG_DIR` / `~/.claude` | `~/.claude/skills` | `.claude/skills` | No |
+| `claude-desktop` | Claude Desktop | OS app/config dirs (`~/Library/Application Support/Claude`, `%APPDATA%\Claude`, `~/.config/Claude`) | `~/.claude/skills` | `.claude/skills` | No (MCP: OS-specific `claude_desktop_config.json`) |
+| `cline` | Cline | `cline` bin, `$CLINE_DIR` / `~/.cline` | `~/.cline/skills` | `.cline/skills` | Optional (`.agents/skills`) |
 | `codex` | Codex CLI | `codex` bin, `$CODEX_HOME` / `~/.codex` | `~/.codex/skills` | `.codex/skills` | Optional (`.agents/skills`) |
+| `copilot` | VS Code / Copilot | `copilot` bin, `$COPILOT_HOME` / `~/.copilot`, VS Code app | `~/.copilot/skills` | `.github/skills` | Optional (`.agents/skills`) |
+| `cursor` | Cursor (legacy) | `cursor` bin, `~/.cursor`, OS app | `~/.cursor/skills` | `.cursor/skills` | No |
+| `gemini` | Gemini CLI | `gemini` bin, `$GEMINI_CLI_HOME/.gemini` / `~/.gemini` | `~/.gemini/skills` | `.gemini/skills` | Optional (`.agents/skills`) |
 | `grok` | Grok Build | `grok` bin, `$GROK_HOME` / `~/.grok` | `~/.grok/skills` | `.grok/skills` | Optional (`.agents/skills`) |
+| `opencode` | OpenCode | `opencode` bin, `~/.config/opencode` | `~/.config/opencode/skills` | `.opencode/skills` | Optional (`.agents/skills`) |
 | `pi` | Pi | `pi` bin, `~/.pi/agent` | `~/.pi/agent/skills` | `.pi/skills` | Optional (`.agents/skills`) |
+| `roo` | Roo Code | `~/.roo`, VS Code global MCP storage | `~/.roo/skills` | `.roo/skills` | Optional (`.agents/skills`) |
+| `windsurf` | Windsurf | `windsurf` bin, `~/.codeium/windsurf`, OS app | `~/.codeium/windsurf/skills` | `.windsurf/skills` | No |
+| `zed` | Zed | `zed`/`zeditor` bin, `~/.config/zed` / `%APPDATA%\Zed`, OS app | `~/.agents/skills` | `.agents/skills` | Shared only (`.agents/skills`) |
 
 ### Auto-Detection Engine & State Machine
 
@@ -496,7 +512,7 @@ Because coding agents use incompatible hook runtimes (JSON stdio hooks, TypeScri
    * `binary` + `min_version` describe the prerequisite on `PATH`; for tools run through a runtime (`binary = "node"` for an `npx` package), the optional `tool_version_marker` / `tool_version_cmd` read the tool's own version for display, without affecting the `min_version` check.
    * `skm` detects binary presence, runs health checks in `skm doctor`, surfaces toggle state in the Hooks tab, and invokes install/uninstall through the `SyncPlan` modal without duplicating `rtk`'s per-agent JSON/TS plumbing.
 2. **Declarative Native Command Hooks:**
-   * For simple custom lifecycle hooks (e.g., `pre_tool_use` shell checks), translates a minimal portable spec into target JSON/TOML entries for agents whose `[hooks].driver` declares compatibility (`claude`, `codex`, `cursor`, `agy`), while emitting a clear `UnsupportedDriver` notice for plugin-only runtimes (`opencode`, `pi`) rather than failing silently.
+   * For simple custom lifecycle hooks (e.g., `pre_tool_use` shell checks), translates a minimal portable spec into target JSON/TOML entries for agents whose `[hooks].driver` declares compatibility (`claude`, `codex`, `cursor` legacy, `grok`, `agy`), while emitting a clear `UnsupportedDriver` notice for plugin-only runtimes (`opencode`, `pi`) rather than failing silently.
 
 ---
 

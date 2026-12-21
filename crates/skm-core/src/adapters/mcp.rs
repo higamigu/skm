@@ -710,9 +710,11 @@ pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue
             }
         },
         "codex_toml_mcp" => render_codex_entry(spec, transport, &mut obj)?,
-        // Grok Build `config.toml`: same field names as the standard JSON schema and it
-        // expands `${VAR}` itself, but HTTP entries use `url`/`headers` without a `type` key.
-        "grok_toml_mcp" => render_plain_entry(spec, transport, &mut obj, adapter),
+        // Grok Build `config.toml` and Zed `settings.json`: standard field names, no `type`.
+        // Grok expands `${VAR}` itself; Zed receives the same `${VAR}` references.
+        "grok_toml_mcp" | "zed_mcp" => render_plain_entry(spec, transport, &mut obj, adapter),
+        "copilot_mcp" => render_typed_entry(spec, transport, &mut obj, adapter, "local"),
+        "vscode_mcp" => render_typed_entry(spec, transport, &mut obj, adapter, "stdio"),
         // Default: `standard_mcp` (Claude Code, Antigravity, custom JSON agents) and
         // `cursor_mcp` (same schema; env references rewritten to `${env:VAR}`).
         _ => {
@@ -797,6 +799,61 @@ fn render_plain_entry(
             }
         }
         McpTransport::Http | McpTransport::Sse => {
+            if let Some(url) = &spec.url {
+                obj.insert("url".into(), fmt(url));
+            }
+            if let Some(headers) = &spec.headers
+                && !headers.is_empty()
+            {
+                obj.insert("headers".into(), fmt_map(headers));
+            }
+            if let Some(env) = &spec.env
+                && !env.is_empty()
+            {
+                obj.insert("env".into(), fmt_map(env));
+            }
+        }
+    }
+}
+
+/// Renders a standard entry with an explicit `type` field (`local`/`http` for Copilot CLI,
+/// `stdio`/`http`/`sse` for VS Code `.vscode/mcp.json`).
+fn render_typed_entry(
+    spec: &McpServerSpec,
+    transport: McpTransport,
+    obj: &mut Map<String, JsonValue>,
+    adapter: &str,
+    stdio_type: &str,
+) {
+    let fmt = |v: &str| JsonValue::String(format_env_refs_for_adapter(v, adapter));
+    let fmt_map = |m: &BTreeMap<String, String>| {
+        JsonValue::Object(m.iter().map(|(k, v)| (k.clone(), fmt(v))).collect())
+    };
+    match transport {
+        McpTransport::Stdio => {
+            obj.insert("type".into(), JsonValue::String(stdio_type.into()));
+            if let Some(cmd) = &spec.command {
+                obj.insert("command".into(), fmt(cmd));
+            }
+            if let Some(args) = &spec.args
+                && !args.is_empty()
+            {
+                obj.insert(
+                    "args".into(),
+                    JsonValue::Array(args.iter().map(|a| fmt(a)).collect()),
+                );
+            }
+            if let Some(env) = &spec.env
+                && !env.is_empty()
+            {
+                obj.insert("env".into(), fmt_map(env));
+            }
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            obj.insert(
+                "type".into(),
+                JsonValue::String(transport.as_str().to_string()),
+            );
             if let Some(url) = &spec.url {
                 obj.insert("url".into(), fmt(url));
             }
@@ -1066,8 +1123,12 @@ impl ArtifactAdapter for McpAdapter {
                     continue;
                 };
                 let format = agent.mcp_format().unwrap_or(ConfigFormat::Json);
-                let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
-                let adapter_name = agent.mcp_adapter_name().unwrap_or("standard_mcp");
+                let root_key = agent
+                    .mcp_root_key_for_scope(ctx.scope)
+                    .unwrap_or("mcpServers");
+                let adapter_name = agent
+                    .mcp_adapter_name_for_scope(ctx.scope)
+                    .unwrap_or("standard_mcp");
                 let managed_key = encode_key_path(&[root_key, mcp_id]);
                 let rendered = match render_mcp_entry(&entry.spec, adapter_name) {
                     Ok(r) => r,
@@ -1682,6 +1743,40 @@ mod tests {
         assert_eq!(rendered["headers"]["Authorization"], "Bearer ${API_TOKEN}");
         assert!(rendered.get("type").is_none());
         assert!(rendered.get("bearer_token_env_var").is_none());
+    }
+
+    #[test]
+    fn zed_copilot_and_vscode_adapters_render_their_transport_shapes() {
+        let spec = stdio_with_env(&[("TOKEN", "${TOKEN}")]);
+
+        let zed = render_mcp_entry(&spec, "zed_mcp").unwrap();
+        assert!(zed.get("type").is_none());
+        assert_eq!(zed["command"], "npx");
+        assert_eq!(zed["env"]["TOKEN"], "${TOKEN}");
+
+        let copilot = render_mcp_entry(&spec, "copilot_mcp").unwrap();
+        assert_eq!(copilot["type"], "local");
+        assert_eq!(copilot["command"], "npx");
+
+        let vscode = render_mcp_entry(&spec, "vscode_mcp").unwrap();
+        assert_eq!(vscode["type"], "stdio");
+        assert_eq!(vscode["command"], "npx");
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer ${TOKEN}".into());
+        let http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://mcp.example.com/mcp".into()),
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let zed_http = render_mcp_entry(&http, "zed_mcp").unwrap();
+        assert!(zed_http.get("type").is_none());
+        assert_eq!(zed_http["url"], "https://mcp.example.com/mcp");
+        let copilot_http = render_mcp_entry(&http, "copilot_mcp").unwrap();
+        assert_eq!(copilot_http["type"], "http");
+        let vscode_http = render_mcp_entry(&http, "vscode_mcp").unwrap();
+        assert_eq!(vscode_http["type"], "http");
     }
 
     #[test]

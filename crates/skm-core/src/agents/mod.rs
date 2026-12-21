@@ -8,11 +8,21 @@ use std::path::{Path, PathBuf};
 const BUILTIN_DESCRIPTORS: &[(&str, &str)] = &[
     ("agy", include_str!("../../../../agents/agy.toml")),
     ("claude", include_str!("../../../../agents/claude.toml")),
+    (
+        "claude-desktop",
+        include_str!("../../../../agents/claude-desktop.toml"),
+    ),
+    ("cline", include_str!("../../../../agents/cline.toml")),
     ("codex", include_str!("../../../../agents/codex.toml")),
+    ("copilot", include_str!("../../../../agents/copilot.toml")),
     ("cursor", include_str!("../../../../agents/cursor.toml")),
+    ("gemini", include_str!("../../../../agents/gemini.toml")),
     ("grok", include_str!("../../../../agents/grok.toml")),
     ("opencode", include_str!("../../../../agents/opencode.toml")),
     ("pi", include_str!("../../../../agents/pi.toml")),
+    ("roo", include_str!("../../../../agents/roo.toml")),
+    ("windsurf", include_str!("../../../../agents/windsurf.toml")),
+    ("zed", include_str!("../../../../agents/zed.toml")),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -32,6 +42,12 @@ pub struct AgentDetectConfig {
     #[serde(default)]
     pub config_dirs: Vec<String>,
     #[serde(default)]
+    pub config_dirs_macos: Vec<String>,
+    #[serde(default)]
+    pub config_dirs_windows: Vec<String>,
+    #[serde(default)]
+    pub config_dirs_linux: Vec<String>,
+    #[serde(default)]
     pub env_home: Option<String>,
     /// Optional subdirectory under the env home override (e.g. `GEMINI_CLI_HOME` points at
     /// a home directory whose config lives in `.gemini/`).
@@ -39,6 +55,33 @@ pub struct AgentDetectConfig {
     pub env_home_subdir: Option<String>,
     #[serde(default)]
     pub app_paths: AppPathsDetect,
+}
+
+impl AgentDetectConfig {
+    /// Config directories for the current OS, falling back to the shared `config_dirs` list.
+    pub fn effective_config_dirs(&self) -> &[String] {
+        let os_dirs = current_os_config_dirs(self);
+        if os_dirs.is_empty() {
+            &self.config_dirs
+        } else {
+            os_dirs
+        }
+    }
+}
+
+fn current_os_config_dirs(detect: &AgentDetectConfig) -> &[String] {
+    #[cfg(target_os = "macos")]
+    {
+        &detect.config_dirs_macos
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &detect.config_dirs_windows
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        &detect.config_dirs_linux
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,13 +111,46 @@ pub struct AgentMcpConfig {
     #[serde(default)]
     pub global_file: Option<String>,
     #[serde(default)]
+    pub global_file_macos: Option<String>,
+    #[serde(default)]
+    pub global_file_windows: Option<String>,
+    #[serde(default)]
+    pub global_file_linux: Option<String>,
+    #[serde(default)]
     pub project_file: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
     pub root_key: Option<String>,
     #[serde(default)]
+    pub project_root_key: Option<String>,
+    #[serde(default)]
     pub adapter: Option<String>,
+    #[serde(default)]
+    pub project_adapter: Option<String>,
+}
+
+impl AgentMcpConfig {
+    /// Global MCP config file for the current OS, preferring an OS-specific path.
+    pub fn effective_global_file(&self) -> Option<&str> {
+        let os_file = current_os_global_file(self);
+        os_file.or(self.global_file.as_deref())
+    }
+}
+
+fn current_os_global_file(mcp: &AgentMcpConfig) -> Option<&str> {
+    #[cfg(target_os = "macos")]
+    {
+        mcp.global_file_macos.as_deref()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mcp.global_file_windows.as_deref()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        mcp.global_file_linux.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -229,8 +305,7 @@ impl ResolvedAgent {
         let mcp = self.descriptor.mcp.as_ref()?;
         match scope {
             LedgerScope::Global => mcp
-                .global_file
-                .as_deref()
+                .effective_global_file()
                 .map(|raw| resolve_agent_global_file(&self.descriptor, raw)),
             LedgerScope::Project => {
                 let ws = workspace_root?;
@@ -248,15 +323,31 @@ impl ResolvedAgent {
         self.descriptor.mcp.as_ref()?.root_key.as_deref()
     }
 
+    pub fn mcp_root_key_for_scope(&self, scope: LedgerScope) -> Option<&str> {
+        let mcp = self.descriptor.mcp.as_ref()?;
+        match scope {
+            LedgerScope::Project => mcp.project_root_key.as_deref().or(mcp.root_key.as_deref()),
+            LedgerScope::Global => mcp.root_key.as_deref(),
+        }
+    }
+
     pub fn mcp_adapter_name(&self) -> Option<&str> {
         self.descriptor.mcp.as_ref()?.adapter.as_deref()
+    }
+
+    pub fn mcp_adapter_name_for_scope(&self, scope: LedgerScope) -> Option<&str> {
+        let mcp = self.descriptor.mcp.as_ref()?;
+        match scope {
+            LedgerScope::Project => mcp.project_adapter.as_deref().or(mcp.adapter.as_deref()),
+            LedgerScope::Global => mcp.adapter.as_deref(),
+        }
     }
 
     pub fn supports_mcp(&self) -> bool {
         self.descriptor
             .mcp
             .as_ref()
-            .is_some_and(|m| m.global_file.is_some() || m.project_file.is_some())
+            .is_some_and(|m| m.effective_global_file().is_some() || m.project_file.is_some())
     }
 
     /// Resolves the target native hooks config file for this agent in the given scope, if any.
@@ -434,7 +525,7 @@ fn resolve_agent_global_file_with_env(
 ) -> PathBuf {
     if let Some(home) = env_home_path_for(desc, env_value) {
         let expanded_file = expand_path(raw_file);
-        for cfg_dir in &desc.detect.config_dirs {
+        for cfg_dir in desc.detect.effective_config_dirs() {
             let expanded_cfg = expand_path(cfg_dir);
             if let Ok(rel) = expanded_file.strip_prefix(&expanded_cfg) {
                 return home.join(rel);
@@ -476,7 +567,7 @@ fn detect_agent_state(
         None
     };
     let mut config_probe = None;
-    for cfg_dir in &desc.detect.config_dirs {
+    for cfg_dir in desc.detect.effective_config_dirs() {
         let expanded = expand_path(cfg_dir);
         checked.push(format!("config folder {}", expanded.display()));
         if config_probe.is_none() && expanded.exists() {
@@ -598,7 +689,22 @@ mod tests {
         let ids: Vec<&str> = descs.iter().map(|(d, _)| d.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"]
+            vec![
+                "agy",
+                "claude",
+                "claude-desktop",
+                "cline",
+                "codex",
+                "copilot",
+                "cursor",
+                "gemini",
+                "grok",
+                "opencode",
+                "pi",
+                "roo",
+                "windsurf",
+                "zed"
+            ]
         );
 
         let agy = descs.iter().find(|(d, _)| d.id == "agy").unwrap();
@@ -608,6 +714,132 @@ mod tests {
             agy.0.skills.shared_project_dir.as_deref(),
             Some(".agents/skills")
         );
+    }
+
+    #[test]
+    fn new_builtin_descriptors_declare_expected_paths_and_scopes() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let get = |id: &str| descs.iter().find(|(d, _)| d.id == id).unwrap().0.clone();
+
+        let desktop = get("claude-desktop");
+        assert_eq!(desktop.name, "Claude Desktop");
+        assert_ne!(desktop.name, get("claude").name);
+        assert!(!desktop.detect.effective_config_dirs().is_empty());
+        assert!(
+            desktop
+                .mcp
+                .as_ref()
+                .unwrap()
+                .effective_global_file()
+                .unwrap()
+                .ends_with("claude_desktop_config.json")
+        );
+        assert!(desktop.mcp.as_ref().unwrap().project_file.is_none());
+        assert_eq!(desktop.skills.global_dir, "~/.claude/skills");
+        assert_eq!(desktop.skills.project_dir, ".claude/skills");
+
+        let gemini = get("gemini");
+        assert_eq!(gemini.name, "Gemini CLI");
+        assert_eq!(gemini.detect.env_home.as_deref(), Some("GEMINI_CLI_HOME"));
+        assert_eq!(gemini.detect.env_home_subdir.as_deref(), Some(".gemini"));
+        assert_eq!(gemini.skills.global_dir, "~/.gemini/skills");
+        assert_eq!(gemini.skills.project_dir, ".gemini/skills");
+        assert_eq!(
+            gemini.skills.shared_project_dir.as_deref(),
+            Some(".agents/skills")
+        );
+        let gemini_mcp = gemini.mcp.as_ref().unwrap();
+        assert_eq!(
+            gemini_mcp.global_file.as_deref(),
+            Some("~/.gemini/settings.json")
+        );
+        assert_eq!(
+            gemini_mcp.project_file.as_deref(),
+            Some(".gemini/settings.json")
+        );
+        assert_eq!(gemini_mcp.root_key.as_deref(), Some("mcpServers"));
+
+        let windsurf = get("windsurf");
+        assert_eq!(windsurf.name, "Windsurf");
+        assert_eq!(windsurf.skills.global_dir, "~/.codeium/windsurf/skills");
+        assert_eq!(windsurf.skills.project_dir, ".windsurf/skills");
+        let windsurf_mcp = windsurf.mcp.as_ref().unwrap();
+        assert_eq!(
+            windsurf_mcp.global_file.as_deref(),
+            Some("~/.codeium/windsurf/mcp_config.json")
+        );
+        assert!(windsurf_mcp.project_file.is_none());
+        assert_eq!(windsurf_mcp.format.as_deref(), Some("jsonc"));
+
+        let copilot = get("copilot");
+        assert_eq!(copilot.name, "VS Code / Copilot");
+        assert_eq!(copilot.detect.env_home.as_deref(), Some("COPILOT_HOME"));
+        assert_eq!(copilot.skills.global_dir, "~/.copilot/skills");
+        assert_eq!(copilot.skills.project_dir, ".github/skills");
+        assert_eq!(
+            copilot.skills.shared_project_dir.as_deref(),
+            Some(".agents/skills")
+        );
+        let copilot_mcp = copilot.mcp.as_ref().unwrap();
+        assert_eq!(
+            copilot_mcp.global_file.as_deref(),
+            Some("~/.copilot/mcp-config.json")
+        );
+        assert_eq!(
+            copilot_mcp.project_file.as_deref(),
+            Some(".vscode/mcp.json")
+        );
+        assert_eq!(copilot_mcp.root_key.as_deref(), Some("mcpServers"));
+        assert_eq!(copilot_mcp.project_root_key.as_deref(), Some("servers"));
+        assert_eq!(copilot_mcp.adapter.as_deref(), Some("copilot_mcp"));
+        assert_eq!(copilot_mcp.project_adapter.as_deref(), Some("vscode_mcp"));
+
+        let cline = get("cline");
+        assert_eq!(cline.name, "Cline");
+        assert_eq!(cline.detect.env_home.as_deref(), Some("CLINE_DIR"));
+        assert_eq!(cline.skills.global_dir, "~/.cline/skills");
+        assert_eq!(cline.skills.project_dir, ".cline/skills");
+        assert_eq!(
+            cline.mcp.as_ref().unwrap().global_file.as_deref(),
+            Some("~/.cline/data/settings/cline_mcp_settings.json")
+        );
+        assert!(cline.mcp.as_ref().unwrap().project_file.is_none());
+
+        let roo = get("roo");
+        assert_eq!(roo.name, "Roo Code");
+        assert_eq!(roo.skills.global_dir, "~/.roo/skills");
+        assert_eq!(roo.skills.project_dir, ".roo/skills");
+        let roo_mcp = roo.mcp.as_ref().unwrap();
+        assert_eq!(roo_mcp.project_file.as_deref(), Some(".roo/mcp.json"));
+        assert!(
+            roo_mcp
+                .effective_global_file()
+                .unwrap()
+                .ends_with("mcp_settings.json")
+        );
+
+        let zed = get("zed");
+        assert_eq!(zed.name, "Zed");
+        assert!(zed.skills.shared_root_only);
+        assert_eq!(zed.skills.global_dir, "~/.agents/skills");
+        assert_eq!(zed.skills.project_dir, ".agents/skills");
+        assert!(!zed.detect.effective_config_dirs().is_empty());
+        let zed_mcp = zed.mcp.as_ref().unwrap();
+        assert!(
+            zed_mcp
+                .effective_global_file()
+                .unwrap()
+                .ends_with("settings.json")
+        );
+        assert_eq!(zed_mcp.project_file.as_deref(), Some(".zed/settings.json"));
+        assert_eq!(zed_mcp.root_key.as_deref(), Some("context_servers"));
+        assert_eq!(zed_mcp.adapter.as_deref(), Some("zed_mcp"));
     }
 
     #[test]
@@ -729,6 +961,87 @@ project_dir = ".gemini/skills"
                 Some("/home/u")
             ),
             PathBuf::from("/home/u/.gemini/settings.json")
+        );
+    }
+
+    #[test]
+    fn descriptor_mcp_resolution_respects_os_and_scope() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let make = |id: &str| ResolvedAgent {
+            descriptor: descs.iter().find(|(d, _)| d.id == id).unwrap().0.clone(),
+            state: AgentState::Pinned,
+            matched_probe: None,
+            checked_locations: Vec::new(),
+            resolved_global_skills_dir: PathBuf::new(),
+            resolved_project_skills_dir: None,
+            resolved_shared_project_skills_dir: None,
+            is_custom: false,
+        };
+
+        let desktop = make("claude-desktop");
+        let expected_desktop = if cfg!(target_os = "macos") {
+            "~/Library/Application Support/Claude/claude_desktop_config.json"
+        } else if cfg!(target_os = "windows") {
+            "%APPDATA%\\Claude\\claude_desktop_config.json"
+        } else {
+            "~/.config/Claude/claude_desktop_config.json"
+        };
+        assert_eq!(
+            desktop
+                .descriptor
+                .mcp
+                .as_ref()
+                .unwrap()
+                .effective_global_file(),
+            Some(expected_desktop)
+        );
+        assert!(desktop.target_mcp_file(LedgerScope::Global, None).is_some());
+        assert_eq!(
+            desktop.target_mcp_file(LedgerScope::Project, Some(Path::new("/ws"))),
+            None
+        );
+
+        let copilot = make("copilot");
+        assert_eq!(
+            copilot.mcp_root_key_for_scope(LedgerScope::Global),
+            Some("mcpServers")
+        );
+        assert_eq!(
+            copilot.mcp_root_key_for_scope(LedgerScope::Project),
+            Some("servers")
+        );
+        assert_eq!(
+            copilot.mcp_adapter_name_for_scope(LedgerScope::Global),
+            Some("copilot_mcp")
+        );
+        assert_eq!(
+            copilot.mcp_adapter_name_for_scope(LedgerScope::Project),
+            Some("vscode_mcp")
+        );
+        assert_eq!(
+            copilot.target_mcp_file(LedgerScope::Project, Some(Path::new("/ws"))),
+            Some(PathBuf::from("/ws/.vscode/mcp.json"))
+        );
+
+        let zed = make("zed");
+        let expected_zed = if cfg!(target_os = "windows") {
+            "%APPDATA%\\Zed\\settings.json"
+        } else {
+            "~/.config/zed/settings.json"
+        };
+        assert_eq!(
+            zed.descriptor.mcp.as_ref().unwrap().effective_global_file(),
+            Some(expected_zed)
+        );
+        assert_eq!(
+            zed.target_mcp_file(LedgerScope::Project, Some(Path::new("/ws"))),
+            Some(PathBuf::from("/ws/.zed/settings.json"))
         );
     }
 

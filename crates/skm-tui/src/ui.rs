@@ -1837,13 +1837,13 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
     };
     let end = (start + max_rows.max(1)).min(agents.len());
     // Fixed widths for ID, NAME and STATUS; DETECTED VIA takes what is left.
-    // Narrow widths fit every built-in agent (ids ≤ 8, names ≤ 18) and the
+    // Narrow widths fit every built-in agent (ids ≤ 14, names ≤ 18) and the
     // compact status labels, so nothing built-in is cut mid-word at 60 cols.
     let narrow = inner.width < 72;
     let (id_w, name_w, status_w, probe_min) = if narrow {
-        (8u16, 18u16, 13u16, 10u16)
+        (14u16, 18u16, 13u16, 10u16)
     } else {
-        (10, 20, 21, 16)
+        (14, 20, 21, 16)
     };
     let probe_w = inner
         .width

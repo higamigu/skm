@@ -1,0 +1,32 @@
+schema_version = 1
+id = "copilot"
+name = "VS Code / Copilot"
+
+[detect]
+binaries = ["copilot"]
+config_dirs = ["~/.copilot"]
+env_home = "COPILOT_HOME"
+
+[detect.app_paths]
+macos = ["/Applications/Visual Studio Code.app"]
+windows = ["%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe"]
+linux = ["/usr/share/code/code", "~/.local/share/applications/code.desktop"]
+
+[skills]
+global_dir = "~/.copilot/skills"
+project_dir = ".github/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+# User MCP servers use the Copilot CLI schema; workspace MCP uses VS Code's
+# .vscode/mcp.json `servers` schema (which requires an explicit `type`).
+[mcp]
+global_file = "~/.copilot/mcp-config.json"
+project_file = ".vscode/mcp.json"
+format = "json"
+root_key = "mcpServers"
+project_root_key = "servers"
+adapter = "copilot_mcp"
+project_adapter = "vscode_mcp"
