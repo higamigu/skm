@@ -4224,6 +4224,14 @@ fn format_preset_add_preview(preview: &PresetAddPreview, scope_label: &str, ansi
     src_parts.push(format!("commit: {}", sanitize_remote_text(&short_commit)));
     let _ = writeln!(out, "  {}", src_parts.join("  "));
 
+    if preview.artifact_count() == 0 {
+        let _ = writeln!(
+            out,
+            "\n  {}",
+            ansi.dim("(no enabled skills, hooks, or MCP servers)")
+        );
+    }
+
     if !preview.skills.is_empty() {
         let _ = writeln!(
             out,
