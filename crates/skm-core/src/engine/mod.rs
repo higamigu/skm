@@ -7213,7 +7213,7 @@ impl Engine {
         recipe_id: &str,
         spec: &RecipeSpec,
         local_override_file: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         validate_skill_id(recipe_id)?;
         if let Some(sel) = &spec.agents {
             let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
@@ -7231,13 +7231,28 @@ impl Engine {
         let recipes = probe_recipes(&self.paths)?;
         let _ = resolve_recipe_for_hook(recipe_id, &hook_spec, &recipes)?;
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let mut effective_spec = spec.clone();
+        if local_override_file && effective_spec.enabled.is_none() {
+            let base = Manifest::load(&base_path)?;
+            let base_disabled = base.recipes.get(recipe_id).and_then(|entry| entry.enabled)
+                == Some(false)
+                || base.hooks.get(recipe_id).and_then(|entry| entry.enabled) == Some(false);
+            if base_disabled {
+                effective_spec.enabled = Some(true);
+            }
+        }
         let (target_manifest, other_manifest) = if local_override_file {
             (local_path, base_path)
         } else {
             (base_path, local_path)
         };
         let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
-        upsert_recipe_migrating_legacy_hook(&target_manifest, &other_manifest, recipe_id, spec)
+        upsert_recipe_migrating_legacy_hook(
+            &target_manifest,
+            &other_manifest,
+            recipe_id,
+            &effective_spec,
+        )
     }
 
     /// Removes `[recipes.<id>]` from the target manifest (falling back to a legacy
