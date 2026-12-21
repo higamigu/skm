@@ -286,7 +286,7 @@ global_dir = "~/.gemini/config/plugins"
 project_dir = ".agents/plugins"
 ```
 
-> **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `copilot_mcp`, and `vscode_mcp`. Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
+> **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_format`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `windsurf_mcp`, `copilot_mcp`, and `vscode_mcp` (with `${env:VAR}` interpolation for Cursor, Windsurf, and VS Code). Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
 
 ### Built-In v1 Agent Matrix
 

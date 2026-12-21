@@ -22,4 +22,4 @@ supports_symlinks = true
 global_file = "~/.codeium/windsurf/mcp_config.json"
 format = "jsonc"
 root_key = "mcpServers"
-adapter = "standard_mcp"
+adapter = "windsurf_mcp"
