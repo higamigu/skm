@@ -6254,13 +6254,6 @@ fn run_update_command(
         ));
     }
 
-    if args.check && is_subagent_update {
-        let id = args.id.as_deref().unwrap_or_default();
-        return Err(SkmError::InvalidArgument(format!(
-            "`skm update --check` is not supported for subagents; run `skm update {id}` to refresh its lock/render and inspect the sync plan"
-        )));
-    }
-
     if args.check {
         let mut progress = ProgressLine::stderr(!args.json);
         progress.update("Checking for upstream updates...");
@@ -6365,7 +6358,7 @@ fn run_update_command(
                 serde_json::to_string_pretty(&all_items).map_err(|e| SkmError::Other(e.into()))?
             );
         } else if all_items.is_empty() {
-            println!("No Git-sourced skills to check.");
+            println!("No Git-sourced skills or subagents to check.");
         } else {
             let ansi = Ansi::stdout();
             for item in &all_items {
@@ -6382,7 +6375,15 @@ fn run_update_command(
                 } else {
                     ansi.green("up-to-date")
                 };
-                println!("{:<28} {} -> {} [{}]", item.skill_id, cur, latest, marker);
+                let kind_suffix = if item.kind == ArtifactKind::Subagent {
+                    " [subagent]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{:<28} {} -> {} [{marker}]{kind_suffix}",
+                    item.skill_id, cur, latest
+                );
             }
             if has_updates {
                 println!(

@@ -9459,3 +9459,82 @@ enabled = true
     assert!(manifest.contains("[subagents.reviewer]"), "{manifest}");
     assert!(manifest.contains("path = \"./reviewer.md\""), "{manifest}");
 }
+
+#[test]
+fn subagents_update_check_reports_subagent_kind_and_updates_file() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let repos = TempDir::new().unwrap();
+    let work = repos.path().join("subagent-work");
+    let bare = repos.path().join("subagent.git");
+    std::fs::create_dir_all(work.join("agents")).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "user.name", "Test"]);
+    std::fs::write(
+        work.join("agents/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer v1\n",
+    )
+    .unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "v1"]);
+    git(
+        repos.path(),
+        &["clone", "--bare", &toml_path(&work), &toml_path(&bare)],
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let out = env.skm(ws.path(), &["init", "--empty"]);
+    assert!(out.status.success());
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        format!(
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\n[subagents.reviewer]\nsource = \"{}\"\nsubpath = \"agents/reviewer.md\"\nref = \"main\"\nagents = [\"claude\"]\n",
+            toml_path(&bare)
+        ),
+    )
+    .unwrap();
+    let out = env.skm(ws.path(), &["sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::write(
+        work.join("agents/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer v2\n",
+    )
+    .unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "v2"]);
+    git(&work, &["push", &toml_path(&bare), "main"]);
+
+    let out = env.skm(ws.path(), &["update", "--check"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("reviewer"), "{stdout}");
+    assert!(stdout.contains("[subagent]"), "{stdout}");
+
+    // `--check` with an explicit subagent ID is now supported too.
+    let out = env.skm(ws.path(), &["update", "--check", "reviewer"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("reviewer"), "{stdout}");
+
+    let out = env.skm(ws.path(), &["update", "reviewer", "--yes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deployed = std::fs::read_to_string(ws.path().join(".claude/agents/reviewer.md")).unwrap();
+    assert!(deployed.contains("# Reviewer v2"), "{deployed}");
+}
