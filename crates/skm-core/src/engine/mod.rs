@@ -2620,6 +2620,7 @@ impl Engine {
                         supports_symlinks,
                         force_copy,
                     } => {
+                        // See #234: replace this filesystem check with SyncOp.artifact_kind.
                         let is_subagent_file = source_dir.is_file();
                         let deployed = if is_subagent_file {
                             deploy_file_target(
