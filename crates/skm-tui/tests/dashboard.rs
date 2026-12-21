@@ -246,6 +246,119 @@ async fn dashboard_flow_refresh_stage_toggle_undo_and_apply() {
 }
 
 #[tokio::test]
+async fn import_preview_flags_local_only_claude_sources() {
+    use skm_core::import::{ImportPreview, ImportedHook, ImportedMcp};
+    use skm_core::manifest::{HookEvent, HookKind, HookSpec, McpServerSpec, McpTransport};
+
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let mut app = env.new_app();
+    app.import_preview = Some(ImportPreview {
+        scope: LedgerScope::Project,
+        workspace_root: Some(env.ws.clone()),
+        scanned: Vec::new(),
+        skills: Vec::new(),
+        mcp: vec![ImportedMcp {
+            id: "projdb".into(),
+            spec: McpServerSpec {
+                transport: Some(McpTransport::Stdio),
+                command: Some("npx".into()),
+                ..Default::default()
+            },
+            agents: vec!["claude".into()],
+            sources: vec!["~/.claude.json".into()],
+            local_only: true,
+        }],
+        hooks: vec![ImportedHook {
+            id: "local-check".into(),
+            spec: HookSpec {
+                kind: Some(HookKind::Command),
+                event: Some(HookEvent::PreToolUse),
+                command: Some("./local-check.sh".into()),
+                ..Default::default()
+            },
+            agents: vec!["claude".into()],
+            sources: vec![".claude/settings.local.json".into()],
+            local_only: true,
+        }],
+        skipped: Vec::new(),
+    });
+    app.modal = Some(ModalState::ImportPreview);
+    let screen = render_text(&app, 140, 40);
+    assert!(
+        screen.contains("local-only Claude item(s) will be written to shared skm.toml"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("mcp projdb [local-only → shared]"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("hook local-check [local-only → shared]"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn tui_refresh_reads_local_lock_for_local_git_skill() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let (bare, work) = create_bare_skill_repo(&root, "local-git-skill");
+    let v1 = git_success(&work, &["rev-parse", "HEAD"]);
+    let repo_url = format!("file://{}", toml_path(&bare));
+    let engine = Engine::open(env.paths.clone()).unwrap();
+    let mut plan = engine
+        .plan_add_source(
+            LedgerScope::Project,
+            Some(&env.ws),
+            &skm_core::engine::AddSourceOptions {
+                source: &repo_url,
+                skill_filter: Some("local-git-skill"),
+                skill_filters: &[],
+                all_skills: false,
+                ref_name: Some("main"),
+                local_override_file: true,
+                replace: false,
+            },
+        )
+        .unwrap();
+    engine
+        .preview_skill_add_plan(&mut plan, None, false)
+        .unwrap();
+    engine.apply_skill_add_plan(&plan, false).unwrap();
+    engine
+        .sync(
+            LedgerScope::Project,
+            Some(&env.ws),
+            &skm_core::engine::SyncOptions::default(),
+        )
+        .unwrap();
+    assert!(env.ws.join("skm.local.lock").is_file());
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    let row = app
+        .matrix_skill_rows()
+        .into_iter()
+        .find(|r| r.skill_id == "local-git-skill")
+        .expect("local git skill row");
+    assert_eq!(row.locked_commit.as_deref(), Some(v1.as_str()));
+    let detail = app.details.get("local-git-skill").expect("skill detail");
+    assert_eq!(detail.locked_commit.as_deref(), Some(v1.as_str()));
+    assert!(
+        detail
+            .skill_md_raw
+            .as_deref()
+            .is_some_and(|md| md.contains("# Remote v1")),
+        "{:?}",
+        detail.skill_md_raw
+    );
+}
+
+#[tokio::test]
 async fn tui_manifest_edit_waits_for_engine_operation_lock() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo test skill", "# Demo Body");
