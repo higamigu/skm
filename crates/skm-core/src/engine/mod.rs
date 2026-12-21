@@ -367,7 +367,7 @@ impl Diagnostic {
                 "Run `git rm --cached -r <path>` and commit skm.toml/skm.lock (plus local skill sources) instead.",
             ),
             "store_blob_drift" => Some(
-                "Run `skm fork <id>` to keep local edits in a local skill, then `skm sync --force` to restore the shared store from the locked revision.",
+                "Run `skm fork <id>` now, before any `skm sync`, to keep these edits; the next sync in any linked project restores the store copy.",
             ),
             _ => None,
         }
@@ -415,6 +415,8 @@ pub struct UpdateCheckItem {
     pub current_commit: Option<String>,
     pub latest_commit: String,
     pub has_update: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Readable content comparison for an available upstream Git update (`skm update --check --diff`
@@ -2763,9 +2765,6 @@ impl Engine {
                     continue;
                 }
             }
-            if entry.spec.pinned == Some(true) {
-                continue;
-            }
             let Some(source) = entry.spec.source.as_deref() else {
                 continue;
             };
@@ -2778,12 +2777,14 @@ impl Engine {
                 lockfile.find_skill(skill_id)
             }
             .and_then(|l| l.resolved_commit.clone());
-            let has_update = current.as_deref() != Some(latest.resolved_commit.as_str());
+            let pinned = entry.spec.pinned == Some(true);
+            let has_update = !pinned && current.as_deref() != Some(latest.resolved_commit.as_str());
             items.push(UpdateCheckItem {
                 skill_id: skill_id.clone(),
                 current_commit: current,
                 latest_commit: latest.resolved_commit,
                 has_update,
+                pinned,
             });
         }
         for (preset_id, spec) in &resolved.presets {
@@ -2805,6 +2806,7 @@ impl Engine {
                 current_commit: current,
                 latest_commit: latest.resolved_commit,
                 has_update,
+                pinned: false,
             });
         }
         Ok(items)
@@ -4130,6 +4132,7 @@ impl Engine {
         }
 
         // 2. Broken links, drifted managed copies, invalid SKILL.md, name mismatch (Skills only)
+        let mut seen_store_blobs: HashSet<PathBuf> = HashSet::new();
         for entry in ledger
             .entries
             .iter_mut()
@@ -4210,6 +4213,7 @@ impl Engine {
             }
 
             if let Some(blob) = &entry.store_path
+                && seen_store_blobs.insert(blob.clone())
                 && blob.is_dir()
                 && let Ok(actual) = hash_directory(blob)
                 && actual != entry.content_hash

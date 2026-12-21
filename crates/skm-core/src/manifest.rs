@@ -738,6 +738,9 @@ fn apply_skill_overlay(
         if overlay.registry.is_some() {
             existing.spec.registry = overlay.registry.clone();
         }
+        if overlay.pinned.is_some() {
+            existing.spec.pinned = overlay.pinned;
+        }
         // `link_mode` only affects local-path skills; overriding it on a shared git
         // skill must not move that skill's lock lookup to skm.local.lock.
         let link_mode_changes_origin = overlay.link_mode.is_some() && existing.spec.path.is_some();

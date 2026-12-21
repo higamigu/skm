@@ -2462,6 +2462,10 @@ subpath = "skills/remote"
     );
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(manifest.contains("pinned = true"), "{manifest}");
+    let pinned_ref = env.skm(ws.path(), &["update", "remote", "--ref", "v1"]);
+    assert_eq!(pinned_ref.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&pinned_ref.stderr);
+    assert!(err.contains("pinned"), "{err}");
     let unpin = env.skm(ws.path(), &["unpin", "remote"]);
     assert!(
         unpin.status.success(),
@@ -2470,6 +2474,31 @@ subpath = "skills/remote"
     );
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(!manifest.contains("pinned"), "{manifest}");
+}
+
+#[test]
+fn update_ref_bad_ref_does_not_rewrite_manifest() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let repo_parent = TempDir::new().unwrap();
+    let (bare, _) = create_multi_skill_bare_repo(repo_parent.path());
+    let source = toml_path(&bare);
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        format!(
+            "schema_version = 1\n[skills.alpha-skill]\nsource = \"{source}\"\nsubpath = \"skills/alpha-skill\"\nref = \"main\"\n"
+        ),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    let out = env.skm(
+        ws.path(),
+        &["update", "alpha-skill", "--ref", "does-not-exist"],
+    );
+    assert!(!out.status.success());
+    let after = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert_eq!(before, after, "bad ref must not rewrite skm.toml");
 }
 
 #[test]
