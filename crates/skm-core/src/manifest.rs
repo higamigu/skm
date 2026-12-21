@@ -241,6 +241,9 @@ pub struct McpServerSpec {
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
+    /// Optional project-local dotenv file for stdio servers, loaded at launch by `skm mcp exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
     #[serde(default)]
     pub agents: Option<AgentSelection>,
     #[serde(default)]
@@ -893,6 +896,9 @@ fn apply_mcp_overlay(
         if overlay.env.is_some() {
             existing.spec.env = overlay.env.clone();
         }
+        if overlay.env_file.is_some() {
+            existing.spec.env_file = overlay.env_file.clone();
+        }
         if let Some(agents) = &overlay.agents {
             existing.spec.agents = Some(agents.clone());
             existing.agents = agents.clone();
@@ -1530,6 +1536,11 @@ pub fn upsert_mcp_in_manifest(path: &Path, id: &str, spec: &McpServerSpec) -> Re
         entry["env"] = string_map_to_item(env);
     } else {
         entry.remove("env");
+    }
+    if let Some(env_file) = &spec.env_file {
+        entry["env_file"] = toml_edit::value(env_file.as_str());
+    } else {
+        entry.remove("env_file");
     }
     if let Some(agents) = &spec.agents {
         entry["agents"] = agent_selection_to_item(agents);

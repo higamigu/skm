@@ -329,6 +329,9 @@ impl Diagnostic {
             "unknown_agent" => "Unknown agent ID in config",
             "mcp_secret_literal" => "Raw secret found in MCP config",
             "mcp_missing_env" => "Missing environment variable for MCP server",
+            "mcp_env_file_missing" => "MCP env file not found",
+            "mcp_env_file_invalid" => "MCP env file could not be parsed",
+            "mcp_env_file_tracked" => "MCP env file is tracked by Git",
             "mcp_invalid_url" => "Invalid MCP server URL",
             "mcp_missing_command" => "MCP server command not found on PATH",
             "recipe_inline_untrusted" => "Untrusted inline hook recipe commands",
@@ -384,7 +387,16 @@ impl Diagnostic {
                 "Replace the hardcoded secret with an environment variable reference like ${API_TOKEN}.",
             ),
             "mcp_missing_env" => Some(
-                "Export the variable in your shell profile (for example ~/.zshrc) and restart your agent.",
+                "Export the variable globally (for example ~/.zshrc) or keep it project-local via the server's env_file (.env.local), direnv (project .envrc), a secret-manager wrapper (e.g. op run), or a wrapper script; then restart your agent.",
+            ),
+            "mcp_env_file_missing" => Some(
+                "Create the env_file with KEY=VALUE lines, or remove env_file from [mcp.<id>].",
+            ),
+            "mcp_env_file_invalid" => {
+                Some("Fix the env_file syntax: one KEY=VALUE per line, # comments allowed.")
+            }
+            "mcp_env_file_tracked" => Some(
+                "Run `git rm --cached <path>` so secrets stay untracked; skm adds env_file to the project Git exclude block on sync.",
             ),
             "mcp_invalid_url" => {
                 Some("Use a well-formed http:// or https:// URL without embedded credentials.")
@@ -1783,7 +1795,15 @@ impl Engine {
             && let Some(ws) = workspace_root
             && let Some(exclude_file) = resolve_git_exclude_file(ws, git_mode)?
         {
-            let entries = compute_desired_exclude_entries(ws, &ledger, &ops);
+            let mut env_file_entries = BTreeSet::new();
+            for entry in resolved.mcp.values() {
+                if let Some(raw) = entry.spec.env_file.as_deref()
+                    && let Some(rel) = crate::mcp_env::normalize_env_file_entry(raw)
+                {
+                    env_file_entries.insert(rel);
+                }
+            }
+            let entries = compute_desired_exclude_entries(ws, &ledger, &ops, &env_file_entries);
             let workspace_key = workspace_fence_key(ws);
             if fenced_exclude_needs_update(&exclude_file, &workspace_key, &entries)? {
                 ops.push(SyncOp::UpdateGitExclude {
@@ -4707,18 +4727,100 @@ impl Engine {
                         fixed: false,
                     });
                 }
-                for var in collect_mcp_env_refs(spec) {
-                    if std::env::var(&var).is_err() {
-                        diagnostics.push(Diagnostic {
-                            severity: DiagnosticSeverity::Warning,
-                            code: "mcp_missing_env".into(),
-                            message: format!(
-                                "MCP server '{mcp_id}' references unset environment variable ${{{var}}}"
-                            ),
+                let mut env_file_vars = BTreeMap::new();
+                if let Some(raw_env_file) = spec.env_file.as_deref() {
+                    match crate::mcp_env::resolve_env_file_path(
+                        sc,
+                        ws_opt,
+                        &self.paths.config_dir,
+                        raw_env_file,
+                    ) {
+                        Ok(env_file_path) => {
+                            if env_file_path.is_file() {
+                                match crate::mcp_env::parse_env_file(&env_file_path) {
+                                    Ok(vars) => {
+                                        env_file_vars = vars;
+                                        if sc == LedgerScope::Project
+                                            && let Some(ws) = ws_opt
+                                            && crate::config::find_git_root(ws).is_some()
+                                            && let Ok(rel) = env_file_path.strip_prefix(ws)
+                                        {
+                                            let tracked = std::process::Command::new("git")
+                                                .arg("-C")
+                                                .arg(ws)
+                                                .args(["ls-files", "--error-unmatch", "--"])
+                                                .arg(format!(":(literal){}", rel.display()))
+                                                .stdout(std::process::Stdio::null())
+                                                .stderr(std::process::Stdio::null())
+                                                .status()
+                                                .map(|status| status.success())
+                                                .unwrap_or(false);
+                                            if tracked {
+                                                diagnostics.push(Diagnostic {
+                                                    severity: DiagnosticSeverity::Warning,
+                                                    code: "mcp_env_file_tracked".into(),
+                                                    message: format!(
+                                                        "MCP server '{mcp_id}' env_file '{}' is tracked by Git; run `git rm --cached {}` and keep it ignored",
+                                                        env_file_path.display(),
+                                                        rel.display()
+                                                    ),
+                                                    path: Some(env_file_path.clone()),
+                                                    fixed: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(err) => diagnostics.push(Diagnostic {
+                                        severity: DiagnosticSeverity::Error,
+                                        code: "mcp_env_file_invalid".into(),
+                                        message: err
+                                            .to_string()
+                                            .lines()
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        path: Some(env_file_path),
+                                        fixed: false,
+                                    }),
+                                }
+                            } else {
+                                diagnostics.push(Diagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    code: "mcp_env_file_missing".into(),
+                                    message: format!(
+                                        "MCP server '{mcp_id}' env_file '{}' was not found at {}; create it with KEY=VALUE lines or remove env_file",
+                                        sanitize_remote_text(raw_env_file),
+                                        env_file_path.display()
+                                    ),
+                                    path: Some(env_file_path),
+                                    fixed: false,
+                                });
+                            }
+                        }
+                        Err(err) => diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: "mcp_env_file_invalid".into(),
+                            message: err
+                                .to_string()
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_string(),
                             path: Some(mpath.clone()),
                             fixed: false,
-                        });
+                        }),
                     }
+                }
+                for var in crate::mcp_env::missing_mcp_env_vars(spec, &env_file_vars) {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "mcp_missing_env".into(),
+                        message: format!(
+                            "MCP server '{mcp_id}' references unset environment variable ${{{var}}}"
+                        ),
+                        path: Some(mpath.clone()),
+                        fixed: false,
+                    });
                 }
             }
             for (hook_id, spec) in &m.hooks {
@@ -7075,7 +7177,17 @@ impl Engine {
         {
             let manifest = Manifest::load(&base_path)?;
             if let Some(exclude_file) = resolve_git_exclude_file(ws, manifest.project.git_mode)? {
-                let entries = compute_desired_exclude_entries(ws, &ledger, &[]);
+                let mut env_file_entries = BTreeSet::new();
+                for manifest in [Some(&base_m), local_m.as_ref()].into_iter().flatten() {
+                    for spec in manifest.mcp.values() {
+                        if let Some(raw) = spec.env_file.as_deref()
+                            && let Some(rel) = crate::mcp_env::normalize_env_file_entry(raw)
+                        {
+                            env_file_entries.insert(rel);
+                        }
+                    }
+                }
+                let entries = compute_desired_exclude_entries(ws, &ledger, &[], &env_file_entries);
                 let _ =
                     write_fenced_exclude_block(&exclude_file, &workspace_fence_key(ws), &entries);
             }
@@ -7711,6 +7823,7 @@ fn compute_desired_exclude_entries(
     workspace_root: &Path,
     ledger: &OwnershipLedger,
     ops: &[SyncOp],
+    extra_entries: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut targets: HashSet<PathBuf> = ledger
         .entries_for_scope(
@@ -7744,6 +7857,7 @@ fn compute_desired_exclude_entries(
                 .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         })
         .collect();
+    entries.extend(extra_entries.iter().cloned());
 
     if !entries.is_empty() || workspace_root.join("skm.local.toml").exists() {
         entries.push("skm.local.toml".to_string());

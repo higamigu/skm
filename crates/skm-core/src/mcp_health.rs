@@ -1,6 +1,5 @@
 use crate::adapters::mcp::{
-    collect_mcp_env_refs, expand_env_refs, extract_env_var_refs, hash_json_value, redact_mcp_url,
-    validate_mcp_spec,
+    expand_env_refs, extract_env_var_refs, hash_json_value, redact_mcp_url, validate_mcp_spec,
 };
 use crate::config::{AppPaths, atomic_write};
 use crate::error::Result;
@@ -277,10 +276,53 @@ pub fn check_mcp_server_health_in(
         );
     }
 
-    let missing_env: Vec<String> = collect_mcp_env_refs(spec)
-        .into_iter()
-        .filter(|name| std::env::var(name).is_err())
-        .collect();
+    let env_file_path = match spec.env_file.as_deref() {
+        Some(raw) => match working_dir {
+            Some(base) => match crate::mcp_env::resolve_env_file_path(
+                crate::ledger::LedgerScope::Project,
+                Some(base),
+                base,
+                raw,
+            ) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    return report(
+                        McpHealthStatus::Unhealthy,
+                        err.to_string()
+                            .lines()
+                            .next()
+                            .unwrap_or("invalid env_file")
+                            .to_string(),
+                    );
+                }
+            },
+            None => crate::mcp_env::validate_env_file_ref(raw)
+                .ok()
+                .map(|_| PathBuf::from(raw.trim())),
+        },
+        None => None,
+    };
+    let mut env_file_vars = BTreeMap::new();
+    let mut probe_env = BTreeMap::new();
+    if transport == McpTransport::Stdio {
+        match crate::mcp_env::build_mcp_stdio_probe_environment(spec, env_file_path.as_deref()) {
+            Ok((file_vars, child_env)) => {
+                env_file_vars = file_vars;
+                probe_env = child_env;
+            }
+            Err(err) => {
+                return report(
+                    McpHealthStatus::Unhealthy,
+                    err.to_string()
+                        .lines()
+                        .next()
+                        .unwrap_or("env_file is invalid")
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let missing_env: Vec<String> = crate::mcp_env::missing_mcp_env_vars(spec, &env_file_vars);
     let env_warning = (!missing_env.is_empty()).then(|| {
         format!(
             "missing environment variable(s): {}",
@@ -290,7 +332,10 @@ pub fn check_mcp_server_health_in(
 
     match transport {
         McpTransport::Stdio => {
-            let cmd = expand_env_refs(spec.command.as_deref().map(str::trim).unwrap_or_default());
+            let cmd = crate::mcp_env::expand_env_refs_lenient_with_lookup(
+                spec.command.as_deref().map(str::trim).unwrap_or_default(),
+                &probe_env,
+            );
             let candidate = match (working_dir, std::path::Path::new(&cmd)) {
                 (Some(base), rel)
                     if rel.is_relative() && (cmd.contains('/') || cmd.contains('\\')) =>
@@ -310,7 +355,7 @@ pub fn check_mcp_server_health_in(
                 };
                 return report(McpHealthStatus::Unhealthy, message);
             };
-            match probe_stdio_initialize(spec, &resolved_cmd, timeout, working_dir) {
+            match probe_stdio_initialize(spec, &resolved_cmd, timeout, working_dir, &probe_env) {
                 Ok(()) => match env_warning {
                     Some(warn) => report(
                         McpHealthStatus::Warning,
@@ -671,6 +716,7 @@ fn probe_stdio_initialize(
     resolved_cmd: &std::path::Path,
     timeout: Duration,
     working_dir: Option<&std::path::Path>,
+    probe_env: &BTreeMap<String, String>,
 ) -> std::result::Result<(), String> {
     let mut command = Command::new(resolved_cmd);
     if let Some(dir) = working_dir {
@@ -678,13 +724,13 @@ fn probe_stdio_initialize(
     }
     if let Some(args) = &spec.args {
         for arg in args {
-            command.arg(expand_env_refs(arg));
+            command.arg(crate::mcp_env::expand_env_refs_lenient_with_lookup(
+                arg, probe_env,
+            ));
         }
     }
-    if let Some(env) = &spec.env {
-        for (key, value) in env {
-            command.env(key, expand_env_refs(value));
-        }
+    for (key, value) in probe_env {
+        command.env(key, value);
     }
     command
         .stdin(Stdio::piped())
@@ -1471,6 +1517,40 @@ mod tests {
             ..Default::default()
         };
         let health = check_mcp_server_health("arg", &spec, Duration::from_secs(3));
+        assert_eq!(
+            health.status,
+            McpHealthStatus::Healthy,
+            "{}",
+            health.summary
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn check_mcp_health_loads_env_file_for_stdio_probe() {
+        use crate::manifest::{McpServerSpec, McpTransport};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("env-mcp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nIFS= read -r line || exit 1\nif [ \"$CLICKUP_API_KEY\" = \"from-file\" ]; then echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; else echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"missing env\"}}'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(tmp.path().join(".env.local"), "CLICKUP_API_KEY=from-file\n").unwrap();
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some(script.to_string_lossy().to_string()),
+            env: Some(BTreeMap::from([(
+                "CLICKUP_API_KEY".to_string(),
+                "${CLICKUP_API_KEY}".to_string(),
+            )])),
+            env_file: Some(".env.local".into()),
+            ..Default::default()
+        };
+        let health =
+            check_mcp_server_health_in("env-file", &spec, Duration::from_secs(3), Some(tmp.path()));
         assert_eq!(
             health.status,
             McpHealthStatus::Healthy,

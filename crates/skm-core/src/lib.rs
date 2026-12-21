@@ -8,6 +8,7 @@ pub mod git;
 pub mod import;
 pub mod ledger;
 pub mod manifest;
+pub mod mcp_env;
 pub mod mcp_health;
 pub mod recipes;
 pub mod registry;

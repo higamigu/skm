@@ -7,7 +7,7 @@ use crate::engine::plan::{
     ConflictReason, ConflictResolution, ManagedConfigRecord, PlanContext, SyncOp,
 };
 use crate::error::{Result, SkmError};
-use crate::ledger::{ArtifactKind, OwnershipLedger};
+use crate::ledger::{ArtifactKind, LedgerScope, OwnershipLedger};
 use crate::manifest::{AgentSelection, McpServerSpec, McpTransport, ResolvedManifest};
 use crate::store::validate_skill_id;
 use serde_json::{Map, Value as JsonValue};
@@ -310,6 +310,14 @@ fn redact_arg_value(value: &str, sensitive_flag: bool) -> String {
 pub fn validate_mcp_spec(mcp_id: &str, spec: &McpServerSpec) -> Result<()> {
     validate_skill_id(mcp_id)?;
     let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    if let Some(env_file) = &spec.env_file {
+        crate::mcp_env::validate_env_file_ref(env_file)?;
+        if transport != McpTransport::Stdio {
+            return Err(SkmError::InvalidArgument(format!(
+                "MCP server '{mcp_id}' sets env_file, but env_file is only supported for stdio servers because HTTP/SSE headers cannot use the `skm mcp exec` launcher"
+            )));
+        }
+    }
     match transport {
         McpTransport::Stdio => {
             if spec
@@ -651,6 +659,23 @@ pub fn collect_mcp_env_refs(spec: &McpServerSpec) -> Vec<String> {
         }
     }
     vars.into_iter().collect()
+}
+
+/// Returns the spec to render into agent configs. Servers with an `env_file` launch through
+/// `skm mcp exec <id>` so the dotenv values are loaded only into the server child process.
+pub fn mcp_render_spec(mcp_id: &str, spec: &McpServerSpec, scope: LedgerScope) -> McpServerSpec {
+    if spec.env_file.is_none() {
+        return spec.clone();
+    }
+    let mut rendered = spec.clone();
+    rendered.command = Some("skm".to_string());
+    let mut args = vec!["mcp".to_string(), "exec".to_string(), mcp_id.to_string()];
+    if scope == LedgerScope::Global {
+        args.push("--global".to_string());
+    }
+    rendered.args = Some(args);
+    rendered.env = None;
+    rendered
 }
 
 /// Projects a unified `McpServerSpec` into the JSON payload expected by the given agent adapter.
@@ -1117,6 +1142,7 @@ impl ArtifactAdapter for McpAdapter {
                 skipped_ids.insert(mcp_id.clone());
                 continue;
             }
+            let render_spec = mcp_render_spec(mcp_id, &entry.spec, ctx.scope);
 
             for agent in &all_sync_agents {
                 if !entry.agents.matches(agent.id()) {
@@ -1149,7 +1175,7 @@ impl ArtifactAdapter for McpAdapter {
                     .mcp_adapter_name_for_scope(ctx.scope)
                     .unwrap_or("standard_mcp");
                 let managed_key = encode_key_path(&[root_key, mcp_id]);
-                let rendered = match render_mcp_entry(&entry.spec, adapter_name) {
+                let rendered = match render_mcp_entry(&render_spec, adapter_name) {
                     Ok(r) => r,
                     Err(err) => {
                         ops.push(SyncOp::SkipConflict {
@@ -1821,5 +1847,44 @@ mod tests {
         let a: JsonValue = serde_json::from_str(r#"{"b":1,"a":{"y":2,"x":3}}"#).unwrap();
         let b: JsonValue = serde_json::from_str(r#"{"a":{"x":3,"y":2},"b":1}"#).unwrap();
         assert_eq!(hash_json_value(&a), hash_json_value(&b));
+    }
+    #[test]
+    fn env_file_stdio_renders_exec_launcher_and_rejects_remote_transports() {
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Stdio),
+            command: Some("npx".into()),
+            args: Some(vec!["-y".into(), "clickup-mcp-server".into()]),
+            env: Some(BTreeMap::from([(
+                "CLICKUP_API_KEY".to_string(),
+                "${CLICKUP_API_KEY}".to_string(),
+            )])),
+            env_file: Some(".env.local".into()),
+            ..Default::default()
+        };
+        validate_mcp_spec("clickup", &spec).unwrap();
+        let rendered_spec = mcp_render_spec("clickup", &spec, LedgerScope::Project);
+        let rendered = render_mcp_entry(&rendered_spec, "standard_mcp").unwrap();
+        assert_eq!(rendered["command"], "skm");
+        assert_eq!(
+            rendered["args"],
+            serde_json::json!(["mcp", "exec", "clickup"])
+        );
+        assert!(rendered.get("env").is_none());
+        let global = mcp_render_spec("clickup", &spec, LedgerScope::Global);
+        assert_eq!(
+            render_mcp_entry(&global, "standard_mcp").unwrap()["args"],
+            serde_json::json!(["mcp", "exec", "clickup", "--global"])
+        );
+
+        let remote = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://example.test/mcp".into()),
+            env_file: Some(".env.local".into()),
+            ..Default::default()
+        };
+        let err = validate_mcp_spec("remote", &remote)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only supported for stdio"), "{err}");
     }
 }
