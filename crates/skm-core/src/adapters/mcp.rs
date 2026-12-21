@@ -712,10 +712,10 @@ pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue
         "codex_toml_mcp" => render_codex_entry(spec, transport, &mut obj)?,
         // Grok Build `config.toml` and Zed `settings.json`: standard field names, no `type`.
         // Grok expands `${VAR}` itself; Zed receives the same `${VAR}` references.
-        // Windsurf `mcp_config.json` uses `${env:VAR}` interpolation.
-        "grok_toml_mcp" | "zed_mcp" | "windsurf_mcp" => {
-            render_plain_entry(spec, transport, &mut obj, adapter)
-        }
+        "grok_toml_mcp" | "zed_mcp" => render_plain_entry(spec, transport, &mut obj, adapter),
+        // Windsurf `mcp_config.json` uses `${env:VAR}` interpolation and `serverUrl` for
+        // remote servers.
+        "windsurf_mcp" => render_windsurf_entry(spec, transport, &mut obj, adapter),
         "copilot_mcp" => render_typed_entry(spec, transport, &mut obj, adapter, "local"),
         "vscode_mcp" => render_typed_entry(spec, transport, &mut obj, adapter, "stdio"),
         // Default: `standard_mcp` (Claude Code, Antigravity, custom JSON agents) and
@@ -816,6 +816,20 @@ fn render_plain_entry(
                 obj.insert("env".into(), fmt_map(env));
             }
         }
+    }
+}
+
+fn render_windsurf_entry(
+    spec: &McpServerSpec,
+    transport: McpTransport,
+    obj: &mut Map<String, JsonValue>,
+    adapter: &str,
+) {
+    render_plain_entry(spec, transport, obj, adapter);
+    if matches!(transport, McpTransport::Http | McpTransport::Sse)
+        && let Some(url) = obj.remove("url")
+    {
+        obj.insert("serverUrl".into(), url);
     }
 }
 
@@ -1695,6 +1709,19 @@ mod tests {
         assert_eq!(rendered["env"]["DATABASE_URL"], "${env:TEAM_DB_URL}");
         let rendered = render_mcp_entry(&spec, "windsurf_mcp").unwrap();
         assert_eq!(rendered["env"]["DATABASE_URL"], "${env:TEAM_DB_URL}");
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer ${TOKEN}".into());
+        let http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://mcp.example.com/mcp".into()),
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let rendered = render_mcp_entry(&http, "windsurf_mcp").unwrap();
+        assert_eq!(rendered["serverUrl"], "https://mcp.example.com/mcp");
+        assert!(rendered.get("url").is_none());
+        assert_eq!(rendered["headers"]["Authorization"], "Bearer ${env:TOKEN}");
     }
 
     #[test]
