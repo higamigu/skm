@@ -20,7 +20,7 @@ use skm_core::manifest::{
 };
 pub use skm_core::registry::RegistrySearchHit;
 use skm_core::registry::{RegistryEntry, RegistryManager};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
@@ -210,6 +210,7 @@ pub enum Command {
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
         resolutions: BTreeMap<ConflictKey, ConflictResolution>,
+        approved_recipe_hooks: BTreeSet<String>,
     },
     CheckUpdates {
         request_id: u64,
@@ -624,12 +625,14 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             scope,
             workspace_root,
             resolutions,
+            approved_recipe_hooks,
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
                 let opts = SyncOptions {
                     conflict_resolutions: resolutions,
+                    approved_recipe_hooks,
                     ..Default::default()
                 };
                 let report = engine

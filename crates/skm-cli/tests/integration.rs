@@ -4774,6 +4774,160 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
 }
 
 #[cfg(unix)]
+fn write_pending_inline_recipe(ws: &Path, hook_id: &str, marker: &Path) {
+    std::fs::write(
+        ws.join("skm.local.toml"),
+        format!(
+            r#"schema_version = 1
+[hooks.{hook_id}]
+kind = "recipe"
+binary = "sh"
+install_cmd = ["sh", "-c", "echo installed >> '{}'"]
+uninstall_cmd = ["sh", "-c", "true"]
+agents = ["claude"]
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn test_env_with_claude_only() -> TestEnv {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    env
+}
+
+#[cfg(unix)]
+#[test]
+fn add_requires_recipe_install_confirmation_before_auto_sync() {
+    let env = test_env_with_claude_only();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("pending-recipe.log");
+    write_pending_inline_recipe(ws.path(), "pendingtool", &marker);
+    let skill = ws.path().join("skills/news");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: news\ndescription: News skill\n---\n# News\n",
+    )
+    .unwrap();
+
+    let blocked = env.skm(ws.path(), &["add", &toml_path(&skill)]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(!marker.exists(), "recipe install ran during `skm add`");
+
+    let allowed = env.skm(ws.path(), &["add", &toml_path(&skill), "--yes"]);
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn update_requires_recipe_install_confirmation_before_auto_sync() {
+    let env = test_env_with_claude_only();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("pending-recipe.log");
+    write_pending_inline_recipe(ws.path(), "pendingtool", &marker);
+
+    let blocked = env.skm(ws.path(), &["update"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(!marker.exists(), "recipe install ran during `skm update`");
+
+    let allowed = env.skm(ws.path(), &["update", "--yes"]);
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_add_requires_recipe_install_confirmation_before_auto_sync() {
+    let env = test_env_with_claude_only();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("pending-recipe.log");
+    write_pending_inline_recipe(ws.path(), "pendingtool", &marker);
+
+    let blocked = env.skm(
+        ws.path(),
+        &["mcp", "add", "remote", "https://mcp.example.com/v1"],
+    );
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(!marker.exists(), "recipe install ran during `skm mcp add`");
+
+    let allowed = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "--yes",
+            "remote",
+            "https://mcp.example.com/v1",
+        ],
+    );
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_add_requires_recipe_install_confirmation_before_auto_sync() {
+    let env = test_env_with_claude_only();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("pending-recipe.log");
+    write_pending_inline_recipe(ws.path(), "pendingtool", &marker);
+
+    let blocked = env.skm(
+        ws.path(),
+        &[
+            "hooks",
+            "add",
+            "guard",
+            "-e",
+            "pre-tool-use",
+            "--",
+            "./scripts/guard.sh",
+        ],
+    );
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(
+        !marker.exists(),
+        "recipe install ran during `skm hooks add`"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn sync_confirmation_preview_does_not_execute_recipe_dry_run_cmd() {
     let env = TestEnv::new();
