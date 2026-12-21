@@ -1,0 +1,7 @@
+---
+description: Tests color mapping.
+mode: subagent
+color: "#008000"
+---
+# Palette
+Body.

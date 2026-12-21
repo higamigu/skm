@@ -1,0 +1,7 @@
+---
+name: model-persona
+description: Tests model handling.
+model: sonnet
+---
+# Model Persona
+Body.

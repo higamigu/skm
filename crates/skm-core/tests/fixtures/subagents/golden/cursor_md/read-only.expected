@@ -1,0 +1,7 @@
+---
+name: code-reviewer
+description: Reviews code for correctness.
+readonly: true
+---
+# Code Reviewer
+Report findings by severity.

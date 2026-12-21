@@ -1,0 +1,19 @@
+---
+description: Reviews code for correctness.
+mode: subagent
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "*"
+    effect: allow
+  - action: glob
+    resource: "*"
+    effect: allow
+  - action: grep
+    resource: "*"
+    effect: allow
+---
+# Code Reviewer
+Report findings by severity.

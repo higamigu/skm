@@ -1,0 +1,7 @@
+---
+name: unknown-color
+description: Tests unknown color.
+color: chartreuse
+---
+# Unknown Color
+Body.
