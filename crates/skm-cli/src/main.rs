@@ -8,7 +8,7 @@ use skm_core::adapters::mcp::{
 use skm_core::adapters::patcher::{ConfigFormat, patcher_for_format};
 use skm_core::agents::{AgentState, ResolvedAgent, probe_agents};
 use skm_core::config::{
-    AppPaths, GlobalConfig, RegistrySourceConfig, find_git_root, find_workspace_root,
+    AppPaths, GlobalConfig, RegistrySourceConfig, atomic_write, find_git_root, find_workspace_root,
     validate_registry_provider,
 };
 use skm_core::engine::plan::{RecipeAction, SyncOp};
@@ -4964,6 +4964,26 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
     out
 }
 
+struct ManifestRollback {
+    path: PathBuf,
+    original: Vec<u8>,
+    armed: bool,
+}
+
+impl ManifestRollback {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ManifestRollback {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = atomic_write(&self.path, &self.original);
+        }
+    }
+}
+
 fn run_update_command(
     paths: AppPaths,
     workspace_root: Option<std::path::PathBuf>,
@@ -4978,6 +4998,8 @@ fn run_update_command(
     let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
     let multi_scope = scopes.len() > 1;
 
+    let mut ref_rollback: Option<ManifestRollback> = None;
+    let mut ref_change_message: Option<String> = None;
     if let Some(ref_name) = args.ref_name.as_deref() {
         let Some(target_id) = args.id.as_deref() else {
             return Err(SkmError::InvalidArgument(
@@ -4995,22 +5017,41 @@ fn run_update_command(
             ));
         }
         let scope = scopes[0];
-        let manifest_path = match scope {
-            LedgerScope::Global => engine.paths.global_manifest_file(),
-            LedgerScope::Project => workspace_root
-                .as_ref()
-                .map(|ws| ws.join("skm.toml"))
-                .ok_or_else(|| {
+        let (manifest_path, local_path) = match scope {
+            LedgerScope::Global => (
+                engine.paths.global_manifest_file(),
+                engine.paths.global_local_manifest_file(),
+            ),
+            LedgerScope::Project => {
+                let ws = workspace_root.as_ref().ok_or_else(|| {
                     SkmError::InvalidArgument("project scope requires a workspace".into())
-                })?,
+                })?;
+                (ws.join("skm.toml"), ws.join("skm.local.toml"))
+            }
         };
         let manifest = Manifest::load(&manifest_path)?;
+        let local_manifest = Manifest::load(&local_path).ok();
+        let local_spec = local_manifest
+            .as_ref()
+            .and_then(|m| m.skills.get(target_id));
         let Some(spec) = manifest.skills.get(target_id) else {
+            if local_spec.is_some() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "skill '{target_id}' is defined in {}; edit the local manifest directly",
+                    local_path.display()
+                )));
+            }
             return Err(SkmError::UnknownSkill(target_id.to_string()));
         };
-        if spec.pinned == Some(true) {
+        if spec.pinned == Some(true) || local_spec.and_then(|s| s.pinned) == Some(true) {
             return Err(SkmError::InvalidArgument(format!(
-                "skill '{target_id}' is pinned; run `skm unpin {target_id}` first"
+                "skill '{target_id}' is pinned; unpin it first"
+            )));
+        }
+        if local_spec.and_then(|s| s.ref_name.as_ref()).is_some() {
+            return Err(SkmError::InvalidArgument(format!(
+                "skill '{target_id}' has a ref override in {}; edit the local manifest directly",
+                local_path.display()
             )));
         }
         let Some(source) = spec.source.as_deref() else {
@@ -5023,18 +5064,17 @@ fn run_update_command(
         engine
             .git
             .ensure_commit(source, Some(ref_name), None, true)?;
+        let original = std::fs::read(&manifest_path)?;
         set_skill_ref_in_manifest(&manifest_path, target_id, ref_name)?;
-        if args.json {
-            eprintln!(
-                "Set ref for '{target_id}' to '{ref_name}' in {}",
-                manifest_path.display()
-            );
-        } else {
-            println!(
-                "Set ref for '{target_id}' to '{ref_name}' in {}",
-                manifest_path.display()
-            );
-        }
+        ref_rollback = Some(ManifestRollback {
+            path: manifest_path.clone(),
+            original,
+            armed: true,
+        });
+        ref_change_message = Some(format!(
+            "Set ref for '{target_id}' to '{ref_name}' in {}",
+            manifest_path.display()
+        ));
     }
 
     if args.check {
@@ -5287,6 +5327,18 @@ fn run_update_command(
     } else {
         for r in &reports {
             print_sync_human(r);
+        }
+    }
+    if !has_conflicts {
+        if let Some(rollback) = ref_rollback.as_mut() {
+            rollback.disarm();
+        }
+        if let Some(message) = ref_change_message {
+            if args.json {
+                eprintln!("{message}");
+            } else {
+                println!("{message}");
+            }
         }
     }
     Ok(if has_conflicts { 2 } else { 0 })
