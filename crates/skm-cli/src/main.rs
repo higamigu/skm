@@ -6994,7 +6994,9 @@ fn dir_matches_env_override(var: &str, dir: &Path) -> bool {
 /// files, or is empty (nothing to lose). Default skm directories are not required to carry
 /// these; they are already trusted by their OS-standard location.
 fn uninstall_dir_looks_skm_owned(kind: UninstallDirKind, dir: &Path) -> bool {
-    if dir.join(".skm-owned").is_file() {
+    if std::fs::symlink_metadata(dir.join(".skm-owned"))
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
         return true;
     }
     if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none()) {
@@ -9429,6 +9431,9 @@ mod tests {
         assert!(err.contains("SKM_DATA_DIR"), "{err}");
         assert!(err.contains("skm-owned"), "{err}");
 
+        std::fs::write(paths.data_dir.join("state.json"), "{}").unwrap();
+        assert!(validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Data)).is_ok());
+
         std::fs::write(paths.data_dir.join(".skm-owned"), "").unwrap();
         assert!(validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Data)).is_ok());
 
@@ -9452,5 +9457,9 @@ mod tests {
             validate_uninstall_dirs_impl(&empty_paths, &overridden(UninstallDirKind::Cache))
                 .is_ok()
         );
+        let empty_kinds = [UninstallDirKind::Config, UninstallDirKind::Data];
+        std::fs::create_dir_all(&empty_paths.config_dir).unwrap();
+        std::fs::create_dir_all(&empty_paths.data_dir).unwrap();
+        assert!(validate_uninstall_dirs_impl(&empty_paths, &empty_kinds).is_ok());
     }
 }
