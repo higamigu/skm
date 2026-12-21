@@ -3,6 +3,7 @@ use crate::error::{Result, SkmError};
 use crate::manifest::GitMode;
 use crate::store::validate_subpath;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,6 +114,17 @@ pub struct FileChange {
 /// Derives a web comparison URL (GitHub or GitLab) between two commits when `source` refers
 /// to a supported hosted repository. Returns `None` for local paths, `file://`, or custom hosts.
 pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) -> Option<String> {
+    upstream_compare_url_with_hosts(source, old_commit, new_commit, &BTreeMap::new())
+}
+
+/// Like [`upstream_compare_url`], but consults `compare_urls` for self-hosted hosts first.
+/// Values can be `github`, `gitlab`, or a template using `{host}`, `{repo}`, `{old}`, `{new}`.
+pub fn upstream_compare_url_with_hosts(
+    source: &str,
+    old_commit: &str,
+    new_commit: &str,
+    compare_urls: &BTreeMap<String, String>,
+) -> Option<String> {
     let old = old_commit.trim();
     let new = new_commit.trim();
     if old.is_empty()
@@ -142,6 +154,10 @@ pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) ->
         normalized
     };
     let raw = stripped.trim().trim_end_matches('/');
+
+    if let Some(url) = custom_compare_url(raw, old, new, compare_urls) {
+        return Some(url);
+    }
 
     // Normalize common GitHub/GitLab forms.
     if let Some(rest) = raw
@@ -183,6 +199,102 @@ pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) ->
         return None;
     }
 
+    None
+}
+
+fn custom_compare_url(
+    raw: &str,
+    old: &str,
+    new: &str,
+    compare_urls: &BTreeMap<String, String>,
+) -> Option<String> {
+    if compare_urls.is_empty() {
+        return None;
+    }
+    let (authority, repo) = split_remote_host_repo(raw)?;
+    let template = lookup_compare_template(compare_urls, &authority)?;
+    let template = template.trim();
+    if template.is_empty() {
+        return None;
+    }
+    if template.eq_ignore_ascii_case("github") {
+        return Some(format!("https://{authority}/{repo}/compare/{old}..{new}"));
+    }
+    if template.eq_ignore_ascii_case("gitlab") {
+        return Some(format!(
+            "https://{authority}/{repo}/-/compare/{old}...{new}"
+        ));
+    }
+    if !template.contains("{old}") || !template.contains("{new}") {
+        return None;
+    }
+    Some(
+        template
+            .replace("{host}", &authority)
+            .replace("{repo}", &repo)
+            .replace("{old}", old)
+            .replace("{new}", new),
+    )
+}
+
+fn split_remote_host_repo(raw: &str) -> Option<(String, String)> {
+    let (authority, path) = if let Some(scheme_end) = raw.find("://") {
+        let after = &raw[scheme_end + 3..];
+        let (authority, path) = after.split_once('/')?;
+        (authority, path)
+    } else {
+        let (left, right) = raw.split_once(':')?;
+        let host = left.rsplit('@').next().unwrap_or(left);
+        // Avoid treating a Windows drive letter (C:\...) as a host.
+        if host.len() == 1 && host.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        (host, right)
+    };
+    let authority = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .trim()
+        .to_string();
+    if authority.is_empty() {
+        return None;
+    }
+    let mut repo_path = path.trim_matches('/').to_string();
+    if let Some((lhs, _)) = repo_path.split_once("/-/") {
+        repo_path = lhs.to_string();
+    }
+    let repo = repo_path
+        .trim_end_matches(".git")
+        .trim_matches('/')
+        .to_string();
+    if repo.is_empty() {
+        return None;
+    }
+    let segs: Vec<&str> = repo.split('/').collect();
+    if segs.len() < 2 || !segs.iter().all(|s| is_valid_repo_segment(s)) {
+        return None;
+    }
+    Some((authority, repo))
+}
+
+fn lookup_compare_template<'a>(
+    compare_urls: &'a BTreeMap<String, String>,
+    authority: &str,
+) -> Option<&'a str> {
+    if let Some((_, value)) = compare_urls
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(authority))
+    {
+        return Some(value.as_str());
+    }
+    if let Some((host, _port)) = authority.rsplit_once(':')
+        && let Some((_, value)) = compare_urls
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(host))
+    {
+        return Some(value.as_str());
+    }
     None
 }
 
@@ -2672,6 +2784,77 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         );
         assert_eq!(
             upstream_compare_url("https://git.internal.corp/team/skills.git", old, new),
+            None
+        );
+    }
+
+    #[test]
+    fn upstream_compare_url_with_hosts_supports_enterprise_kinds_and_templates() {
+        let old = "1111111111111111111111111111111111111111";
+        let new = "2222222222222222222222222222222222222222";
+        let mut hosts = BTreeMap::new();
+        hosts.insert("github.enterprise.test".to_string(), "github".to_string());
+        hosts.insert("gitlab.internal.test".to_string(), "gitlab".to_string());
+        hosts.insert(
+            "git.custom.test".to_string(),
+            "https://code.custom.test/{repo}/diff/{old}..{new}?host={host}".to_string(),
+        );
+
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "https://github.enterprise.test/acme/skills.git",
+                old,
+                new,
+                &hosts,
+            )
+            .as_deref(),
+            Some(
+                "https://github.enterprise.test/acme/skills/compare/1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "git@gitlab.internal.test:grp/sub/skills.git",
+                old,
+                new,
+                &hosts,
+            )
+            .as_deref(),
+            Some(
+                "https://gitlab.internal.test/grp/sub/skills/-/compare/1111111111111111111111111111111111111111...2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "ssh://git@git.custom.test/team/skills.git",
+                old,
+                new,
+                &hosts,
+            )
+            .as_deref(),
+            Some(
+                "https://code.custom.test/team/skills/diff/1111111111111111111111111111111111111111..2222222222222222222222222222222222222222?host=git.custom.test"
+            )
+        );
+        // Case-insensitive host match and host:port fallback.
+        hosts.insert("GIT.PORT.TEST".to_string(), "github".to_string());
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "https://git.port.test:8443/team/skills",
+                "aaaa111",
+                "bbbb222",
+                &hosts,
+            )
+            .as_deref(),
+            Some("https://git.port.test:8443/team/skills/compare/aaaa111..bbbb222")
+        );
+        // Invalid templates are ignored rather than producing broken links.
+        hosts.insert(
+            "bad.test".to_string(),
+            "https://bad.test/{repo}".to_string(),
+        );
+        assert_eq!(
+            upstream_compare_url_with_hosts("https://bad.test/team/skills", old, new, &hosts),
             None
         );
     }
