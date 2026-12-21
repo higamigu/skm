@@ -466,6 +466,11 @@ fn format_sync_progress(event: &SyncProgress) -> String {
             total,
             skill_id,
         } => format!("Materializing skills ({index}/{total}): {skill_id}..."),
+        SyncProgress::MaterializingSubagent {
+            index,
+            total,
+            subagent_id,
+        } => format!("Materializing subagents ({index}/{total}): {subagent_id}..."),
         SyncProgress::ApplyingOps { total } => format!("Applying {total} change(s)..."),
     }
 }
