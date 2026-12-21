@@ -2374,6 +2374,58 @@ agents = ["claude"]
 }
 
 #[test]
+fn uninstall_skips_modified_managed_copy_until_forced() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    assert!(env.skm(ws.path(), &["sync"]).status.success());
+    let target = ws.path().join(".claude/skills/demo/SKILL.md");
+    std::fs::write(&target, "locally edited").unwrap();
+
+    let out = env.skm(ws.path(), &["uninstall", "--yes"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(target.is_file());
+    assert!(env.data_dir.exists());
+
+    let forced = env.skm(ws.path(), &["uninstall", "--yes", "--force"]);
+    assert!(
+        forced.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(!ws.path().join(".claude/skills/demo").exists());
+    assert!(!env.data_dir.exists());
+}
+
+#[test]
 fn uninstall_keep_files_clears_ledger_but_preserves_skm_dirs() {
     let env = TestEnv::new();
     env.write_config(
