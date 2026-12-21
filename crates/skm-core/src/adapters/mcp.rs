@@ -883,8 +883,41 @@ fn render_codex_entry(
     Ok(())
 }
 
+fn canonical_json_string(val: &JsonValue) -> String {
+    match val {
+        JsonValue::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (idx, key) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(*key).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_string(&map[*key]));
+            }
+            out.push('}');
+            out
+        }
+        JsonValue::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Hashes a JSON value independent of object key insertion order.
 pub fn hash_json_value(val: &JsonValue) -> String {
-    let canonical = serde_json::to_string(val).unwrap_or_default();
+    let canonical = canonical_json_string(val);
     format!("blake3:{}", blake3::hash(canonical.as_bytes()).to_hex())
 }
 
@@ -1569,5 +1602,12 @@ mod tests {
         assert_eq!(rendered["bearer_token_env_var"], "API_TOKEN");
         assert_eq!(rendered["env_http_headers"]["X-Team"], "TEAM_ID");
         assert_eq!(rendered["http_headers"]["X-Static"], "v1");
+    }
+
+    #[test]
+    fn hash_json_value_is_independent_of_object_key_order() {
+        let a: JsonValue = serde_json::from_str(r#"{"b":1,"a":{"y":2,"x":3}}"#).unwrap();
+        let b: JsonValue = serde_json::from_str(r#"{"a":{"x":3,"y":2},"b":1}"#).unwrap();
+        assert_eq!(hash_json_value(&a), hash_json_value(&b));
     }
 }

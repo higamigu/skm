@@ -373,6 +373,31 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Writes `bytes` atomically, following symlinks to their target and preserving existing Unix
+/// file permissions so config rewrites never replace a symlink or reset its mode.
+pub fn atomic_write_preserving_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
+    let write_target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&write_target)
+            .ok()
+            .map(|m| m.permissions().mode())
+    };
+    atomic_write(&write_target, bytes)?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&write_target, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 /// Expands `~`, `$VAR`, `${VAR}`, and `%VAR%` consistently across OSes.
 pub fn expand_path(raw: &str) -> PathBuf {
     // Expand %VAR% (Windows style) with single-pass cursor scan

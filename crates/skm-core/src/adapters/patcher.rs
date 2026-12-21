@@ -1,5 +1,5 @@
 use crate::adapters::{ConfigPatcher, FileDiff, PatchOp};
-use crate::config::atomic_write;
+use crate::config::atomic_write_preserving_metadata;
 use crate::error::{Result, SkmError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -275,7 +275,7 @@ impl ConfigPatcher for TomlConfigPatcher {
         if diff.before == diff.after && file.exists() {
             return Ok(());
         }
-        atomic_write(file, diff.after.as_bytes())
+        atomic_write_preserving_metadata(file, diff.after.as_bytes())
     }
 }
 
@@ -564,7 +564,7 @@ impl ConfigPatcher for JsoncConfigPatcher {
         if diff.before == diff.after && file.exists() {
             return Ok(());
         }
-        atomic_write(file, diff.after.as_bytes())
+        atomic_write_preserving_metadata(file, diff.after.as_bytes())
     }
 }
 
@@ -2445,5 +2445,60 @@ args = ["srv.py"]
             decode_key_path(&dotted).unwrap(),
             vec!["mcpServers", "my.server"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_patcher_preserves_symlinks_and_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("real.json");
+        let link = tmp.path().join("linked.json");
+        std::fs::write(&target, "{\n  \"existing\": true\n}\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let patcher = JsoncConfigPatcher::json();
+        let diff = patcher
+            .plan_patch(
+                &link,
+                &[PatchOp::SetKey {
+                    key: "added".into(),
+                    value_json: json!({"value": 1}).to_string(),
+                }],
+            )
+            .unwrap();
+        patcher.apply_patch(&link, &diff).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "patched symlink must stay a symlink"
+        );
+        let parsed: JsonValue =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed["added"]["value"], 1);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "target permissions must be preserved");
+
+        // Regular files also keep their permissions.
+        let regular = tmp.path().join("regular.json");
+        std::fs::write(&regular, "{\n  \"existing\": true\n}\n").unwrap();
+        std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let diff = patcher
+            .plan_patch(
+                &regular,
+                &[PatchOp::SetKey {
+                    key: "added".into(),
+                    value_json: json!(true).to_string(),
+                }],
+            )
+            .unwrap();
+        patcher.apply_patch(&regular, &diff).unwrap();
+        let mode = std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "regular file permissions must be preserved");
     }
 }
