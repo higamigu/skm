@@ -7,7 +7,7 @@ use crate::error::{Result, SkmError};
 use crate::ledger::{ArtifactKind, DeployedStrategy, OwnershipLedger};
 use crate::manifest::{GitMode, ResolvedManifest};
 use crate::store::{hash_single_file_entry, validate_skill_id};
-use crate::subagents::RENDERER_VERSION;
+use crate::subagents::{RENDERER_VERSION, is_format_implemented};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -77,6 +77,22 @@ impl ArtifactAdapter for SubagentAdapter {
                     }
                     continue;
                 };
+                if !is_format_implemented(subagents_cfg.format) {
+                    if agent_selected {
+                        ops.push(SyncOp::Notice {
+                            artifact_kind: ArtifactKind::Subagent,
+                            artifact_id: subagent_id.clone(),
+                            agent_id: agent.id().to_string(),
+                            code: "unsupported_format".into(),
+                            message: format!(
+                                "{} does not support subagent format '{}' yet",
+                                agent.id(),
+                                subagents_cfg.format.as_str()
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 let Some(rendered) = renders.get(&subagents_cfg.format) else {
                     return Err(SkmError::InvalidArgument(format!(
                         "rendered subagent '{}' is missing format '{}'",
@@ -101,20 +117,32 @@ impl ArtifactAdapter for SubagentAdapter {
                         });
                     }
                 }
-                desired_buckets
-                    .entry(target_path)
-                    .and_modify(|bucket| {
-                        if !bucket.agent_ids.iter().any(|id| id == agent.id()) {
-                            bucket.agent_ids.push(agent.id().to_string());
-                        }
-                        bucket.supports_symlinks &= subagents_cfg.supports_symlinks;
-                    })
-                    .or_insert_with(|| DesiredSubagentBucket {
-                        artifact_id: subagent_id.clone(),
-                        format: subagents_cfg.format,
-                        agent_ids: vec![agent.id().to_string()],
-                        supports_symlinks: subagents_cfg.supports_symlinks,
-                    });
+                if let Some(bucket) = desired_buckets.get_mut(&target_path) {
+                    if bucket.artifact_id != *subagent_id || bucket.format != subagents_cfg.format {
+                        return Err(SkmError::InvalidArgument(format!(
+                            "subagent target {} is claimed by both '{}' ({}) and '{}' ({})",
+                            target_path.display(),
+                            bucket.artifact_id,
+                            bucket.format.as_str(),
+                            subagent_id,
+                            subagents_cfg.format.as_str()
+                        )));
+                    }
+                    if !bucket.agent_ids.iter().any(|id| id == agent.id()) {
+                        bucket.agent_ids.push(agent.id().to_string());
+                    }
+                    bucket.supports_symlinks &= subagents_cfg.supports_symlinks;
+                } else {
+                    desired_buckets.insert(
+                        target_path,
+                        DesiredSubagentBucket {
+                            artifact_id: subagent_id.clone(),
+                            format: subagents_cfg.format,
+                            agent_ids: vec![agent.id().to_string()],
+                            supports_symlinks: subagents_cfg.supports_symlinks,
+                        },
+                    );
+                }
             }
         }
 
