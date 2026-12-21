@@ -5005,14 +5005,36 @@ fn run_update_command(
                 })?,
         };
         let manifest = Manifest::load(&manifest_path)?;
-        if !manifest.skills.contains_key(target_id) {
+        let Some(spec) = manifest.skills.get(target_id) else {
             return Err(SkmError::UnknownSkill(target_id.to_string()));
+        };
+        if spec.pinned == Some(true) {
+            return Err(SkmError::InvalidArgument(format!(
+                "skill '{target_id}' is pinned; run `skm unpin {target_id}` first"
+            )));
         }
+        let Some(source) = spec.source.as_deref() else {
+            return Err(SkmError::InvalidArgument(format!(
+                "skill '{target_id}' is not Git-sourced; `--ref` only applies to Git skills"
+            )));
+        };
+        // Validate/fetch the requested ref before mutating the manifest so a typo never
+        // leaves the project with an unusable ref.
+        engine
+            .git
+            .ensure_commit(source, Some(ref_name), None, true)?;
         set_skill_ref_in_manifest(&manifest_path, target_id, ref_name)?;
-        println!(
-            "Set ref for '{target_id}' to '{ref_name}' in {}",
-            manifest_path.display()
-        );
+        if args.json {
+            eprintln!(
+                "Set ref for '{target_id}' to '{ref_name}' in {}",
+                manifest_path.display()
+            );
+        } else {
+            println!(
+                "Set ref for '{target_id}' to '{ref_name}' in {}",
+                manifest_path.display()
+            );
+        }
     }
 
     if args.check {
@@ -5122,7 +5144,9 @@ fn run_update_command(
                     .map(|s| s.chars().take(7).collect())
                     .unwrap_or_else(|| "unlocked".to_string());
                 let latest: String = item.latest_commit.chars().take(7).collect();
-                let marker = if item.has_update {
+                let marker = if item.pinned {
+                    ansi.cyan("pinned (skipped)")
+                } else if item.has_update {
                     ansi.yellow("↑ update")
                 } else {
                     ansi.green("up-to-date")
