@@ -7,7 +7,10 @@ use skm_core::adapters::mcp::{
 };
 use skm_core::adapters::patcher::{ConfigFormat, patcher_for_format};
 use skm_core::agents::{AgentState, ResolvedAgent, probe_agents};
-use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
+use skm_core::config::{
+    AppPaths, GlobalConfig, RegistrySourceConfig, find_git_root, find_workspace_root,
+    validate_registry_provider,
+};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill, Engine, HookCellStatus,
@@ -21,8 +24,9 @@ use skm_core::import::{
 };
 use skm_core::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
 use skm_core::manifest::{
-    AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
-    PresetSpec, derive_preset_id,
+    AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, Manifest, McpServerSpec,
+    McpTransport, PresetSpec, SkillSpec, derive_preset_id, remove_preset_from_manifest,
+    upsert_skill_in_manifest,
 };
 use skm_core::mcp_health::{
     McpHealthReport, check_mcp_server_health_in, clear_stale_mcp_health_entries,
@@ -677,6 +681,84 @@ enum McpCommands {
 }
 
 #[derive(Subcommand, Debug)]
+enum RegistryCommands {
+    /// List configured registry sources and the public community index status
+    #[command(visible_alias = "ls")]
+    List {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a registry source to config.toml
+    Add {
+        /// Registry source ID (e.g. company)
+        id: String,
+        /// Registry provider (skills_sh, static, static_git)
+        #[arg(long)]
+        provider: String,
+        /// Catalog URL or local path
+        #[arg(long)]
+        url: String,
+        /// Git ref for Git-backed catalogs
+        #[arg(long = "ref")]
+        ref_name: Option<String>,
+        /// Add the source disabled
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Remove a registry source from config.toml
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Registry source ID
+        id: String,
+    },
+    /// Enable a registry source
+    Enable {
+        /// Registry source ID
+        id: String,
+    },
+    /// Disable a registry source
+    Disable {
+        /// Registry source ID
+        id: String,
+    },
+    /// Enable or disable the public community index (on|off)
+    Public {
+        /// on or off
+        state: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PresetCommands {
+    /// List installed preset bundles
+    #[command(visible_alias = "ls")]
+    List {
+        /// Target scope (default: project if inside one, else global)
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an installed preset bundle from the manifest and unlink its skills
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Preset ID
+        id: String,
+        /// Remove from global skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum HookCommands {
     /// List configured hooks (recipes and native command hooks)
     #[command(visible_alias = "ls")]
@@ -1179,6 +1261,27 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
+    },
+    /// Scaffold a new local skill with valid SKILL.md frontmatter
+    New {
+        /// Skill ID (folder name)
+        name: String,
+        /// Create under the global manifest/local-skills directory
+        #[arg(short, long)]
+        global: bool,
+        /// Update the manifest and scaffold files without syncing
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Manage skill registry sources in config.toml
+    Registry {
+        #[command(subcommand)]
+        action: RegistryCommands,
+    },
+    /// List or remove installed preset bundles
+    Preset {
+        #[command(subcommand)]
+        action: PresetCommands,
     },
     /// Manage external hook recipes and declarative native command hooks
     Hooks {
@@ -3035,6 +3138,15 @@ fn run_sync_command(
                     Ok(0)
                 }
             }
+        }
+        Commands::New {
+            name,
+            global,
+            no_sync,
+        } => run_new_command(&paths, workspace_root.as_deref(), &name, global, no_sync),
+        Commands::Registry { action } => run_registry_command(&paths, action),
+        Commands::Preset { action } => {
+            run_preset_command(&paths, workspace_root.as_deref(), action)
         }
         Commands::Hooks { action } => {
             let engine = Engine::open(paths)?;
@@ -5634,6 +5746,337 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
         }
     }
     out
+}
+
+fn validate_registry_source_id(id: &str) -> Result<()> {
+    let id = id.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(SkmError::InvalidArgument(format!(
+            "invalid registry source ID '{id}': use letters, digits, '-' or '_'"
+        )));
+    }
+    Ok(())
+}
+
+fn set_registry_source_enabled(
+    config: &mut GlobalConfig,
+    paths: &AppPaths,
+    id: &str,
+    enable: bool,
+) -> Result<()> {
+    let id = id.trim();
+    let Some(source) = config.registries.sources.iter_mut().find(|s| s.id == id) else {
+        return Err(SkmError::InvalidArgument(format!(
+            "unknown registry source '{id}'"
+        )));
+    };
+    source.enabled = enable;
+    config.save(paths)?;
+    println!(
+        "Registry source '{id}' {}.",
+        if enable { "enabled" } else { "disabled" }
+    );
+    Ok(())
+}
+
+fn run_registry_command(paths: &AppPaths, action: RegistryCommands) -> Result<i32> {
+    let mut config = GlobalConfig::load(paths)?;
+    let config_path = paths.config_file();
+    match action {
+        RegistryCommands::List { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&config.registries)
+                        .map_err(|e| SkmError::Other(e.into()))?
+                );
+            } else {
+                println!(
+                    "Public community index: {}",
+                    if config.registries.enable_public {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                println!(
+                    "{:<16} {:<12} {:<8} {:<44} REF",
+                    "ID", "PROVIDER", "ENABLED", "URL"
+                );
+                for source in &config.registries.sources {
+                    println!(
+                        "{:<16} {:<12} {:<8} {:<44} {}",
+                        source.id,
+                        source.provider,
+                        if source.enabled { "yes" } else { "no" },
+                        source.url,
+                        source.ref_name.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        RegistryCommands::Add {
+            id,
+            provider,
+            url,
+            ref_name,
+            disabled,
+        } => {
+            let id = id.trim();
+            validate_registry_source_id(id)?;
+            if config.registries.sources.iter().any(|s| s.id == id) {
+                return Err(SkmError::InvalidArgument(format!(
+                    "registry source '{id}' already exists; use enable/disable or remove it first"
+                )));
+            }
+            let provider = provider.trim();
+            validate_registry_provider(provider, id, Some(&config_path))?;
+            let url = url.trim();
+            if url.is_empty() {
+                return Err(SkmError::InvalidArgument(
+                    "registry URL cannot be empty".into(),
+                ));
+            }
+            config.registries.sources.push(RegistrySourceConfig {
+                id: id.to_string(),
+                provider: provider.to_string(),
+                url: url.to_string(),
+                ref_name: ref_name
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty()),
+                enabled: !disabled,
+            });
+            config.save(paths)?;
+            println!("Added registry source '{id}' ({provider}); run `skm search` to query it.");
+        }
+        RegistryCommands::Remove { id } => {
+            let id = id.trim();
+            let before = config.registries.sources.len();
+            config.registries.sources.retain(|s| s.id != id);
+            if config.registries.sources.len() == before {
+                return Err(SkmError::InvalidArgument(format!(
+                    "unknown registry source '{id}'"
+                )));
+            }
+            config.save(paths)?;
+            println!("Removed registry source '{id}'.");
+        }
+        RegistryCommands::Enable { id } => {
+            set_registry_source_enabled(&mut config, paths, &id, true)?;
+        }
+        RegistryCommands::Disable { id } => {
+            set_registry_source_enabled(&mut config, paths, &id, false)?;
+        }
+        RegistryCommands::Public { state } => {
+            let value = state.trim().to_ascii_lowercase();
+            let enabled = match value.as_str() {
+                "on" | "true" | "1" | "enable" | "enabled" => true,
+                "off" | "false" | "0" | "disable" | "disabled" => false,
+                _ => {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "invalid public index state '{state}': use 'on' or 'off'"
+                    )));
+                }
+            };
+            config.registries.enable_public = enabled;
+            config.save(paths)?;
+            println!(
+                "Public community index {}.",
+                if enabled { "enabled" } else { "disabled" }
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn run_preset_command(
+    paths: &AppPaths,
+    workspace_root: Option<&Path>,
+    action: PresetCommands,
+) -> Result<i32> {
+    match action {
+        PresetCommands::List {
+            scope,
+            global,
+            json,
+        } => {
+            let effective_scope = if global {
+                Some(ScopeArg::Global)
+            } else {
+                scope
+            };
+            let scopes = resolve_target_scopes(effective_scope, workspace_root)?;
+            let mut rows: Vec<serde_json::Value> = Vec::new();
+            for sc in scopes {
+                let (base_path, local_path) = match sc {
+                    LedgerScope::Global => (
+                        paths.global_manifest_file(),
+                        Some(paths.global_local_manifest_file()),
+                    ),
+                    LedgerScope::Project => {
+                        let ws = workspace_root.unwrap_or(Path::new("."));
+                        (ws.join("skm.toml"), Some(ws.join("skm.local.toml")))
+                    }
+                };
+                for (manifest_label, path) in [("base", Some(base_path)), ("local", local_path)] {
+                    let Some(path) = path.filter(|p| p.is_file()) else {
+                        continue;
+                    };
+                    let manifest = Manifest::load(&path)?;
+                    for (id, spec) in manifest.presets {
+                        rows.push(serde_json::json!({
+                            "scope": match sc { LedgerScope::Global => "global", LedgerScope::Project => "project" },
+                            "manifest": manifest_label,
+                            "manifest_path": path.display().to_string(),
+                            "id": id,
+                            "source": spec.source,
+                            "ref": spec.ref_name,
+                            "path": spec.path,
+                        }));
+                    }
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| SkmError::Other(e.into()))?
+                );
+            } else if rows.is_empty() {
+                println!("No presets installed in this scope.");
+            } else {
+                println!(
+                    "{:<8} {:<7} {:<16} {:<44} {:<12} PATH",
+                    "SCOPE", "FROM", "ID", "SOURCE", "REF"
+                );
+                for row in &rows {
+                    println!(
+                        "{:<8} {:<7} {:<16} {:<44} {:<12} {}",
+                        row["scope"].as_str().unwrap_or(""),
+                        row["manifest"].as_str().unwrap_or(""),
+                        row["id"].as_str().unwrap_or(""),
+                        row["source"].as_str().unwrap_or(""),
+                        row["ref"].as_str().unwrap_or("-"),
+                        row["path"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        PresetCommands::Remove {
+            id,
+            global,
+            no_sync,
+        } => {
+            let scope = if global || workspace_root.is_none() {
+                LedgerScope::Global
+            } else {
+                LedgerScope::Project
+            };
+            let manifest_path = match scope {
+                LedgerScope::Global => paths.global_manifest_file(),
+                LedgerScope::Project => workspace_root.unwrap().join("skm.toml"),
+            };
+            if !remove_preset_from_manifest(&manifest_path, &id)? {
+                return Err(SkmError::InvalidArgument(format!(
+                    "unknown preset '{id}' in {}",
+                    manifest_path.display()
+                )));
+            }
+            println!("Removed preset '{id}' from {}", manifest_path.display());
+            if !no_sync {
+                let engine = Engine::open(paths.clone())?;
+                let ws = if scope == LedgerScope::Project {
+                    workspace_root
+                } else {
+                    None
+                };
+                let report =
+                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                print_sync_human(&report);
+                if report.skipped_conflicts > 0 {
+                    return Ok(2);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn run_new_command(
+    paths: &AppPaths,
+    workspace_root: Option<&Path>,
+    name: &str,
+    global: bool,
+    no_sync: bool,
+) -> Result<i32> {
+    let skill_id = name.trim();
+    skm_core::store::validate_skill_id(skill_id)?;
+    let scope = if global || workspace_root.is_none() {
+        LedgerScope::Global
+    } else {
+        LedgerScope::Project
+    };
+    let base_dir = match scope {
+        LedgerScope::Global => paths.config_dir.clone(),
+        LedgerScope::Project => workspace_root.unwrap().to_path_buf(),
+    };
+    let parent = base_dir.join(if scope == LedgerScope::Project {
+        "skills"
+    } else {
+        "local-skills"
+    });
+    let dest = parent.join(skill_id);
+    if dest.exists() {
+        return Err(SkmError::InvalidArgument(format!(
+            "skill directory already exists: {}",
+            dest.display()
+        )));
+    }
+    std::fs::create_dir_all(&dest)?;
+    let content = format!(
+        "---\nname: {skill_id}\ndescription: Describe what this skill does and when to use it\n---\n\n# {skill_id}\n\nTODO: Add instructions for the agent.\n"
+    );
+    let skill_md = dest.join("SKILL.md");
+    std::fs::write(&skill_md, content)?;
+    let manifest_path = match scope {
+        LedgerScope::Global => paths.global_manifest_file(),
+        LedgerScope::Project => base_dir.join("skm.toml"),
+    };
+    let rel_path = if scope == LedgerScope::Project {
+        format!("./skills/{skill_id}")
+    } else {
+        format!("./local-skills/{skill_id}")
+    };
+    upsert_skill_in_manifest(
+        &manifest_path,
+        skill_id,
+        &SkillSpec {
+            path: Some(rel_path),
+            link_mode: Some(LocalLinkMode::Direct),
+            ..Default::default()
+        },
+    )?;
+    println!(
+        "Created local skill '{skill_id}' at {}.\nEdit it with `skm edit {skill_id}` (or set $EDITOR and edit the file directly).",
+        skill_md.display()
+    );
+    if !no_sync {
+        let engine = Engine::open(paths.clone())?;
+        let ws = if scope == LedgerScope::Project {
+            workspace_root
+        } else {
+            None
+        };
+        let report = run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+        print_sync_human(&report);
+        if report.skipped_conflicts > 0 {
+            return Ok(2);
+        }
+    }
+    Ok(0)
 }
 
 fn entry_config_format(
