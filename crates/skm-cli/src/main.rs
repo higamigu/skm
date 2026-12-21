@@ -2616,10 +2616,10 @@ fn run_sync_command(
                             && global_has_mcp_entries(&engine)
                         {
                             let ansi = Ansi::stdout();
-                            println!(
+                            eprintln!(
                                 "{}",
                                 ansi.dim(
-                                    "Global MCP servers remain active in agents' own config; project entries shadow global ones on name collisions. Run `skm mcp list --scope all` to include global servers."
+                                    "Global MCP servers (if synced) stay active in agents' own config; project entries shadow global ones on name collisions. Run `skm mcp list --scope all` to include global servers."
                                 )
                             );
                         }
@@ -3032,10 +3032,10 @@ fn run_sync_command(
                             && global_has_hook_entries(&engine)
                         {
                             let ansi = Ansi::stdout();
-                            println!(
+                            eprintln!(
                                 "{}",
                                 ansi.dim(
-                                    "Global hooks remain active in agents' own config; project entries shadow global ones on ID collisions. Run `skm hooks list --scope all` to include global hooks."
+                                    "Global hooks (if synced) stay active in agents' own config; project entries shadow global ones on ID collisions. Run `skm hooks list --scope all` to include global hooks."
                                 )
                             );
                         }
@@ -3601,10 +3601,10 @@ fn cmd_status(
         println!();
     }
     if project_only && global_has_entries(engine) {
-        println!(
+        eprintln!(
             "{}",
             ansi.dim(
-                "Note: project and global scopes are independent manifests. Global skills, MCP servers, and hooks remain active in agents' own config; project entries shadow global ones on ID collisions. Run `skm status --scope all` to include global entries."
+                "Note: project and global scopes are independent manifests. Global skills, MCP servers, and hooks (if synced) stay active in agents' own config; project entries shadow global ones on ID collisions. Run `skm status --scope all` to include global entries."
             )
         );
     }

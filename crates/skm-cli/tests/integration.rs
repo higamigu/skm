@@ -3298,32 +3298,39 @@ allow_missing_binary = true
     let status = env.skm(ws.path(), &["status"]);
     assert!(status.status.success());
     let status_out = String::from_utf8_lossy(&status.stdout);
+    let status_err = String::from_utf8_lossy(&status.stderr);
     assert!(status_out.contains("clickup"), "{status_out}");
     assert!(!status_out.contains("playwright"), "{status_out}");
     assert!(
-        status_out.contains("Global skills, MCP servers, and hooks remain active"),
-        "{status_out}"
+        status_err.contains("Global skills, MCP servers, and hooks (if synced) stay active"),
+        "{status_err}"
     );
-    assert!(status_out.contains("--scope all"), "{status_out}");
+    assert!(status_err.contains("--scope all"), "{status_err}");
+    assert!(
+        !status_out.contains("Global skills, MCP servers, and hooks"),
+        "hint should stay off parsed stdout:\n{status_out}"
+    );
 
     let status_all = env.skm(ws.path(), &["status", "--scope", "all"]);
     assert!(status_all.status.success());
     let status_all_out = String::from_utf8_lossy(&status_all.stdout);
+    let status_all_err = String::from_utf8_lossy(&status_all.stderr);
     assert!(status_all_out.contains("playwright"), "{status_all_out}");
     assert!(status_all_out.contains("clickup"), "{status_all_out}");
     assert!(
-        !status_all_out.contains("Global skills, MCP servers, and hooks remain active"),
-        "{status_all_out}"
+        !status_all_err.contains("Global skills, MCP servers, and hooks"),
+        "{status_all_err}"
     );
 
     let mcp = env.skm(ws.path(), &["mcp", "list"]);
     assert!(mcp.status.success());
     let mcp_out = String::from_utf8_lossy(&mcp.stdout);
+    let mcp_err = String::from_utf8_lossy(&mcp.stderr);
     assert!(mcp_out.contains("clickup"), "{mcp_out}");
     assert!(!mcp_out.contains("playwright"), "{mcp_out}");
     assert!(
-        mcp_out.contains("Global MCP servers remain active"),
-        "{mcp_out}"
+        mcp_err.contains("Global MCP servers (if synced) stay active"),
+        "{mcp_err}"
     );
 
     let mcp_all = env.skm(ws.path(), &["mcp", "list", "--scope", "all"]);
@@ -3335,9 +3342,10 @@ allow_missing_binary = true
     let hooks = env.skm(ws.path(), &["hooks", "list"]);
     assert!(hooks.status.success());
     let hooks_out = String::from_utf8_lossy(&hooks.stdout);
+    let hooks_err = String::from_utf8_lossy(&hooks.stderr);
     assert!(
-        hooks_out.contains("Global hooks remain active"),
-        "{hooks_out}"
+        hooks_err.contains("Global hooks (if synced) stay active"),
+        "{hooks_err}"
     );
     assert!(!hooks_out.contains("rtk"), "{hooks_out}");
 
