@@ -93,6 +93,10 @@ impl AppPaths {
     pub fn registry_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("registries")
     }
+
+    pub fn subagent_render_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("subagent-renders")
+    }
 }
 
 fn default_config_dir(proj: &ProjectDirs) -> PathBuf {

@@ -2,6 +2,7 @@ use crate::config::DeployStrategy;
 use crate::error::{Result, SkmError};
 use crate::ledger::DeployedStrategy;
 use crate::store::copy_dir_recursive;
+use std::io::Write;
 use std::path::Path;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +83,116 @@ pub fn deploy_target(
             Ok(DeployedStrategy::Copy)
         }
     }
+}
+
+/// Deploys a single file (rendered subagent) from `source_file` to `target_path`.
+/// POSIX uses atomic temp-symlink + rename; Windows uses `symlink_file` when allowed and
+/// falls back to an atomic managed copy. Junctions are never used for files.
+pub fn deploy_file_target(
+    source_file: &Path,
+    target_path: &Path,
+    preferred: DeployStrategy,
+    agent_supports_symlinks: bool,
+    force_copy: bool,
+) -> Result<DeployedStrategy> {
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let effective = if force_copy || !agent_supports_symlinks {
+        DeployStrategy::Copy
+    } else {
+        preferred
+    };
+    match effective {
+        DeployStrategy::Copy => {
+            replace_file_with_copy(source_file, target_path)?;
+            Ok(DeployedStrategy::Copy)
+        }
+        DeployStrategy::Symlink => {
+            if replace_file_with_symlink(source_file, target_path).is_ok() {
+                Ok(DeployedStrategy::Symlink)
+            } else {
+                #[cfg(windows)]
+                {
+                    replace_file_with_copy(source_file, target_path)?;
+                    Ok(DeployedStrategy::Copy)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(SkmError::Other(anyhow::anyhow!(
+                        "failed to create symlink at {}",
+                        target_path.display()
+                    )))
+                }
+            }
+        }
+        DeployStrategy::Junction | DeployStrategy::Auto => {
+            if replace_file_with_symlink(source_file, target_path).is_ok() {
+                Ok(DeployedStrategy::Symlink)
+            } else {
+                replace_file_with_copy(source_file, target_path)?;
+                Ok(DeployedStrategy::Copy)
+            }
+        }
+    }
+}
+
+fn replace_file_with_symlink(source_file: &Path, target_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = target_path.parent().ok_or_else(|| {
+            SkmError::InvalidArgument(format!("target has no parent: {}", target_path.display()))
+        })?;
+        std::fs::create_dir_all(parent)?;
+        let existing_is_real_dir = std::fs::symlink_metadata(target_path)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if existing_is_real_dir {
+            std::fs::remove_dir_all(target_path)?;
+        }
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = DEPLOY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_link = parent.join(format!(".skm-file-link-{pid}-{nanos}-{seq}"));
+        std::os::unix::fs::symlink(source_file, &tmp_link)?;
+        if let Err(e) = std::fs::rename(&tmp_link, target_path) {
+            let _ = std::fs::remove_file(&tmp_link);
+            return Err(SkmError::Io(e));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        remove_existing_path_safely(target_path)?;
+        std::os::windows::fs::symlink_file(source_file, target_path)?;
+        Ok(())
+    }
+}
+
+fn replace_file_with_copy(source_file: &Path, target_path: &Path) -> Result<()> {
+    let parent = target_path.parent().ok_or_else(|| {
+        SkmError::InvalidArgument(format!("target has no parent: {}", target_path.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let bytes = std::fs::read(source_file)?;
+    let mut staging = tempfile::Builder::new()
+        .prefix(".skm-file-copy-")
+        .tempfile_in(parent)?;
+    staging.write_all(&bytes)?;
+    staging.as_file().sync_all()?;
+    let staging_path = staging
+        .into_temp_path()
+        .keep()
+        .map_err(|e| SkmError::Io(e.error))?;
+    remove_existing_path_safely(target_path)?;
+    if let Err(e) = std::fs::rename(&staging_path, target_path) {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(SkmError::Io(e));
+    }
+    Ok(())
 }
 
 /// Safely removes a previously materialized target without ever traversing a symlink/junction into the store.
@@ -311,4 +422,55 @@ pub fn is_broken_link(target_path: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DeployStrategy;
+    use tempfile::TempDir;
+
+    #[test]
+    fn deploy_file_target_copies_and_symlinks_single_files() {
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("source.md");
+        let target = tmp.path().join("agents/reviewer.md");
+        std::fs::write(&source, "one").unwrap();
+
+        let strategy =
+            deploy_file_target(&source, &target, DeployStrategy::Copy, true, false).unwrap();
+        assert_eq!(strategy, DeployedStrategy::Copy);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+        assert!(!is_link_target(&target));
+
+        std::fs::write(&source, "two").unwrap();
+        let strategy =
+            deploy_file_target(&source, &target, DeployStrategy::Copy, true, false).unwrap();
+        assert_eq!(strategy, DeployedStrategy::Copy);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "two");
+
+        #[cfg(unix)]
+        {
+            let strategy =
+                deploy_file_target(&source, &target, DeployStrategy::Symlink, true, false).unwrap();
+            assert_eq!(strategy, DeployedStrategy::Symlink);
+            assert!(is_link_target(&target));
+            assert!(link_points_to(&target, &source));
+            std::fs::write(&source, "three").unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "three");
+
+            let strategy =
+                deploy_file_target(&source, &target, DeployStrategy::Symlink, true, true).unwrap();
+            assert_eq!(strategy, DeployedStrategy::Copy);
+            assert!(!is_link_target(&target));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "three");
+        }
+
+        let strategy =
+            deploy_file_target(&source, &target, DeployStrategy::Symlink, false, false).unwrap();
+        assert_eq!(strategy, DeployedStrategy::Copy);
+        assert!(!is_link_target(&target));
+        remove_managed_target(&target, strategy).unwrap();
+        assert!(!target.exists());
+    }
 }

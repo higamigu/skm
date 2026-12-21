@@ -1,6 +1,7 @@
 pub mod hooks;
 pub mod mcp;
 pub mod patcher;
+pub mod subagents;
 
 use crate::agents::ResolvedAgent;
 use crate::engine::plan::{PlanContext, SyncOp};
