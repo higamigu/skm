@@ -8352,9 +8352,35 @@ agents = ["claude"]
     );
     assert_eq!(refused.status.code(), Some(3));
     let err = String::from_utf8_lossy(&refused.stderr);
-    assert!(err.contains("no recipe fields"), "{err}");
+    assert!(err.contains("no recipe evidence"), "{err}");
     let base = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(!base.contains("[recipes.rtk]"), "{base}");
     let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
     assert!(local.contains("[hooks.rtk]"), "{local}");
+
+    // Command-hook fields refuse migration even when base has a legacy recipe entry.
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(ws.path().join("skm.toml"), base_manifest).unwrap();
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[hooks.rtk]
+timeout_secs = 30
+"#,
+    )
+    .unwrap();
+    let refused = env.skm(
+        ws.path(),
+        &["recipes", "enable", "rtk", "--no-sync", "--yes"],
+    );
+    assert_eq!(refused.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("command-hook fields"), "{err}");
+    let base = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(base.contains("[hooks.rtk]"), "{base}");
+    assert!(!base.contains("[recipes.rtk]"), "{base}");
+    let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
+    assert!(local.contains("timeout_secs = 30"), "{local}");
 }

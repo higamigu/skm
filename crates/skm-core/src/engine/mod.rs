@@ -7231,6 +7231,7 @@ impl Engine {
         let recipes = probe_recipes(&self.paths)?;
         let _ = resolve_recipe_for_hook(recipe_id, &hook_spec, &recipes)?;
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         let mut effective_spec = spec.clone();
         if local_override_file && effective_spec.enabled.is_none() {
             let base = Manifest::load(&base_path)?;
@@ -7246,7 +7247,6 @@ impl Engine {
         } else {
             (base_path, local_path)
         };
-        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
         upsert_recipe_migrating_legacy_hook(
             &target_manifest,
             &other_manifest,

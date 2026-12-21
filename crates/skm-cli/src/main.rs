@@ -3594,29 +3594,33 @@ fn run_sync_command(
                         );
                     }
                     println!("Enabled recipe '{recipe_id}' in {}", scope_desc(scope, ws));
-                    let (resolved, _, _) = engine.load_and_resolve_manifest(scope, ws, false)?;
-                    if !resolved.recipes.contains_key(&recipe_id) {
-                        let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
-                        let disabled_in = [local_path, base_path].into_iter().find(|path| {
-                            Manifest::load(path).is_ok_and(|manifest| {
-                                manifest
-                                    .recipes
-                                    .get(&recipe_id)
-                                    .and_then(|entry| entry.enabled)
-                                    == Some(false)
-                                    || manifest
+                    let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
+                    let entry_enabled = |path: &Path| -> Option<bool> {
+                        Manifest::load(path).ok().and_then(|manifest| {
+                            manifest
+                                .recipes
+                                .get(&recipe_id)
+                                .and_then(|entry| entry.enabled)
+                                .or_else(|| {
+                                    manifest
                                         .hooks
                                         .get(&recipe_id)
                                         .and_then(|entry| entry.enabled)
-                                        == Some(false)
-                            })
-                        });
-                        if let Some(path) = disabled_in {
-                            eprintln!(
-                                "Warning: recipe '{recipe_id}' is still disabled in {}",
-                                path.display()
-                            );
-                        }
+                                })
+                        })
+                    };
+                    let local_enabled = entry_enabled(&local_path);
+                    let base_enabled = entry_enabled(&base_path);
+                    if !local_enabled.or(base_enabled).unwrap_or(true) {
+                        let disabled_path = if local_enabled == Some(false) {
+                            &local_path
+                        } else {
+                            &base_path
+                        };
+                        eprintln!(
+                            "Warning: recipe '{recipe_id}' is still disabled in {}",
+                            disabled_path.display()
+                        );
                     }
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
