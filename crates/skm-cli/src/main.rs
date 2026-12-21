@@ -5682,9 +5682,24 @@ fn run_uninstall_command(
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !dry_run && !yes {
         if interactive {
-            eprint!(
-                "Unlink all skm-managed deployments and remove skm config/data/cache files? [y/N]: "
-            );
+            let dirs: Vec<String> = [
+                ("config", &paths.config_dir),
+                ("data", &paths.data_dir),
+                ("cache", &paths.cache_dir),
+            ]
+            .into_iter()
+            .filter(|(_, dir)| dir.exists())
+            .map(|(label, dir)| format!("{label} {}", dir.display()))
+            .collect();
+            let detail = if keep_files || dirs.is_empty() {
+                "Unlink all skm-managed deployments? [y/N]: ".to_string()
+            } else {
+                format!(
+                    "Unlink all skm-managed deployments and remove skm directories ({})? [y/N]: ",
+                    dirs.join(", ")
+                )
+            };
+            eprint!("{detail}");
             std::io::stderr().flush()?;
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;
@@ -5709,6 +5724,11 @@ fn run_uninstall_command(
         match entry.strategy {
             DeployedStrategy::ConfigPatch => {
                 let Some(mkey) = entry.managed_key.as_deref() else {
+                    eprintln!(
+                        "Warning: skipping config entry '{}' in {} because it has no managed key",
+                        entry.artifact_id,
+                        entry.target_path.display()
+                    );
                     continue;
                 };
                 let format = entry_config_format(entry, &agents);
@@ -5877,6 +5897,26 @@ fn run_uninstall_command(
         }
     }
     if dry_run {
+        if !keep_files {
+            for (label, dir) in [
+                ("config", &paths.config_dir),
+                ("data", &paths.data_dir),
+                ("cache", &paths.cache_dir),
+            ] {
+                if dir.exists() {
+                    let manifest_note = if label == "config" {
+                        " (includes global skm.toml)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  {} skm {label} directory {}{manifest_note}",
+                        ansi.cyan("would remove"),
+                        dir.display()
+                    );
+                }
+            }
+        }
         println!("Dry run: no files were removed.");
         return Ok(0);
     }
