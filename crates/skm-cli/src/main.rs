@@ -3513,20 +3513,11 @@ fn run_sync_command(
                         reports.push(engine.status(sc, ws)?);
                     }
                     if json {
-                        if reports.len() == 1 {
-                            let rows = &reports[0].subagents;
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(rows)
-                                    .map_err(|e| SkmError::Other(e.into()))?
-                            );
-                        } else {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&reports)
-                                    .map_err(|e| SkmError::Other(e.into()))?
-                            );
-                        }
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&reports)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
                     } else {
                         for report in &reports {
                             print_subagents_section(report, false);

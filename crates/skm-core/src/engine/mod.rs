@@ -2123,7 +2123,9 @@ impl Engine {
                     ))
                 })?;
             let canonical_source = GitClient::normalize_source_url(source);
-            let existing_lock = if force_fetch {
+            let force_this =
+                force_fetch && update_filter.is_none_or(|filter| filter == subagent_id);
+            let existing_lock = if force_this {
                 None
             } else {
                 let lock_ref = if entry.is_local_origin {
@@ -2177,7 +2179,7 @@ impl Engine {
                 subpath,
                 canonical_source,
                 existing_lock,
-                force_this: force_fetch && update_filter.is_none_or(|filter| filter == subagent_id),
+                force_this,
             });
         }
 
@@ -18124,6 +18126,47 @@ link_mode = "snapshot"
     }
 
     #[test]
+    fn doctor_fix_skips_drifted_orphan_subagent_copy() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], true);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/agents/reviewer.md");
+        std::fs::write(&target, "local copy edit").unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        let orphan = fixed
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_orphan_ledger")
+            .expect("orphan diagnostic");
+        assert!(!orphan.fixed);
+        assert!(
+            orphan.message.contains("local modifications"),
+            "{}",
+            orphan.message
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "local copy edit");
+        assert!(
+            OwnershipLedger::load(&paths.ledger_file())
+                .unwrap()
+                .find_by_target(&target)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn update_kind_filters_fetch_only_the_requested_artifact_kind() {
         let tmp = TempDir::new().unwrap();
         let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
@@ -18137,6 +18180,7 @@ link_mode = "snapshot"
         )
         .unwrap();
         write_subagent_file(&work.join("personas/reviewer.md"), "Reviewer", "v1");
+        write_subagent_file(&work.join("personas/other.md"), "Other", "v1");
         crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
         crate::git::run_git(
             &["config", "user.email", "test@example.com"],
@@ -18165,7 +18209,7 @@ link_mode = "snapshot"
         .unwrap();
         let bare_arg = bare.to_string_lossy().replace('\\', "/");
         let manifest = format!(
-            "schema_version = 1\n[skills.demo]\nsource = \"{bare_arg}\"\nsubpath = \"skills/demo\"\nref = \"main\"\n[subagents.reviewer]\nsource = \"{bare_arg}\"\nsubpath = \"personas/reviewer.md\"\nref = \"main\"\n"
+            "schema_version = 1\n[skills.demo]\nsource = \"{bare_arg}\"\nsubpath = \"skills/demo\"\nref = \"main\"\n[subagents.reviewer]\nsource = \"{bare_arg}\"\nsubpath = \"personas/reviewer.md\"\nref = \"main\"\n[subagents.other]\nsource = \"{bare_arg}\"\nsubpath = \"personas/other.md\"\nref = \"main\"\n"
         );
         let ws_sub = tmp.path().join("ws-sub");
         let ws_skill = tmp.path().join("ws-skill");
@@ -18183,6 +18227,7 @@ link_mode = "snapshot"
         )
         .unwrap();
         write_subagent_file(&work.join("personas/reviewer.md"), "Reviewer", "v2");
+        write_subagent_file(&work.join("personas/other.md"), "Other", "v2");
         crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
         crate::git::run_git(&["commit", "-m", "v2"], Some(&work), &[]).unwrap();
         let commit2 = crate::git::run_git(&["rev-parse", "HEAD"], Some(&work), &[])
@@ -18225,6 +18270,14 @@ link_mode = "snapshot"
                 .as_deref(),
             Some(commit2.as_str())
         );
+        assert_eq!(
+            lock_sub
+                .find_subagent("other")
+                .unwrap()
+                .resolved_commit
+                .as_deref(),
+            Some(commit1.as_str())
+        );
         assert!(
             std::fs::read_to_string(ws_sub.join(".claude/skills/demo/SKILL.md"))
                 .unwrap()
@@ -18255,6 +18308,14 @@ link_mode = "snapshot"
         assert_eq!(
             lock_skill
                 .find_subagent("reviewer")
+                .unwrap()
+                .resolved_commit
+                .as_deref(),
+            Some(commit1.as_str())
+        );
+        assert_eq!(
+            lock_skill
+                .find_subagent("other")
                 .unwrap()
                 .resolved_commit
                 .as_deref(),
