@@ -22,6 +22,12 @@ shared_root_only = false
 layout = "flat"
 supports_symlinks = true
 
+[subagents]
+global_dir = "~/.cursor/agents"
+project_dir = ".cursor/agents"
+format = "cursor_md"
+supports_symlinks = true
+
 [mcp]
 global_file = "~/.cursor/mcp.json"
 project_file = ".cursor/mcp.json"

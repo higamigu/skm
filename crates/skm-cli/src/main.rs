@@ -7606,6 +7606,7 @@ fn enrich_global_scope_miss(
     let is_matching_unknown = matches!(
         (&err, kind),
         (SkmError::UnknownSkill(_), ArtifactKind::Skill)
+            | (SkmError::UnknownSubagent(_), ArtifactKind::Subagent)
             | (SkmError::UnknownMcp(_), ArtifactKind::Mcp)
             | (SkmError::UnknownHook(_), ArtifactKind::Hook)
             | (SkmError::UnknownRecipe(_), ArtifactKind::Recipe)
@@ -7627,6 +7628,7 @@ fn enrich_global_scope_miss(
     let detail = format!("'{id}' (not in Global scope, but found in this project — run: {hint})");
     match kind {
         ArtifactKind::Skill => SkmError::UnknownSkill(detail),
+        ArtifactKind::Subagent => SkmError::UnknownSubagent(detail),
         ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
         ArtifactKind::Hook => SkmError::UnknownHook(detail),
         ArtifactKind::Recipe => SkmError::UnknownRecipe(detail),

@@ -22,6 +22,14 @@ layout = "flat"
 # ~/.gemini/config/ (or workspace .agents/skills/) in both native CLI and ACP.
 supports_symlinks = false
 
+[subagents]
+global_dir = "~/.gemini/config/agents"
+project_dir = ".agents/agents"
+format = "agy_md"
+# Antigravity's boundary rules deny symlink targets escaping
+# ~/.gemini/config/ (or workspace .agents/), so deploy managed copies.
+supports_symlinks = false
+
 [mcp]
 global_file = "~/.gemini/config/mcp_config.json"
 project_file = ".agents/mcp_config.json"

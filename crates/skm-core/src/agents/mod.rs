@@ -98,6 +98,45 @@ pub struct AgentSkillsConfig {
     pub supports_symlinks: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentFormat {
+    ClaudeMd,
+    CursorMd,
+    OpencodeMd,
+    CodexToml,
+    AgyMd,
+}
+
+impl SubagentFormat {
+    pub const ALL: [SubagentFormat; 5] = [
+        SubagentFormat::ClaudeMd,
+        SubagentFormat::CursorMd,
+        SubagentFormat::OpencodeMd,
+        SubagentFormat::CodexToml,
+        SubagentFormat::AgyMd,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubagentFormat::ClaudeMd => "claude_md",
+            SubagentFormat::CursorMd => "cursor_md",
+            SubagentFormat::OpencodeMd => "opencode_md",
+            SubagentFormat::CodexToml => "codex_toml",
+            SubagentFormat::AgyMd => "agy_md",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSubagentsConfig {
+    pub global_dir: String,
+    pub project_dir: String,
+    pub format: SubagentFormat,
+    #[serde(default = "default_true")]
+    pub supports_symlinks: bool,
+}
+
 fn default_layout() -> String {
     "flat".to_string()
 }
@@ -182,6 +221,8 @@ pub struct AgentDescriptor {
     pub mcp: Option<AgentMcpConfig>,
     #[serde(default)]
     pub hooks: Option<AgentHooksConfig>,
+    #[serde(default)]
+    pub subagents: Option<AgentSubagentsConfig>,
 }
 
 fn default_schema_version() -> u32 {
@@ -256,6 +297,10 @@ pub struct ResolvedAgent {
     pub resolved_global_skills_dir: PathBuf,
     pub resolved_project_skills_dir: Option<PathBuf>,
     pub resolved_shared_project_skills_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub resolved_global_subagents_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub resolved_project_subagents_dir: Option<PathBuf>,
     pub is_custom: bool,
 }
 
@@ -294,6 +339,26 @@ impl ResolvedAgent {
                     }
                     LinkMode::Isolated => Some(ws.join(&self.descriptor.skills.project_dir)),
                 }
+            }
+        }
+    }
+
+    /// Resolves the target subagents directory for this agent in the given scope, if supported.
+    pub fn target_subagents_dir(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let subagents = self.descriptor.subagents.as_ref()?;
+        match scope {
+            LedgerScope::Global => self.resolved_global_subagents_dir.clone(),
+            LedgerScope::Project => {
+                let ws = workspace_root?;
+                Some(
+                    self.resolved_project_subagents_dir
+                        .clone()
+                        .unwrap_or_else(|| ws.join(&subagents.project_dir)),
+                )
             }
         }
     }
@@ -464,6 +529,15 @@ pub fn probe_agents(
         let project_dir = workspace_root.map(|ws| ws.join(&desc.skills.project_dir));
         let shared_project_dir = workspace_root
             .and_then(|ws| desc.skills.shared_project_dir.as_ref().map(|s| ws.join(s)));
+        let resolved_global_subagents_dir = desc
+            .subagents
+            .as_ref()
+            .map(|_| resolve_agent_global_subagents_dir(&desc));
+        let resolved_project_subagents_dir = workspace_root.and_then(|ws| {
+            desc.subagents
+                .as_ref()
+                .map(|s| ws.join(&s.project_dir))
+        });
 
         let (state, matched_probe, checked_locations) = detect_agent_state(
             &desc,
@@ -480,6 +554,8 @@ pub fn probe_agents(
             resolved_global_skills_dir: global_dir,
             resolved_project_skills_dir: project_dir,
             resolved_shared_project_skills_dir: shared_project_dir,
+            resolved_global_subagents_dir,
+            resolved_project_subagents_dir,
             is_custom,
         });
     }
@@ -521,6 +597,30 @@ fn resolve_agent_global_dir_with_env(desc: &AgentDescriptor, env_value: Option<&
         return home.join("skills");
     }
     expand_path(&desc.skills.global_dir)
+}
+
+fn resolve_agent_global_subagents_dir(desc: &AgentDescriptor) -> PathBuf {
+    let env_value = desc
+        .detect
+        .env_home
+        .as_ref()
+        .and_then(|var| std::env::var(var).ok());
+    resolve_agent_global_subagents_dir_with_env(desc, env_value.as_deref())
+}
+
+fn resolve_agent_global_subagents_dir_with_env(
+    desc: &AgentDescriptor,
+    env_value: Option<&str>,
+) -> PathBuf {
+    if let Some(home) = env_home_path_for(desc, env_value) {
+        return home.join("agents");
+    }
+    expand_path(
+        desc.subagents
+            .as_ref()
+            .map(|s| s.global_dir.as_str())
+            .unwrap_or_default(),
+    )
 }
 
 fn resolve_agent_global_file(desc: &AgentDescriptor, raw_file: &str) -> PathBuf {
@@ -893,6 +993,167 @@ mod tests {
     }
 
     #[test]
+    fn builtin_descriptors_declare_native_subagent_formats_and_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let get = |id: &str| descs.iter().find(|(d, _)| d.id == id).unwrap().0.clone();
+
+        for (id, global, project, format, symlinks) in [
+            (
+                "claude",
+                "~/.claude/agents",
+                ".claude/agents",
+                SubagentFormat::ClaudeMd,
+                true,
+            ),
+            (
+                "cursor",
+                "~/.cursor/agents",
+                ".cursor/agents",
+                SubagentFormat::CursorMd,
+                true,
+            ),
+            (
+                "opencode",
+                "~/.config/opencode/agents",
+                ".opencode/agents",
+                SubagentFormat::OpencodeMd,
+                true,
+            ),
+            (
+                "codex",
+                "~/.codex/agents",
+                ".codex/agents",
+                SubagentFormat::CodexToml,
+                true,
+            ),
+            (
+                "agy",
+                "~/.gemini/config/agents",
+                ".agents/agents",
+                SubagentFormat::AgyMd,
+                false,
+            ),
+        ] {
+            let subagents = get(id).subagents.expect(id);
+            assert_eq!(subagents.global_dir, global, "{id}");
+            assert_eq!(subagents.project_dir, project, "{id}");
+            assert_eq!(subagents.format, format, "{id}");
+            assert_eq!(subagents.supports_symlinks, symlinks, "{id}");
+        }
+        assert!(get("pi").subagents.is_none());
+    }
+
+    #[test]
+    fn descriptor_rejects_unknown_subagent_format_and_missing_dirs() {
+        let base = r#"
+schema_version = 1
+id = "demo"
+name = "Demo"
+[skills]
+global_dir = "~/.demo/skills"
+project_dir = ".demo/skills"
+"#;
+        let invalid = format!(
+            "{base}\n[subagents]\nglobal_dir = \"~/.demo/agents\"\nproject_dir = \".demo/agents\"\nformat = \"bogus\"\n"
+        );
+        let err = toml::from_str::<AgentDescriptor>(&invalid).unwrap_err().to_string();
+        for valid in [
+            "claude_md",
+            "cursor_md",
+            "opencode_md",
+            "codex_toml",
+            "agy_md",
+        ] {
+            assert!(err.contains(valid), "expected {valid} in error: {err}");
+        }
+
+        let missing_project = r#"
+schema_version = 1
+id = "demo"
+name = "Demo"
+[skills]
+global_dir = "~/.demo/skills"
+project_dir = ".demo/skills"
+[subagents]
+global_dir = "~/.demo/agents"
+format = "claude_md"
+"#;
+        assert!(toml::from_str::<AgentDescriptor>(missing_project).is_err());
+    }
+
+    #[test]
+    fn subagent_dirs_resolve_env_homes_and_scope() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let codex = descs
+            .iter()
+            .find(|(d, _)| d.id == "codex")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(
+            resolve_agent_global_subagents_dir_with_env(&codex, Some("/work/codex-home")),
+            PathBuf::from("/work/codex-home/agents")
+        );
+        let agy = descs.iter().find(|(d, _)| d.id == "agy").unwrap().0.clone();
+        assert_eq!(
+            resolve_agent_global_subagents_dir_with_env(&agy, Some("/work/agy-home")),
+            PathBuf::from("/work/agy-home/agents")
+        );
+
+        let ws = tmp.path().join("ws");
+        let resolved = ResolvedAgent {
+            descriptor: codex,
+            state: AgentState::Pinned,
+            matched_probe: None,
+            checked_locations: Vec::new(),
+            resolved_global_skills_dir: PathBuf::new(),
+            resolved_project_skills_dir: None,
+            resolved_shared_project_skills_dir: None,
+            resolved_global_subagents_dir: Some(PathBuf::from("/work/codex-home/agents")),
+            resolved_project_subagents_dir: Some(ws.join(".codex/agents")),
+            is_custom: false,
+        };
+        assert_eq!(
+            resolved.target_subagents_dir(LedgerScope::Global, None),
+            Some(PathBuf::from("/work/codex-home/agents"))
+        );
+        assert_eq!(
+            resolved.target_subagents_dir(LedgerScope::Project, Some(&ws)),
+            Some(ws.join(".codex/agents"))
+        );
+        let pi = descs.iter().find(|(d, _)| d.id == "pi").unwrap().0.clone();
+        let resolved_pi = ResolvedAgent {
+            descriptor: pi,
+            state: AgentState::Pinned,
+            matched_probe: None,
+            checked_locations: Vec::new(),
+            resolved_global_skills_dir: PathBuf::new(),
+            resolved_project_skills_dir: None,
+            resolved_shared_project_skills_dir: None,
+            resolved_global_subagents_dir: None,
+            resolved_project_subagents_dir: None,
+            is_custom: false,
+        };
+        assert_eq!(resolved_pi.target_subagents_dir(LedgerScope::Global, None), None);
+        assert_eq!(
+            resolved_pi.target_subagents_dir(LedgerScope::Project, Some(&ws)),
+            None
+        );
+    }
+
+    #[test]
     fn relocated_config_homes_redirect_skills_mcp_and_hooks() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths {
@@ -997,6 +1258,8 @@ project_dir = ".gemini/skills"
             resolved_global_skills_dir: PathBuf::new(),
             resolved_project_skills_dir: None,
             resolved_shared_project_skills_dir: None,
+            resolved_global_subagents_dir: None,
+            resolved_project_subagents_dir: None,
             is_custom: false,
         };
 
