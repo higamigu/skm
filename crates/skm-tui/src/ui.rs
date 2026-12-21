@@ -2284,6 +2284,11 @@ fn render_mcp_grid(frame: &mut Frame, app: &App, area: Rect) {
                     format!(" [test:{}]", test.status.label()),
                     Style::default().fg(color),
                 ));
+            } else if row.last_test_stale {
+                name_spans.push(Span::styled(
+                    " [test:stale]",
+                    Style::default().fg(Color::Yellow),
+                ));
             }
             if row.is_removed {
                 name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
@@ -2457,13 +2462,25 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
                 )));
             }
         }
-        None if row.last_test_stale => lines.push(Line::from(Span::styled(
-            format!(
-                "last test: stale (MCP config changed) — run `skm mcp test {}` in a shell to refresh",
-                row.mcp_id
-            ),
-            Style::default().fg(Color::Yellow),
-        ))),
+        None if row.last_test_stale => {
+            let test_hint = if app.scope == LedgerScope::Global {
+                format!(
+                    "skm mcp test -g {}",
+                    skm_core::registry::sanitize_remote_text(&row.mcp_id)
+                )
+            } else {
+                format!(
+                    "skm mcp test {}",
+                    skm_core::registry::sanitize_remote_text(&row.mcp_id)
+                )
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "last test: stale (MCP config changed) — run `{test_hint}` in a shell to refresh"
+                ),
+                Style::default().fg(Color::Yellow),
+            )))
+        }
         None => lines.push(Line::from(Span::styled(
             "last test: not run (config only)",
             Style::default().fg(Color::DarkGray),

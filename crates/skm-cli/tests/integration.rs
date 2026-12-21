@@ -3460,7 +3460,7 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let marker_arg = toml_path(&marker);
     let recipes_dir = env.config_dir.join("recipes");
     std::fs::create_dir_all(&recipes_dir).unwrap();
-    let write_recipe = |cmd: &str| {
+    let write_recipe = |top_cmd: &str, agent_cmd: &str| {
         std::fs::write(
             recipes_dir.join("mytool.toml"),
             format!(
@@ -3468,12 +3468,12 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 id = "mytool"
 name = "My Tool"
 binary = "sh"
-install_cmd = ["sh", "-c", "{cmd}"]
+install_cmd = ["sh", "-c", "{top_cmd}"]
 uninstall_cmd = ["sh", "-c", "true"]
 supported_agents = ["claude"]
 
 [agents.claude]
-install_cmd = ["sh", "-c", "{cmd}"]
+install_cmd = ["sh", "-c", "{agent_cmd}"]
 uninstall_cmd = ["sh", "-c", "true"]
 "#
             ),
@@ -3529,7 +3529,7 @@ agents = ["claude"]
     };
 
     let cmd_v1 = format!("echo v1 >> {marker_arg}");
-    write_recipe(&cmd_v1);
+    write_recipe(&cmd_v1, &cmd_v1);
     let initial = env.skm(ws.path(), &["sync", "--yes"]);
     assert!(
         initial.status.success(),
@@ -3547,10 +3547,11 @@ agents = ["claude"]
         String::from_utf8_lossy(&unchanged_legacy.stderr)
     );
 
-    // A changed command behind a legacy entry must require fresh confirmation.
+    // Changing ONLY the per-agent install command behind a legacy entry must still
+    // require fresh confirmation even though the top-level install_cmd is unchanged.
     rewrite_ledger_legacy(&legacy_v1);
     let cmd_v2 = format!("echo v2 >> {marker_arg}");
-    write_recipe(&cmd_v2);
+    write_recipe(&cmd_v1, &cmd_v2);
     let blocked = env.skm(ws.path(), &["sync"]);
     assert_eq!(blocked.status.code(), Some(3));
     let err = String::from_utf8_lossy(&blocked.stderr);
@@ -3565,9 +3566,9 @@ agents = ["claude"]
     );
     assert!(std::fs::read_to_string(&marker).unwrap().contains("v2"));
 
-    // Per-agent entries also re-confirm when the command changes.
+    // Per-agent entries also re-confirm when the per-agent command changes.
     let cmd_v3 = format!("echo v3 >> {marker_arg}");
-    write_recipe(&cmd_v3);
+    write_recipe(&cmd_v1, &cmd_v3);
     let blocked = env.skm(ws.path(), &["sync"]);
     assert_eq!(blocked.status.code(), Some(3));
     let err = String::from_utf8_lossy(&blocked.stderr);
@@ -4032,7 +4033,9 @@ ignored = ["agy", "codex", "cursor", "pi"]
     );
 
     // Sync migrates to per-agent keys and drops the legacy key without uninstalling.
-    let sync = env.skm_with_env(ws.path(), &["sync", "-g"], &[("PATH", &path_env)]);
+    // The per-agent opencode command differs from the legacy top-level command, so the
+    // changed command requires explicit confirmation.
+    let sync = env.skm_with_env(ws.path(), &["sync", "-g", "--yes"], &[("PATH", &path_env)]);
     assert!(
         sync.status.success(),
         "stderr: {}",
@@ -5744,6 +5747,26 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     let stale_out = String::from_utf8_lossy(&stale_human.stdout);
     assert!(stale_out.contains("stale"), "{stale_out}");
     assert!(stale_out.contains("skm mcp test localhttp"), "{stale_out}");
+
+    // A failed `--refresh` lookup must leave the cache untouched.
+    let unknown_refresh = env.skm(
+        ws.path(),
+        &["mcp", "test", "nonexistent", "--refresh", "--yes", "--json"],
+    );
+    assert_eq!(unknown_refresh.status.code(), Some(3));
+    let still_stale = env.skm(ws.path(), &["status", "--json"]);
+    let still_val: serde_json::Value = serde_json::from_slice(&still_stale.stdout).unwrap();
+    let still_report = still_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&still_val);
+    let still_row = still_report["mcp_rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mcp_id"] == "localhttp")
+        .unwrap();
+    assert_eq!(still_row["last_test_stale"], true, "{still_row}");
 
     // `--refresh` replaces stale cached health with a fresh probe result.
     let refreshed = env.skm(
