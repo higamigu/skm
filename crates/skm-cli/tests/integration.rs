@@ -2243,6 +2243,54 @@ fn self_update_check_reports_latest_release() {
 }
 
 #[test]
+fn self_update_does_not_send_tokens_to_non_github_override() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = r#"{"tag_name":"v99.0.0"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        request
+    });
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let api = format!("http://127.0.0.1:{port}");
+    let out = env.skm_with_env(
+        ws.path(),
+        &["self-update", "--check"],
+        &[
+            ("SKM_API_URL", &api),
+            ("SKM_GITHUB_URL", &api),
+            ("GITHUB_TOKEN", "secret-primary-token"),
+            ("GH_TOKEN", "secret-fallback-token"),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("no_proxy", "127.0.0.1,localhost"),
+        ],
+    );
+    let request = handle.join().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !request.to_ascii_lowercase().contains("authorization:"),
+        "token leaked to non-GitHub override:\n{request}"
+    );
+}
+
+#[test]
 fn registry_cli_manages_sources_and_public_index() {
     let env = TestEnv::new();
     let ws = TempDir::new().unwrap();
