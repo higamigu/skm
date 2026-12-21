@@ -1,0 +1,8 @@
+---
+name: hex-color
+description: Tests hex color.
+subagent: true
+mainAgent: false
+---
+# Hex Color
+Body.

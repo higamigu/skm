@@ -1,0 +1,7 @@
+name = "code-reviewer"
+description = "Reviews code for correctness."
+developer_instructions = """
+# Code Reviewer
+Report findings by severity.
+"""
+sandbox_mode = "read-only"

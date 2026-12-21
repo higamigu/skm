@@ -1,0 +1,10 @@
+---
+name: unmapped-tool
+description: Uses an unknown tool.
+subagent: true
+mainAgent: false
+tools:
+  - read_file
+---
+# Unmapped Tool
+Body.

@@ -1,0 +1,8 @@
+name = "codex-escape"
+description = "Escaping test"
+developer_instructions = """
+Line with ''' and ""\" quotes.
+Backslash: C:\\Users\\me\\path
+Trailing spaces   
+End
+"""
