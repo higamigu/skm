@@ -3258,6 +3258,96 @@ ignored = ["claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "op
 }
 
 #[test]
+fn project_scope_views_hint_about_active_global_entries_and_scope_all_shows_both() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    std::fs::write(
+        env.config_dir.join("skm.toml"),
+        r#"
+schema_version = 1
+[mcp.playwright]
+command = "npx"
+allow_missing_binary = true
+
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[mcp.clickup]
+command = "npx"
+allow_missing_binary = true
+"#,
+    )
+    .unwrap();
+
+    let status = env.skm(ws.path(), &["status"]);
+    assert!(status.status.success());
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("clickup"), "{status_out}");
+    assert!(!status_out.contains("playwright"), "{status_out}");
+    assert!(
+        status_out.contains("Global skills, MCP servers, and hooks remain active"),
+        "{status_out}"
+    );
+    assert!(status_out.contains("--scope all"), "{status_out}");
+
+    let status_all = env.skm(ws.path(), &["status", "--scope", "all"]);
+    assert!(status_all.status.success());
+    let status_all_out = String::from_utf8_lossy(&status_all.stdout);
+    assert!(status_all_out.contains("playwright"), "{status_all_out}");
+    assert!(status_all_out.contains("clickup"), "{status_all_out}");
+    assert!(
+        !status_all_out.contains("Global skills, MCP servers, and hooks remain active"),
+        "{status_all_out}"
+    );
+
+    let mcp = env.skm(ws.path(), &["mcp", "list"]);
+    assert!(mcp.status.success());
+    let mcp_out = String::from_utf8_lossy(&mcp.stdout);
+    assert!(mcp_out.contains("clickup"), "{mcp_out}");
+    assert!(!mcp_out.contains("playwright"), "{mcp_out}");
+    assert!(
+        mcp_out.contains("Global MCP servers remain active"),
+        "{mcp_out}"
+    );
+
+    let mcp_all = env.skm(ws.path(), &["mcp", "list", "--scope", "all"]);
+    assert!(mcp_all.status.success());
+    let mcp_all_out = String::from_utf8_lossy(&mcp_all.stdout);
+    assert!(mcp_all_out.contains("playwright"), "{mcp_all_out}");
+    assert!(mcp_all_out.contains("clickup"), "{mcp_all_out}");
+
+    let hooks = env.skm(ws.path(), &["hooks", "list"]);
+    assert!(hooks.status.success());
+    let hooks_out = String::from_utf8_lossy(&hooks.stdout);
+    assert!(
+        hooks_out.contains("Global hooks remain active"),
+        "{hooks_out}"
+    );
+    assert!(!hooks_out.contains("rtk"), "{hooks_out}");
+
+    let hooks_all = env.skm(ws.path(), &["hooks", "list", "--scope", "all"]);
+    assert!(hooks_all.status.success());
+    let hooks_all_out = String::from_utf8_lossy(&hooks_all.stdout);
+    assert!(hooks_all_out.contains("rtk"), "{hooks_all_out}");
+}
+
+#[test]
 fn agents_and_doctor_use_plain_language_states_and_findings() {
     let env = TestEnv::new();
     env.write_config(
