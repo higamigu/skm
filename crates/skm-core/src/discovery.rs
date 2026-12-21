@@ -465,6 +465,8 @@ pub fn discover_subagents_git_with_skipped(
 
     let mut tree_entries: Vec<(String, String)> = Vec::new();
     let mut skill_dirs: HashSet<String> = HashSet::new();
+    let mut tree_dirs: HashSet<String> = HashSet::new();
+    let mut tree_files: HashSet<String> = HashSet::new();
     for entry in raw_tree.split('\0') {
         if entry.is_empty() {
             continue;
@@ -472,6 +474,11 @@ pub fn discover_subagents_git_with_skipped(
         let Some((meta, path)) = entry.split_once('\t') else {
             continue;
         };
+        tree_files.insert(path.to_string());
+        let path_parts: Vec<&str> = path.split('/').collect();
+        for depth in 1..path_parts.len() {
+            tree_dirs.insert(path_parts[..depth].join("/"));
+        }
         let mut parts = meta.split(' ');
         let mode = parts.next().unwrap_or("");
         let _kind = parts.next();
@@ -488,6 +495,13 @@ pub fn discover_subagents_git_with_skipped(
             continue;
         }
         tree_entries.push((path.to_string(), oid.to_string()));
+    }
+    for dir in &normalized_subdirs {
+        if !tree_dirs.contains(dir) && !tree_files.contains(dir) {
+            return Err(SkmError::InvalidArgument(format!(
+                "--subdir '{dir}' was not found in repository {canonical_url}"
+            )));
+        }
     }
     if skill_dirs.contains("") {
         return Ok((Vec::new(), Vec::new()));
