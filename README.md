@@ -303,7 +303,7 @@ Preset commits and `preset.toml` content hashes are locked in `skm.lock`; `skm u
 
 Built-in agent descriptors live in [`agents/`](agents/) and are embedded into the binary. Override a built-in or define a custom agent by dropping `<config>/agents/<id>.toml` (see [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md) for the descriptor schema).
 
-Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
+Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Built-in descriptors honor agent config-home overrides where the agent supports them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `AGY_HOME`, `COPILOT_HOME`, `GEMINI_CLI_HOME`, `CLINE_DIR`). For agents that are not installed or were detected only via `PATH`, `skm agents` prints the plain-language locations it checked. Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
 
 Deployment fallback when `deploy.default_strategy = "auto"`:
 
