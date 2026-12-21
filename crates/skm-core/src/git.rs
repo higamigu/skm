@@ -112,7 +112,8 @@ pub struct FileChange {
 }
 
 /// Derives a web comparison URL (GitHub or GitLab) between two commits when `source` refers
-/// to a supported hosted repository. Returns `None` for local paths, `file://`, or custom hosts.
+/// to a supported hosted repository. Returns `None` for local paths, `file://`, or custom hosts
+/// when no host map is supplied (see [`upstream_compare_url_with_hosts`]).
 pub fn upstream_compare_url(source: &str, old_commit: &str, new_commit: &str) -> Option<String> {
     upstream_compare_url_with_hosts(source, old_commit, new_commit, &BTreeMap::new())
 }
@@ -202,6 +203,12 @@ pub fn upstream_compare_url_with_hosts(
     None
 }
 
+struct RemoteRepo {
+    scheme: Option<String>,
+    host: String,
+    repo: String,
+}
+
 fn custom_compare_url(
     raw: &str,
     old: &str,
@@ -211,18 +218,30 @@ fn custom_compare_url(
     if compare_urls.is_empty() {
         return None;
     }
-    let (authority, repo) = split_remote_host_repo(raw)?;
-    let template = lookup_compare_template(compare_urls, &authority)?;
+    let remote = split_remote_host_repo(raw)?;
+    let template = lookup_compare_template(compare_urls, &remote.host)?;
     let template = template.trim();
     if template.is_empty() {
         return None;
     }
+    let scheme = if remote.scheme.as_deref() == Some("http") {
+        "http"
+    } else {
+        "https"
+    };
     if template.eq_ignore_ascii_case("github") {
-        return Some(format!("https://{authority}/{repo}/compare/{old}..{new}"));
+        if remote.repo.split('/').count() != 2 {
+            return None;
+        }
+        return Some(format!(
+            "{scheme}://{}/{}/compare/{old}..{new}",
+            remote.host, remote.repo
+        ));
     }
     if template.eq_ignore_ascii_case("gitlab") {
         return Some(format!(
-            "https://{authority}/{repo}/-/compare/{old}...{new}"
+            "{scheme}://{}/{}/-/compare/{old}...{new}",
+            remote.host, remote.repo
         ));
     }
     if !template.contains("{old}") || !template.contains("{new}") {
@@ -230,18 +249,30 @@ fn custom_compare_url(
     }
     Some(
         template
-            .replace("{host}", &authority)
-            .replace("{repo}", &repo)
+            .replace("{host}", &remote.host)
+            .replace("{repo}", &remote.repo)
             .replace("{old}", old)
             .replace("{new}", new),
     )
 }
 
-fn split_remote_host_repo(raw: &str) -> Option<(String, String)> {
-    let (authority, path) = if let Some(scheme_end) = raw.find("://") {
+fn strip_port(authority: &str) -> String {
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return host.to_string();
+    }
+    authority.to_string()
+}
+
+fn split_remote_host_repo(raw: &str) -> Option<RemoteRepo> {
+    let (scheme, authority, path) = if let Some(scheme_end) = raw.find("://") {
+        let scheme = raw[..scheme_end].to_ascii_lowercase();
         let after = &raw[scheme_end + 3..];
         let (authority, path) = after.split_once('/')?;
-        (authority, path)
+        (Some(scheme), authority, path)
     } else {
         let (left, right) = raw.split_once(':')?;
         let host = left.rsplit('@').next().unwrap_or(left);
@@ -249,7 +280,7 @@ fn split_remote_host_repo(raw: &str) -> Option<(String, String)> {
         if host.len() == 1 && host.chars().all(|c| c.is_ascii_alphabetic()) {
             return None;
         }
-        (host, right)
+        (None, host, right)
     };
     let authority = authority
         .rsplit('@')
@@ -260,6 +291,11 @@ fn split_remote_host_repo(raw: &str) -> Option<(String, String)> {
     if authority.is_empty() {
         return None;
     }
+    // SSH URLs often use a custom port; web compare links should not reuse it.
+    let host = match scheme.as_deref() {
+        Some("http") | Some("https") | None => authority,
+        Some(_) => strip_port(&authority),
+    };
     let mut repo_path = path.trim_matches('/').to_string();
     if let Some((lhs, _)) = repo_path.split_once("/-/") {
         repo_path = lhs.to_string();
@@ -275,7 +311,7 @@ fn split_remote_host_repo(raw: &str) -> Option<(String, String)> {
     if segs.len() < 2 || !segs.iter().all(|s| is_valid_repo_segment(s)) {
         return None;
     }
-    Some((authority, repo))
+    Some(RemoteRepo { scheme, host, repo })
 }
 
 fn lookup_compare_template<'a>(
@@ -2855,6 +2891,41 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         );
         assert_eq!(
             upstream_compare_url_with_hosts("https://bad.test/team/skills", old, new, &hosts),
+            None
+        );
+        // SSH ports are dropped from web links; plain http keeps its scheme.
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "ssh://git@gitlab.internal.test:2222/grp/sub/skills.git",
+                old,
+                new,
+                &hosts,
+            )
+            .as_deref(),
+            Some(
+                "https://gitlab.internal.test/grp/sub/skills/-/compare/1111111111111111111111111111111111111111...2222222222222222222222222222222222222222"
+            )
+        );
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "http://github.enterprise.test/acme/skills.git",
+                old,
+                new,
+                &hosts,
+            )
+            .as_deref(),
+            Some(
+                "http://github.enterprise.test/acme/skills/compare/1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+            )
+        );
+        // GitHub-style hosts require exactly owner/repo.
+        assert_eq!(
+            upstream_compare_url_with_hosts(
+                "https://github.enterprise.test/acme/skills/tree/main/sub",
+                old,
+                new,
+                &hosts,
+            ),
             None
         );
     }
