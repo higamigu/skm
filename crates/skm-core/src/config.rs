@@ -386,23 +386,29 @@ fn atomic_write_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Resul
 }
 
 fn resolve_symlink_target(path: &Path) -> PathBuf {
-    let is_symlink = std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !is_symlink {
-        return path.to_path_buf();
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        let is_symlink = std::fs::symlink_metadata(&current)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_symlink {
+            return current;
+        }
+        match std::fs::read_link(&current) {
+            Ok(target) => {
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+            }
+            Err(_) => return current,
+        }
     }
-    if let Ok(target) = std::fs::canonicalize(path) {
-        return target;
-    }
-    match std::fs::read_link(path) {
-        Ok(target) if target.is_absolute() => target,
-        Ok(target) => path
-            .parent()
-            .map(|parent| parent.join(&target))
-            .unwrap_or(target),
-        Err(_) => path.to_path_buf(),
-    }
+    current
 }
 
 /// Writes `bytes` atomically, following symlinks to their target and preserving existing Unix

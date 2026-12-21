@@ -2526,6 +2526,35 @@ args = ["srv.py"]
             serde_json::from_str(&std::fs::read_to_string(&dangling_target).unwrap()).unwrap();
         assert_eq!(parsed["created"], true);
 
+        // Multi-hop dangling symlinks preserve every intermediate link.
+        let chain_target = tmp.path().join("chain-target.json");
+        let chain_mid = tmp.path().join("chain-mid.json");
+        let chain_link = tmp.path().join("chain-link.json");
+        std::os::unix::fs::symlink(&chain_target, &chain_mid).unwrap();
+        std::os::unix::fs::symlink(&chain_mid, &chain_link).unwrap();
+        let diff = patcher
+            .plan_patch(
+                &chain_link,
+                &[PatchOp::SetKey {
+                    key: "created".into(),
+                    value_json: json!(true).to_string(),
+                }],
+            )
+            .unwrap();
+        patcher.apply_patch(&chain_link, &diff).unwrap();
+        for link in [&chain_link, &chain_mid] {
+            assert!(
+                std::fs::symlink_metadata(link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "intermediate dangling symlink must stay a symlink"
+            );
+        }
+        let parsed: JsonValue =
+            serde_json::from_str(&std::fs::read_to_string(&chain_target).unwrap()).unwrap();
+        assert_eq!(parsed["created"], true);
+
         // TOML config rewrites preserve symlinks and permissions too.
         let toml_target = tmp.path().join("real.toml");
         let toml_link = tmp.path().join("linked.toml");
