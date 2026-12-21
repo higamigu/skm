@@ -29,6 +29,74 @@ fn api_base() -> String {
         .unwrap_or_else(|| "https://api.github.com".to_string())
 }
 
+fn github_token_from_values(primary: Option<String>, fallback: Option<String>) -> Option<String> {
+    let clean = |value: Option<String>| {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+    };
+    clean(primary).or_else(|| clean(fallback))
+}
+
+fn github_token() -> Option<String> {
+    github_token_from_values(
+        std::env::var("GITHUB_TOKEN").ok(),
+        std::env::var("GH_TOKEN").ok(),
+    )
+}
+
+fn is_trusted_github_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    parsed.host_str().is_some_and(|host| {
+        matches!(
+            host.to_ascii_lowercase().as_str(),
+            "api.github.com" | "github.com" | "www.github.com"
+        )
+    })
+}
+
+fn github_get(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+) -> Result<reqwest::RequestBuilder> {
+    let mut req = client.get(url);
+    if let Some(token) = token
+        && is_trusted_github_url(url)
+    {
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|e| {
+                SkmError::InvalidArgument(format!("invalid GITHUB_TOKEN/GH_TOKEN: {e}"))
+            })?;
+        value.set_sensitive(true);
+        req = req.header(reqwest::header::AUTHORIZATION, value);
+    }
+    Ok(req)
+}
+
+fn http_status_error(
+    action: &str,
+    url: &str,
+    status: reqwest::StatusCode,
+    authenticated: bool,
+) -> SkmError {
+    let hint = if status == reqwest::StatusCode::FORBIDDEN {
+        if authenticated {
+            " (check GITHUB_TOKEN/GH_TOKEN permissions or wait for the rate limit reset)"
+        } else {
+            " (the request was unauthenticated; set GITHUB_TOKEN or GH_TOKEN, or wait for the rate limit reset)"
+        }
+    } else {
+        ""
+    };
+    SkmError::Other(anyhow::anyhow!("{action}: {url} returned {status}{hint}"))
+}
+
 fn target_triple() -> Result<&'static str> {
     let arch = std::env::consts::ARCH;
     #[cfg(target_os = "linux")]
@@ -160,19 +228,23 @@ fn cleanup_stale_old_binary(current: &Path) {
 #[cfg(not(windows))]
 fn cleanup_stale_old_binary(_current: &Path) {}
 
-async fn fetch_latest_version(client: &reqwest::Client, repo: &str) -> Result<String> {
+async fn fetch_latest_version(
+    client: &reqwest::Client,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<String> {
     let url = format!("{}/repos/{repo}/releases/latest", api_base());
-    let resp = client
-        .get(&url)
+    let resp = github_get(client, &url, token)?
         .send()
         .await
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to check latest release: {e}")))?;
     if !resp.status().is_success() {
-        return Err(SkmError::Other(anyhow::anyhow!(
-            "failed to check latest release: {} returned {}",
-            url,
-            resp.status()
-        )));
+        return Err(http_status_error(
+            "failed to check latest release",
+            &url,
+            resp.status(),
+            token.is_some() && is_trusted_github_url(&url),
+        ));
     }
     let body = resp
         .text()
@@ -325,9 +397,10 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to build HTTP client: {e}")))?;
+    let token = github_token();
     let target_version = match version.as_ref() {
         Some(v) => v.trim().trim_start_matches('v').to_string(),
-        None => fetch_latest_version(&client, &repo).await?,
+        None => fetch_latest_version(&client, &repo, token.as_deref()).await?,
     };
     if target_version.is_empty() {
         return Err(SkmError::InvalidArgument(
@@ -379,16 +452,18 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         .tempdir()?;
     let archive = tmp.path().join(&asset);
     println!("Downloading {asset} (v{target_version})...");
-    let resp = client
-        .get(format!("{base_url}/{asset}"))
+    let asset_url = format!("{base_url}/{asset}");
+    let resp = github_get(&client, &asset_url, token.as_deref())?
         .send()
         .await
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to download {asset}: {e}")))?;
     if !resp.status().is_success() {
-        return Err(SkmError::Other(anyhow::anyhow!(
-            "failed to download {asset}: HTTP {}",
-            resp.status()
-        )));
+        return Err(http_status_error(
+            &format!("failed to download {asset}"),
+            &asset_url,
+            resp.status(),
+            token.is_some() && is_trusted_github_url(&asset_url),
+        ));
     }
     let bytes = resp
         .bytes()
@@ -396,7 +471,10 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to read {asset}: {e}")))?;
     std::fs::write(&archive, &bytes)?;
 
-    if let Ok(sums_resp) = client.get(format!("{base_url}/SHA256SUMS")).send().await
+    let sums_url = format!("{base_url}/SHA256SUMS");
+    if let Ok(sums_resp) = github_get(&client, &sums_url, token.as_deref())?
+        .send()
+        .await
         && sums_resp.status().is_success()
         && let Ok(sums_text) = sums_resp.text().await
     {
@@ -495,6 +573,85 @@ mod tests {
             asset_name("0.6.0", "aarch64-pc-windows-msvc"),
             "skm-0.6.0-aarch64-pc-windows-msvc.zip"
         );
+    }
+
+    #[test]
+    fn github_token_prefers_github_token_and_ignores_blank_values() {
+        assert_eq!(
+            github_token_from_values(Some("primary".into()), Some("fallback".into())),
+            Some("primary".to_string())
+        );
+        assert_eq!(
+            github_token_from_values(Some("  ".into()), Some(" fallback ".into())),
+            Some("fallback".to_string())
+        );
+        assert_eq!(
+            github_token_from_values(Some("bad\ntoken".into()), None),
+            None
+        );
+        assert_eq!(github_token_from_values(None, None), None);
+    }
+
+    #[test]
+    fn github_get_attaches_bearer_only_to_trusted_github_https_hosts() {
+        let client = reqwest::Client::new();
+        for url in [
+            "https://api.github.com/repos/higamigu/skm/releases/latest",
+            "https://github.com/higamigu/skm/releases/download/v1.0.0/skm.tar.gz",
+        ] {
+            let req = github_get(&client, url, Some("secret-token"))
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(
+                req.headers()
+                    .get(reqwest::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer secret-token"),
+                "{url}"
+            );
+        }
+
+        for url in [
+            "https://mirror.example.com/repos/higamigu/skm/releases/latest",
+            "http://api.github.com/repos/higamigu/skm/releases/latest",
+        ] {
+            let req = github_get(&client, url, Some("secret-token"))
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(
+                req.headers().get(reqwest::header::AUTHORIZATION).is_none(),
+                "token must not be sent to {url}"
+            );
+        }
+
+        let req = github_get(
+            &client,
+            "https://api.github.com/repos/higamigu/skm/releases/latest",
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert!(
+            req.headers().get(reqwest::header::AUTHORIZATION).is_none(),
+            "no token configured means no Authorization header"
+        );
+    }
+
+    #[test]
+    fn forbidden_error_mentions_unauthenticated_token_hint() {
+        let err = http_status_error(
+            "failed to check latest release",
+            "https://api.github.com/repos/higamigu/skm/releases/latest",
+            reqwest::StatusCode::FORBIDDEN,
+            false,
+        )
+        .to_string();
+        assert!(err.contains("403"), "{err}");
+        assert!(err.contains("unauthenticated"), "{err}");
+        assert!(err.contains("GITHUB_TOKEN"), "{err}");
     }
 
     #[test]

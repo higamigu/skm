@@ -65,6 +65,8 @@ skm uninstall --dry-run   # preview managed deployments/configs that would be re
 skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
 ```
 
+`skm self-update` honors `GITHUB_TOKEN` (falling back to `GH_TOKEN`) as a Bearer token for GitHub API and release asset requests to `api.github.com`/`github.com`; tokens are never sent to custom `SKM_API_URL`/`SKM_GITHUB_URL` hosts. On HTTP 403, set `GITHUB_TOKEN` or wait for the rate limit reset.
+
 `skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, `--force` to remove managed copies with local edits, or remove the binary manually afterwards if desired. When `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` are overridden via environment variables, uninstall only deletes those directories if they are empty or look skm-owned (see [Configuration & storage paths](#configuration--storage-paths)); keep them with `--keep-files` or remove an unrecognized directory manually if intended. `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
 
 ### From source
