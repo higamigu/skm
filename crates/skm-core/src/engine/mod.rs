@@ -19,8 +19,9 @@ use crate::adapters::patcher::{
 use crate::agents::{AgentState, ResolvedAgent, load_descriptors, probe_agents};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig, LinkMode};
 use crate::discovery::{
-    discover_skills, discover_skills_following_symlinks, discover_skills_git, parse_skill_md,
-    parse_skill_md_str,
+    DiscoveredSubagent, discover_skills, discover_skills_following_symlinks, discover_skills_git,
+    discover_subagents, discover_subagents_git, parse_skill_md, parse_skill_md_str,
+    parse_subagent_md, parse_subagent_md_str, slugify_skill_name,
 };
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
@@ -28,7 +29,8 @@ use crate::engine::deployer::{
 };
 pub use crate::engine::plan::{ConflictKey, ConflictReason, ConflictResolution};
 use crate::engine::plan::{
-    MaterializedSkill, PlanContext, RecipeAction, SkillAdapter, SyncOp, SyncPlan,
+    MaterializedSkill, MaterializedSubagent, PlanContext, RecipeAction, SkillAdapter, SyncOp,
+    SyncPlan,
 };
 use crate::error::{Result, SkillSourceConflict, SkmError};
 use crate::git::{
@@ -40,12 +42,12 @@ use crate::ledger::{
 };
 use crate::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, LockedPreset,
-    LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
-    PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec, init_manifest_file,
-    merged_preset_specs, remove_hook_from_manifest, remove_mcp_from_manifest,
-    remove_recipe_from_manifest, resolve_manifest, resolve_manifest_including_disabled,
-    upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook,
-    upsert_skill_in_manifest,
+    LockedSkill, LockedSourceKind, LockedSubagent, Lockfile, Manifest, McpServerSpec, McpTransport,
+    PresetManifest, PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec,
+    SubagentSpec, init_manifest_file, merged_preset_specs, remove_hook_from_manifest,
+    remove_mcp_from_manifest, remove_recipe_from_manifest, resolve_manifest,
+    resolve_manifest_including_disabled, upsert_hook_in_manifest, upsert_mcp_in_manifest,
+    upsert_recipe_migrating_legacy_hook, upsert_skill_in_manifest, upsert_subagents_in_manifest,
 };
 use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
@@ -136,6 +138,11 @@ pub enum SyncProgress {
         index: usize,
         total: usize,
         skill_id: String,
+    },
+    MaterializingSubagent {
+        index: usize,
+        total: usize,
+        subagent_id: String,
     },
     ApplyingOps {
         total: usize,
@@ -792,6 +799,46 @@ impl SkillAddPlan {
     }
 
     /// Overrides the target agent selection for every planned skill entry.
+    pub fn with_agents(mut self, selection: AgentSelection) -> Self {
+        for (_, spec) in &mut self.entries {
+            spec.agents = Some(selection.clone());
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddSubagentOptions<'a> {
+    pub source: &'a str,
+    pub subagent_filters: &'a [String],
+    pub subdirs: &'a [String],
+    pub all: bool,
+    pub rename_as: Option<&'a str>,
+    pub ref_name: Option<&'a str>,
+    pub local_override_file: bool,
+    pub replace: bool,
+}
+
+/// Subagent entries an add operation would write, resolved once so callers can ask
+/// before replacing conflicting IDs and then write exactly what was reviewed.
+#[derive(Debug, Clone)]
+pub struct SubagentAddPlan {
+    target_manifest: PathBuf,
+    sibling_manifest: PathBuf,
+    base_dir: PathBuf,
+    entries: Vec<(String, SubagentSpec)>,
+    pub(crate) pinned_commits: BTreeMap<String, String>,
+}
+
+impl SubagentAddPlan {
+    pub fn subagent_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(id, _)| id.as_str())
+    }
+
+    pub fn target_manifest(&self) -> &Path {
+        &self.target_manifest
+    }
+
     pub fn with_agents(mut self, selection: AgentSelection) -> Self {
         for (_, spec) in &mut self.entries {
             spec.agents = Some(selection.clone());
@@ -1660,6 +1707,409 @@ impl Engine {
                 .is_some_and(|e| e.is_local_origin)
         });
         if local_lockfile.skills.len() != before_local_len {
+            local_lock_dirty = true;
+        }
+
+        Ok((materialized, lock_dirty, local_lock_dirty))
+    }
+
+    fn single_subagent_blob_hash(bytes: &[u8]) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"source.md");
+        hasher.update(&[0u8]);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+        hasher.update(&[0xffu8]);
+        format!("blake3:{}", hasher.finalize().to_hex())
+    }
+
+    fn ingest_subagent_source_bytes(
+        &self,
+        bytes: &[u8],
+        dry_run: bool,
+    ) -> Result<(String, PathBuf)> {
+        let content_hash = Self::single_subagent_blob_hash(bytes);
+        let blob_path = self.store.blob_path_for_hash(&content_hash);
+        if dry_run || (blob_path.exists() && self.store.verify_blob(&blob_path, &content_hash)?) {
+            return Ok((content_hash, blob_path));
+        }
+        let staging = tempfile::TempDir::new()?;
+        std::fs::write(staging.path().join("source.md"), bytes)?;
+        let blob = self.store.ingest_directory(staging.path())?;
+        Ok((blob.content_hash, blob.blob_path))
+    }
+
+    /// Materializes every subagent in `resolved` into the content-addressed store (or direct path),
+    /// verifying `skm.lock` hashes when locked and updating `lockfile` for newly added/updated entries.
+    pub fn materialize_subagents(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        resolved: &ResolvedManifest,
+        lockfile: &mut Lockfile,
+        force_fetch: bool,
+    ) -> Result<(HashMap<String, MaterializedSubagent>, bool)> {
+        let local_lock_path = self.local_lockfile_path(scope, workspace_root)?;
+        let mut local_lockfile = Lockfile::load(&local_lock_path)?;
+        let (materialized, lock_dirty, local_lock_dirty) = self
+            .materialize_subagents_with_options(
+                scope,
+                workspace_root,
+                resolved,
+                lockfile,
+                &mut local_lockfile,
+                force_fetch,
+                false,
+                &mut |_| {},
+            )?;
+        if local_lock_dirty {
+            local_lockfile.save_atomic(&local_lock_path)?;
+        }
+        Ok((materialized, lock_dirty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn materialize_subagents_with_options(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        resolved: &ResolvedManifest,
+        lockfile: &mut Lockfile,
+        local_lockfile: &mut Lockfile,
+        force_fetch: bool,
+        dry_run: bool,
+        on_progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(HashMap<String, MaterializedSubagent>, bool, bool)> {
+        struct PendingGitSubagent<'a> {
+            id: String,
+            entry: &'a crate::manifest::ResolvedSubagentEntry,
+            source: &'a str,
+            subpath: &'a str,
+            canonical_source: String,
+            existing_lock: Option<LockedSubagent>,
+            force_this: bool,
+        }
+
+        let mut materialized = HashMap::new();
+        let mut lock_dirty = false;
+        let mut local_lock_dirty = false;
+        let mut checkout_cache: HashMap<
+            (String, Option<String>, Option<String>),
+            crate::git::GitCheckoutResult,
+        > = HashMap::new();
+        let mut pending_git: Vec<PendingGitSubagent<'_>> = Vec::new();
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
+        for (subagent_id, entry) in &resolved.subagents {
+            validate_skill_id(subagent_id)?;
+            if let Some(local_raw) = &entry.spec.path {
+                let resolved_path = resolve_local_path(&base_dir, local_raw);
+                if !resolved_path.is_file() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "local subagent '{subagent_id}' path does not exist or is not a file: {}",
+                        resolved_path.display()
+                    )));
+                }
+                let raw = std::fs::read_to_string(&resolved_path)?;
+                let parsed = parse_subagent_md_str(&raw, &resolved_path)?;
+                let mode = entry.spec.link_mode.unwrap_or(LocalLinkMode::Direct);
+                match mode {
+                    LocalLinkMode::Direct => {
+                        let content_hash = Self::single_subagent_blob_hash(raw.as_bytes());
+                        materialized.insert(
+                            subagent_id.clone(),
+                            MaterializedSubagent {
+                                id: subagent_id.clone(),
+                                display_name: parsed.frontmatter.name,
+                                source_file: resolved_path,
+                                store_blob_path: None,
+                                content_hash,
+                                is_local_direct: true,
+                            },
+                        );
+                    }
+                    LocalLinkMode::Snapshot => {
+                        let (content_hash, blob_path) =
+                            self.ingest_subagent_source_bytes(raw.as_bytes(), dry_run)?;
+                        let new_locked = LockedSubagent {
+                            id: subagent_id.clone(),
+                            source_kind: LockedSourceKind::LocalSnapshot,
+                            source: local_raw.clone(),
+                            subpath: None,
+                            ref_name: None,
+                            resolved_commit: None,
+                            content_hash: content_hash.clone(),
+                            display_name: parsed.frontmatter.name.clone(),
+                            from_preset: entry.from_preset.clone(),
+                        };
+                        let target_lock = if entry.is_local_origin {
+                            &mut *local_lockfile
+                        } else {
+                            &mut *lockfile
+                        };
+                        if target_lock.find_subagent(subagent_id) != Some(&new_locked) {
+                            target_lock.upsert_subagent(new_locked);
+                            if entry.is_local_origin {
+                                local_lock_dirty = true;
+                            } else {
+                                lock_dirty = true;
+                            }
+                        }
+                        materialized.insert(
+                            subagent_id.clone(),
+                            MaterializedSubagent {
+                                id: subagent_id.clone(),
+                                display_name: parsed.frontmatter.name,
+                                source_file: blob_path.join("source.md"),
+                                store_blob_path: Some(blob_path),
+                                content_hash,
+                                is_local_direct: false,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let source = entry.spec.source.as_deref().ok_or_else(|| {
+                SkmError::InvalidArgument(format!(
+                    "subagent '{subagent_id}' must specify either 'source' or 'path'"
+                ))
+            })?;
+            let subpath = entry
+                .spec
+                .subpath
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+                .ok_or_else(|| {
+                    SkmError::InvalidArgument(format!(
+                        "subagent '{subagent_id}' git source must specify 'subpath' pointing to a Markdown file"
+                    ))
+                })?;
+            let canonical_source = GitClient::normalize_source_url(source);
+            let existing_lock = if force_fetch {
+                None
+            } else {
+                let lock_ref = if entry.is_local_origin {
+                    &*local_lockfile
+                } else {
+                    &*lockfile
+                };
+                lock_ref
+                    .find_subagent(subagent_id)
+                    .filter(|locked| {
+                        let ref_matches = if entry.is_local_origin {
+                            locked.ref_name == entry.spec.ref_name
+                        } else {
+                            locked.ref_name.is_none() || locked.ref_name == entry.spec.ref_name
+                        };
+                        locked.source_kind == LockedSourceKind::Git
+                            && locked.source == canonical_source
+                            && locked.subpath.as_deref() == Some(subpath)
+                            && ref_matches
+                    })
+                    .cloned()
+            };
+
+            if let Some(locked) = &existing_lock {
+                let candidate_blob = self.store.blob_path_for_hash(&locked.content_hash);
+                if self
+                    .store
+                    .verify_blob(&candidate_blob, &locked.content_hash)?
+                {
+                    materialized.insert(
+                        subagent_id.clone(),
+                        MaterializedSubagent {
+                            id: subagent_id.clone(),
+                            display_name: locked.display_name.clone(),
+                            source_file: candidate_blob.join("source.md"),
+                            store_blob_path: Some(candidate_blob),
+                            content_hash: locked.content_hash.clone(),
+                            is_local_direct: false,
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            pending_git.push(PendingGitSubagent {
+                id: subagent_id.clone(),
+                entry,
+                source,
+                subpath,
+                canonical_source,
+                existing_lock,
+                force_this: force_fetch,
+            });
+        }
+
+        if !pending_git.is_empty() {
+            let mut resolved_git = Vec::with_capacity(pending_git.len());
+            for item in pending_git {
+                let pinned_commit = item
+                    .existing_lock
+                    .as_ref()
+                    .and_then(|l| l.resolved_commit.as_deref());
+                let cache_key = (
+                    item.canonical_source.clone(),
+                    item.entry.spec.ref_name.clone(),
+                    pinned_commit.map(str::to_string),
+                );
+                let checkout = if let Some(cached) = checkout_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let needs_network = item.force_this
+                        || pinned_commit
+                            .map(|sha| !self.git.has_commit(&item.canonical_source, sha))
+                            .unwrap_or(true);
+                    if needs_network {
+                        on_progress(SyncProgress::FetchingRepo {
+                            source: item.canonical_source.clone(),
+                        });
+                    }
+                    let fetched = self.git.ensure_commit(
+                        item.source,
+                        item.entry.spec.ref_name.as_deref(),
+                        pinned_commit,
+                        item.force_this,
+                    )?;
+                    checkout_cache.insert(cache_key, fetched.clone());
+                    fetched
+                };
+                resolved_git.push((item, checkout));
+            }
+
+            let mut prefetch_groups: BTreeMap<(String, String), Vec<Option<&str>>> =
+                BTreeMap::new();
+            for (item, checkout) in &resolved_git {
+                let subpaths = prefetch_groups
+                    .entry((
+                        checkout.canonical_url.clone(),
+                        checkout.resolved_commit.clone(),
+                    ))
+                    .or_default();
+                let sp = Some(item.subpath);
+                if !subpaths.contains(&sp) {
+                    subpaths.push(sp);
+                }
+            }
+            for ((canonical_url, resolved_commit), subpaths) in &prefetch_groups {
+                if let Ok(missing) =
+                    self.git
+                        .missing_objects_for_trees(canonical_url, resolved_commit, subpaths)
+                    && !missing.is_empty()
+                {
+                    on_progress(SyncProgress::PrefetchingBlobs {
+                        source: canonical_url.clone(),
+                        count: missing.len(),
+                    });
+                    let _ = self.git.fetch_object_ids(canonical_url, &missing);
+                }
+            }
+
+            let mut group_indices: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+            for (idx, (_, checkout)) in resolved_git.iter().enumerate() {
+                group_indices
+                    .entry((
+                        checkout.canonical_url.clone(),
+                        checkout.resolved_commit.clone(),
+                    ))
+                    .or_default()
+                    .push(idx);
+            }
+            let total_git = resolved_git.len();
+            let mut processed = 0usize;
+            for ((canonical_url, resolved_commit), indices) in group_indices {
+                let paths: Vec<String> = indices
+                    .iter()
+                    .map(|idx| resolved_git[*idx].0.subpath.to_string())
+                    .collect();
+                let contents =
+                    self.git
+                        .read_files_at_commit(&canonical_url, &resolved_commit, &paths)?;
+                for (&idx, raw) in indices.iter().zip(contents) {
+                    processed += 1;
+                    let (item, checkout) = &resolved_git[idx];
+                    on_progress(SyncProgress::MaterializingSubagent {
+                        index: processed,
+                        total: total_git,
+                        subagent_id: item.id.clone(),
+                    });
+                    let parsed = parse_subagent_md_str(&raw, Path::new(item.subpath))?;
+                    let (content_hash, blob_path) =
+                        self.ingest_subagent_source_bytes(raw.as_bytes(), dry_run)?;
+                    if let Some(locked) = &item.existing_lock
+                        && locked.content_hash != content_hash
+                    {
+                        return Err(SkmError::IntegrityMismatch {
+                            skill_id: item.id.clone(),
+                            expected: locked.content_hash.clone(),
+                            actual: content_hash,
+                        });
+                    }
+                    let new_locked = LockedSubagent {
+                        id: item.id.clone(),
+                        source_kind: LockedSourceKind::Git,
+                        source: checkout.canonical_url.clone(),
+                        subpath: Some(item.subpath.to_string()),
+                        ref_name: item.entry.spec.ref_name.clone(),
+                        resolved_commit: Some(checkout.resolved_commit.clone()),
+                        content_hash: content_hash.clone(),
+                        display_name: parsed.frontmatter.name.clone(),
+                        from_preset: item.entry.from_preset.clone(),
+                    };
+                    let target_lock = if item.entry.is_local_origin {
+                        &mut *local_lockfile
+                    } else {
+                        &mut *lockfile
+                    };
+                    if target_lock.find_subagent(&item.id) != Some(&new_locked) {
+                        target_lock.upsert_subagent(new_locked);
+                        if item.entry.is_local_origin {
+                            local_lock_dirty = true;
+                        } else {
+                            lock_dirty = true;
+                        }
+                    }
+                    materialized.insert(
+                        item.id.clone(),
+                        MaterializedSubagent {
+                            id: item.id.clone(),
+                            display_name: parsed.frontmatter.name,
+                            source_file: blob_path.join("source.md"),
+                            store_blob_path: Some(blob_path),
+                            content_hash,
+                            is_local_direct: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        let before_len = lockfile.subagents.len();
+        lockfile.subagents.retain(|s| {
+            resolved
+                .subagents
+                .get(&s.id)
+                .is_some_and(|e| !e.is_local_origin || e.has_shared_origin)
+        });
+        if lockfile.subagents.len() != before_len {
+            lock_dirty = true;
+        }
+        let before_local_len = local_lockfile.subagents.len();
+        local_lockfile.subagents.retain(|s| {
+            resolved
+                .subagents
+                .get(&s.id)
+                .is_some_and(|e| e.is_local_origin)
+        });
+        if local_lockfile.subagents.len() != before_local_len {
             local_lock_dirty = true;
         }
 
@@ -6262,6 +6712,238 @@ impl Engine {
         Ok(plan.skill_ids().map(str::to_string).collect())
     }
 
+    /// Discovers subagent files inside a Git or local source and returns the manifest entries
+    /// [`Engine::apply_subagent_add_plan`] would write, without writing them.
+    pub fn plan_add_subagents(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        opts: &AddSubagentOptions<'_>,
+    ) -> Result<SubagentAddPlan> {
+        let source = opts.source;
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let (target_manifest, sibling_manifest) = if opts.local_override_file {
+            (local_path, base_path)
+        } else {
+            (base_path, local_path)
+        };
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
+        let candidate_local = resolve_local_path(&base_dir, source);
+        let is_local_file = candidate_local.is_file();
+        let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        if !is_local_file && !is_local_dir && looks_like_local_path(source) {
+            validate_missing_local_path(source, &candidate_local)?;
+        }
+
+        let mut pinned_commits = BTreeMap::new();
+        let (discovered, effective_source, effective_ref, checkout_commit) = if is_local_file {
+            let parsed = parse_subagent_md(&candidate_local)?;
+            let id = slugify_skill_name(
+                candidate_local
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
+            );
+            validate_skill_id(&id)?;
+            (
+                vec![DiscoveredSubagent {
+                    id,
+                    display_name: parsed.frontmatter.name.clone(),
+                    description: parsed.frontmatter.description.clone(),
+                    rel_subpath: ".".to_string(),
+                    file_path: candidate_local.clone(),
+                    parsed,
+                }],
+                source.to_string(),
+                opts.ref_name.map(str::to_string),
+                None,
+            )
+        } else if is_local_dir {
+            let discovered = discover_subagents(&candidate_local, opts.subdirs)?;
+            if discovered.is_empty() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no subagent files found under {}",
+                    candidate_local.display()
+                )));
+            }
+            (
+                discovered,
+                source.to_string(),
+                opts.ref_name.map(str::to_string),
+                None,
+            )
+        } else {
+            let parsed = crate::git::parse_source_shorthand(source);
+            let effective_source = parsed.source.as_str();
+            let effective_ref = opts.ref_name.or(parsed.ref_name.as_deref());
+            let checkout = self
+                .git
+                .ensure_commit(effective_source, effective_ref, None, true)?;
+            let mut discovered = discover_subagents_git(
+                &self.git,
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                opts.subdirs,
+            )?;
+            if let Some(url_subpath) = parsed.subpath.as_deref() {
+                let prefix = format!("{url_subpath}/");
+                let narrowed: Vec<_> = discovered
+                    .iter()
+                    .filter(|d| d.rel_subpath == url_subpath || d.rel_subpath.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                if !narrowed.is_empty() {
+                    discovered = narrowed;
+                }
+            }
+            if discovered.is_empty() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no subagent files found in repository {effective_source}"
+                )));
+            }
+            (
+                discovered,
+                effective_source.to_string(),
+                effective_ref.map(str::to_string),
+                Some(checkout.resolved_commit),
+            )
+        };
+
+        let selected =
+            select_discovered_subagents(&discovered, opts.subagent_filters, opts.all, source)?;
+        if let Some(rename) = opts.rename_as
+            && selected.len() != 1
+        {
+            return Err(SkmError::InvalidArgument(format!(
+                "--as '{rename}' requires selecting exactly one subagent"
+            )));
+        }
+
+        let mut planned = Vec::new();
+        for candidate in selected {
+            let out_id = opts.rename_as.unwrap_or(&candidate.id).to_string();
+            validate_skill_id(&out_id)?;
+            let spec = if candidate_local.is_file() || is_local_dir {
+                let path_str = format_manifest_local_path(
+                    scope,
+                    workspace_root,
+                    source,
+                    &candidate_local,
+                    &candidate.rel_subpath,
+                );
+                SubagentSpec {
+                    path: Some(path_str),
+                    link_mode: Some(LocalLinkMode::Direct),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                }
+            } else {
+                let subpath = if candidate.rel_subpath == "." {
+                    None
+                } else {
+                    Some(candidate.rel_subpath.clone())
+                };
+                if let Some(commit) = &checkout_commit {
+                    pinned_commits.insert(out_id.clone(), commit.clone());
+                }
+                SubagentSpec {
+                    source: Some(effective_source.clone()),
+                    subpath,
+                    ref_name: effective_ref.clone(),
+                    agents: Some(AgentSelection::All),
+                    ..Default::default()
+                }
+            };
+            planned.push((out_id, spec));
+        }
+        Ok(SubagentAddPlan {
+            target_manifest,
+            sibling_manifest,
+            base_dir,
+            entries: planned,
+            pinned_commits,
+        })
+    }
+
+    /// Writes a planned subagent add, pinning Git entries and refusing conflicting IDs unless
+    /// `replace` is set.
+    pub fn apply_subagent_add_plan(
+        &self,
+        plan: &SubagentAddPlan,
+        replace: bool,
+    ) -> Result<Vec<String>> {
+        let _operation_lock = self.acquire_operation_lock_for_manifest(&plan.target_manifest)?;
+        check_subagent_source_conflicts(
+            &plan.target_manifest,
+            &plan.sibling_manifest,
+            &plan.base_dir,
+            &plan.entries,
+            replace,
+        )?;
+        for (_id, spec) in &plan.entries {
+            if let Some(local_raw) = &spec.path {
+                let file = normalize_lexical_path(&resolve_local_path(&plan.base_dir, local_raw));
+                if !file.is_file() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "local subagent path does not exist or is not a file: {}",
+                        file.display()
+                    )));
+                }
+            }
+        }
+        let is_local_target = plan.target_manifest == plan.base_dir.join("skm.local.toml");
+        let lock_path = if is_local_target {
+            self.local_lockfile_path_for_manifest(&plan.target_manifest)?
+        } else {
+            self.lockfile_path_for_manifest(&plan.target_manifest)?
+        };
+        let mut lockfile = Lockfile::load(&lock_path)?;
+        let mut lock_dirty = false;
+        for (subagent_id, spec) in &plan.entries {
+            let Some(commit) = plan.pinned_commits.get(subagent_id) else {
+                continue;
+            };
+            let Some(source) = spec.source.as_deref() else {
+                continue;
+            };
+            let Some(subpath) = spec.subpath.as_deref() else {
+                continue;
+            };
+            let parsed_source = crate::git::parse_source_shorthand(source);
+            let canonical_source = GitClient::normalize_source_url(&parsed_source.source);
+            let raw = self.git.show_file(&canonical_source, commit, subpath)?;
+            let parsed = parse_subagent_md_str(&raw, Path::new(subpath))?;
+            let (content_hash, _) = self.ingest_subagent_source_bytes(raw.as_bytes(), false)?;
+            let new_locked = LockedSubagent {
+                id: subagent_id.clone(),
+                source_kind: LockedSourceKind::Git,
+                source: canonical_source,
+                subpath: Some(subpath.to_string()),
+                ref_name: spec.ref_name.clone(),
+                resolved_commit: Some(commit.clone()),
+                content_hash,
+                display_name: parsed.frontmatter.name,
+                from_preset: None,
+            };
+            if lockfile.find_subagent(subagent_id) != Some(&new_locked) {
+                lockfile.upsert_subagent(new_locked);
+                lock_dirty = true;
+            }
+        }
+        let entries = plan.entries.clone();
+        upsert_subagents_in_manifest(&plan.target_manifest, &entries)?;
+        if lock_dirty {
+            lockfile.save_atomic(&lock_path)?;
+        }
+        Ok(plan.subagent_ids().map(str::to_string).collect())
+    }
+
     fn resolve_registry_subpath(
         &self,
         base_dir: &Path,
@@ -7592,6 +8274,69 @@ fn select_discovered<'a>(
     )))
 }
 
+fn select_discovered_subagents<'a>(
+    discovered: &'a [DiscoveredSubagent],
+    filters: &[String],
+    all: bool,
+    source_label: &str,
+) -> Result<Vec<&'a DiscoveredSubagent>> {
+    if !filters.is_empty() {
+        let mut out: Vec<&DiscoveredSubagent> = Vec::new();
+        for name in filters {
+            let found = discovered
+                .iter()
+                .find(|d| d.id == *name || d.rel_subpath == *name)
+                .ok_or_else(|| {
+                    let candidates: Vec<&str> = discovered.iter().map(|d| d.id.as_str()).collect();
+                    SkmError::UnknownSubagent(with_did_you_mean(name, &candidates))
+                })?;
+            if !out.iter().any(|existing| existing.id == found.id) {
+                out.push(found);
+            }
+        }
+        return Ok(out);
+    }
+    if discovered.len() == 1 || all {
+        return Ok(discovered.iter().collect());
+    }
+    let list = discovered
+        .iter()
+        .map(format_subagent_choice_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(SkmError::SelectionRequired(format!(
+        "This source contains {} subagents. Pick one or more with `--subagent <id>` (repeatable) or add them all with `--all`:\n{list}\n\nExamples:\n  skm subagents add {source_label} --subagent <id> [--subagent <id2>]\n  skm subagents add {source_label} --all",
+        discovered.len()
+    )))
+}
+
+fn format_subagent_choice_line(subagent: &DiscoveredSubagent) -> String {
+    let desc = subagent
+        .description
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let short = if desc.chars().count() > 80 {
+        let head: String = desc.chars().take(77).collect();
+        format!("{head}...")
+    } else {
+        desc
+    };
+    let folder = subagent
+        .rel_subpath
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or(".");
+    if short.is_empty() {
+        format!("  - {} ({folder})", subagent.id)
+    } else {
+        format!("  - {} — {} ({folder})", subagent.id, short)
+    }
+}
+
 fn format_skill_choice_line(skill: &crate::discovery::DiscoveredSkill) -> String {
     match skill
         .description
@@ -7670,6 +8415,101 @@ fn check_skill_source_conflicts(
     } else {
         Err(SkmError::SkillIdConflict { conflicts })
     }
+}
+
+fn check_subagent_source_conflicts(
+    target_manifest: &Path,
+    sibling_manifest: &Path,
+    base_dir: &Path,
+    planned: &[(String, SubagentSpec)],
+    allow_replace: bool,
+) -> Result<()> {
+    if allow_replace {
+        return Ok(());
+    }
+    let mut conflicts = Vec::new();
+    for (manifest_path, is_sibling) in [(target_manifest, false), (sibling_manifest, true)] {
+        if !manifest_path.exists() {
+            continue;
+        }
+        let existing_manifest = Manifest::load(manifest_path)?;
+        for (id, new_spec) in planned {
+            if conflicts
+                .iter()
+                .any(|c: &SkillSourceConflict| &c.skill_id == id)
+            {
+                continue;
+            }
+            if let Some(existing_spec) = existing_manifest.subagents.get(id)
+                && !subagent_spec_same_origin(base_dir, existing_spec, new_spec)
+            {
+                let mut existing_source = describe_subagent_origin(existing_spec);
+                if is_sibling && let Some(name) = manifest_path.file_name().and_then(|n| n.to_str())
+                {
+                    existing_source.push_str(&format!(" (in {name})"));
+                }
+                conflicts.push(SkillSourceConflict {
+                    skill_id: id.clone(),
+                    existing_source,
+                    new_source: describe_subagent_origin(new_spec),
+                });
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(SkmError::SubagentIdConflict { conflicts })
+    }
+}
+
+fn subagent_spec_same_origin(
+    base_dir: &Path,
+    existing: &SubagentSpec,
+    incoming: &SubagentSpec,
+) -> bool {
+    if existing.source.is_none() && existing.path.is_none() {
+        return true;
+    }
+    match (
+        &existing.path,
+        &existing.source,
+        &incoming.path,
+        &incoming.source,
+    ) {
+        (Some(old_p), None, Some(new_p), None) => {
+            let old_abs = resolve_local_path(base_dir, old_p);
+            let new_abs = resolve_local_path(base_dir, new_p);
+            if crate::config::normalize_lexical_path(&old_abs)
+                == crate::config::normalize_lexical_path(&new_abs)
+            {
+                return true;
+            }
+            match (old_abs.canonicalize(), new_abs.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        }
+        (None, Some(old_s), None, Some(new_s)) => {
+            GitClient::normalize_source_url(old_s) == GitClient::normalize_source_url(new_s)
+                && normalize_subpath(existing.subpath.as_deref())
+                    == normalize_subpath(incoming.subpath.as_deref())
+        }
+        _ => false,
+    }
+}
+
+fn describe_subagent_origin(spec: &SubagentSpec) -> String {
+    if let Some(p) = &spec.path {
+        return p.clone();
+    }
+    if let Some(s) = &spec.source {
+        return match normalize_subpath(spec.subpath.as_deref()) {
+            Some(sub) => format!("{s} (subpath: {sub})"),
+            None => s.clone(),
+        };
+    }
+    "<unspecified>".to_string()
 }
 
 fn skill_spec_same_origin(base_dir: &Path, existing: &SkillSpec, incoming: &SkillSpec) -> bool {
@@ -13947,5 +14787,438 @@ agents = ["claude"]
                 .unwrap()
                 .contains("safe-skill")
         );
+    }
+
+    fn write_subagent_file(path: &Path, name: &str, description: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            path,
+            format!(
+                "---\nname: {name}\ndescription: {description}\n---\n# {name}\nSystem prompt.\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn engine_materializes_subagent_files_local_direct_snapshot_and_dry_run() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("subagents/direct.md"), "Direct Persona", "Direct");
+        write_subagent_file(
+            &ws.join("subagents/snapshot.md"),
+            "Snapshot Persona",
+            "Snapshot",
+        );
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[subagents.direct-persona]
+path = "./subagents/direct.md"
+link_mode = "direct"
+[subagents.snapshot-persona]
+path = "./subagents/snapshot.md"
+link_mode = "snapshot"
+"#,
+        )
+        .unwrap();
+        let (resolved, mut lockfile, _) = engine
+            .load_and_resolve_manifest(LedgerScope::Project, Some(&ws), false)
+            .unwrap();
+        let (materialized, dirty) = engine
+            .materialize_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &resolved,
+                &mut lockfile,
+                false,
+            )
+            .unwrap();
+        assert!(dirty);
+        let direct = &materialized["direct-persona"];
+        assert!(direct.is_local_direct);
+        assert_eq!(direct.display_name, "Direct Persona");
+        assert_eq!(direct.source_file, ws.join("subagents/direct.md"));
+        assert!(direct.store_blob_path.is_none());
+        assert!(direct.content_hash.starts_with("blake3:"));
+
+        let snapshot = &materialized["snapshot-persona"];
+        assert!(!snapshot.is_local_direct);
+        assert_eq!(snapshot.display_name, "Snapshot Persona");
+        assert_eq!(snapshot.source_file.file_name().unwrap(), "source.md");
+        let snapshot_blob = snapshot.store_blob_path.clone().unwrap();
+        assert!(snapshot_blob.join("source.md").is_file());
+        let locked = lockfile.find_subagent("snapshot-persona").unwrap();
+        assert_eq!(locked.source_kind, LockedSourceKind::LocalSnapshot);
+        assert_eq!(locked.source, "./subagents/snapshot.md");
+        assert_eq!(locked.content_hash, snapshot.content_hash);
+        assert_eq!(locked.display_name, "Snapshot Persona");
+
+        // Dry run computes the same hash/path without writing a store blob.
+        let ws2 = tmp.path().join("ws2");
+        std::fs::create_dir_all(&ws2).unwrap();
+        write_subagent_file(&ws2.join("subagents/fresh.md"), "Fresh Persona", "Fresh");
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[subagents.fresh-persona]\npath = \"./subagents/fresh.md\"\nlink_mode = \"snapshot\"\n",
+        )
+        .unwrap();
+        let (resolved2, mut lock2, _) = engine
+            .load_and_resolve_manifest(LedgerScope::Project, Some(&ws2), false)
+            .unwrap();
+        let (dry_materialized, _, _) = engine
+            .materialize_subagents_with_options(
+                LedgerScope::Project,
+                Some(&ws2),
+                &resolved2,
+                &mut lock2,
+                &mut Lockfile::default(),
+                false,
+                true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let dry_blob = dry_materialized["fresh-persona"]
+            .store_blob_path
+            .clone()
+            .unwrap();
+        assert!(!dry_blob.exists());
+    }
+
+    #[test]
+    fn engine_materializes_subagents_from_git_with_one_fetch_and_pinned_lock() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        write_subagent_file(&work.join("marketing/alpha.md"), "Alpha", "Alpha desc");
+        write_subagent_file(&work.join("engineering/beta.md"), "Beta", "Beta desc");
+        git(&["add", "."]);
+        git(&["commit", "-m", "subagents"]);
+        let expected_commit = git(&["rev-parse", "HEAD"]);
+
+        let bare = tmp.path().join("bare.git");
+        let work_arg = work.to_string_lossy().replace('\\', "/");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let out = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["clone", "--bare", &work_arg, &bare_arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[subagents.alpha]\nsource = \"{bare_arg}\"\nsubpath = \"marketing/alpha.md\"\nref = \"main\"\n[subagents.beta]\nsource = \"{bare_arg}\"\nsubpath = \"engineering/beta.md\"\nref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        let (resolved, mut lockfile, _) = engine
+            .load_and_resolve_manifest(LedgerScope::Project, Some(&ws), false)
+            .unwrap();
+        let mut fetches = 0usize;
+        let (materialized, dirty, _) = engine
+            .materialize_subagents_with_options(
+                LedgerScope::Project,
+                Some(&ws),
+                &resolved,
+                &mut lockfile,
+                &mut Lockfile::default(),
+                false,
+                false,
+                &mut |progress| {
+                    if matches!(progress, SyncProgress::FetchingRepo { .. }) {
+                        fetches += 1;
+                    }
+                },
+            )
+            .unwrap();
+        assert!(dirty);
+        assert_eq!(fetches, 1, "both subagents should share one checkout");
+        for (id, display, subpath) in [
+            ("alpha", "Alpha", "marketing/alpha.md"),
+            ("beta", "Beta", "engineering/beta.md"),
+        ] {
+            let mat = &materialized[id];
+            assert_eq!(mat.display_name, display);
+            assert!(!mat.is_local_direct);
+            assert_eq!(mat.source_file.file_name().unwrap(), "source.md");
+            assert!(mat.source_file.is_file());
+            let locked = lockfile.find_subagent(id).unwrap();
+            assert_eq!(locked.source_kind, LockedSourceKind::Git);
+            assert_eq!(
+                locked.resolved_commit.as_deref(),
+                Some(expected_commit.as_str())
+            );
+            assert_eq!(locked.subpath.as_deref(), Some(subpath));
+            assert_eq!(locked.display_name, display);
+            assert_eq!(locked.content_hash, mat.content_hash);
+        }
+    }
+
+    #[test]
+    fn engine_plans_applies_and_validates_subagent_adds() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        write_subagent_file(
+            &ws.join("agency/marketing/growth.md"),
+            "Growth Hacker",
+            "Growth",
+        );
+        write_subagent_file(&ws.join("agency/sales/closer.md"), "Closer", "Sales");
+
+        fn opts<'a>(
+            filters: &'a [String],
+            subdirs: &'a [String],
+            all: bool,
+            rename: Option<&'a str>,
+        ) -> AddSubagentOptions<'a> {
+            AddSubagentOptions {
+                source: "./agency",
+                subagent_filters: filters,
+                subdirs,
+                all,
+                rename_as: rename,
+                ref_name: None,
+                local_override_file: false,
+                replace: false,
+            }
+        }
+        let err = engine
+            .plan_add_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &opts(&[], &[], false, None),
+            )
+            .unwrap_err();
+        assert!(matches!(err, SkmError::SelectionRequired(_)), "{err}");
+
+        let marketing = vec!["marketing".to_string()];
+        let plan = engine
+            .plan_add_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &opts(&[], &marketing, false, None),
+            )
+            .unwrap();
+        assert_eq!(plan.subagent_ids().collect::<Vec<_>>(), vec!["growth"]);
+
+        let all = engine
+            .plan_add_subagents(LedgerScope::Project, Some(&ws), &opts(&[], &[], true, None))
+            .unwrap();
+        let err = engine
+            .plan_add_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &opts(&[], &[], true, Some("renamed")),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("exactly one"), "{err}");
+
+        let growth = vec!["growth".to_string()];
+        let renamed = engine
+            .plan_add_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &opts(&growth, &[], false, Some("custom-growth")),
+            )
+            .unwrap();
+        let added = engine.apply_subagent_add_plan(&renamed, false).unwrap();
+        assert_eq!(added, vec!["custom-growth"]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest.subagents["custom-growth"].path.as_deref(),
+            Some("./agency/marketing/growth.md")
+        );
+        assert_eq!(all.subagent_ids().count(), 2);
+
+        // Same ID from a different origin conflicts unless --replace is passed.
+        let opts_other = AddSubagentOptions {
+            source: "./agency/sales",
+            subagent_filters: &[],
+            subdirs: &[],
+            all: true,
+            rename_as: None,
+            ref_name: None,
+            local_override_file: false,
+            replace: false,
+        };
+        let closer_plan = engine
+            .plan_add_subagents(LedgerScope::Project, Some(&ws), &opts_other)
+            .unwrap();
+        engine.apply_subagent_add_plan(&closer_plan, false).unwrap();
+
+        let conflict_plan = engine
+            .plan_add_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &opts(&growth, &[], false, Some("custom-growth")),
+            )
+            .unwrap();
+        // Same origin is not a conflict, so force a different origin by renaming closer's ID.
+        let conflicting = AddSubagentOptions {
+            source: "./agency/sales/closer.md",
+            subagent_filters: &[],
+            subdirs: &[],
+            all: false,
+            rename_as: Some("custom-growth"),
+            ref_name: None,
+            local_override_file: false,
+            replace: false,
+        };
+        let conflict_plan2 = engine
+            .plan_add_subagents(LedgerScope::Project, Some(&ws), &conflicting)
+            .unwrap();
+        assert_eq!(conflict_plan.subagent_ids().count(), 1);
+        let err = engine
+            .apply_subagent_add_plan(&conflict_plan2, false)
+            .unwrap_err();
+        assert!(matches!(err, SkmError::SubagentIdConflict { .. }), "{err}");
+        let replaced = engine
+            .apply_subagent_add_plan(&conflict_plan2, true)
+            .unwrap();
+        assert_eq!(replaced, vec!["custom-growth"]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest.subagents["custom-growth"].path.as_deref(),
+            Some("./agency/sales/closer.md")
+        );
+    }
+
+    #[test]
+    fn engine_plans_and_applies_git_subagent_add() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        write_subagent_file(
+            &work.join("personas/architect.md"),
+            "Architect",
+            "System design",
+        );
+        std::fs::write(work.join("README.md"), "# Collection\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "subagents"]);
+        let expected_commit = git(&["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("bare.git");
+        let work_arg = work.to_string_lossy().replace('\\', "/");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let out = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["clone", "--bare", &work_arg, &bare_arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let filters = Vec::new();
+        let subdirs = Vec::new();
+        let plan = engine
+            .plan_add_subagents(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSubagentOptions {
+                    source: &bare_arg,
+                    subagent_filters: &filters,
+                    subdirs: &subdirs,
+                    all: true,
+                    rename_as: None,
+                    ref_name: Some("main"),
+                    local_override_file: false,
+                    replace: false,
+                },
+            )
+            .unwrap();
+        let added = engine.apply_subagent_add_plan(&plan, false).unwrap();
+        assert_eq!(added, vec!["architect"]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(
+            manifest.subagents["architect"].subpath.as_deref(),
+            Some("personas/architect.md")
+        );
+        let lock = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        let locked = lock.find_subagent("architect").unwrap();
+        assert_eq!(locked.source_kind, LockedSourceKind::Git);
+        assert_eq!(
+            locked.resolved_commit.as_deref(),
+            Some(expected_commit.as_str())
+        );
+        assert_eq!(locked.subpath.as_deref(), Some("personas/architect.md"));
+        assert_eq!(locked.display_name, "Architect");
+        assert!(
+            engine
+                .store
+                .blob_path_for_hash(&locked.content_hash)
+                .join("source.md")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn status_rejects_unknown_agent_in_subagents() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.demo]\npath = \"./demo.md\"\nagents = [\"bogus\"]\n",
+        )
+        .unwrap();
+        let err = engine
+            .status(LedgerScope::Project, Some(&ws))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("[subagents.demo].agents"), "{err}");
     }
 }

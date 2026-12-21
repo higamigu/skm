@@ -1,11 +1,22 @@
 use crate::error::{Result, SkmError};
 use crate::git::GitClient;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 const SKIPPED_SCAN_DIRS: &[&str] = &[".git", "node_modules", "target", ".hg", ".svn"];
+const SKIPPED_SUBAGENT_DIRS: &[&str] =
+    &[".git", "node_modules", "target", ".hg", ".svn", ".github"];
+const RESERVED_SUBAGENT_STEMS: &[&str] = &[
+    "README",
+    "CHANGELOG",
+    "LICENSE",
+    "SECURITY",
+    "AGENTS",
+    "CLAUDE",
+    "SKILL",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillFrontmatter {
@@ -38,8 +49,8 @@ pub fn parse_skill_md(path: &Path) -> Result<ParsedSkillMd> {
     parse_skill_md_str(&raw, path)
 }
 
-/// Turns a folder name into a lowercase, hyphenated skill name, e.g. `My Skill` -> `my-skill`.
-fn slugify_skill_name(raw: &str) -> String {
+/// Turns a folder/filename into a lowercase, hyphenated ID, e.g. `My Skill` -> `my-skill`.
+pub(crate) fn slugify_skill_name(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars() {
         if c.is_ascii_alphanumeric() {
@@ -62,17 +73,13 @@ fn example_skill_header(source_path: &Path) -> String {
     format!("  ---\n  name: {example_name}\n  description: What this skill does\n  ---")
 }
 
-pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd> {
+fn split_markdown_frontmatter(raw: &str, header_hint: &str) -> Result<(String, String)> {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed = normalized.trim_start_matches('\u{feff}');
     if !trimmed.starts_with("---\n") && trimmed != "---" {
-        return Err(SkmError::SkillMd {
-            path: source_path.to_path_buf(),
-            message: format!(
-                "needs a header at the top, like:\n{}",
-                example_skill_header(source_path)
-            ),
-        });
+        return Err(SkmError::InvalidArgument(format!(
+            "needs a header at the top, like:\n{header_hint}"
+        )));
     }
 
     let after_open = &trimmed[4..];
@@ -85,40 +92,457 @@ pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd
                 None
             }
         })
-        .ok_or_else(|| SkmError::SkillMd {
-            path: source_path.to_path_buf(),
-            message: format!(
-                "missing closing '---' in the top header; expected:\n{}",
-                example_skill_header(source_path)
-            ),
+        .ok_or_else(|| {
+            SkmError::InvalidArgument(format!(
+                "missing closing '---' in the top header; expected:\n{header_hint}"
+            ))
         })?;
 
-    let yaml_block = &after_open[..close_idx];
+    let yaml_block = after_open[..close_idx].to_string();
     let body_start = (close_idx + 5).min(after_open.len());
     let body = after_open[body_start..]
         .trim_start_matches('\n')
         .to_string();
+    Ok((yaml_block, body))
+}
+
+pub fn parse_skill_md_str(raw: &str, source_path: &Path) -> Result<ParsedSkillMd> {
+    let header = example_skill_header(source_path);
+    let (yaml_block, body) = match split_markdown_frontmatter(raw, &header) {
+        Ok(parts) => parts,
+        Err(SkmError::InvalidArgument(message)) => {
+            return Err(SkmError::SkillMd {
+                path: source_path.to_path_buf(),
+                message,
+            });
+        }
+        Err(other) => return Err(other),
+    };
 
     let frontmatter: SkillFrontmatter =
-        serde_yml::from_str(yaml_block).map_err(|e| SkmError::SkillMd {
+        serde_yml::from_str(&yaml_block).map_err(|e| SkmError::SkillMd {
             path: source_path.to_path_buf(),
-            message: format!(
-                "invalid top YAML header ({e}); expected:\n{}",
-                example_skill_header(source_path)
-            ),
+            message: format!("invalid top YAML header ({e}); expected:\n{header}"),
         })?;
 
     if frontmatter.name.trim().is_empty() {
         return Err(SkmError::SkillMd {
             path: source_path.to_path_buf(),
-            message: format!(
-                "top header 'name' cannot be empty; expected:\n{}",
-                example_skill_header(source_path)
-            ),
+            message: format!("top header 'name' cannot be empty; expected:\n{header}"),
         });
     }
 
     Ok(ParsedSkillMd { frontmatter, body })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentFrontmatter {
+    pub name: String,
+    pub description: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_subagent_tools",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yml::Value>,
+}
+
+fn deserialize_optional_subagent_tools<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawTools {
+        String(String),
+        List(Vec<String>),
+    }
+
+    let raw = Option::<RawTools>::deserialize(deserializer)?;
+    Ok(raw.map(|tools| match tools {
+        RawTools::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+        RawTools::List(items) => items
+            .into_iter()
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect(),
+    }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedSubagent {
+    pub frontmatter: SubagentFrontmatter,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredSubagent {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub rel_subpath: String,
+    pub file_path: PathBuf,
+    pub parsed: ParsedSubagent,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkippedSubagent {
+    pub rel_path: String,
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+fn example_subagent_header(source_path: &Path) -> String {
+    let example_name = source_path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .map(slugify_skill_name)
+        .filter(|n| !n.is_empty() && crate::store::validate_skill_id(n).is_ok())
+        .unwrap_or_else(|| "my-subagent".to_string());
+    format!("  ---\n  name: {example_name}\n  description: What this subagent does\n  ---")
+}
+
+/// Parses YAML frontmatter + Markdown body from a subagent `.md` file.
+pub fn parse_subagent_md(path: &Path) -> Result<ParsedSubagent> {
+    let raw = std::fs::read_to_string(path)?;
+    parse_subagent_md_str(&raw, path)
+}
+
+pub fn parse_subagent_md_str(raw: &str, source_path: &Path) -> Result<ParsedSubagent> {
+    let header = example_subagent_header(source_path);
+    let (yaml_block, body) = match split_markdown_frontmatter(raw, &header) {
+        Ok(parts) => parts,
+        Err(SkmError::InvalidArgument(message)) => {
+            return Err(SkmError::SubagentMd {
+                path: source_path.to_path_buf(),
+                message,
+            });
+        }
+        Err(other) => return Err(other),
+    };
+
+    let frontmatter: SubagentFrontmatter =
+        serde_yml::from_str(&yaml_block).map_err(|e| SkmError::SubagentMd {
+            path: source_path.to_path_buf(),
+            message: format!("invalid top YAML header ({e}); expected:\n{header}"),
+        })?;
+
+    if frontmatter.name.trim().is_empty() {
+        return Err(SkmError::SubagentMd {
+            path: source_path.to_path_buf(),
+            message: format!("top header 'name' cannot be empty; expected:\n{header}"),
+        });
+    }
+    if frontmatter.description.trim().is_empty() {
+        return Err(SkmError::SubagentMd {
+            path: source_path.to_path_buf(),
+            message: format!("top header 'description' cannot be empty; expected:\n{header}"),
+        });
+    }
+    if body.trim().is_empty() {
+        return Err(SkmError::SubagentMd {
+            path: source_path.to_path_buf(),
+            message: format!("subagent body cannot be empty; expected:\n{header}"),
+        });
+    }
+
+    Ok(ParsedSubagent { frontmatter, body })
+}
+
+fn is_reserved_subagent_file_name(file_name: &str) -> bool {
+    let upper = file_name.to_ascii_uppercase();
+    if !upper.ends_with(".MD") {
+        return true;
+    }
+    let stem = upper.strip_suffix(".MD").unwrap_or(&upper);
+    stem.starts_with("CONTRIBUTING") || RESERVED_SUBAGENT_STEMS.contains(&stem)
+}
+
+fn subagent_id_from_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    slugify_skill_name(stem)
+}
+
+fn normalize_subagent_subdirs(subdirs: &[String], root: Option<&Path>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in subdirs {
+        let clean = crate::store::validate_subpath(raw)?;
+        let normalized = clean
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if normalized.is_empty() || normalized == "." {
+            continue;
+        }
+        if let Some(root) = root
+            && !root.join(&normalized).is_dir()
+        {
+            return Err(SkmError::InvalidArgument(format!(
+                "--subdir '{raw}' was not found under {}",
+                root.display()
+            )));
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn subagent_path_in_subdirs(rel: &str, subdirs: &[String]) -> bool {
+    subdirs.is_empty()
+        || subdirs.iter().any(|dir| {
+            rel == dir
+                || rel
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+fn finalize_discovered_subagents(
+    mut found: Vec<DiscoveredSubagent>,
+) -> Result<Vec<DiscoveredSubagent>> {
+    found.sort_by(|a, b| a.rel_subpath.cmp(&b.rel_subpath));
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for candidate in &found {
+        if let Some(first) = seen.get(&candidate.id) {
+            return Err(SkmError::InvalidArgument(format!(
+                "duplicate subagent id '{}' found at '{}' and '{}'; narrow the source with --subdir <dir>",
+                candidate.id, first, candidate.rel_subpath
+            )));
+        }
+        seen.insert(candidate.id.clone(), candidate.rel_subpath.clone());
+    }
+    Ok(found)
+}
+
+/// Discovers valid subagent Markdown files under `root`, optionally limited to `subdirs`.
+pub fn discover_subagents(root: &Path, subdirs: &[String]) -> Result<Vec<DiscoveredSubagent>> {
+    let (found, _) = discover_subagents_with_skipped(root, subdirs)?;
+    Ok(found)
+}
+
+/// Like [`discover_subagents`], also returning candidate files skipped due to invalid
+/// frontmatter/body (used by verbose CLI output).
+pub fn discover_subagents_with_skipped(
+    root: &Path,
+    subdirs: &[String],
+) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
+    let normalized_subdirs = normalize_subagent_subdirs(subdirs, Some(root))?;
+    let mut found = Vec::new();
+    let mut skipped = Vec::new();
+    if root.join("SKILL.md").is_file() {
+        return Ok((found, skipped));
+    }
+
+    let walker = WalkDir::new(root).into_iter().filter_entry(|entry| {
+        if entry.depth() > 0 && entry.file_type().is_dir() {
+            let name = entry.file_name().to_string_lossy();
+            if SKIPPED_SUBAGENT_DIRS.contains(&name.as_ref()) {
+                return false;
+            }
+            if entry.path().join("SKILL.md").is_file() {
+                return false;
+            }
+        }
+        true
+    });
+
+    for entry in walker {
+        let entry = entry.map_err(|e| SkmError::Other(e.into()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if is_reserved_subagent_file_name(&file_name) {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel
+            .split('/')
+            .any(|part| SKIPPED_SUBAGENT_DIRS.contains(&part))
+        {
+            continue;
+        }
+        if !subagent_path_in_subdirs(&rel, &normalized_subdirs) {
+            continue;
+        }
+        let id = subagent_id_from_path(entry.path());
+        if let Err(err) = crate::store::validate_skill_id(&id) {
+            skipped.push(SkippedSubagent {
+                rel_path: rel.clone(),
+                path: entry.path().to_path_buf(),
+                reason: format!("invalid subagent id '{id}': {err}"),
+            });
+            continue;
+        }
+        match parse_subagent_md(entry.path()) {
+            Ok(parsed) => found.push(DiscoveredSubagent {
+                id,
+                display_name: parsed.frontmatter.name.clone(),
+                description: parsed.frontmatter.description.clone(),
+                rel_subpath: rel,
+                file_path: entry.path().to_path_buf(),
+                parsed,
+            }),
+            Err(err) => skipped.push(SkippedSubagent {
+                rel_path: rel,
+                path: entry.path().to_path_buf(),
+                reason: err.to_string(),
+            }),
+        }
+    }
+    skipped.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok((finalize_discovered_subagents(found)?, skipped))
+}
+
+/// Discovers subagent files directly from a Git commit using a single tree listing and
+/// batched blob prefetch/read.
+pub fn discover_subagents_git(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+    subdirs: &[String],
+) -> Result<Vec<DiscoveredSubagent>> {
+    let normalized_subdirs = normalize_subagent_subdirs(subdirs, None)?;
+    crate::git::validate_git_ref(commit)?;
+    let bare_dir = git.cache_repo_path(canonical_url);
+    let bare_str = bare_dir.to_string_lossy().into_owned();
+    let raw_tree = crate::git::run_git(
+        &[
+            "--git-dir",
+            bare_str.as_str(),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            commit,
+        ],
+        None,
+        &[],
+    )?;
+
+    let mut tree_entries: Vec<(String, String)> = Vec::new();
+    let mut skill_dirs: HashSet<String> = HashSet::new();
+    for entry in raw_tree.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split(' ');
+        let mode = parts.next().unwrap_or("");
+        let _kind = parts.next();
+        let oid = parts.next().unwrap_or("");
+        if !matches!(mode, "100644" | "100755") {
+            continue;
+        }
+        if path == "SKILL.md" {
+            skill_dirs.insert(String::new());
+            continue;
+        }
+        if let Some(dir) = path.strip_suffix("/SKILL.md") {
+            skill_dirs.insert(dir.to_string());
+            continue;
+        }
+        tree_entries.push((path.to_string(), oid.to_string()));
+    }
+    if skill_dirs.contains("") {
+        return Ok(Vec::new());
+    }
+
+    let mut subagent_paths = Vec::new();
+    let mut blob_oids = Vec::new();
+    for (path, oid) in tree_entries {
+        if path
+            .split('/')
+            .any(|part| SKIPPED_SUBAGENT_DIRS.contains(&part))
+        {
+            continue;
+        }
+        let inside_skill = path.split('/').collect::<Vec<_>>()[..path.matches('/').count()]
+            .iter()
+            .scan(String::new(), |acc, part| {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                Some(acc.clone())
+            })
+            .any(|dir| skill_dirs.contains(&dir));
+        if inside_skill {
+            continue;
+        }
+        let file_name = path.rsplit('/').next().unwrap_or(&path);
+        if is_reserved_subagent_file_name(file_name) {
+            continue;
+        }
+        if !subagent_path_in_subdirs(&path, &normalized_subdirs) {
+            continue;
+        }
+        subagent_paths.push(path);
+        blob_oids.push(oid);
+    }
+    if subagent_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if git.is_promisor_repo(canonical_url) {
+        blob_oids.sort();
+        blob_oids.dedup();
+        let _ = git.fetch_object_ids(canonical_url, &blob_oids);
+    }
+    let contents = git.read_files_at_commit(canonical_url, commit, &subagent_paths)?;
+    let mut found = Vec::with_capacity(contents.len());
+    for (path, raw) in subagent_paths.iter().zip(contents) {
+        let rel_path = Path::new(path);
+        let id = subagent_id_from_path(rel_path);
+        crate::store::validate_skill_id(&id)?;
+        let parsed = match parse_subagent_md_str(&raw, rel_path) {
+            Ok(parsed) => parsed,
+            Err(_) => continue,
+        };
+        found.push(DiscoveredSubagent {
+            id,
+            display_name: parsed.frontmatter.name.clone(),
+            description: parsed.frontmatter.description.clone(),
+            rel_subpath: path.clone(),
+            file_path: PathBuf::from(path),
+            parsed,
+        });
+    }
+    finalize_discovered_subagents(found)
 }
 
 /// Walks `root` looking for leaf directories containing valid `SKILL.md` files.
@@ -548,5 +972,188 @@ mod tests {
         assert!(header("Data_Viz  Tool").contains("name: data-viz-tool"));
         assert!(header("CON").contains("name: my-skill"));
         assert!(header("???").contains("name: my-skill"));
+    }
+
+    #[test]
+    fn parses_subagent_frontmatter_with_tools_string_and_list() {
+        let tmp = TempDir::new().unwrap();
+        let string_tools = tmp.path().join("growth.md");
+        std::fs::write(
+            &string_tools,
+            "---\nname: Growth Hacker\ndescription: Data-driven growth strategist.\ntools: WebFetch, WebSearch, Read\ncolor: green\nmodel: sonnet\nemoji: rocket\n---\n# Growth Hacker\nBody\n---\nnot frontmatter\n",
+        )
+        .unwrap();
+        let parsed = parse_subagent_md(&string_tools).unwrap();
+        assert_eq!(parsed.frontmatter.name, "Growth Hacker");
+        assert_eq!(
+            parsed.frontmatter.description,
+            "Data-driven growth strategist."
+        );
+        assert_eq!(
+            parsed.frontmatter.tools.as_deref(),
+            Some(
+                &[
+                    "WebFetch".to_string(),
+                    "WebSearch".to_string(),
+                    "Read".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(parsed.frontmatter.color.as_deref(), Some("green"));
+        assert_eq!(parsed.frontmatter.model.as_deref(), Some("sonnet"));
+        assert!(parsed.frontmatter.extra.contains_key("emoji"));
+        assert!(parsed.body.contains("# Growth Hacker"));
+        assert!(parsed.body.contains("---\nnot frontmatter"));
+
+        let list_tools = tmp.path().join("list.md");
+        std::fs::write(
+            &list_tools,
+            "\u{feff}---\r\nname: Reviewer\r\ndescription: Reviews code\r\ntools:\r\n  - Read\r\n  - Grep\r\n---\r\n\r\n# Reviewer\r\n",
+        )
+        .unwrap();
+        let parsed = parse_subagent_md(&list_tools).unwrap();
+        assert_eq!(
+            parsed.frontmatter.tools.as_deref(),
+            Some(&["Read".to_string(), "Grep".to_string()][..])
+        );
+        assert_eq!(parsed.body, "# Reviewer\n");
+        assert!(parsed.frontmatter.extra.is_empty());
+    }
+
+    #[test]
+    fn parse_subagent_rejects_missing_fields_and_empty_body() {
+        let tmp = TempDir::new().unwrap();
+        let write = |name: &str, raw: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+
+        let missing_desc = write("a.md", "---\nname: Demo\n---\n# Body\n");
+        let err = parse_subagent_md(&missing_desc).unwrap_err().to_string();
+        assert!(err.contains("description"), "{err}");
+
+        let missing_name = write("b.md", "---\ndescription: Demo\n---\n# Body\n");
+        let err = parse_subagent_md(&missing_name).unwrap_err().to_string();
+        assert!(err.contains("name"), "{err}");
+
+        let empty_body = write("c.md", "---\nname: Demo\ndescription: Demo\n---\n \n");
+        let err = parse_subagent_md(&empty_body).unwrap_err().to_string();
+        assert!(err.contains("body"), "{err}");
+
+        let no_header = write("d.md", "# Just markdown\n");
+        let err = parse_subagent_md(&no_header).unwrap_err().to_string();
+        assert!(err.contains("header"), "{err}");
+    }
+
+    #[test]
+    fn discover_subagents_follows_fixture_rules() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, raw: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, raw).unwrap();
+        };
+        let valid = |name: &str, desc: &str| {
+            format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\nBody for {name}\n")
+        };
+
+        write(
+            "marketing/marketing-growth-hacker.md",
+            &valid("Growth Hacker", "Growth"),
+        );
+        write(
+            "engineering/engineering-backend-architect.md",
+            &valid("Backend Architect", "Backend"),
+        );
+        write(
+            "extra/with-tools.md",
+            "---\nname: With Tools\ndescription: Tools\ntools:\n  - Read\n---\n# With Tools\n",
+        );
+        write(
+            "integrations/claude-code/README.md",
+            &valid("Readme", "skip"),
+        );
+        write(
+            "integrations/foo/CONTRIBUTING.md",
+            &valid("Contributing", "skip"),
+        );
+        write("strategy/playbook.md", "---\nname: No desc\n---\nBody\n");
+        write("docs/AGENTS.md", &valid("Agents", "skip"));
+        write("docs/CLAUDE.md", &valid("Claude", "skip"));
+        write("docs/LICENSE.md", &valid("License", "skip"));
+        write("docs/SECURITY.md", &valid("Security", "skip"));
+        write("docs/CHANGELOG.md", &valid("Changelog", "skip"));
+        write("node_modules/pkg/agent.md", &valid("Npm", "skip"));
+        write(".github/agents/ci.md", &valid("CI", "skip"));
+        write("skills/banner-design/SKILL.md", &valid("Banner", "skill"));
+        write(
+            "skills/banner-design/references/guide.md",
+            &valid("Guide", "inside skill folder"),
+        );
+
+        let found = discover_subagents(root, &[]).unwrap();
+        let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "engineering-backend-architect",
+                "with-tools",
+                "marketing-growth-hacker"
+            ]
+        );
+        assert_eq!(
+            found
+                .iter()
+                .find(|s| s.id == "marketing-growth-hacker")
+                .unwrap()
+                .rel_subpath,
+            "marketing/marketing-growth-hacker.md"
+        );
+        assert_eq!(
+            found
+                .iter()
+                .find(|s| s.id == "marketing-growth-hacker")
+                .unwrap()
+                .display_name,
+            "Growth Hacker"
+        );
+
+        let (found, skipped) = discover_subagents_with_skipped(root, &[]).unwrap();
+        assert_eq!(found.len(), 3);
+        let skipped_paths: Vec<String> = skipped.iter().map(|s| s.rel_path.clone()).collect();
+        assert!(skipped_paths.contains(&"strategy/playbook.md".to_string()));
+        let strategy = skipped
+            .iter()
+            .find(|s| s.rel_path == "strategy/playbook.md")
+            .unwrap();
+        assert!(!strategy.reason.is_empty());
+    }
+
+    #[test]
+    fn discover_subagents_duplicate_ids_error_and_subdir_filters() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for rel in ["marketing/foo.md", "sales/foo.md", "marketing/bar.md"] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                "---\nname: Foo\ndescription: Foo agent\n---\n# Foo\nBody\n",
+            )
+            .unwrap();
+        }
+
+        let err = discover_subagents(root, &[]).unwrap_err().to_string();
+        assert!(err.contains("marketing/foo.md"), "{err}");
+        assert!(err.contains("sales/foo.md"), "{err}");
+        assert!(err.contains("--subdir"), "{err}");
+
+        let found = discover_subagents(root, &["marketing".to_string()]).unwrap();
+        let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["bar", "foo"]);
+        assert_eq!(found[1].rel_subpath, "marketing/foo.md");
+        assert!(discover_subagents(root, &["../escape".to_string()]).is_err());
     }
 }

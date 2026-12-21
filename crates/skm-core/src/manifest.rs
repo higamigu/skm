@@ -1470,10 +1470,7 @@ pub fn upsert_subagent_in_manifest(path: &Path, id: &str, spec: &SubagentSpec) -
 }
 
 /// Inserts or updates several `[subagents.<id>]` entries with a single write.
-pub fn upsert_subagents_in_manifest(
-    path: &Path,
-    entries: &[(String, SubagentSpec)],
-) -> Result<()> {
+pub fn upsert_subagents_in_manifest(path: &Path, entries: &[(String, SubagentSpec)]) -> Result<()> {
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
     for (id, spec) in entries {
@@ -2453,10 +2450,7 @@ source = "github:org/repo"
         let resolved = resolve_manifest(&base, Some(&local), &BTreeMap::new()).unwrap();
         let reviewer = &resolved.subagents["reviewer"];
         assert_eq!(reviewer.spec.subpath.as_deref(), Some("team/reviewer.md"));
-        assert_eq!(
-            reviewer.agents,
-            AgentSelection::Exclude(vec!["pi".into()])
-        );
+        assert_eq!(reviewer.agents, AgentSelection::Exclude(vec!["pi".into()]));
         assert!(reviewer.is_local_override);
         assert!(!reviewer.is_local_origin);
         assert!(reviewer.has_shared_origin);

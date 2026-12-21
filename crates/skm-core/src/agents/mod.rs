@@ -533,11 +533,8 @@ pub fn probe_agents(
             .subagents
             .as_ref()
             .map(|_| resolve_agent_global_subagents_dir(&desc));
-        let resolved_project_subagents_dir = workspace_root.and_then(|ws| {
-            desc.subagents
-                .as_ref()
-                .map(|s| ws.join(&s.project_dir))
-        });
+        let resolved_project_subagents_dir =
+            workspace_root.and_then(|ws| desc.subagents.as_ref().map(|s| ws.join(&s.project_dir)));
 
         let (state, matched_probe, checked_locations) = detect_agent_state(
             &desc,
@@ -1062,7 +1059,9 @@ project_dir = ".demo/skills"
         let invalid = format!(
             "{base}\n[subagents]\nglobal_dir = \"~/.demo/agents\"\nproject_dir = \".demo/agents\"\nformat = \"bogus\"\n"
         );
-        let err = toml::from_str::<AgentDescriptor>(&invalid).unwrap_err().to_string();
+        let err = toml::from_str::<AgentDescriptor>(&invalid)
+            .unwrap_err()
+            .to_string();
         for valid in [
             "claude_md",
             "cursor_md",
@@ -1146,7 +1145,10 @@ format = "claude_md"
             resolved_project_subagents_dir: None,
             is_custom: false,
         };
-        assert_eq!(resolved_pi.target_subagents_dir(LedgerScope::Global, None), None);
+        assert_eq!(
+            resolved_pi.target_subagents_dir(LedgerScope::Global, None),
+            None
+        );
         assert_eq!(
             resolved_pi.target_subagents_dir(LedgerScope::Project, Some(&ws)),
             None
