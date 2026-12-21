@@ -2502,6 +2502,34 @@ fn update_ref_bad_ref_does_not_rewrite_manifest() {
 }
 
 #[test]
+fn update_preview_skips_pinned_skills() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let repo_parent = TempDir::new().unwrap();
+    let (bare, _) = create_multi_skill_bare_repo(repo_parent.path());
+    let source = toml_path(&bare);
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        format!(
+            "schema_version = 1\n[skills.alpha-skill]\nsource = \"{source}\"\nsubpath = \"skills/alpha-skill\"\nref = \"main\"\npinned = true\n"
+        ),
+    )
+    .unwrap();
+    let out = env.skm(
+        ws.path(),
+        &["update", "alpha-skill", "--check", "--diff", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let diffs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(diffs.as_array().unwrap().len(), 0, "{diffs}");
+}
+
+#[test]
 fn uninstall_dry_run_then_removes_managed_deployments_and_skm_files() {
     let env = TestEnv::new();
     env.write_config(

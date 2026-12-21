@@ -2887,6 +2887,9 @@ impl Engine {
                     continue;
                 }
             }
+            if entry.spec.pinned == Some(true) {
+                continue;
+            }
             let Some(source) = entry.spec.source.as_deref() else {
                 continue;
             };
@@ -4222,7 +4225,7 @@ impl Engine {
                     severity: DiagnosticSeverity::Warning,
                     code: "store_blob_drift".into(),
                     message: format!(
-                        "shared content cache copy for '{}' was edited; every project linked to this blob sees the change (run `skm fork {}` to keep edits, then `skm sync --force` to restore the store)",
+                        "shared content cache copy for '{}' was edited; every project linked to this blob sees the change (run `skm fork {}` now, before any sync, to keep these edits)",
                         entry.artifact_id, entry.artifact_id
                     ),
                     path: Some(blob.clone()),
