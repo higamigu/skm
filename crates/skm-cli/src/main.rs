@@ -8,7 +8,7 @@ use skm_core::adapters::mcp::{
 use skm_core::adapters::patcher::{ConfigFormat, patcher_for_format};
 use skm_core::agents::{AgentState, ResolvedAgent, probe_agents};
 use skm_core::config::{
-    AppPaths, GlobalConfig, RegistrySourceConfig, atomic_write, find_git_root, find_workspace_root,
+    AppPaths, GlobalConfig, RegistrySourceConfig, find_git_root, find_workspace_root,
     validate_registry_provider,
 };
 use skm_core::engine::plan::{RecipeAction, SyncOp};
@@ -2456,6 +2456,7 @@ fn run_sync_command(
                 force,
                 force_fetch: false,
                 update_filter: None,
+                ref_override: None,
                 agent_filter: if agents.is_empty() {
                     None
                 } else {
@@ -4964,26 +4965,6 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
     out
 }
 
-struct ManifestRollback {
-    path: PathBuf,
-    original: Vec<u8>,
-    armed: bool,
-}
-
-impl ManifestRollback {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ManifestRollback {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = atomic_write(&self.path, &self.original);
-        }
-    }
-}
-
 fn run_update_command(
     paths: AppPaths,
     workspace_root: Option<std::path::PathBuf>,
@@ -4998,8 +4979,8 @@ fn run_update_command(
     let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
     let multi_scope = scopes.len() > 1;
 
-    let mut ref_rollback: Option<ManifestRollback> = None;
-    let mut ref_change_message: Option<String> = None;
+    let mut ref_override: Option<(String, String)> = None;
+    let mut ref_change_target: Option<(PathBuf, String, String)> = None;
     if let Some(ref_name) = args.ref_name.as_deref() {
         let Some(target_id) = args.id.as_deref() else {
             return Err(SkmError::InvalidArgument(
@@ -5064,16 +5045,11 @@ fn run_update_command(
         engine
             .git
             .ensure_commit(source, Some(ref_name), None, true)?;
-        let original = std::fs::read(&manifest_path)?;
-        set_skill_ref_in_manifest(&manifest_path, target_id, ref_name)?;
-        ref_rollback = Some(ManifestRollback {
-            path: manifest_path.clone(),
-            original,
-            armed: true,
-        });
-        ref_change_message = Some(format!(
-            "Set ref for '{target_id}' to '{ref_name}' in {}",
-            manifest_path.display()
+        ref_override = Some((target_id.to_string(), ref_name.to_string()));
+        ref_change_target = Some((
+            manifest_path.clone(),
+            target_id.to_string(),
+            ref_name.to_string(),
         ));
     }
 
@@ -5089,7 +5065,14 @@ fn run_update_command(
                 } else {
                     None
                 };
-                match engine.preview_updates(*sc, ws, args.id.as_deref()) {
+                match engine.preview_updates_with_ref_override(
+                    *sc,
+                    ws,
+                    args.id.as_deref(),
+                    ref_override
+                        .as_ref()
+                        .map(|(id, r)| (id.as_str(), r.as_str())),
+                ) {
                     Ok(mut diffs) => {
                         matched_any = true;
                         all_diffs.append(&mut diffs);
@@ -5215,7 +5198,14 @@ fn run_update_command(
             } else {
                 None
             };
-            match engine.preview_updates(*sc, ws, args.id.as_deref()) {
+            match engine.preview_updates_with_ref_override(
+                *sc,
+                ws,
+                args.id.as_deref(),
+                ref_override
+                    .as_ref()
+                    .map(|(id, r)| (id.as_str(), r.as_str())),
+            ) {
                 Ok(mut diffs) => all_diffs.append(&mut diffs),
                 Err(SkmError::UnknownSkill(_)) if multi_scope && args.id.is_some() => continue,
                 Err(e) => {
@@ -5273,6 +5263,7 @@ fn run_update_command(
         dry_run: args.dry_run,
         force_fetch: true,
         update_filter: args.id.clone(),
+        ref_override: ref_override.clone(),
         ..Default::default()
     };
     let mut reports = Vec::new();
@@ -5329,16 +5320,23 @@ fn run_update_command(
             print_sync_human(r);
         }
     }
-    if !has_conflicts {
-        if let Some(rollback) = ref_rollback.as_mut() {
-            rollback.disarm();
+    if let Some((manifest_path, target_id, ref_name)) = ref_change_target
+        && !reports.is_empty()
+    {
+        set_skill_ref_in_manifest(&manifest_path, &target_id, &ref_name)?;
+        let message = format!(
+            "Set ref for '{target_id}' to '{ref_name}' in {}",
+            manifest_path.display()
+        );
+        if args.json {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
         }
-        if let Some(message) = ref_change_message {
-            if args.json {
-                eprintln!("{message}");
-            } else {
-                println!("{message}");
-            }
+        if has_conflicts {
+            eprintln!(
+                "Note: some targets had conflicts and were skipped; run `skm sync` after resolving them."
+            );
         }
     }
     Ok(if has_conflicts { 2 } else { 0 })

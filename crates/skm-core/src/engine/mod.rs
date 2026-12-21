@@ -64,6 +64,9 @@ pub struct SyncOptions {
     pub force_fetch: bool,
     /// Optional skill or preset ID (with optional `preset:` prefix) to selectively force-fetch during `skm update <id>`.
     pub update_filter: Option<String>,
+    /// In-memory ref override for one skill during preview/update (written to the manifest only
+    /// after the update succeeds so Ctrl-C or refusal cannot leave a new ref behind).
+    pub ref_override: Option<(String, String)>,
     pub agent_filter: Option<Vec<String>>,
     pub conflict_resolutions: BTreeMap<ConflictKey, ConflictResolution>,
     /// Allow running inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`) that are
@@ -1628,13 +1631,19 @@ impl Engine {
         }
 
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let (resolved, mut lockfile, preset_lock_dirty) = self.load_and_resolve_manifest_filtered(
-            scope,
-            workspace_root,
-            opts.force_fetch,
-            opts.update_filter.as_deref(),
-            &mut on_progress,
-        )?;
+        let (mut resolved, mut lockfile, preset_lock_dirty) = self
+            .load_and_resolve_manifest_filtered(
+                scope,
+                workspace_root,
+                opts.force_fetch,
+                opts.update_filter.as_deref(),
+                &mut on_progress,
+            )?;
+        if let Some((id, ref_name)) = &opts.ref_override
+            && let Some(entry) = resolved.skills.get_mut(id)
+        {
+            entry.spec.ref_name = Some(ref_name.clone());
+        }
         validate_scope_agent_selections(&base_path, &local_path, &resolved, &agents)?;
         if let Some(target_id) = opts.update_filter.as_deref() {
             let preset_id = target_id.strip_prefix("preset:").unwrap_or(target_id);
@@ -2820,6 +2829,16 @@ impl Engine {
         workspace_root: Option<&Path>,
         skill_filter: Option<&str>,
     ) -> Result<Vec<SkillUpdateDiff>> {
+        self.preview_updates_with_ref_override(scope, workspace_root, skill_filter, None)
+    }
+
+    pub fn preview_updates_with_ref_override(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        skill_filter: Option<&str>,
+        ref_override: Option<(&str, &str)>,
+    ) -> Result<Vec<SkillUpdateDiff>> {
         use crate::git::{FileChange, FileChangeKind, upstream_compare_url_with_hosts};
         use crate::security::{
             RiskCategory, RiskFinding, RiskSeverity, build_skill_md_preview, is_script_file,
@@ -2831,8 +2850,13 @@ impl Engine {
         const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
         const MAX_SCRIPTS_TO_SCAN: usize = 20;
 
-        let (resolved, lockfile, _) =
+        let (mut resolved, lockfile, _) =
             self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        if let Some((id, ref_name)) = ref_override
+            && let Some(entry) = resolved.skills.get_mut(id)
+        {
+            entry.spec.ref_name = Some(ref_name.to_string());
+        }
         let local_lockfile = self.load_local_lockfile(scope, workspace_root)?;
         if let Some(id) = skill_filter {
             let preset_id = id.strip_prefix("preset:").unwrap_or(id);
