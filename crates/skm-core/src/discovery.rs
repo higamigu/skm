@@ -315,14 +315,23 @@ pub(crate) fn normalize_subagent_subdirs(
     Ok(out)
 }
 
-fn collect_subagent_git_tree_path_sets(raw_tree: &str) -> (HashSet<String>, HashSet<String>) {
+struct ParsedSubagentGitTree {
+    tree_entries: Vec<(String, String)>,
+    skill_dirs: HashSet<String>,
+    tree_dirs: HashSet<String>,
+    tree_files: HashSet<String>,
+}
+
+fn parse_subagent_git_tree(raw_tree: &str) -> ParsedSubagentGitTree {
+    let mut tree_entries: Vec<(String, String)> = Vec::new();
+    let mut skill_dirs: HashSet<String> = HashSet::new();
     let mut tree_dirs: HashSet<String> = HashSet::new();
     let mut tree_files: HashSet<String> = HashSet::new();
     for entry in raw_tree.split('\0') {
         if entry.is_empty() {
             continue;
         }
-        let Some((_meta, path)) = entry.split_once('\t') else {
+        let Some((meta, path)) = entry.split_once('\t') else {
             continue;
         };
         tree_files.insert(path.to_string());
@@ -330,58 +339,44 @@ fn collect_subagent_git_tree_path_sets(raw_tree: &str) -> (HashSet<String>, Hash
         for depth in 1..path_parts.len() {
             tree_dirs.insert(path_parts[..depth].join("/"));
         }
+        let mut parts = meta.split(' ');
+        let mode = parts.next().unwrap_or("");
+        let _kind = parts.next();
+        let oid = parts.next().unwrap_or("");
+        if !matches!(mode, "100644" | "100755") {
+            continue;
+        }
+        if path == "SKILL.md" {
+            skill_dirs.insert(String::new());
+            continue;
+        }
+        if let Some(dir) = path.strip_suffix("/SKILL.md") {
+            skill_dirs.insert(dir.to_string());
+            continue;
+        }
+        tree_entries.push((path.to_string(), oid.to_string()));
     }
-    (tree_dirs, tree_files)
+    ParsedSubagentGitTree {
+        tree_entries,
+        skill_dirs,
+        tree_dirs,
+        tree_files,
+    }
 }
 
 fn validate_subagent_git_subdirs_in_sets(
-    tree_dirs: &HashSet<String>,
-    tree_files: &HashSet<String>,
+    tree: &ParsedSubagentGitTree,
     normalized_subdirs: &[String],
     canonical_url: &str,
 ) -> Result<()> {
     for dir in normalized_subdirs {
-        if !tree_dirs.contains(dir) && !tree_files.contains(dir) {
+        if !tree.tree_dirs.contains(dir) && !tree.tree_files.contains(dir) {
             return Err(SkmError::InvalidArgument(format!(
                 "--subdir '{dir}' was not found in repository {canonical_url}"
             )));
         }
     }
     Ok(())
-}
-
-pub(crate) fn validate_subagent_git_subdirs(
-    git: &GitClient,
-    canonical_url: &str,
-    commit: &str,
-    normalized_subdirs: &[String],
-) -> Result<()> {
-    if normalized_subdirs.is_empty() {
-        return Ok(());
-    }
-    crate::git::validate_git_ref(commit)?;
-    let bare_dir = git.cache_repo_path(canonical_url);
-    let bare_str = bare_dir.to_string_lossy().into_owned();
-    let raw_tree = crate::git::run_git(
-        &[
-            "--git-dir",
-            bare_str.as_str(),
-            "ls-tree",
-            "-r",
-            "-z",
-            "--full-tree",
-            commit,
-        ],
-        None,
-        &[],
-    )?;
-    let (tree_dirs, tree_files) = collect_subagent_git_tree_path_sets(&raw_tree);
-    validate_subagent_git_subdirs_in_sets(
-        &tree_dirs,
-        &tree_files,
-        normalized_subdirs,
-        canonical_url,
-    )
 }
 
 pub(crate) fn subagent_path_in_subdirs(rel: &str, subdirs: &[String]) -> bool {
@@ -519,6 +514,36 @@ pub fn discover_subagents_git_with_skipped(
     subdirs: &[String],
 ) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
     let normalized_subdirs = normalize_subagent_subdirs(subdirs, None)?;
+    discover_subagents_git_core(git, canonical_url, commit, &normalized_subdirs, &[])
+}
+
+/// Like [`discover_subagents_git_with_skipped`], with a second filter list intersected with
+/// the first (used when a Git URL subpath and `--subdir` filters are combined).
+pub(crate) fn discover_subagents_git_scoped_with_skipped(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+    subdirs: &[String],
+    extra_subdirs: &[String],
+) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
+    let normalized_subdirs = normalize_subagent_subdirs(subdirs, None)?;
+    let extra_filters = normalize_subagent_subdirs(extra_subdirs, None)?;
+    discover_subagents_git_core(
+        git,
+        canonical_url,
+        commit,
+        &normalized_subdirs,
+        &extra_filters,
+    )
+}
+
+fn discover_subagents_git_core(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+    normalized_subdirs: &[String],
+    extra_filters: &[String],
+) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
     crate::git::validate_git_ref(commit)?;
     let bare_dir = git.cache_repo_path(canonical_url);
     let bare_str = bare_dir.to_string_lossy().into_owned();
@@ -535,47 +560,16 @@ pub fn discover_subagents_git_with_skipped(
         None,
         &[],
     )?;
-
-    let mut tree_entries: Vec<(String, String)> = Vec::new();
-    let mut skill_dirs: HashSet<String> = HashSet::new();
-    for entry in raw_tree.split('\0') {
-        if entry.is_empty() {
-            continue;
-        }
-        let Some((meta, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let mut parts = meta.split(' ');
-        let mode = parts.next().unwrap_or("");
-        let _kind = parts.next();
-        let oid = parts.next().unwrap_or("");
-        if !matches!(mode, "100644" | "100755") {
-            continue;
-        }
-        if path == "SKILL.md" {
-            skill_dirs.insert(String::new());
-            continue;
-        }
-        if let Some(dir) = path.strip_suffix("/SKILL.md") {
-            skill_dirs.insert(dir.to_string());
-            continue;
-        }
-        tree_entries.push((path.to_string(), oid.to_string()));
-    }
-    let (tree_dirs, tree_files) = collect_subagent_git_tree_path_sets(&raw_tree);
-    validate_subagent_git_subdirs_in_sets(
-        &tree_dirs,
-        &tree_files,
-        &normalized_subdirs,
-        canonical_url,
-    )?;
-    if skill_dirs.contains("") {
+    let tree = parse_subagent_git_tree(&raw_tree);
+    validate_subagent_git_subdirs_in_sets(&tree, normalized_subdirs, canonical_url)?;
+    validate_subagent_git_subdirs_in_sets(&tree, extra_filters, canonical_url)?;
+    if tree.skill_dirs.contains("") {
         return Ok((Vec::new(), Vec::new()));
     }
 
     let mut subagent_paths = Vec::new();
     let mut blob_oids = Vec::new();
-    for (path, oid) in tree_entries {
+    for (path, oid) in tree.tree_entries {
         if path.split('/').any(is_skipped_subagent_dir) {
             continue;
         }
@@ -588,7 +582,7 @@ pub fn discover_subagents_git_with_skipped(
                 acc.push_str(part);
                 Some(acc.clone())
             })
-            .any(|dir| skill_dirs.contains(&dir));
+            .any(|dir| tree.skill_dirs.contains(&dir));
         if inside_skill {
             continue;
         }
@@ -596,7 +590,9 @@ pub fn discover_subagents_git_with_skipped(
         if is_reserved_subagent_file_name(file_name) {
             continue;
         }
-        if !subagent_path_in_subdirs(&path, &normalized_subdirs) {
+        if !subagent_path_in_subdirs(&path, normalized_subdirs)
+            || !subagent_path_in_subdirs(&path, extra_filters)
+        {
             continue;
         }
         subagent_paths.push(path);
