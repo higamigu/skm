@@ -710,6 +710,9 @@ pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue
             }
         },
         "codex_toml_mcp" => render_codex_entry(spec, transport, &mut obj)?,
+        // Grok Build `config.toml`: same field names as the standard JSON schema and it
+        // expands `${VAR}` itself, but HTTP entries use `url`/`headers` without a `type` key.
+        "grok_toml_mcp" => render_plain_entry(spec, transport, &mut obj, adapter),
         // Default: `standard_mcp` (Claude Code, Antigravity, custom JSON agents) and
         // `cursor_mcp` (same schema; env references rewritten to `${env:VAR}`).
         _ => {
@@ -760,6 +763,55 @@ pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue
     }
 
     Ok(JsonValue::Object(obj))
+}
+
+/// Renders a standard command/args/env/url/headers entry without a `type` field.
+/// Used by agents whose TOML/JSON schema omits transport type keys.
+fn render_plain_entry(
+    spec: &McpServerSpec,
+    transport: McpTransport,
+    obj: &mut Map<String, JsonValue>,
+    adapter: &str,
+) {
+    let fmt = |v: &str| JsonValue::String(format_env_refs_for_adapter(v, adapter));
+    let fmt_map = |m: &BTreeMap<String, String>| {
+        JsonValue::Object(m.iter().map(|(k, v)| (k.clone(), fmt(v))).collect())
+    };
+    match transport {
+        McpTransport::Stdio => {
+            if let Some(cmd) = &spec.command {
+                obj.insert("command".into(), fmt(cmd));
+            }
+            if let Some(args) = &spec.args
+                && !args.is_empty()
+            {
+                obj.insert(
+                    "args".into(),
+                    JsonValue::Array(args.iter().map(|a| fmt(a)).collect()),
+                );
+            }
+            if let Some(env) = &spec.env
+                && !env.is_empty()
+            {
+                obj.insert("env".into(), fmt_map(env));
+            }
+        }
+        McpTransport::Http | McpTransport::Sse => {
+            if let Some(url) = &spec.url {
+                obj.insert("url".into(), fmt(url));
+            }
+            if let Some(headers) = &spec.headers
+                && !headers.is_empty()
+            {
+                obj.insert("headers".into(), fmt_map(headers));
+            }
+            if let Some(env) = &spec.env
+                && !env.is_empty()
+            {
+                obj.insert("env".into(), fmt_map(env));
+            }
+        }
+    }
 }
 
 /// Returns `Some(NAME)` when `value` is exactly one `${NAME}` reference.
@@ -1602,6 +1654,34 @@ mod tests {
         assert_eq!(rendered["bearer_token_env_var"], "API_TOKEN");
         assert_eq!(rendered["env_http_headers"]["X-Team"], "TEAM_ID");
         assert_eq!(rendered["http_headers"]["X-Static"], "v1");
+    }
+
+    #[test]
+    fn grok_toml_mcp_keeps_env_refs_and_omits_type() {
+        let spec = stdio_with_env(&[("DATABASE_URL", "${TEAM_DB_URL}"), ("MODE", "ro")]);
+        let rendered = render_mcp_entry(&spec, "grok_toml_mcp").unwrap();
+        assert_eq!(rendered["command"], "npx");
+        assert_eq!(rendered["env"]["DATABASE_URL"], "${TEAM_DB_URL}");
+        assert_eq!(rendered["env"]["MODE"], "ro");
+        assert!(rendered.get("type").is_none());
+        assert!(rendered.get("env_vars").is_none());
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ${API_TOKEN}".to_string(),
+        );
+        let http = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://mcp.example.com/mcp".into()),
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let rendered = render_mcp_entry(&http, "grok_toml_mcp").unwrap();
+        assert_eq!(rendered["url"], "https://mcp.example.com/mcp");
+        assert_eq!(rendered["headers"]["Authorization"], "Bearer ${API_TOKEN}");
+        assert!(rendered.get("type").is_none());
+        assert!(rendered.get("bearer_token_env_var").is_none());
     }
 
     #[test]

@@ -10,6 +10,7 @@ const BUILTIN_DESCRIPTORS: &[(&str, &str)] = &[
     ("claude", include_str!("../../../../agents/claude.toml")),
     ("codex", include_str!("../../../../agents/codex.toml")),
     ("cursor", include_str!("../../../../agents/cursor.toml")),
+    ("grok", include_str!("../../../../agents/grok.toml")),
     ("opencode", include_str!("../../../../agents/opencode.toml")),
     ("pi", include_str!("../../../../agents/pi.toml")),
 ];
@@ -514,7 +515,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn loads_all_six_builtin_descriptors() {
+    fn loads_all_builtin_descriptors() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths {
             config_dir: tmp.path().join("cfg"),
@@ -525,7 +526,7 @@ mod tests {
         let ids: Vec<&str> = descs.iter().map(|(d, _)| d.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["agy", "claude", "codex", "cursor", "opencode", "pi"]
+            vec!["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"]
         );
 
         let agy = descs.iter().find(|(d, _)| d.id == "agy").unwrap();
@@ -535,6 +536,40 @@ mod tests {
             agy.0.skills.shared_project_dir.as_deref(),
             Some(".agents/skills")
         );
+    }
+
+    #[test]
+    fn grok_descriptor_uses_build_paths_and_keeps_cursor_as_legacy() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let grok = descs
+            .iter()
+            .find(|(d, _)| d.id == "grok")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(grok.name, "Grok Build");
+        assert_eq!(grok.detect.binaries, vec!["grok"]);
+        assert_eq!(grok.detect.env_home.as_deref(), Some("GROK_HOME"));
+        assert_eq!(grok.skills.global_dir, "~/.grok/skills");
+        assert_eq!(grok.skills.project_dir, ".grok/skills");
+        let mcp = grok.mcp.as_ref().unwrap();
+        assert_eq!(mcp.global_file.as_deref(), Some("~/.grok/config.toml"));
+        assert_eq!(mcp.project_file.as_deref(), Some(".grok/config.toml"));
+        assert_eq!(mcp.format.as_deref(), Some("toml"));
+        assert_eq!(mcp.root_key.as_deref(), Some("mcp_servers"));
+        assert_eq!(mcp.adapter.as_deref(), Some("grok_toml_mcp"));
+        let hooks = grok.hooks.as_ref().unwrap();
+        assert_eq!(hooks.driver.as_deref(), Some("hooks_json"));
+        assert_eq!(hooks.global_file.as_deref(), Some("~/.grok/hooks/skm.json"));
+
+        let cursor = descs.iter().find(|(d, _)| d.id == "cursor").unwrap();
+        assert!(cursor.0.name.contains("legacy"));
     }
 
     #[test]

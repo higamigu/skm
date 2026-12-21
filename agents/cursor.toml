@@ -1,6 +1,10 @@
 schema_version = 1
 id = "cursor"
-name = "Cursor"
+name = "Cursor (legacy)"
+
+# Legacy descriptor: Cursor was renamed to Grok Build. Kept so existing installs
+# and manifests that reference `cursor` continue to work; new setups should use
+# the `grok` descriptor.
 
 [detect]
 binaries = ["cursor"]

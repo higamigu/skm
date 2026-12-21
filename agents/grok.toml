@@ -1,0 +1,35 @@
+schema_version = 1
+id = "grok"
+name = "Grok Build"
+
+[detect]
+binaries = ["grok"]
+config_dirs = ["~/.grok"]
+env_home = "GROK_HOME"
+
+[detect.app_paths]
+macos = []
+windows = []
+linux = []
+
+[skills]
+global_dir = "~/.grok/skills"
+project_dir = ".grok/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+# Grok Build reads [mcp_servers.<id>] from config.toml and expands ${VAR} itself.
+[mcp]
+global_file = "~/.grok/config.toml"
+project_file = ".grok/config.toml"
+format = "toml"
+root_key = "mcp_servers"
+adapter = "grok_toml_mcp"
+
+# Grok merges ~/.grok/hooks/*.json and .grok/hooks/*.json using the Claude hook schema.
+[hooks]
+driver = "hooks_json"
+global_file = "~/.grok/hooks/skm.json"
+project_file = ".grok/hooks/skm.json"
