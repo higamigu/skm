@@ -224,7 +224,7 @@ skm subagents add msitarzewski/agency-agents --subagent marketing-growth-hacker
 # Local file, custom ID, registry entry, and presets
 skm subagents add ./personas/reviewer.md --as code-reviewer
 skm subagents add registry:company/org/catalog/solo-subagent
-skm subagents add github:org/agent-kit --preset
+skm add github:org/agent-kit --preset   # preset.toml may include [subagents.<id>]
 
 skm subagents list                 # Subagents x Agents status matrix (--json for rows)
 skm subagents remove marketing-growth-hacker
@@ -246,7 +246,7 @@ The source body is always carried into the rendered file. The display `name` is 
 | `codex_toml` | `name`, `description`, `developer_instructions` with the exact body; `sandbox_mode = "read-only"` for read-only sources; body escaping handled by `toml_edit` | `model` (`model_dropped`); restricted writable lists (`restriction_dropped`); current Codex subagents inherit the parent sandbox, so read-only also emits `restriction_dropped` (the field is written for forward compatibility) |
 | `agy_md` | `name: <id>`, `description`, `subagent: true`, `mainAgent: false`, body; tools mapped to Antigravity names (`Read`/`Glob`/`Grep` → `read_file`, `Edit`/`MultiEdit` → `edit_file`, `Write` → `write_file`, `Bash` → `run_command` + `manage_task`, `WebSearch`/`WebFetch` → `search_web`) | Unmapped tools (`tool_unmapped`, omitted rather than written verbatim); no mapped tools (`restriction_dropped`, `tools` omitted); `model` (`model_dropped`); reserved built-in IDs (`default`, `self`, `research`, `browser`, `image-generator`) warn (`reserved_builtin_name`) |
 
-A source with no `tools` key is unrestricted. A source with `tools` is read-only when it contains none of `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`.
+A source with no `tools` key is unrestricted. A source with `tools` is read-only when it contains none of `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`. `color` is emitted only by `claude_md` and `opencode_md`; other renderers drop it silently.
 
 ### Registries, presets, and compatibility
 
