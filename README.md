@@ -379,6 +379,9 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
 | `skm self-update` | Update the `skm` binary from GitHub Releases (verifies `SHA256SUMS` when available); `--check`, `--version <v>` |
 | `skm uninstall` | Unlink all skm-managed deployments/config entries and remove skm config/data/cache files; `--dry-run`, `--yes`, `--keep-files` |
+| `skm new <name>` | Scaffold a local skill (`./skills/<name>/SKILL.md` or global `local-skills/<name>`) with valid frontmatter, register it in the manifest, and sync unless `--no-sync`; `-g`/`--global` |
+| `skm registry <list\|add\|remove\|enable\|disable\|public>` | Manage registry sources in `config.toml` without hand-editing; `skm registry public on\|off` toggles the public community index |
+| `skm preset <list\|remove>` | List installed preset bundles (`--scope`, `-g`, `--json`) or remove a preset bundle and unlink its skills (`--no-sync` to skip syncing) |
 | `skm mcp <list\|add\|test\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--yes`, `--json`) |
 | `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`); `skm hooks recipes` checks global status, `--project` checks the current workspace |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
