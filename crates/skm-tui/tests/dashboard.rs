@@ -4376,3 +4376,68 @@ agents = ["claude"]
         "legacy hook recipes belong in the Recipes tab:\n{hooks_screen}"
     );
 }
+
+#[tokio::test]
+async fn tui_recipe_install_migrates_disabled_legacy_hook_and_hides_available_entry() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest(
+        r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+enabled = false
+agents = ["claude"]
+"#,
+    );
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Recipes);
+    assert!(
+        !app.recipe_items()
+            .iter()
+            .any(|item| matches!(item, skm_tui::app::HookListItem::AvailableRecipe { recipe, .. } if recipe.descriptor.id == "rtk")),
+        "disabled legacy recipe should not be offered as available"
+    );
+
+    // Simulate a pending install that still reaches the confirm path (e.g. stale UI state):
+    // it must migrate the legacy entry instead of writing a conflicting [recipes.rtk].
+    app.pending_recipe_action = Some(skm_tui::app::PendingRecipeAction {
+        scope: LedgerScope::Project,
+        manifest_path: env.ws.join("skm.toml"),
+        hook_id: "rtk".into(),
+        recipe_id: "rtk".into(),
+        display_name: "RTK".into(),
+        binary: "rtk".into(),
+        action: skm_core::engine::plan::RecipeAction::Install,
+        steps: Vec::new(),
+        touches: Vec::new(),
+        category: Some("hook".into()),
+        provides: vec!["hooks".into()],
+        dry_run_output: None,
+        is_instant: false,
+        remove_via_disable: false,
+        use_recipes_section: true,
+        scroll: 0,
+        max_scroll: std::cell::Cell::new(None),
+        page_height: std::cell::Cell::new(10),
+    });
+    app.modal = Some(ModalState::RecipeConfirm);
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[recipes.rtk]"), "{manifest}");
+    assert!(!manifest.contains("[hooks.rtk]"), "{manifest}");
+    assert!(!manifest.contains("[hooks]"), "{manifest}");
+    assert!(manifest.contains("agents = [\"claude\"]"), "{manifest}");
+    assert!(
+        app.plan_error.is_none(),
+        "manifest should resolve: {:?}",
+        app.plan_error
+    );
+    assert!(app.status.is_some());
+}
