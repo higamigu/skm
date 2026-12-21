@@ -574,7 +574,7 @@ async fn fetch_http_text(client: &reqwest::Client, url: &str) -> Result<String> 
 fn materialize_git_catalog(paths: &AppPaths, source: &RegistrySourceConfig) -> Result<PathBuf> {
     let github_hosts = GlobalConfig::load(paths)
         .map(|config| configured_github_hosts(&config.updates.compare_urls))
-        .unwrap_or_default();
+        .unwrap_or_else(|_| configured_github_hosts(&BTreeMap::new()));
     let git = GitClient::new(paths.git_cache_dir()).with_github_hosts(github_hosts);
     let checkout = git.ensure_commit(&source.url, source.ref_name.as_deref(), None, true)?;
     for file_name in ["catalog.json", "catalog.toml"] {

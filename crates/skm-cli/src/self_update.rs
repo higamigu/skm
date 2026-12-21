@@ -428,8 +428,25 @@ fn run_gh_attestation_verify(
         .into_iter()
         .find(|text| !text.is_empty())
         .unwrap_or("gh attestation verify failed");
+    let lower = detail.to_ascii_lowercase();
+    let auth_related = [
+        "auth",
+        "login",
+        "token",
+        "401",
+        "403",
+        "permission",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let hint = if auth_related {
+        "Ensure `gh` is authenticated (`gh auth login`) or GITHUB_TOKEN/GH_TOKEN is set."
+    } else {
+        "Ensure `gh` is up to date and supports --signer-workflow/--source-ref/--hostname."
+    };
     Err(SkmError::Other(anyhow::anyhow!(
-        "GitHub artifact attestation verification failed for {}: {detail}. Ensure `gh` is authenticated (`gh auth login`) or GITHUB_TOKEN/GH_TOKEN is set.",
+        "GitHub artifact attestation verification failed for {}: {detail}. {hint}",
         archive.display()
     )))
 }
@@ -779,7 +796,7 @@ mod tests {
         );
         assert_eq!(args.last(), Some(&archive.to_string_lossy().as_ref()));
 
-        std::fs::write(&gh, "#!/bin/sh\necho 'attestation not found' >&2\nexit 1\n").unwrap();
+        std::fs::write(&gh, "#!/bin/sh\necho 'authentication failed' >&2\nexit 1\n").unwrap();
         let err = run_gh_attestation_verify(&gh, &archive, "owner/repo", None)
             .unwrap_err()
             .to_string();
@@ -787,8 +804,19 @@ mod tests {
             err.contains("GitHub artifact attestation verification failed"),
             "{err}"
         );
-        assert!(err.contains("attestation not found"), "{err}");
+        assert!(err.contains("authentication failed"), "{err}");
         assert!(err.contains("gh auth login"), "{err}");
+
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\necho 'unknown flag: --source-ref' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let err = run_gh_attestation_verify(&gh, &archive, "owner/repo", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("up to date"), "{err}");
+        assert!(!err.contains("gh auth login"), "{err}");
     }
 
     #[test]
