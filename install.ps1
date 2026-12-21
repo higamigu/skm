@@ -70,7 +70,14 @@ try {
 
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not (($UserPath -split ';') -contains $InstallDir)) {
-    if ($env:SKM_NO_PATH_PROMPT -or $env:SKM_MODIFY_PATH -eq "0") {
+    $ModifyPath = if ($env:SKM_MODIFY_PATH -eq "1") {
+      $true
+    } elseif ($env:SKM_MODIFY_PATH -eq "0" -or $env:SKM_NO_PATH_PROMPT) {
+      $false
+    } else {
+      $true
+    }
+    if (-not $ModifyPath) {
       Write-Host "Add $InstallDir to your PATH to run 'skm' directly (re-run with SKM_MODIFY_PATH=1 to update it automatically)."
     } else {
       $NewUserPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }

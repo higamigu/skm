@@ -5667,6 +5667,58 @@ fn entry_config_format(
     }
 }
 
+fn validate_uninstall_dirs(paths: &AppPaths) -> Result<()> {
+    let dirs: Vec<(&str, PathBuf)> = [
+        ("config", &paths.config_dir),
+        ("data", &paths.data_dir),
+        ("cache", &paths.cache_dir),
+    ]
+    .into_iter()
+    .filter(|(_, dir)| dir.exists())
+    .map(|(label, dir)| {
+        (
+            label,
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()),
+        )
+    })
+    .collect();
+    let home =
+        skm_core::config::home_dir().map(|home| std::fs::canonicalize(&home).unwrap_or(home));
+    for (label, dir) in &dirs {
+        if dir.parent().is_none() {
+            return Err(SkmError::InvalidArgument(format!(
+                "refusing to remove skm {label} directory {}: it is a filesystem root",
+                dir.display()
+            )));
+        }
+        if let Some(home) = &home {
+            if dir == home {
+                return Err(SkmError::InvalidArgument(format!(
+                    "refusing to remove skm {label} directory {}: it is your home directory",
+                    dir.display()
+                )));
+            }
+            if home.starts_with(dir) {
+                return Err(SkmError::InvalidArgument(format!(
+                    "refusing to remove skm {label} directory {}: it contains your home directory {}",
+                    dir.display(),
+                    home.display()
+                )));
+            }
+        }
+        for (other_label, other) in &dirs {
+            if other != dir && other.starts_with(dir) {
+                return Err(SkmError::InvalidArgument(format!(
+                    "refusing to remove skm {label} directory {}: it contains skm {other_label} directory {}",
+                    dir.display(),
+                    other.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_uninstall_command(
     paths: &AppPaths,
     workspace_root: Option<&Path>,
@@ -5679,6 +5731,14 @@ fn run_uninstall_command(
     let ledger = OwnershipLedger::load(&ledger_path)?;
     let engine = Engine::open(paths.clone())?;
     let agents = probe_agents(paths, &engine.config, workspace_root)?;
+    if !keep_files {
+        validate_uninstall_dirs(paths)?;
+    }
+    let recipe_count = ledger
+        .entries
+        .iter()
+        .filter(|entry| entry.strategy == DeployedStrategy::Recipe)
+        .count();
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !dry_run && !yes {
         if interactive {
@@ -5691,11 +5751,16 @@ fn run_uninstall_command(
             .filter(|(_, dir)| dir.exists())
             .map(|(label, dir)| format!("{label} {}", dir.display()))
             .collect();
+            let recipes = if recipe_count > 0 {
+                format!(" and run {recipe_count} recipe uninstall command(s)")
+            } else {
+                String::new()
+            };
             let detail = if keep_files || dirs.is_empty() {
-                "Unlink all skm-managed deployments? [y/N]: ".to_string()
+                format!("Unlink all skm-managed deployments{recipes}? [y/N]: ")
             } else {
                 format!(
-                    "Unlink all skm-managed deployments and remove skm directories ({})? [y/N]: ",
+                    "Unlink all skm-managed deployments{recipes} and remove skm directories ({})? [y/N]: ",
                     dirs.join(", ")
                 )
             };
@@ -5724,6 +5789,7 @@ fn run_uninstall_command(
         match entry.strategy {
             DeployedStrategy::ConfigPatch => {
                 let Some(mkey) = entry.managed_key.as_deref() else {
+                    failed += 1;
                     eprintln!(
                         "Warning: skipping config entry '{}' in {} because it has no managed key",
                         entry.artifact_id,
@@ -5848,6 +5914,7 @@ fn run_uninstall_command(
                         .map(|actual| actual != entry.content_hash)
                         .unwrap_or(true)
                 {
+                    skipped_modified += 1;
                     if dry_run {
                         println!(
                             "  {} deployment {} (local modifications; pass --force to remove)",
@@ -5855,7 +5922,6 @@ fn run_uninstall_command(
                             entry.target_path.display()
                         );
                     } else {
-                        skipped_modified += 1;
                         kept_entries.push(entry.clone());
                         eprintln!(
                             "Warning: managed copy at {} has local modifications; skipping (pass --force to remove it)",
@@ -5917,7 +5983,13 @@ fn run_uninstall_command(
                 }
             }
         }
-        println!("Dry run: no files were removed.");
+        if skipped_modified > 0 {
+            println!(
+                "Dry run: {skipped_modified} modified copy(ies) would be skipped; a real run would keep skm config/data/cache files and exit 1."
+            );
+        } else {
+            println!("Dry run: no files were removed.");
+        }
         return Ok(0);
     }
     if keep_files || !kept_entries.is_empty() {
@@ -7920,5 +7992,30 @@ mod tests {
             "per-agent",
             "legacy"
         ));
+    }
+
+    #[test]
+    fn uninstall_dir_guard_rejects_parent_directories_and_roots() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent = tmp.path().join("shared");
+        let child = parent.join("skm-data");
+        std::fs::create_dir_all(&child).unwrap();
+        let paths = AppPaths {
+            config_dir: parent.clone(),
+            data_dir: child,
+            cache_dir: tmp.path().join("cache"),
+        };
+        let err = validate_uninstall_dirs(&paths).unwrap_err().to_string();
+        assert!(err.contains("contains skm data directory"), "{err}");
+
+        let root_paths = AppPaths {
+            config_dir: std::path::PathBuf::from("/"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let err = validate_uninstall_dirs(&root_paths)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("filesystem root"), "{err}");
     }
 }
