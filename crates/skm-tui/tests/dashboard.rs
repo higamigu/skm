@@ -705,6 +705,26 @@ agents = ["agy"]
 }
 
 #[tokio::test]
+async fn public_index_set_event_uses_effective_state_and_warns() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    app.handle_event(Event::PublicIndexSet {
+        request_id: 1,
+        enabled: true,
+        result: Ok(false),
+    });
+    assert!(!app.discover.public_index_enabled);
+    let toast = app.toast.as_ref().expect("expected warning toast");
+    assert!(toast.is_error);
+    assert!(
+        toast.message.contains("no community source"),
+        "{}",
+        toast.message
+    );
+}
+
+#[tokio::test]
 async fn discover_tab_surfaces_installed_presets() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest(

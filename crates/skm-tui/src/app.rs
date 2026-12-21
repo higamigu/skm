@@ -741,6 +741,21 @@ impl App {
     }
 
     fn refresh_discover_presets(&mut self) {
+        if let Ok(config) = GlobalConfig::load(&self.paths) {
+            self.discover.public_index_enabled =
+                skm_core::registry::public_index_effective(&config.registries);
+            self.discover.team_catalogs = config
+                .registries
+                .sources
+                .iter()
+                .filter(|source| {
+                    source.enabled
+                        && skm_core::registry::classify_provider_kind(source)
+                            == skm_core::registry::RegistryProviderKind::Static
+                })
+                .map(|source| source.id.clone())
+                .collect();
+        }
         let mut preset_ids = std::collections::BTreeSet::new();
         if let Some(ws) = &self.workspace_root {
             if let Ok(manifest) = skm_core::manifest::Manifest::load(&ws.join("skm.toml")) {
