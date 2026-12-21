@@ -4489,6 +4489,19 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::Yellow),
             )));
             footer = "[y / Enter] Import selected    [n / Esc] Cancel";
+            let local_only_count = preview.mcp.iter().filter(|m| m.local_only).count()
+                + preview.hooks.iter().filter(|h| h.local_only).count();
+            if local_only_count > 0 {
+                lines.push(Line::from(Span::styled(
+                    truncate_end_ellipsis(
+                        &format!(
+                            "Warning: {local_only_count} local-only Claude item(s) will be written to shared skm.toml and shared agent configs."
+                        ),
+                        max_w,
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
         }
         if preview.total_items() > 0 {
             let mut items: Vec<(String, String)> = Vec::new();
@@ -4521,20 +4534,30 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                         ))
                     ),
                 };
+                let local_flag = if server.local_only {
+                    " [local-only → shared]"
+                } else {
+                    ""
+                };
                 items.push((
                     format!("mcp:{}", server.id),
                     format!(
-                        "mcp {} — {endpoint} (agents: {})",
+                        "mcp {} — {endpoint} (agents: {}){local_flag}",
                         sanitize_remote_text(&server.id),
                         sanitize_remote_text(&server.agents.join(", "))
                     ),
                 ));
             }
             for hook in &preview.hooks {
+                let local_flag = if hook.local_only {
+                    " [local-only → shared]"
+                } else {
+                    ""
+                };
                 items.push((
                     format!("hook:{}", hook.id),
                     format!(
-                        "hook {} — [{}] command: {} (agents: {})",
+                        "hook {} — [{}] command: {} (agents: {}){local_flag}",
                         sanitize_remote_text(&hook.id),
                         hook.spec.event.map(|e| e.as_str()).unwrap_or("?"),
                         sanitize_remote_text(hook.spec.command.as_deref().unwrap_or("")),
