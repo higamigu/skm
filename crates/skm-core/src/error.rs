@@ -22,6 +22,9 @@ pub enum SkmError {
     #[error("unknown skill id: {0}")]
     UnknownSkill(String),
 
+    #[error("unknown subagent id: {0}")]
+    UnknownSubagent(String),
+
     #[error("unknown MCP server id: {0}")]
     UnknownMcp(String),
 
@@ -97,6 +100,7 @@ impl SkmError {
             | SkmError::SelectionRequired(_)
             | SkmError::UnknownAgent(_)
             | SkmError::UnknownSkill(_)
+            | SkmError::UnknownSubagent(_)
             | SkmError::UnknownMcp(_)
             | SkmError::UnknownHook(_)
             | SkmError::UnknownRecipe(_)

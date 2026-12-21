@@ -7949,6 +7949,9 @@ fn collect_manifest_unknown_agent_errors(
     for (id, spec) in &manifest.skills {
         check("skills", id, spec.agents.as_ref());
     }
+    for (id, spec) in &manifest.subagents {
+        check("subagents", id, spec.agents.as_ref());
+    }
     for (id, spec) in &manifest.mcp {
         check("mcp", id, spec.agents.as_ref());
     }
@@ -8106,6 +8109,20 @@ fn validate_resolved_agents(
             }
         }
     }
+    for (id, entry) in &resolved.subagents {
+        for agent_id in entry.agents.referenced_agents() {
+            if !known.contains(agent_id.as_str()) {
+                let origin = entry
+                    .from_preset
+                    .as_deref()
+                    .map(|p| format!("preset '{p}' ([subagents.{id}].agents)"))
+                    .unwrap_or_else(|| {
+                        format!("{} ([subagents.{id}].agents)", fallback_path.display())
+                    });
+                return Err(unknown_agent_error(agent_id, &origin, known_agents));
+            }
+        }
+    }
     for (id, entry) in &resolved.mcp {
         for agent_id in entry.agents.referenced_agents() {
             if !known.contains(agent_id.as_str()) {
@@ -8195,6 +8212,7 @@ impl Engine {
                 ArtifactKind::Skill => {
                     m.skills.contains_key(id) || m.presets.contains_key(preset_id)
                 }
+                ArtifactKind::Subagent => m.subagents.contains_key(id),
                 ArtifactKind::Mcp => m.mcp.contains_key(id),
                 ArtifactKind::Hook => m.hooks.contains_key(id),
                 ArtifactKind::Recipe => m.recipes.contains_key(id),
@@ -8273,6 +8291,7 @@ impl Engine {
         };
         match kind {
             ArtifactKind::Skill => SkmError::UnknownSkill(detail),
+            ArtifactKind::Subagent => SkmError::UnknownSubagent(detail),
             ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
             ArtifactKind::Hook => SkmError::UnknownHook(detail),
             ArtifactKind::Recipe => SkmError::UnknownRecipe(detail),

@@ -204,6 +204,27 @@ pub struct SkillSpec {
     pub pinned: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubagentSpec {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub subpath: Option<String>,
+    #[serde(rename = "ref", default)]
+    pub ref_name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub link_mode: Option<LocalLinkMode>,
+    #[serde(default)]
+    pub agents: Option<AgentSelection>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Registry provider ID when a subagent was added from a registry catalog.
+    #[serde(default)]
+    pub registry: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {
@@ -407,6 +428,8 @@ pub struct Manifest {
     #[serde(default)]
     pub skills: BTreeMap<String, SkillSpec>,
     #[serde(default)]
+    pub subagents: BTreeMap<String, SubagentSpec>,
+    #[serde(default)]
     pub mcp: BTreeMap<String, McpServerSpec>,
     #[serde(default)]
     pub hooks: BTreeMap<String, HookSpec>,
@@ -421,6 +444,7 @@ impl Default for Manifest {
             project: ProjectSection::default(),
             presets: BTreeMap::new(),
             skills: BTreeMap::new(),
+            subagents: BTreeMap::new(),
             mcp: BTreeMap::new(),
             hooks: BTreeMap::new(),
             recipes: BTreeMap::new(),
@@ -467,6 +491,20 @@ pub struct ResolvedSkillEntry {
     pub is_local_origin: bool,
     /// True when the skill is also declared in the shared base manifest or a shared preset, so
     /// shared lockfile entries must be preserved even while a local origin override is active.
+    pub has_shared_origin: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedSubagentEntry {
+    pub id: String,
+    pub spec: SubagentSpec,
+    pub agents: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+    /// True when this subagent's source/revision originates from `skm.local.toml`.
+    pub is_local_origin: bool,
+    /// True when the subagent is also declared in the shared base manifest, so shared
+    /// lockfile entries must be preserved while a local-origin override is active.
     pub has_shared_origin: bool,
 }
 
@@ -581,6 +619,7 @@ impl HookCommandOrigins {
 pub struct ResolvedManifest {
     pub project: ProjectSection,
     pub skills: BTreeMap<String, ResolvedSkillEntry>,
+    pub subagents: BTreeMap<String, ResolvedSubagentEntry>,
     pub mcp: BTreeMap<String, ResolvedMcpEntry>,
     pub hooks: BTreeMap<String, ResolvedHookEntry>,
     pub recipes: BTreeMap<String, ResolvedRecipeEntry>,
@@ -678,6 +717,20 @@ fn resolve_manifest_with_disabled(
         merged.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
     }
 
+    // 4b. Resolve subagents (base -> local, filter enabled=false)
+    let mut merged_subagents: BTreeMap<String, ResolvedSubagentEntry> = BTreeMap::new();
+    for (subagent_id, spec) in &base.subagents {
+        apply_subagent_overlay(&mut merged_subagents, subagent_id, spec, false);
+    }
+    if let Some(local_m) = local {
+        for (subagent_id, spec) in &local_m.subagents {
+            apply_subagent_overlay(&mut merged_subagents, subagent_id, spec, true);
+        }
+    }
+    if !include_disabled {
+        merged_subagents.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    }
+
     // 5. Resolve MCP servers (presets -> base -> local, filter enabled=false)
     let mut merged_mcp: BTreeMap<String, ResolvedMcpEntry> = BTreeMap::new();
     for (preset_id, preset_manifest) in expanded_presets {
@@ -759,6 +812,7 @@ fn resolve_manifest_with_disabled(
     Ok(ResolvedManifest {
         project,
         skills: merged,
+        subagents: merged_subagents,
         mcp: merged_mcp,
         hooks: merged_hooks,
         recipes: merged_recipes,
@@ -860,6 +914,68 @@ fn apply_skill_overlay(
             skill_id.to_string(),
             ResolvedSkillEntry {
                 id: skill_id.to_string(),
+                agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
+                spec: overlay.clone(),
+                from_preset: None,
+                is_local_override: is_local,
+                is_local_origin: is_local,
+                has_shared_origin: !is_local,
+            },
+        );
+    }
+}
+
+fn apply_subagent_overlay(
+    merged: &mut BTreeMap<String, ResolvedSubagentEntry>,
+    subagent_id: &str,
+    overlay: &SubagentSpec,
+    is_local: bool,
+) {
+    let overlay_has_origin = overlay.source.is_some()
+        || overlay.subpath.is_some()
+        || overlay.ref_name.is_some()
+        || overlay.path.is_some();
+    if let Some(existing) = merged.get_mut(subagent_id) {
+        if overlay.source.is_some() {
+            existing.spec.source = overlay.source.clone();
+        }
+        if overlay.subpath.is_some() {
+            existing.spec.subpath = overlay.subpath.clone();
+        }
+        if overlay.ref_name.is_some() {
+            existing.spec.ref_name = overlay.ref_name.clone();
+        }
+        if overlay.path.is_some() {
+            existing.spec.path = overlay.path.clone();
+        }
+        if overlay.link_mode.is_some() {
+            existing.spec.link_mode = overlay.link_mode;
+        }
+        if let Some(agents) = &overlay.agents {
+            existing.spec.agents = Some(agents.clone());
+            existing.agents = agents.clone();
+        }
+        if overlay.enabled.is_some() {
+            existing.spec.enabled = overlay.enabled;
+        }
+        if overlay.registry.is_some() {
+            existing.spec.registry = overlay.registry.clone();
+        }
+        let link_mode_changes_origin = overlay.link_mode.is_some() && existing.spec.path.is_some();
+        if overlay_has_origin || link_mode_changes_origin {
+            existing.is_local_origin = is_local;
+        }
+        if !is_local {
+            existing.has_shared_origin = true;
+        }
+        if is_local {
+            existing.is_local_override = true;
+        }
+    } else {
+        merged.insert(
+            subagent_id.to_string(),
+            ResolvedSubagentEntry {
+                id: subagent_id.to_string(),
                 agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
                 spec: overlay.clone(),
                 from_preset: None,
@@ -1088,6 +1204,23 @@ pub struct LockedSkill {
     pub author: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedSubagent {
+    pub id: String,
+    pub source_kind: LockedSourceKind,
+    pub source: String,
+    #[serde(default)]
+    pub subpath: Option<String>,
+    #[serde(rename = "ref", default)]
+    pub ref_name: Option<String>,
+    #[serde(default)]
+    pub resolved_commit: Option<String>,
+    pub content_hash: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub from_preset: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lockfile {
     #[serde(default = "default_schema_version")]
@@ -1098,6 +1231,8 @@ pub struct Lockfile {
     pub presets: Vec<LockedPreset>,
     #[serde(default)]
     pub skills: Vec<LockedSkill>,
+    #[serde(default)]
+    pub subagents: Vec<LockedSubagent>,
 }
 
 impl Default for Lockfile {
@@ -1107,6 +1242,7 @@ impl Default for Lockfile {
             generated_by: default_generated_by(),
             presets: Vec::new(),
             skills: Vec::new(),
+            subagents: Vec::new(),
         }
     }
 }
@@ -1126,6 +1262,7 @@ impl Lockfile {
     pub fn save_atomic(&mut self, path: &Path) -> Result<()> {
         self.presets.sort_by(|a, b| a.id.cmp(&b.id));
         self.skills.sort_by(|a, b| a.id.cmp(&b.id));
+        self.subagents.sort_by(|a, b| a.id.cmp(&b.id));
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to serialize skm.lock: {e}")))?;
         atomic_write(path, serialized.as_bytes())
@@ -1145,6 +1282,22 @@ impl Lockfile {
 
     pub fn remove_skill(&mut self, id: &str) {
         self.skills.retain(|s| s.id != id);
+    }
+
+    pub fn find_subagent(&self, id: &str) -> Option<&LockedSubagent> {
+        self.subagents.iter().find(|s| s.id == id)
+    }
+
+    pub fn upsert_subagent(&mut self, entry: LockedSubagent) {
+        if let Some(slot) = self.subagents.iter_mut().find(|s| s.id == entry.id) {
+            *slot = entry;
+        } else {
+            self.subagents.push(entry);
+        }
+    }
+
+    pub fn remove_subagent(&mut self, id: &str) {
+        self.subagents.retain(|s| s.id != id);
     }
 
     pub fn find_preset(&self, id: &str) -> Option<&LockedPreset> {
@@ -1310,6 +1463,141 @@ fn apply_skill_spec(doc: &mut DocumentMut, path: &Path, id: &str, spec: &SkillSp
         entry_table["pinned"] = toml_edit::value(pinned);
     }
     Ok(())
+}
+
+pub fn upsert_subagent_in_manifest(path: &Path, id: &str, spec: &SubagentSpec) -> Result<()> {
+    upsert_subagents_in_manifest(path, std::slice::from_ref(&(id.to_string(), spec.clone())))
+}
+
+/// Inserts or updates several `[subagents.<id>]` entries with a single write.
+pub fn upsert_subagents_in_manifest(
+    path: &Path,
+    entries: &[(String, SubagentSpec)],
+) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    for (id, spec) in entries {
+        apply_subagent_spec(&mut doc, path, id, spec)?;
+    }
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+fn apply_subagent_spec(
+    doc: &mut DocumentMut,
+    path: &Path,
+    id: &str,
+    spec: &SubagentSpec,
+) -> Result<()> {
+    let subagents_table = doc
+        .entry("subagents")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: "[subagents] is not a table".to_string(),
+        })?;
+    subagents_table.set_implicit(true);
+
+    let entry_table = subagents_table
+        .entry(id)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| SkmError::Manifest {
+            path: path.to_path_buf(),
+            message: format!("[subagents.{id}] is not a table"),
+        })?;
+
+    if let Some(src) = &spec.source {
+        entry_table["source"] = toml_edit::value(src.as_str());
+        entry_table.remove("path");
+        entry_table.remove("link_mode");
+        match &spec.subpath {
+            Some(sub) => {
+                entry_table["subpath"] = toml_edit::value(sub.as_str());
+            }
+            None => {
+                entry_table.remove("subpath");
+            }
+        }
+        match &spec.ref_name {
+            Some(r) => {
+                entry_table["ref"] = toml_edit::value(r.as_str());
+            }
+            None => {
+                entry_table.remove("ref");
+            }
+        }
+        match &spec.registry {
+            Some(registry) => {
+                entry_table["registry"] = toml_edit::value(registry.as_str());
+            }
+            None => {
+                entry_table.remove("registry");
+            }
+        }
+    } else if let Some(p) = &spec.path {
+        entry_table["path"] = toml_edit::value(p.as_str());
+        entry_table.remove("source");
+        entry_table.remove("subpath");
+        entry_table.remove("ref");
+        entry_table.remove("registry");
+        match spec.link_mode {
+            Some(lm) => {
+                let s = match lm {
+                    LocalLinkMode::Direct => "direct",
+                    LocalLinkMode::Snapshot => "snapshot",
+                };
+                entry_table["link_mode"] = toml_edit::value(s);
+            }
+            None => {
+                entry_table.remove("link_mode");
+            }
+        }
+    } else {
+        if let Some(sub) = &spec.subpath {
+            entry_table["subpath"] = toml_edit::value(sub.as_str());
+        }
+        if let Some(r) = &spec.ref_name {
+            entry_table["ref"] = toml_edit::value(r.as_str());
+        }
+        if let Some(lm) = spec.link_mode {
+            let s = match lm {
+                LocalLinkMode::Direct => "direct",
+                LocalLinkMode::Snapshot => "snapshot",
+            };
+            entry_table["link_mode"] = toml_edit::value(s);
+        }
+        if let Some(registry) = &spec.registry {
+            entry_table["registry"] = toml_edit::value(registry.as_str());
+        }
+    }
+    if let Some(agents) = &spec.agents {
+        entry_table["agents"] = agent_selection_to_item(agents);
+    }
+    if let Some(enabled) = spec.enabled {
+        entry_table["enabled"] = toml_edit::value(enabled);
+    }
+    Ok(())
+}
+
+pub fn remove_subagent_from_manifest(path: &Path, id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = load_or_new_doc(path)?;
+    let removed = if let Some(subagents) = doc.get_mut("subagents").and_then(Item::as_table_mut) {
+        let removed = subagents.remove(id).is_some();
+        if subagents.is_empty() {
+            doc.remove("subagents");
+        }
+        removed
+    } else {
+        false
+    };
+    if removed {
+        atomic_write(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
 }
 
 pub fn upsert_preset_in_manifest(path: &Path, id: &str, spec: &PresetSpec) -> Result<()> {
@@ -2081,6 +2369,134 @@ fn agent_selection_to_item(sel: &AgentSelection) -> Item {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn subagent_manifest_round_trip_preserves_comments_and_formatting() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        let original = r#"# Team manifest
+schema_version = 1
+
+# Keep this comment
+[skills.alpha]
+source = "github:org/repo"
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        let spec = SubagentSpec {
+            source: Some("msitarzewski/agency-agents".into()),
+            subpath: Some("marketing/marketing-growth-hacker.md".into()),
+            ref_name: Some("main".into()),
+            agents: Some(AgentSelection::Only(vec!["claude".into()])),
+            enabled: Some(true),
+            registry: Some("community".into()),
+            ..Default::default()
+        };
+        upsert_subagent_in_manifest(&path, "marketing-growth-hacker", &spec).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# Team manifest"));
+        assert!(updated.contains("# Keep this comment"));
+        assert!(updated.contains("[subagents.marketing-growth-hacker]"));
+        assert!(updated.contains("subpath = \"marketing/marketing-growth-hacker.md\""));
+
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(parsed.subagents["marketing-growth-hacker"], spec);
+
+        let local = SubagentSpec {
+            path: Some("./subagents/my-reviewer.md".into()),
+            link_mode: Some(LocalLinkMode::Direct),
+            ..Default::default()
+        };
+        upsert_subagent_in_manifest(&path, "my-reviewer", &local).unwrap();
+        let parsed = Manifest::load(&path).unwrap();
+        assert_eq!(parsed.subagents["my-reviewer"], local);
+
+        assert!(remove_subagent_from_manifest(&path, "my-reviewer").unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# Team manifest"));
+        assert!(!after.contains("[subagents.my-reviewer]"));
+        assert!(after.contains("[subagents.marketing-growth-hacker]"));
+        let parsed = Manifest::load(&path).unwrap();
+        assert!(!parsed.subagents.contains_key("my-reviewer"));
+    }
+
+    #[test]
+    fn subagent_layers_merge_with_local_override_winning() {
+        let mut base = Manifest::default();
+        base.subagents.insert(
+            "reviewer".into(),
+            SubagentSpec {
+                source: Some("github:org/repo".into()),
+                subpath: Some("team/reviewer.md".into()),
+                agents: Some(AgentSelection::Only(vec!["claude".into()])),
+                ..Default::default()
+            },
+        );
+        base.subagents.insert(
+            "disabled".into(),
+            SubagentSpec {
+                source: Some("github:org/repo".into()),
+                subpath: Some("team/disabled.md".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut local = Manifest::default();
+        local.subagents.insert(
+            "reviewer".into(),
+            SubagentSpec {
+                agents: Some(AgentSelection::Exclude(vec!["pi".into()])),
+                ..Default::default()
+            },
+        );
+
+        let resolved = resolve_manifest(&base, Some(&local), &BTreeMap::new()).unwrap();
+        let reviewer = &resolved.subagents["reviewer"];
+        assert_eq!(reviewer.spec.subpath.as_deref(), Some("team/reviewer.md"));
+        assert_eq!(
+            reviewer.agents,
+            AgentSelection::Exclude(vec!["pi".into()])
+        );
+        assert!(reviewer.is_local_override);
+        assert!(!reviewer.is_local_origin);
+        assert!(reviewer.has_shared_origin);
+        assert!(!resolved.subagents.contains_key("disabled"));
+    }
+
+    #[test]
+    fn lockfile_subagent_round_trip_and_legacy_load() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.lock");
+        let legacy = r#"schema_version = 1
+generated_by = "skm 0.6.1"
+"#;
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = Lockfile::load(&path).unwrap();
+        assert!(loaded.subagents.is_empty());
+
+        let mut lockfile = Lockfile::default();
+        let entry = LockedSubagent {
+            id: "growth-hacker".into(),
+            source_kind: LockedSourceKind::Git,
+            source: "https://github.com/msitarzewski/agency-agents".into(),
+            subpath: Some("marketing/marketing-growth-hacker.md".into()),
+            ref_name: Some("main".into()),
+            resolved_commit: Some("abc123".into()),
+            content_hash: "blake3:deadbeef".into(),
+            display_name: "Growth Hacker".into(),
+            from_preset: Some("team".into()),
+        };
+        lockfile.upsert_subagent(entry.clone());
+        lockfile.save_atomic(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("[[subagents]]"));
+        assert!(raw.contains("display_name = \"Growth Hacker\""));
+
+        let mut loaded = Lockfile::load(&path).unwrap();
+        assert_eq!(loaded.find_subagent("growth-hacker"), Some(&entry));
+        loaded.remove_subagent("growth-hacker");
+        assert!(loaded.subagents.is_empty());
+    }
 
     #[test]
     fn lossless_toml_edit_preserves_comments_and_reserved_sections() {
