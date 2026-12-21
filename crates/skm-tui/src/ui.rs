@@ -2457,6 +2457,13 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
                 )));
             }
         }
+        None if row.last_test_stale => lines.push(Line::from(Span::styled(
+            format!(
+                "last test: stale (MCP config changed) — run `skm mcp test {}` in a shell to refresh",
+                row.mcp_id
+            ),
+            Style::default().fg(Color::Yellow),
+        ))),
         None => lines.push(Line::from(Span::styled(
             "last test: not run (config only)",
             Style::default().fg(Color::DarkGray),
@@ -2514,7 +2521,7 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
     lines.push(Line::from(Span::styled(
-        "Note: synced means the config was written; last test is cached from `skm mcp test`. Run it in a shell to refresh.",
+        "Note: synced means the config was written; last test is cached from `skm mcp test`. Stale results from an older config are hidden until you re-test.",
         Style::default().fg(Color::DarkGray),
     )));
     render_scrollable_preview(frame, app, area, "MCP Details (p)", lines);
