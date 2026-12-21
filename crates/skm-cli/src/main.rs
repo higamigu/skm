@@ -1,9 +1,11 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use skm_core::adapters::PatchOp;
 use skm_core::adapters::mcp::{
     collect_mcp_env_refs, mcp_command_on_path_in, redact_mcp_command_line, redact_mcp_url,
     validate_mcp_spec,
 };
+use skm_core::adapters::patcher::{ConfigFormat, patcher_for_format};
 use skm_core::agents::{AgentState, ResolvedAgent, probe_agents};
 use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
@@ -28,10 +30,12 @@ use skm_core::mcp_health::{
 };
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::{RegistryManager, RegistryResolveOutcome, sanitize_terminal_multiline};
+
+mod self_update;
 use skm_core::security::{RiskSeverity, SkillInstallPreview};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -1037,6 +1041,27 @@ enum Commands {
     Edit(EditArgs),
     /// Copy a remote skill into a local folder and switch its manifest entry to that path
     Fork(ForkArgs),
+    /// Update the skm binary itself from GitHub Releases
+    SelfUpdate {
+        /// Only report the latest available version without downloading
+        #[arg(long)]
+        check: bool,
+        /// Install a specific version (defaults to the latest release)
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Unlink skm-managed deployments and remove skm config/data/cache files
+    Uninstall {
+        /// Keep skm config/data/cache files after unlinking deployments
+        #[arg(long)]
+        keep_files: bool,
+        /// Confirm removal without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Preview what would be removed without changing files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Reconcile disk state against manifest + lockfile for detected agents
     Sync {
         /// Target scope (default: project if inside one, else global)
@@ -1221,6 +1246,9 @@ async fn run(cli: Cli) -> Result<i32> {
             limit,
             json,
         }) => Box::pin(run_search_command(paths, query, list, tag, limit, json)).await,
+        Some(Commands::SelfUpdate { check, version }) => {
+            self_update::run_self_update(check, version).await
+        }
         Some(cmd) => run_sync_command(cmd, paths, cwd, workspace_root, verbose),
     }
 }
@@ -1620,7 +1648,7 @@ fn run_sync_command(
     verbose: bool,
 ) -> Result<i32> {
     match command {
-        Commands::Add { .. } | Commands::Search { .. } => {
+        Commands::Add { .. } | Commands::Search { .. } | Commands::SelfUpdate { .. } => {
             unreachable!("async commands are dispatched in run()")
         }
         Commands::Completions { shell } => {
@@ -2208,6 +2236,11 @@ fn run_sync_command(
             open_file_in_editor(&skill_md)?;
             Ok(0)
         }
+        Commands::Uninstall {
+            keep_files,
+            yes,
+            dry_run,
+        } => run_uninstall_command(&paths, workspace_root.as_deref(), keep_files, yes, dry_run),
         Commands::Fork(ForkArgs {
             id,
             global,
@@ -5590,6 +5623,217 @@ fn format_skill_inspection(info: &SkillInspection, include_content: bool, ansi: 
         }
     }
     out
+}
+
+fn entry_config_format(
+    entry: &skm_core::ledger::LedgerEntry,
+    agents: &[ResolvedAgent],
+) -> ConfigFormat {
+    for id in &entry.agent_ids {
+        if let Some(agent) = agents.iter().find(|a| a.id() == id)
+            && let Some(fmt) = match entry.artifact_kind {
+                ArtifactKind::Mcp => agent.mcp_format_for_scope(entry.scope),
+                _ => None,
+            }
+        {
+            return fmt;
+        }
+    }
+    match entry.target_path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => ConfigFormat::Toml,
+        Some("jsonc") => ConfigFormat::Jsonc,
+        _ => {
+            if entry
+                .agent_ids
+                .iter()
+                .any(|id| matches!(id.as_str(), "opencode" | "windsurf" | "zed"))
+            {
+                ConfigFormat::Jsonc
+            } else {
+                ConfigFormat::Json
+            }
+        }
+    }
+}
+
+fn run_uninstall_command(
+    paths: &AppPaths,
+    workspace_root: Option<&Path>,
+    keep_files: bool,
+    yes: bool,
+    dry_run: bool,
+) -> Result<i32> {
+    let ledger_path = paths.ledger_file();
+    let ledger = OwnershipLedger::load(&ledger_path)?;
+    let engine = Engine::open(paths.clone())?;
+    let agents = probe_agents(paths, &engine.config, workspace_root)?;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !dry_run && !yes {
+        if interactive {
+            eprint!(
+                "Unlink all skm-managed deployments and remove skm config/data/cache files? [y/N]: "
+            );
+            std::io::stderr().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                println!("Cancelled.");
+                return Ok(0);
+            }
+        } else {
+            return Err(SkmError::InvalidArgument(
+                "pass --yes to confirm uninstall in non-interactive mode".into(),
+            ));
+        }
+    }
+
+    let ansi = Ansi::stdout();
+    let mut removed_targets = 0usize;
+    let mut removed_configs = 0usize;
+    let mut failed = 0usize;
+    for entry in &ledger.entries {
+        match entry.strategy {
+            DeployedStrategy::ConfigPatch => {
+                let Some(mkey) = entry.managed_key.as_deref() else {
+                    continue;
+                };
+                let format = entry_config_format(entry, &agents);
+                let ops = entry
+                    .managed_value_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| {
+                        let key = v.get("array_key")?.as_str()?.to_string();
+                        let match_json = v.get("item_json")?.as_str()?.to_string();
+                        Some(vec![PatchOp::RemoveArrayItem { key, match_json }])
+                    })
+                    .unwrap_or_else(|| {
+                        vec![PatchOp::RemoveKey {
+                            key: mkey.to_string(),
+                        }]
+                    });
+                if dry_run {
+                    println!(
+                        "  {} config entry {} in {}",
+                        ansi.cyan("would remove"),
+                        entry.artifact_id,
+                        entry.target_path.display()
+                    );
+                } else if entry.target_path.exists() {
+                    let patcher = patcher_for_format(format);
+                    let diff = patcher.plan_patch(&entry.target_path, &ops)?;
+                    if diff.is_changed() {
+                        patcher.apply_patch(&entry.target_path, &diff)?;
+                    }
+                    removed_configs += 1;
+                    println!(
+                        "  {} config entry {} in {}",
+                        ansi.green("Removed"),
+                        entry.artifact_id,
+                        entry.target_path.display()
+                    );
+                }
+            }
+            DeployedStrategy::Recipe => {
+                let meta = entry
+                    .managed_value_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                let cmd: Vec<String> = meta
+                    .as_ref()
+                    .and_then(|v| v.get("uninstall_cmd"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let working_dir = meta
+                    .as_ref()
+                    .and_then(|v| v.get("working_dir"))
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from);
+                if !cmd.is_empty() {
+                    if dry_run {
+                        println!(
+                            "  {} recipe {}: {}",
+                            ansi.cyan("would run"),
+                            entry.artifact_id,
+                            cmd.join(" ")
+                        );
+                    } else {
+                        let mut c = std::process::Command::new(&cmd[0]);
+                        c.args(&cmd[1..]);
+                        if let Some(dir) = working_dir {
+                            c.current_dir(dir);
+                        }
+                        match c.status() {
+                            Ok(status) if status.success() => {
+                                removed_targets += 1;
+                                println!(
+                                    "  {} recipe {} ({})",
+                                    ansi.green("Uninstalled"),
+                                    entry.artifact_id,
+                                    cmd.join(" ")
+                                );
+                            }
+                            _ => {
+                                failed += 1;
+                                eprintln!(
+                                    "Warning: recipe uninstall for {} failed; continuing with file removal",
+                                    entry.artifact_id
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                if dry_run {
+                    println!(
+                        "  {} deployment {}",
+                        ansi.cyan("would remove"),
+                        entry.target_path.display()
+                    );
+                } else {
+                    skm_core::engine::cleanup_path(&entry.target_path)?;
+                    removed_targets += 1;
+                    println!(
+                        "  {} deployment {}",
+                        ansi.green("Removed"),
+                        entry.target_path.display()
+                    );
+                }
+            }
+        }
+    }
+    if dry_run {
+        println!("Dry run: no files were removed.");
+        return Ok(0);
+    }
+    if keep_files {
+        let mut ledger = ledger;
+        ledger.entries.clear();
+        ledger.save_atomic(&ledger_path)?;
+        println!("Kept skm config/data/cache files (cleared ownership ledger).");
+    } else {
+        for (label, dir) in [
+            ("config", &paths.config_dir),
+            ("data", &paths.data_dir),
+            ("cache", &paths.cache_dir),
+        ] {
+            if dir.exists() {
+                std::fs::remove_dir_all(dir)?;
+                println!("Removed skm {label} directory {}", dir.display());
+            }
+        }
+    }
+    println!(
+        "Uninstall complete: removed {removed_targets} deployment(s) and {removed_configs} config entr{}; {failed} recipe failure(s). Remove the skm binary manually if desired.",
+        if removed_configs == 1 { "y" } else { "ies" }
+    );
+    Ok(if failed > 0 { 1 } else { 0 })
 }
 
 fn open_path_in_os(path: &Path) -> Result<()> {
