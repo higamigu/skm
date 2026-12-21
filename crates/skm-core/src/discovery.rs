@@ -281,7 +281,10 @@ fn subagent_id_from_path(path: &Path) -> String {
     slugify_skill_name(stem)
 }
 
-fn normalize_subagent_subdirs(subdirs: &[String], root: Option<&Path>) -> Result<Vec<String>> {
+pub(crate) fn normalize_subagent_subdirs(
+    subdirs: &[String],
+    root: Option<&Path>,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in subdirs {
         let clean = crate::store::validate_subpath(raw)?;
@@ -296,19 +299,68 @@ fn normalize_subagent_subdirs(subdirs: &[String], root: Option<&Path>) -> Result
         if normalized.is_empty() || normalized == "." {
             continue;
         }
-        if let Some(root) = root
-            && !root.join(&normalized).is_dir()
-        {
-            return Err(SkmError::InvalidArgument(format!(
-                "--subdir '{raw}' was not found under {}",
-                root.display()
-            )));
+        if let Some(root) = root {
+            let candidate = root.join(&normalized);
+            if !candidate.is_dir() && !candidate.is_file() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "--subdir '{raw}' was not found under {}",
+                    root.display()
+                )));
+            }
         }
         if !out.contains(&normalized) {
             out.push(normalized);
         }
     }
     Ok(out)
+}
+
+pub(crate) fn validate_subagent_git_subdirs(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+    normalized_subdirs: &[String],
+) -> Result<()> {
+    if normalized_subdirs.is_empty() {
+        return Ok(());
+    }
+    crate::git::validate_git_ref(commit)?;
+    let bare_dir = git.cache_repo_path(canonical_url);
+    let bare_str = bare_dir.to_string_lossy().into_owned();
+    let raw_names = crate::git::run_git(
+        &[
+            "--git-dir",
+            bare_str.as_str(),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--full-tree",
+            commit,
+        ],
+        None,
+        &[],
+    )?;
+    let mut tree_dirs: HashSet<String> = HashSet::new();
+    let mut tree_files: HashSet<String> = HashSet::new();
+    for path in raw_names.split('\0') {
+        if path.is_empty() {
+            continue;
+        }
+        tree_files.insert(path.to_string());
+        let path_parts: Vec<&str> = path.split('/').collect();
+        for depth in 1..path_parts.len() {
+            tree_dirs.insert(path_parts[..depth].join("/"));
+        }
+    }
+    for dir in normalized_subdirs {
+        if !tree_dirs.contains(dir) && !tree_files.contains(dir) {
+            return Err(SkmError::InvalidArgument(format!(
+                "--subdir '{dir}' was not found in repository {canonical_url}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn subagent_path_in_subdirs(rel: &str, subdirs: &[String]) -> bool {
@@ -1195,6 +1247,14 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["bar", "foo"]);
         assert_eq!(found[1].rel_subpath, "marketing/foo.md");
+        let single_file = discover_subagents(root, &["marketing/foo.md".to_string()]).unwrap();
+        assert_eq!(
+            single_file
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["foo"]
+        );
         assert!(discover_subagents(root, &["../escape".to_string()]).is_err());
     }
 }
