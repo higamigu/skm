@@ -141,6 +141,38 @@ fn create_multi_skill_bare_repo(parent: &Path) -> (PathBuf, PathBuf) {
     (bare, work)
 }
 
+/// Creates a local agency-agents-shaped subagent collection for CLI tests.
+fn create_agency_subagents_fixture(parent: &Path) -> PathBuf {
+    let root = parent.join("agency-agents");
+    let write = |rel: &str, content: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "marketing/marketing-growth-hacker.md",
+        "---\nname: Growth Hacker\ndescription: Data-driven growth strategist.\n---\n# Growth Hacker\nFind channels that compound.\n",
+    );
+    write(
+        "engineering/engineering-backend-architect.md",
+        "---\nname: Backend Architect\ndescription: Designs reliable backends.\n---\n# Backend Architect\nDesign APIs.\n",
+    );
+    write(
+        "integrations/claude-code/README.md",
+        "# Claude Code integration\n",
+    );
+    write("strategy/playbook.md", "# Playbook\nNo frontmatter.\n");
+    write(
+        "skills/banner-design/SKILL.md",
+        "---\nname: banner-design\ndescription: Banner skill\n---\n# Banner\n",
+    );
+    write(
+        "skills/banner-design/reference.md",
+        "---\nname: Banner Reference\ndescription: Should be skipped\n---\n# Ref\n",
+    );
+    root
+}
+
 fn init_git_workspace(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-b", "main"]);
@@ -4179,12 +4211,13 @@ allow_missing_binary = true
     assert!(status_out.contains("clickup"), "{status_out}");
     assert!(!status_out.contains("playwright"), "{status_out}");
     assert!(
-        status_err.contains("Global skills, MCP servers, and hooks (if synced) stay active"),
+        status_err
+            .contains("Global skills, subagents, MCP servers, and hooks (if synced) stay active"),
         "{status_err}"
     );
     assert!(status_err.contains("--scope all"), "{status_err}");
     assert!(
-        !status_out.contains("Global skills, MCP servers, and hooks"),
+        !status_out.contains("Global skills, subagents, MCP servers, and hooks"),
         "hint should stay off parsed stdout:\n{status_out}"
     );
 
@@ -8890,4 +8923,231 @@ ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "gro
         escape_err.contains("must stay inside the project"),
         "{escape_err}"
     );
+}
+
+#[test]
+fn subagents_cli_add_list_status_update_remove_and_kind_disambiguation() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let fixture_dir = TempDir::new().unwrap();
+    let fixture = create_agency_subagents_fixture(fixture_dir.path());
+    let fixture_arg = toml_path(&fixture);
+
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let out = env.skm(ws.path(), &["init"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Off-TTY with multiple candidates fails with the candidate list.
+    let out = env.skm(ws.path(), &["subagents", "add", &fixture_arg]);
+    assert_eq!(out.status.code(), Some(3));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("marketing-growth-hacker"), "{combined}");
+    assert!(
+        combined.contains("engineering-backend-architect"),
+        "{combined}"
+    );
+    assert!(combined.contains("--subagent"), "{combined}");
+
+    // --subdir marketing selects only that division.
+    let out = env.skm(
+        ws.path(),
+        &[
+            "subagents",
+            "add",
+            &fixture_arg,
+            "--subdir",
+            "marketing",
+            "--no-sync",
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        added["added"],
+        serde_json::json!(["marketing-growth-hacker"])
+    );
+    assert!(added["skipped"].is_array());
+    assert!(
+        !ws.path()
+            .join(".claude/agents/marketing-growth-hacker.md")
+            .exists()
+    );
+
+    // --subagent ID adds one candidate and syncs both configured subagents.
+    let out = env.skm(
+        ws.path(),
+        &[
+            "subagents",
+            "add",
+            &fixture_arg,
+            "--subagent",
+            "engineering-backend-architect",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        ws.path()
+            .join(".claude/agents/marketing-growth-hacker.md")
+            .is_file()
+    );
+    assert!(
+        ws.path()
+            .join(".claude/agents/engineering-backend-architect.md")
+            .is_file()
+    );
+
+    // --all is accepted (same origins are not conflicts) and --json is valid.
+    let out = env.skm(
+        ws.path(),
+        &["subagents", "add", &fixture_arg, "--all", "--no-sync"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // status --json includes the subagents matrix rows and cells.
+    let out = env.skm(ws.path(), &["status", "--json"]);
+    assert!(out.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let subagents = status["subagents"].as_array().expect("subagents array");
+    assert_eq!(subagents.len(), 2);
+    let growth = subagents
+        .iter()
+        .find(|row| row["subagent_id"] == "marketing-growth-hacker")
+        .expect("growth status row");
+    let cell = growth["cells"]["claude"].as_str().unwrap();
+    assert!(
+        cell == "linked" || cell == "copied",
+        "unexpected status cell: {cell}"
+    );
+    let out = env.skm(ws.path(), &["status"]);
+    assert!(out.status.success());
+    let human_status = String::from_utf8_lossy(&out.stdout);
+    assert!(human_status.contains("SUBAGENT"), "{human_status}");
+    assert!(
+        human_status.contains("marketing-growth-hacker"),
+        "{human_status}"
+    );
+
+    // subagents list --json and human modes.
+    let out = env.skm(ws.path(), &["subagents", "list", "--json"]);
+    assert!(out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let out = env.skm(ws.path(), &["subagents", "list"]);
+    let listed_human = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        listed_human.contains("engineering-backend-architect"),
+        "{listed_human}"
+    );
+
+    // Update accepts a subagent ID and redeploys changed content.
+    let source_file = fixture.join("marketing/marketing-growth-hacker.md");
+    std::fs::write(
+        &source_file,
+        "---\nname: Growth Hacker\ndescription: Data-driven growth strategist.\n---\n# Growth Hacker\nUpdated prompt marker.\n",
+    )
+    .unwrap();
+    let out = env.skm(ws.path(), &["update", "marketing-growth-hacker"]);
+    assert!(
+        out.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deployed =
+        std::fs::read_to_string(ws.path().join(".claude/agents/marketing-growth-hacker.md"))
+            .unwrap();
+    assert!(deployed.contains("Updated prompt marker."), "{deployed}");
+
+    // ID existing as both skill and subagent requires --kind.
+    let skill_src = ws.path().join("skill-src");
+    std::fs::create_dir_all(&skill_src).unwrap();
+    std::fs::write(
+        skill_src.join("SKILL.md"),
+        "---\nname: marketing-growth-hacker\ndescription: Duplicate kind skill\n---\n# Skill\n",
+    )
+    .unwrap();
+    let manifest_path = ws.path().join("skm.toml");
+    let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    manifest.push_str("\n[skills.marketing-growth-hacker]\npath = \"./skill-src\"\n");
+    std::fs::write(&manifest_path, manifest).unwrap();
+    let out = env.skm(ws.path(), &["update", "marketing-growth-hacker"]);
+    assert_eq!(out.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--kind skill"), "{err}");
+    assert!(err.contains("--kind subagent"), "{err}");
+    let out = env.skm(
+        ws.path(),
+        &["update", "marketing-growth-hacker", "--kind", "subagent"],
+    );
+    assert!(
+        out.status.success(),
+        "kind subagent update failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Remove unlinks managed targets and removes the manifest entry.
+    let out = env.skm(
+        ws.path(),
+        &["subagents", "remove", "marketing-growth-hacker"],
+    );
+    assert!(
+        out.status.success(),
+        "remove failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !ws.path()
+            .join(".claude/agents/marketing-growth-hacker.md")
+            .exists()
+    );
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !manifest.contains("[subagents.marketing-growth-hacker]"),
+        "{manifest}"
+    );
+
+    // agents shows SUBAGENTS format column and Cursor global-scope note.
+    let out = env.skm(ws.path(), &["agents", "--all"]);
+    assert!(out.status.success());
+    let agents_out = String::from_utf8_lossy(&out.stdout);
+    assert!(agents_out.contains("SUBAGENTS"), "{agents_out}");
+    assert!(agents_out.contains("claude_md"), "{agents_out}");
+    assert!(
+        agents_out.contains("Cursor's CLI and Cloud Agents ignore ~/.cursor/agents"),
+        "{agents_out}"
+    );
+
+    // Shell completions include the new command group automatically.
+    let out = env.skm(ws.path(), &["completions", "bash"]);
+    assert!(out.status.success());
+    let completions = String::from_utf8_lossy(&out.stdout);
+    assert!(completions.contains("subagents"), "{completions}");
 }
