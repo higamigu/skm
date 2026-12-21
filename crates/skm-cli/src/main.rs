@@ -13,9 +13,10 @@ use skm_core::config::{
 };
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
-    AddSourceOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill, Engine, HookCellStatus,
-    InitProjectPreview, McpCellStatus, PresetAddPreview, PresetHookPreview, PresetMcpPreview,
-    SkillAgentUpdate, SkillInspection, SyncOptions, SyncProgress, detect_uninitialized_project_dir,
+    AddSourceOptions, AddSubagentOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill,
+    Engine, HookCellStatus, InitProjectPreview, McpCellStatus, PresetAddPreview, PresetHookPreview,
+    PresetMcpPreview, SkillAgentUpdate, SkillInspection, SourceSubagentCandidate,
+    SubagentCellStatus, SyncOptions, SyncProgress, detect_uninitialized_project_dir,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::import::{
@@ -697,6 +698,73 @@ enum McpCommands {
 }
 
 #[derive(Subcommand, Debug)]
+enum SubagentsCommands {
+    /// List configured subagents and their per-agent status
+    #[command(visible_alias = "ls")]
+    List {
+        /// Target scope (default: project if inside one, else global)
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add subagent file(s) from a Git source or local path
+    Add {
+        /// Source: owner/repo[@ref], GitHub/Git URL, or local file/directory path
+        source: String,
+        /// Select specific subagent ID(s) from a multi-subagent source (repeatable)
+        #[arg(long = "subagent")]
+        subagents: Vec<String>,
+        /// Limit discovery to specific subfolder(s), e.g. agency-agents divisions (repeatable)
+        #[arg(long = "subdir")]
+        subdirs: Vec<String>,
+        /// Add all discovered subagents from a multi-subagent source
+        #[arg(short, long)]
+        all: bool,
+        /// Rename the single selected subagent ID
+        #[arg(long = "as")]
+        rename_as: Option<String>,
+        /// Git branch, tag, or commit ref
+        #[arg(long = "ref")]
+        ref_name: Option<String>,
+        /// Add to global skm.toml instead of project skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Write to gitignored skm.local.toml instead of skm.toml
+        #[arg(short, long)]
+        local: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
+        /// Replace an existing subagent entry if the same ID is defined from a different source
+        #[arg(long)]
+        replace: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a subagent from the manifest and unlink managed files
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Subagent ID to remove
+        id: String,
+        /// Remove from global skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Remove from gitignored skm.local.toml
+        #[arg(short, long)]
+        local: bool,
+        /// Force removal even if managed copies have local edits
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum RegistryCommands {
     /// List configured registry sources and the public community index status
     #[command(visible_alias = "ls")]
@@ -887,10 +955,19 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum UpdateKindArg {
+    Skill,
+    Subagent,
+}
+
 #[derive(clap::Args, Debug)]
 struct UpdateArgs {
-    /// Optional specific skill ID to update
+    /// Optional specific skill or subagent ID to update
     id: Option<String>,
+    /// Disambiguate an ID that exists as both a skill and a subagent
+    #[arg(long, value_enum)]
+    kind: Option<UpdateKindArg>,
     /// Target scope (default: project if inside one, else global)
     #[arg(long, value_enum)]
     scope: Option<ScopeArg>,
@@ -1346,6 +1423,11 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
+    },
+    /// Manage first-class subagents (personas) deployed to supported agents
+    Subagents {
+        #[command(subcommand)]
+        action: SubagentsCommands,
     },
     /// Scaffold a new local skill with valid SKILL.md frontmatter
     New {
@@ -2624,6 +2706,7 @@ fn run_sync_command(
                 force,
                 force_fetch: false,
                 update_filter: None,
+                update_kind: None,
                 ref_override: None,
                 agent_filter: if agents.is_empty() {
                     None
@@ -2769,27 +2852,40 @@ fn run_sync_command(
                 let ansi = Ansi::stdout();
                 if verbose {
                     println!(
-                        "{:<14} {:<20} {:<32} {:<30} PROBE",
-                        "ID", "NAME", "STATUS", "SKILLS FOLDER"
+                        "{:<14} {:<20} {:<32} {:<12} {:<30} PROBE",
+                        "ID", "NAME", "STATUS", "SUBAGENTS", "SKILLS FOLDER"
                     );
                     for a in &shown {
                         println!(
-                            "{:<14} {:<20} {:<32} {:<30} {}",
+                            "{:<14} {:<20} {:<32} {:<12} {:<30} {}",
                             a.id(),
                             a.descriptor.name,
                             a.state.plain_label(),
+                            a.descriptor
+                                .subagents
+                                .as_ref()
+                                .map(|s| s.format.as_str())
+                                .unwrap_or("—"),
                             a.resolved_global_skills_dir.display(),
                             a.matched_probe.as_deref().unwrap_or("-")
                         );
                     }
                 } else {
-                    println!("{:<14} {:<20} {:<32} SKILLS FOLDER", "ID", "NAME", "STATUS");
+                    println!(
+                        "{:<14} {:<20} {:<32} {:<12} SKILLS FOLDER",
+                        "ID", "NAME", "STATUS", "SUBAGENTS"
+                    );
                     for a in &shown {
                         println!(
-                            "{:<14} {:<20} {:<32} {}",
+                            "{:<14} {:<20} {:<32} {:<12} {}",
                             a.id(),
                             a.descriptor.name,
                             a.state.plain_label(),
+                            a.descriptor
+                                .subagents
+                                .as_ref()
+                                .map(|s| s.format.as_str())
+                                .unwrap_or("—"),
                             a.resolved_global_skills_dir.display(),
                         );
                     }
@@ -2847,6 +2943,14 @@ fn run_sync_command(
                             "{}",
                             ansi.dim(
                                 "Tip: pass `--all` to include undetected agents and their checked locations."
+                            )
+                        );
+                    }
+                    if shown.iter().any(|a| a.id() == "cursor") {
+                        println!(
+                            "{}",
+                            ansi.dim(
+                                "Note: Cursor's CLI and Cloud Agents ignore ~/.cursor/agents; global-scope subagents are read by the Cursor editor only. Use project .cursor/agents for CLI/Cloud Agents."
                             )
                         );
                     }
@@ -3375,6 +3479,256 @@ fn run_sync_command(
                             return Ok(2);
                         }
                     }
+                    Ok(0)
+                }
+            }
+        }
+        Commands::Subagents { action } => {
+            let engine = Engine::open(paths)?;
+            match action {
+                SubagentsCommands::List {
+                    scope,
+                    global,
+                    json,
+                } => {
+                    let effective_scope = if global {
+                        Some(ScopeArg::Global)
+                    } else {
+                        scope
+                    };
+                    let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
+                    let mut reports = Vec::new();
+                    for sc in scopes {
+                        let ws = if sc == LedgerScope::Project {
+                            workspace_root.as_deref()
+                        } else {
+                            None
+                        };
+                        reports.push(engine.status(sc, ws)?);
+                    }
+                    if json {
+                        let rows: Vec<_> =
+                            reports.iter().flat_map(|r| r.subagents.clone()).collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rows)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    } else {
+                        for report in &reports {
+                            print_subagents_section(report, false);
+                        }
+                    }
+                    Ok(0)
+                }
+                SubagentsCommands::Add {
+                    source,
+                    subagents,
+                    subdirs,
+                    all,
+                    rename_as,
+                    ref_name,
+                    global,
+                    local,
+                    no_sync,
+                    replace,
+                    json,
+                } => {
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                        true,
+                        false,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
+                    let scope_label = scope_desc(scope, ws);
+                    let base_dir = match scope {
+                        LedgerScope::Project => {
+                            ws.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
+                        }
+                        LedgerScope::Global => engine.paths.config_dir.clone(),
+                    };
+                    let mut filters = subagents;
+                    if filters.is_empty() && !all && interactive {
+                        let candidates = engine.discover_subagent_source(
+                            &base_dir,
+                            &source,
+                            ref_name.as_deref(),
+                            &subdirs,
+                        )?;
+                        if candidates.is_empty() {
+                            return Err(SkmError::InvalidArgument(format!(
+                                "no subagent files found in {source}"
+                            )));
+                        }
+                        if candidates.len() > 1 {
+                            match prompt_select_subagents(&source, &candidates)? {
+                                Some(selected) => {
+                                    filters = selected.into_iter().map(|c| c.id).collect();
+                                }
+                                None => {
+                                    println!("Cancelled.");
+                                    return Ok(0);
+                                }
+                            }
+                        }
+                    }
+                    let mut progress = ProgressLine::stderr(!json);
+                    progress.update(&format!("Resolving {}...", shorten_source(&source)));
+                    let opts = AddSubagentOptions {
+                        source: &source,
+                        subagent_filters: &filters,
+                        subdirs: &subdirs,
+                        all,
+                        rename_as: rename_as.as_deref(),
+                        ref_name: ref_name.as_deref(),
+                        local_override_file: local,
+                        replace,
+                    };
+                    let plan = engine.plan_add_subagents(scope, ws, &opts)?;
+                    progress.clear();
+                    let skipped_json: Vec<serde_json::Value> = plan
+                        .skipped()
+                        .iter()
+                        .map(|skipped| {
+                            serde_json::json!({
+                                "path": skipped.rel_path,
+                                "reason": skipped.reason,
+                            })
+                        })
+                        .collect();
+                    let added = match run_with_replace_confirm(interactive, replace, |allow_rep| {
+                        engine.apply_subagent_add_plan(&plan, allow_rep)
+                    })? {
+                        Some(added) => added,
+                        None => {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                    };
+                    if !json {
+                        let ansi = Ansi::stdout();
+                        println!(
+                            "{} {} subagent(s) to {scope_label}: {}",
+                            ansi.green("Added"),
+                            added.len(),
+                            added.join(", ")
+                        );
+                        if verbose {
+                            for skipped in plan.skipped() {
+                                println!(
+                                    "{} {} ({})",
+                                    ansi.dim("skipped"),
+                                    skipped.rel_path,
+                                    skipped.reason
+                                );
+                            }
+                        }
+                        print_add_target_agents(&engine, ws, None);
+                    }
+                    let mut skipped_conflicts = 0usize;
+                    let mut sync_report = None;
+                    if !no_sync {
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            false,
+                            false,
+                            &[],
+                        )? {
+                            println!(
+                                "Manifest updated, but sync was cancelled before running pending recipe installs. Run `skm sync --yes` when ready."
+                            );
+                            return Ok(0);
+                        }
+                        let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, !json)?;
+                        skipped_conflicts = report.skipped_conflicts;
+                        if !json {
+                            print_sync_human(&report);
+                        }
+                        sync_report = Some(report);
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "scope": match scope {
+                                    LedgerScope::Global => "global",
+                                    LedgerScope::Project => "project",
+                                },
+                                "manifest": plan.target_manifest(),
+                                "added": added,
+                                "skipped": skipped_json,
+                                "sync": sync_report,
+                            }))
+                            .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    }
+                    Ok(if skipped_conflicts > 0 { 2 } else { 0 })
+                }
+                SubagentsCommands::Remove {
+                    id,
+                    global,
+                    local,
+                    force,
+                } => {
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                        false,
+                        false,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
+                    let unlinked = match engine
+                        .remove_subagent_with_force(scope, ws, &id, local, false, force)
+                    {
+                        Ok(count) => count,
+                        Err(err) => {
+                            return Err(enrich_global_scope_miss(
+                                &engine,
+                                err,
+                                ArtifactKind::Subagent,
+                                &id,
+                                scope,
+                                ws.or(workspace_root.as_deref()),
+                                "skm subagents remove",
+                            ));
+                        }
+                    };
+                    println!(
+                        "Removed subagent '{id}' from {} ({unlinked} target(s) unlinked)",
+                        scope_desc(scope, ws)
+                    );
+                    print_other_scope_shadow_note(
+                        &engine,
+                        ArtifactKind::Subagent,
+                        &id,
+                        scope,
+                        ws.or(workspace_root.as_deref()),
+                        "skm subagents remove",
+                    );
                     Ok(0)
                 }
             }
@@ -3994,11 +4348,12 @@ fn cmd_status(
             .collect();
 
         if report.rows.is_empty()
+            && report.subagents.is_empty()
             && report.mcp_rows.is_empty()
             && report.hook_rows.is_empty()
             && report.recipe_rows.is_empty()
         {
-            println!("  (no skills, MCP servers, or hooks configured)");
+            println!("  (no skills, subagents, MCP servers, or hooks configured)");
             if visible_agents.is_empty() {
                 println!(
                     "  {}",
@@ -4020,6 +4375,17 @@ fn cmd_status(
                         .rows
                         .iter()
                         .map(|r| r.skill_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !report.subagents.is_empty() {
+                println!(
+                    "  Subagents configured: {}",
+                    report
+                        .subagents
+                        .iter()
+                        .map(|r| r.subagent_id.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
@@ -4159,6 +4525,9 @@ fn cmd_status(
                 }
             }
         }
+        if !report.subagents.is_empty() {
+            print_subagents_section(report, show_all_agents);
+        }
         if !report.mcp_rows.is_empty() {
             print_mcp_section(report, show_all_agents);
         }
@@ -4217,7 +4586,7 @@ fn cmd_status(
         eprintln!(
             "{}",
             Ansi::stderr().dim(
-                "Note: project and global scopes are independent manifests. Global skills, MCP servers, and hooks (if synced) stay active in agents' own config; project entries shadow global ones on ID collisions. Run `skm status --scope all` to include global entries."
+                "Note: project and global scopes are independent manifests. Global skills, subagents, MCP servers, and hooks (if synced) stay active in agents' own config; project entries shadow global ones on ID collisions. Run `skm status --scope all` to include global entries."
             )
         );
     }
@@ -4229,6 +4598,7 @@ fn global_has_entries(engine: &Engine) -> bool {
         .resolved_manifest_cached(LedgerScope::Global, None)
         .is_ok_and(|m| {
             !m.skills.is_empty()
+                || !m.subagents.is_empty()
                 || !m.mcp.is_empty()
                 || !m.hooks.is_empty()
                 || !m.recipes.is_empty()
@@ -4265,6 +4635,53 @@ fn print_status_summary(report: &skm_core::engine::StatusReport, ansi: &Ansi) {
             ansi.dim("Tip: run `skm sync` to apply pending changes.")
         );
     }
+}
+
+fn print_subagents_section(report: &skm_core::engine::StatusReport, show_all_agents: bool) {
+    let visible_agents: Vec<_> = report
+        .agents
+        .iter()
+        .filter(|a| {
+            if show_all_agents {
+                a.state.visible_in_matrix()
+            } else {
+                a.state.included_in_sync()
+            }
+        })
+        .collect();
+    if report.subagents.is_empty() {
+        println!("  (no subagents configured)");
+        return;
+    }
+    print!("{:<28}", "SUBAGENT");
+    for a in &visible_agents {
+        print!(" {:<10}", a.id());
+    }
+    println!(" SOURCE");
+    for row in &report.subagents {
+        print!("{:<28}", row.subagent_id);
+        for a in &visible_agents {
+            let glyph = match row
+                .cells
+                .get(a.id())
+                .copied()
+                .unwrap_or(SubagentCellStatus::Off)
+            {
+                SubagentCellStatus::Linked => "● linked",
+                SubagentCellStatus::Copied => "◐ copy",
+                SubagentCellStatus::Pending => "◇ pending",
+                SubagentCellStatus::Conflict => "⚠ conflict",
+                SubagentCellStatus::Unsupported => "— n/a",
+                SubagentCellStatus::Off => "○ off",
+            };
+            print!(" {:<10}", glyph);
+        }
+        let src = row.source.as_deref().unwrap_or("-");
+        println!(" {}", skm_core::registry::sanitize_remote_text(src));
+    }
+    println!(
+        "  Note: subagents are rendered per agent format; warnings from conversion appear in sync plans and `skm doctor`."
+    );
 }
 
 fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: bool) {
@@ -5526,6 +5943,41 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
     out
 }
 
+fn resolve_update_kind_for_id(
+    engine: &Engine,
+    scopes: &[LedgerScope],
+    workspace_root: Option<&Path>,
+    id: Option<&str>,
+    kind: Option<UpdateKindArg>,
+) -> Result<Option<ArtifactKind>> {
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let mut has_skill = false;
+    let mut has_subagent = false;
+    let preset_id = id.strip_prefix("preset:").unwrap_or(id);
+    for sc in scopes {
+        let ws = if *sc == LedgerScope::Project {
+            workspace_root
+        } else {
+            None
+        };
+        let resolved = engine.resolved_manifest_cached(*sc, ws)?;
+        has_skill |= resolved.skills.contains_key(id) || resolved.presets.contains_key(preset_id);
+        has_subagent |= resolved.subagents.contains_key(id);
+    }
+    match kind {
+        Some(UpdateKindArg::Skill) => Ok(Some(ArtifactKind::Skill)),
+        Some(UpdateKindArg::Subagent) => Ok(Some(ArtifactKind::Subagent)),
+        None if has_skill && has_subagent => Err(SkmError::InvalidArgument(format!(
+            "'{id}' is defined as both a skill and a subagent; re-run with --kind skill or --kind subagent"
+        ))),
+        None if has_subagent => Ok(Some(ArtifactKind::Subagent)),
+        None if has_skill => Ok(Some(ArtifactKind::Skill)),
+        None => Ok(None),
+    }
+}
+
 fn run_update_command(
     paths: AppPaths,
     workspace_root: Option<std::path::PathBuf>,
@@ -5539,9 +5991,22 @@ fn run_update_command(
     };
     let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
     let multi_scope = scopes.len() > 1;
+    let update_kind = resolve_update_kind_for_id(
+        &engine,
+        &scopes,
+        workspace_root.as_deref(),
+        args.id.as_deref(),
+        args.kind,
+    )?;
+    let is_subagent_update = update_kind == Some(ArtifactKind::Subagent);
 
     let mut ref_override: Option<(String, String)> = None;
     let mut ref_change_target: Option<(PathBuf, String, String)> = None;
+    if is_subagent_update && args.ref_name.is_some() {
+        return Err(SkmError::InvalidArgument(
+            "`--ref` only applies to skills, not subagents".into(),
+        ));
+    }
     if let Some(ref_name) = args.ref_name.as_deref() {
         let Some(target_id) = args.id.as_deref() else {
             return Err(SkmError::InvalidArgument(
@@ -5612,6 +6077,18 @@ fn run_update_command(
             target_id.to_string(),
             ref_name.to_string(),
         ));
+    }
+
+    if args.check && is_subagent_update {
+        let id = args.id.as_deref().unwrap_or_default();
+        if args.json {
+            println!("[]");
+        } else {
+            println!(
+                "Subagent '{id}' update checks run during `skm update {id}` (use `skm status` to inspect deployed state)."
+            );
+        }
+        return Ok(0);
     }
 
     if args.check {
@@ -5751,7 +6228,7 @@ fn run_update_command(
 
     // Always preview updates before applying (even with `--json`) so security risk checks
     // cannot be bypassed. Skip human-readable stderr rendering when `--json` is set.
-    if !args.dry_run || !args.json {
+    if !is_subagent_update && (!args.dry_run || !args.json) {
         let mut all_diffs = Vec::new();
         for sc in &scopes {
             let ws = if *sc == LedgerScope::Project {
@@ -5824,6 +6301,7 @@ fn run_update_command(
         dry_run: args.dry_run,
         force_fetch: true,
         update_filter: args.id.clone(),
+        update_kind,
         ref_override: ref_override.clone(),
         ..Default::default()
     };
@@ -6183,7 +6661,14 @@ where
     match op(replace) {
         Ok(val) => Ok(Some(val)),
         Err(SkmError::SkillIdConflict { conflicts }) if interactive && !replace => {
-            if confirm_skill_replacement(&conflicts)? {
+            if confirm_id_replacement(&conflicts, "Skill")? {
+                Ok(Some(op(true)?))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(SkmError::SubagentIdConflict { conflicts }) if interactive && !replace => {
+            if confirm_id_replacement(&conflicts, "Subagent")? {
                 Ok(Some(op(true)?))
             } else {
                 Ok(None)
@@ -6193,19 +6678,23 @@ where
     }
 }
 
-fn confirm_skill_replacement(conflicts: &[skm_core::error::SkillSourceConflict]) -> Result<bool> {
+fn confirm_id_replacement(
+    conflicts: &[skm_core::error::SkillSourceConflict],
+    label: &str,
+) -> Result<bool> {
     let mut err = std::io::stderr();
+    let lower = label.to_ascii_lowercase();
     if conflicts.len() == 1 {
         let c = &conflicts[0];
         writeln!(
             err,
-            "Skill '{}' already exists from a different source:\n  current: {}\n  new:     {}",
+            "{label} '{}' already exists from a different source:\n  current: {}\n  new:     {}",
             c.skill_id, c.existing_source, c.new_source
         )?;
     } else {
         writeln!(
             err,
-            "{} skill(s) already exist from different sources:",
+            "{label}(s) already exist from different sources: {}",
             conflicts.len()
         )?;
         for c in conflicts {
@@ -6216,12 +6705,82 @@ fn confirm_skill_replacement(conflicts: &[skm_core::error::SkillSourceConflict])
             )?;
         }
     }
-    write!(err, "Replace existing entry? [y/N]: ")?;
+    write!(err, "Replace existing {lower} entry? [y/N]: ")?;
     err.flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     let trimmed = line.trim();
     Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+}
+
+fn prompt_select_subagents(
+    source: &str,
+    candidates: &[SourceSubagentCandidate],
+) -> Result<Option<Vec<SourceSubagentCandidate>>> {
+    let mut err = std::io::stderr();
+    writeln!(err, "Found {} subagents in {source}:", candidates.len())?;
+    for (idx, c) in candidates.iter().enumerate() {
+        let folder = c
+            .rel_subpath
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or(".");
+        let desc = c
+            .description
+            .as_deref()
+            .map(|d| d.chars().filter(|ch| !ch.is_control()).collect::<String>())
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        writeln!(err, "  {:>2}. {} ({}){}", idx + 1, c.id, folder, desc)?;
+    }
+    write!(
+        err,
+        "Select subagents (numbers/IDs separated by commas, Enter for all, q to cancel): "
+    )?;
+    err.flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("q")
+        || trimmed.eq_ignore_ascii_case("quit")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
+    }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+        return Ok(Some(candidates.to_vec()));
+    }
+    let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for token in trimmed.split([',', ' ']).filter(|s| !s.is_empty()) {
+        if let Ok(num) = token.parse::<usize>() {
+            if num == 0 || num > candidates.len() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "selection '{token}' out of range (1..={})",
+                    candidates.len()
+                )));
+            }
+            if seen.insert(num - 1) {
+                selected.push(candidates[num - 1].clone());
+            }
+        } else if let Some((idx, c)) = candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.id.eq_ignore_ascii_case(token) || c.rel_subpath == token)
+        {
+            if seen.insert(idx) {
+                selected.push(c.clone());
+            }
+        } else {
+            return Err(SkmError::UnknownSubagent(token.to_string()));
+        }
+    }
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
+    }
 }
 
 fn prompt_select_skills(
