@@ -230,6 +230,7 @@ pub enum Command {
         recipe_id: String,
         action: skm_core::engine::plan::RecipeAction,
         remove_via_disable: bool,
+        use_recipes_section: bool,
     },
     ApplyUpdates {
         request_id: u64,
@@ -382,6 +383,7 @@ pub enum Event {
         manifest_path: PathBuf,
         hook_id: String,
         remove_via_disable: bool,
+        use_recipes_section: bool,
         result: Result<skm_core::engine::RecipeActionPreview, String>,
     },
     UpdatesApplied {
@@ -683,6 +685,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             recipe_id,
             action,
             remove_via_disable,
+            use_recipes_section,
         } => {
             let paths = paths.clone();
             let hook_id_inner = hook_id.clone();
@@ -693,13 +696,9 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                         .preview_recipe_action(scope, workspace_root.as_deref(), &recipe_id, action)
                         .map_err(|e| e.to_string()),
                     skm_core::engine::plan::RecipeAction::Uninstall => engine
-                        .preview_hook_recipe_removal(
-                            scope,
-                            workspace_root.as_deref(),
-                            &hook_id_inner,
-                        )
+                        .preview_recipe_removal(scope, workspace_root.as_deref(), &hook_id_inner)
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("hook '{hook_id_inner}' is not a recipe hook")),
+                        .ok_or_else(|| format!("'{hook_id_inner}' is not a recipe")),
                 }
             })
             .await;
@@ -708,6 +707,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 manifest_path,
                 hook_id,
                 remove_via_disable,
+                use_recipes_section,
                 result,
             }]
         }
@@ -1340,6 +1340,24 @@ pub fn build_refresh(
                         },
                     );
                 }
+            }
+            for (id, entry) in &resolved.recipes {
+                hook_details.insert(
+                    id.clone(),
+                    HookDetail {
+                        id: id.clone(),
+                        kind: HookKind::Recipe,
+                        recipe_id: entry.spec.recipe.clone().or_else(|| Some(id.clone())),
+                        binary: entry.spec.binary.clone(),
+                        event: None,
+                        matcher: None,
+                        command: None,
+                        timeout_secs: None,
+                        agent_selection: entry.agents.clone(),
+                        from_preset: None,
+                        is_local_override: entry.is_local_override,
+                    },
+                );
             }
             for (id, entry) in &resolved.skills {
                 let locked = if entry.is_local_origin {

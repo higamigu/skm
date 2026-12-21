@@ -204,7 +204,7 @@ pub fn recipe_kind_label(category: Option<&str>, provides: &[String]) -> String 
     {
         "integration".to_string()
     } else {
-        "hook recipe".to_string()
+        "recipe".to_string()
     }
 }
 
@@ -218,7 +218,10 @@ impl RecipeDescriptor {
     }
 
     pub fn is_non_hook_integration(&self) -> bool {
-        self.kind_label() != "hook recipe" && self.kind_label() != "hook"
+        !matches!(
+            self.kind_label().as_str(),
+            "hook" | "hook recipe" | "recipe"
+        )
     }
 
     pub fn supports_agent(&self, agent_id: &str) -> bool {
@@ -910,7 +913,7 @@ install_cmd = ["sh", "-c", "true"]
             recipe_kind_label(None, &["mcp".into(), "plugin".into(), "hooks".into()]),
             "integration"
         );
-        assert_eq!(recipe_kind_label(None, &["hooks".into()]), "hook recipe");
+        assert_eq!(recipe_kind_label(None, &["hooks".into()]), "recipe");
         assert_eq!(recipe_kind_label(Some("hook"), &[]), "hook");
     }
 

@@ -41,9 +41,10 @@ use crate::ledger::{
 use crate::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, LockedPreset,
     LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
-    PresetSpec, ResolvedManifest, SkillSpec, init_manifest_file, merged_preset_specs,
-    remove_hook_from_manifest, remove_mcp_from_manifest, resolve_manifest,
-    resolve_manifest_including_disabled, upsert_hook_in_manifest, upsert_mcp_in_manifest,
+    PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec, init_manifest_file,
+    merged_preset_specs, remove_hook_from_manifest, remove_mcp_from_manifest,
+    remove_recipe_from_manifest, resolve_manifest, resolve_manifest_including_disabled,
+    upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_recipe_in_manifest,
     upsert_skill_in_manifest,
 };
 use crate::recipes::{
@@ -198,10 +199,16 @@ pub enum HookCellStatus {
     Off,
 }
 
+fn default_hook_status_artifact_kind() -> ArtifactKind {
+    ArtifactKind::Hook
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookStatusRow {
     pub hook_id: String,
     pub kind: HookKind,
+    #[serde(default = "default_hook_status_artifact_kind")]
+    pub artifact_kind: ArtifactKind,
     #[serde(default)]
     pub recipe_id: Option<String>,
     #[serde(default)]
@@ -235,6 +242,9 @@ pub struct StatusReport {
     pub mcp_rows: Vec<McpStatusRow>,
     #[serde(default)]
     pub hook_rows: Vec<HookStatusRow>,
+    /// Configured first-class `[recipes.<id>]` entries.
+    #[serde(default)]
+    pub recipe_rows: Vec<HookStatusRow>,
     #[serde(default)]
     pub recipes: Vec<ResolvedRecipe>,
     pub pending_ops: usize,
@@ -1922,6 +1932,7 @@ impl Engine {
                         applied_ops += 1;
                     }
                     SyncOp::RunHookRecipe {
+                        artifact_kind,
                         hook_id,
                         recipe_id,
                         action,
@@ -1982,7 +1993,7 @@ impl Engine {
                                 ledger.upsert(LedgerEntry {
                                     scope,
                                     workspace_root: workspace_root.map(Path::to_path_buf),
-                                    artifact_kind: ArtifactKind::Hook,
+                                    artifact_kind: *artifact_kind,
                                     artifact_id: hook_id.clone(),
                                     agent_ids: agent_ids.clone(),
                                     target_path: target,
@@ -2435,11 +2446,36 @@ impl Engine {
             }
         }
 
-        // Compute Hook status rows + available recipes
+        // Compute Hook/recipe status rows + available recipes
         let recipes = probe_recipes(&self.paths)?;
         let mut hook_rows = Vec::new();
-        let mut desired_hook_keys: HashSet<(PathBuf, String)> = HashSet::new();
+        let mut recipe_rows = Vec::new();
+        let mut desired_hook_keys: HashSet<(ArtifactKind, PathBuf, String)> = HashSet::new();
+        let mut status_entries: Vec<(String, ResolvedHookEntry, ArtifactKind, bool)> = Vec::new();
         for (hook_id, entry) in &resolved.hooks {
+            status_entries.push((
+                hook_id.to_string(),
+                entry.clone(),
+                ArtifactKind::Hook,
+                false,
+            ));
+        }
+        for (recipe_id, entry) in &resolved.recipes {
+            status_entries.push((
+                recipe_id.clone(),
+                ResolvedHookEntry {
+                    id: recipe_id.clone(),
+                    spec: entry.spec.to_hook_spec(),
+                    agents: entry.agents.clone(),
+                    from_preset: None,
+                    is_local_override: entry.is_local_override,
+                    command_origins: entry.command_origins,
+                },
+                ArtifactKind::Recipe,
+                true,
+            ));
+        }
+        for (hook_id, entry, artifact_kind, is_recipe_section) in &status_entries {
             let Some(kind) = entry.spec.resolved_kind() else {
                 continue;
             };
@@ -2454,7 +2490,7 @@ impl Engine {
                         .as_ref()
                         .map(|(d, _)| d.id.clone())
                         .or_else(|| entry.spec.recipe.clone())
-                        .unwrap_or_else(|| hook_id.clone());
+                        .unwrap_or_else(|| hook_id.to_string());
                     let binary = resolved_recipe
                         .as_ref()
                         .map(|(d, _)| d.binary.clone())
@@ -2539,13 +2575,18 @@ impl Engine {
                                 })
                             {
                                 desired_hook_keys.insert((
+                                    *artifact_kind,
                                     target.clone(),
                                     recipe_agent_managed_key(hook_id, agent.id()),
                                 ));
                             }
                         }
                     } else {
-                        desired_hook_keys.insert((target.clone(), legacy_mkey.clone()));
+                        desired_hook_keys.insert((
+                            *artifact_kind,
+                            target.clone(),
+                            legacy_mkey.clone(),
+                        ));
                     }
 
                     for agent in &visible_agents {
@@ -2582,9 +2623,10 @@ impl Engine {
                         .as_ref()
                         .map(|(d, _)| (d.category.clone(), d.provides.clone()))
                         .unwrap_or_default();
-                    hook_rows.push(HookStatusRow {
-                        hook_id: hook_id.clone(),
+                    let row = HookStatusRow {
+                        hook_id: hook_id.to_string(),
                         kind,
+                        artifact_kind: *artifact_kind,
                         recipe_id: Some(recipe_id),
                         binary,
                         binary_found,
@@ -2599,7 +2641,12 @@ impl Engine {
                         from_preset: entry.from_preset.clone(),
                         is_local_override: entry.is_local_override,
                         cells,
-                    });
+                    };
+                    if *is_recipe_section {
+                        recipe_rows.push(row);
+                    } else {
+                        hook_rows.push(row);
+                    }
                 }
                 HookKind::Command => {
                     for agent in &visible_agents {
@@ -2625,7 +2672,11 @@ impl Engine {
                         } else {
                             format!("hook:{hook_id}")
                         };
-                        desired_hook_keys.insert((target_file.clone(), mkey.clone()));
+                        desired_hook_keys.insert((
+                            *artifact_kind,
+                            target_file.clone(),
+                            mkey.clone(),
+                        ));
                         let led = ledger.find_by_target_and_key(&target_file, &mkey);
                         // What sync would write now; if it differs from what the ledger
                         // recorded, the hook was edited in skm.toml and is pending.
@@ -2698,8 +2749,9 @@ impl Engine {
                         cells.insert(agent.id().to_string(), st);
                     }
                     hook_rows.push(HookStatusRow {
-                        hook_id: hook_id.clone(),
+                        hook_id: hook_id.to_string(),
                         kind,
+                        artifact_kind: ArtifactKind::Hook,
                         recipe_id: None,
                         binary: None,
                         binary_found: false,
@@ -2716,11 +2768,13 @@ impl Engine {
                 }
             }
         }
-        for entry in ledger.entries_for_scope(scope, workspace_root, ArtifactKind::Hook) {
-            if let Some(mkey) = &entry.managed_key
-                && !desired_hook_keys.contains(&(entry.target_path.clone(), mkey.clone()))
-            {
-                pending_ops += 1;
+        for kind in [ArtifactKind::Hook, ArtifactKind::Recipe] {
+            for entry in ledger.entries_for_scope(scope, workspace_root, kind) {
+                if let Some(mkey) = &entry.managed_key
+                    && !desired_hook_keys.contains(&(kind, entry.target_path.clone(), mkey.clone()))
+                {
+                    pending_ops += 1;
+                }
             }
         }
 
@@ -2731,6 +2785,7 @@ impl Engine {
             rows,
             mcp_rows,
             hook_rows,
+            recipe_rows,
             recipes,
             pending_ops,
             conflicts,
@@ -3614,7 +3669,7 @@ impl Engine {
         let recipes = crate::recipes::load_recipes(&self.paths)?;
         let Some((desc, _)) = recipes.into_iter().find(|(r, _)| r.id == recipe_id) else {
             return Err(SkmError::InvalidArgument(format!(
-                "unknown hook recipe '{recipe_id}' (run `skm hooks recipes` to see available recipes)"
+                "unknown recipe '{recipe_id}' (run `skm recipes available` to see available recipes)"
             )));
         };
 
@@ -3742,6 +3797,16 @@ impl Engine {
         })
     }
 
+    /// Preview uninstalling a first-class `[recipes.<id>]` entry (or a legacy hook recipe).
+    pub fn preview_recipe_removal(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        recipe_id: &str,
+    ) -> Result<Option<RecipeActionPreview>> {
+        self.preview_hook_recipe_removal(scope, workspace_root, recipe_id)
+    }
+
     /// Computes a read-only preview of the exact external uninstall command(s) and declared
     /// `touches` for an existing configured hook `hook_id` in `scope`.
     ///
@@ -3757,34 +3822,38 @@ impl Engine {
         use crate::adapters::hooks::{StoredRecipeMetadata, resolve_recipe_for_hook};
 
         let (resolved, _, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
+        let recipe_section_entry = resolved.recipes.get(hook_id);
         let hook_entry = resolved.hooks.get(hook_id);
+        let recipe_spec = recipe_section_entry.map(|entry| entry.spec.to_hook_spec());
+        let recipe_spec_ref = recipe_spec.as_ref().or_else(|| hook_entry.map(|e| &e.spec));
         let ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
-        let deployed_entries: Vec<&LedgerEntry> = ledger
-            .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
+        let deployed_entries: Vec<&LedgerEntry> = [ArtifactKind::Hook, ArtifactKind::Recipe]
             .into_iter()
+            .flat_map(|kind| ledger.entries_for_scope(scope, workspace_root, kind))
             .filter(|e| e.artifact_id == hook_id && e.strategy == DeployedStrategy::Recipe)
             .collect();
 
-        let is_recipe_in_manifest = hook_entry.is_some_and(|e| {
-            matches!(e.spec.kind, Some(HookKind::Recipe))
-                || e.spec.recipe.is_some()
-                || e.spec.binary.is_some()
-        });
+        let is_recipe_in_manifest = recipe_section_entry.is_some()
+            || hook_entry.is_some_and(|e| {
+                matches!(e.spec.kind, Some(HookKind::Recipe))
+                    || e.spec.recipe.is_some()
+                    || e.spec.binary.is_some()
+            });
         if deployed_entries.is_empty() && !is_recipe_in_manifest {
             return Ok(None);
         }
 
         let probed_recipes = crate::recipes::probe_recipes(&self.paths)?;
-        let resolved_desc = hook_entry.and_then(|entry| {
-            resolve_recipe_for_hook(hook_id, &entry.spec, &probed_recipes)
+        let resolved_desc = recipe_spec_ref.and_then(|spec| {
+            resolve_recipe_for_hook(hook_id, spec, &probed_recipes)
                 .ok()
                 .map(|(d, _)| d)
         });
 
         let mut steps = Vec::new();
         let mut all_touches = std::collections::BTreeSet::new();
-        let mut recipe_id = hook_entry
-            .and_then(|e| e.spec.recipe.clone())
+        let mut recipe_id = recipe_spec_ref
+            .and_then(|s| s.recipe.clone())
             .unwrap_or_else(|| hook_id.to_string());
         let mut display_name = resolved_desc
             .as_ref()
@@ -3793,7 +3862,7 @@ impl Engine {
         let mut binary = resolved_desc
             .as_ref()
             .map(|d| d.binary.clone())
-            .or_else(|| hook_entry.and_then(|e| e.spec.binary.clone()))
+            .or_else(|| recipe_spec_ref.and_then(|s| s.binary.clone()))
             .unwrap_or_else(|| recipe_id.clone());
 
         for entry in &deployed_entries {
@@ -4586,106 +4655,19 @@ impl Engine {
                 }
                 match spec.resolved_kind() {
                     Some(HookKind::Recipe) => {
-                        // Health checks run `binary --version` and `status_cmd`. Never run
-                        // inline commands from the committed project skm.toml here; sync
-                        // only runs them with `--trust-recipes`.
-                        let is_shared_project_manifest = sc == LedgerScope::Project
-                            && mpath.file_name().is_some_and(|n| n == "skm.toml");
-                        let has_inline_commands = spec.binary.is_some()
-                            || spec.install_cmd.is_some()
-                            || spec.uninstall_cmd.is_some()
-                            || spec.status_cmd.is_some();
-                        if is_shared_project_manifest && has_inline_commands {
-                            diagnostics.push(Diagnostic {
-                                severity: DiagnosticSeverity::Info,
-                                code: "recipe_inline_untrusted".into(),
-                                message: format!(
-                                    "recipe '{hook_id}' defines inline commands in the shared skm.toml; health check skipped (sync requires --trust-recipes)"
-                                ),
-                                path: Some(mpath.clone()),
-                                fixed: false,
-                            });
-                            continue;
-                        }
-                        if let Ok((desc, bin_path)) =
-                            resolve_recipe_for_hook(hook_id, spec, &recipes)
-                        {
-                            let resolved_rec = ResolvedRecipe {
-                                descriptor: desc.clone(),
-                                binary_path: bin_path,
-                                is_custom: false,
-                            };
-                            let wd = if sc == LedgerScope::Project {
-                                ws_opt
-                            } else {
-                                None
-                            };
-                            // Per-agent status markers only apply to agents installed under their
-                            // own `recipe:<id>:<agent>` key. A legacy whole-recipe entry lists
-                            // every matched agent even though its single install did not set up
-                            // each one, so it must not trigger per-agent checks.
-                            let per_agent = desc.uses_per_agent_commands();
-                            let installed_agents: Vec<String> = ledger
-                                .entries_for_scope(sc, ws_opt, ArtifactKind::Hook)
-                                .into_iter()
-                                .filter(|e| {
-                                    e.strategy == DeployedStrategy::Recipe
-                                        && e.artifact_id == *hook_id
-                                })
-                                .flat_map(|e| {
-                                    e.agent_ids.iter().filter(move |aid| {
-                                        !per_agent
-                                            || e.managed_key.as_deref()
-                                                == Some(
-                                                    recipe_agent_managed_key(hook_id, aid).as_str(),
-                                                )
-                                    })
-                                })
-                                .cloned()
-                                .collect();
-                            let health = check_recipe_health_for_agents(
-                                &resolved_rec,
-                                sc,
-                                wd,
-                                &installed_agents,
-                            );
-                            if !health.binary_found {
-                                diagnostics.push(Diagnostic {
-                                    severity: DiagnosticSeverity::Error,
-                                    code: "recipe_binary_missing".into(),
-                                    message: format!(
-                                        "recipe '{hook_id}' requires binary '{}' which was not found on PATH",
-                                        desc.binary
-                                    ),
-                                    path: Some(mpath.clone()),
-                                    fixed: false,
-                                });
-                            } else if !health.version_ok {
-                                diagnostics.push(Diagnostic {
-                                    severity: DiagnosticSeverity::Warning,
-                                    code: "recipe_version_too_low".into(),
-                                    message: format!(
-                                        "recipe '{hook_id}' binary '{}' version {} is below required {}",
-                                        desc.binary,
-                                        health.detected_version.as_deref().unwrap_or("unknown"),
-                                        desc.min_version.as_deref().unwrap_or("?")
-                                    ),
-                                    path: health.binary_path,
-                                    fixed: false,
-                                });
-                            } else if health.status_ok == Some(false) {
-                                diagnostics.push(Diagnostic {
-                                    severity: DiagnosticSeverity::Warning,
-                                    code: "recipe_status_failed".into(),
-                                    message: format!(
-                                        "recipe '{hook_id}' health check failed: {}",
-                                        health.status_output.as_deref().unwrap_or("non-zero exit")
-                                    ),
-                                    path: health.binary_path,
-                                    fixed: false,
-                                });
-                            }
-                        }
+                        diagnose_recipe_entry(
+                            &mut diagnostics,
+                            hook_id,
+                            spec,
+                            &recipes,
+                            RecipeDiagnosticEnv {
+                                scope: sc,
+                                workspace_root: ws_opt,
+                                manifest_path: &mpath,
+                                ledger: &ledger,
+                                artifact_kind: ArtifactKind::Hook,
+                            },
+                        );
                     }
                     Some(HookKind::Command) => {
                         let sel = spec.agents.clone().unwrap_or(AgentSelection::All);
@@ -4707,6 +4689,25 @@ impl Engine {
                     }
                     None => {}
                 }
+            }
+            for (recipe_id, spec) in &m.recipes {
+                if spec.enabled == Some(false) {
+                    continue;
+                }
+                let hook_spec = spec.to_hook_spec();
+                diagnose_recipe_entry(
+                    &mut diagnostics,
+                    recipe_id,
+                    &hook_spec,
+                    &recipes,
+                    RecipeDiagnosticEnv {
+                        scope: sc,
+                        workspace_root: ws_opt,
+                        manifest_path: &mpath,
+                        ledger: &ledger,
+                        artifact_kind: ArtifactKind::Recipe,
+                    },
+                );
             }
         }
 
@@ -7168,6 +7169,88 @@ impl Engine {
         }
         Ok(true)
     }
+
+    /// Validates and writes `[recipes.<id>]` into the target manifest.
+    pub fn add_recipe(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        recipe_id: &str,
+        spec: &RecipeSpec,
+        local_override_file: bool,
+    ) -> Result<()> {
+        validate_skill_id(recipe_id)?;
+        if let Some(sel) = &spec.agents {
+            let agents = probe_agents(&self.paths, &self.config, workspace_root)?;
+            for agent_id in sel.referenced_agents() {
+                if !agents.iter().any(|a| a.id() == agent_id) {
+                    return Err(unknown_agent_error(
+                        agent_id,
+                        &format!("[recipes.{recipe_id}].agents"),
+                        &agents,
+                    ));
+                }
+            }
+        }
+        let hook_spec = spec.to_hook_spec();
+        let recipes = probe_recipes(&self.paths)?;
+        let _ = resolve_recipe_for_hook(recipe_id, &hook_spec, &recipes)?;
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
+        upsert_recipe_in_manifest(&target_manifest, recipe_id, spec)
+    }
+
+    /// Removes `[recipes.<id>]` from the target manifest (falling back to a legacy
+    /// `[hooks.<id>] kind = "recipe"` entry for backwards compatibility).
+    pub fn remove_recipe(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        recipe_id: &str,
+        local_override_file: bool,
+    ) -> Result<bool> {
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let target_manifest = if local_override_file {
+            local_path
+        } else {
+            base_path
+        };
+        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
+        let mut removed = remove_recipe_from_manifest(&target_manifest, recipe_id)?;
+        if !removed {
+            let m = Manifest::load(&target_manifest)?;
+            if m.hooks
+                .get(recipe_id)
+                .is_some_and(|h| matches!(h.resolved_kind(), Some(HookKind::Recipe)))
+            {
+                removed = remove_hook_from_manifest(&target_manifest, recipe_id)?;
+            }
+        }
+        if !removed {
+            let m = Manifest::load(&target_manifest)?;
+            let mut candidates: Vec<&str> = m.recipes.keys().map(String::as_str).collect();
+            candidates.extend(
+                m.hooks
+                    .iter()
+                    .filter(|(_, h)| matches!(h.resolved_kind(), Some(HookKind::Recipe)))
+                    .map(|(id, _)| id.as_str()),
+            );
+            return Err(self.unknown_artifact_error(
+                ArtifactKind::Recipe,
+                recipe_id,
+                scope,
+                workspace_root,
+                "skm recipes remove",
+                &candidates,
+            ));
+        }
+        Ok(true)
+    }
 }
 
 /// Chains cumulative `FileDiff`s when multiple adapters patch the same config file in one plan
@@ -7613,7 +7696,123 @@ fn collect_manifest_unknown_agent_errors(
     for (id, spec) in &manifest.hooks {
         check("hooks", id, spec.agents.as_ref());
     }
+    for (id, spec) in &manifest.recipes {
+        check("recipes", id, spec.agents.as_ref());
+    }
     errors
+}
+
+struct RecipeDiagnosticEnv<'a> {
+    scope: LedgerScope,
+    workspace_root: Option<&'a Path>,
+    manifest_path: &'a Path,
+    ledger: &'a OwnershipLedger,
+    artifact_kind: ArtifactKind,
+}
+
+fn diagnose_recipe_entry(
+    diagnostics: &mut Vec<Diagnostic>,
+    recipe_id: &str,
+    spec: &HookSpec,
+    recipes: &[ResolvedRecipe],
+    env: RecipeDiagnosticEnv<'_>,
+) {
+    let RecipeDiagnosticEnv {
+        scope,
+        workspace_root,
+        manifest_path,
+        ledger,
+        artifact_kind,
+    } = env;
+
+    // Health checks run `binary --version` and `status_cmd`. Never run
+    // inline commands from the committed project skm.toml here; sync
+    // only runs them with `--trust-recipes`.
+    let is_shared_project_manifest =
+        scope == LedgerScope::Project && manifest_path.file_name().is_some_and(|n| n == "skm.toml");
+    let has_inline_commands = spec.binary.is_some()
+        || spec.install_cmd.is_some()
+        || spec.uninstall_cmd.is_some()
+        || spec.status_cmd.is_some();
+    if is_shared_project_manifest && has_inline_commands {
+        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Info,
+                            code: "recipe_inline_untrusted".into(),
+                            message: format!(
+                                "recipe '{recipe_id}' defines inline commands in the shared skm.toml; health check skipped (sync requires --trust-recipes)"
+                            ),
+                            path: Some(manifest_path.to_path_buf()),
+                            fixed: false,
+                        });
+        return;
+    }
+    if let Ok((desc, bin_path)) = resolve_recipe_for_hook(recipe_id, spec, recipes) {
+        let resolved_rec = ResolvedRecipe {
+            descriptor: desc.clone(),
+            binary_path: bin_path,
+            is_custom: false,
+        };
+        let wd = if scope == LedgerScope::Project {
+            workspace_root
+        } else {
+            None
+        };
+        // Per-agent status markers only apply to agents installed under their
+        // own `recipe:<id>:<agent>` key. A legacy whole-recipe entry lists
+        // every matched agent even though its single install did not set up
+        // each one, so it must not trigger per-agent checks.
+        let per_agent = desc.uses_per_agent_commands();
+        let installed_agents: Vec<String> = ledger
+            .entries_for_scope(scope, workspace_root, artifact_kind)
+            .into_iter()
+            .filter(|e| e.strategy == DeployedStrategy::Recipe && e.artifact_id == *recipe_id)
+            .flat_map(|e| {
+                e.agent_ids.iter().filter(move |aid| {
+                    !per_agent
+                        || e.managed_key.as_deref()
+                            == Some(recipe_agent_managed_key(recipe_id, aid).as_str())
+                })
+            })
+            .cloned()
+            .collect();
+        let health = check_recipe_health_for_agents(&resolved_rec, scope, wd, &installed_agents);
+        if !health.binary_found {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: "recipe_binary_missing".into(),
+                message: format!(
+                    "recipe '{recipe_id}' requires binary '{}' which was not found on PATH",
+                    desc.binary
+                ),
+                path: Some(manifest_path.to_path_buf()),
+                fixed: false,
+            });
+        } else if !health.version_ok {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "recipe_version_too_low".into(),
+                message: format!(
+                    "recipe '{recipe_id}' binary '{}' version {} is below required {}",
+                    desc.binary,
+                    health.detected_version.as_deref().unwrap_or("unknown"),
+                    desc.min_version.as_deref().unwrap_or("?")
+                ),
+                path: health.binary_path,
+                fixed: false,
+            });
+        } else if health.status_ok == Some(false) {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "recipe_status_failed".into(),
+                message: format!(
+                    "recipe '{recipe_id}' health check failed: {}",
+                    health.status_output.as_deref().unwrap_or("non-zero exit")
+                ),
+                path: health.binary_path,
+                fixed: false,
+            });
+        }
+    }
 }
 
 fn validate_manifest_agents(
@@ -7676,6 +7875,14 @@ fn validate_resolved_agents(
             }
         }
     }
+    for (id, entry) in &resolved.recipes {
+        for agent_id in entry.agents.referenced_agents() {
+            if !known.contains(agent_id.as_str()) {
+                let origin = format!("{} ([recipes.{id}].agents)", fallback_path.display());
+                return Err(unknown_agent_error(agent_id, &origin, known_agents));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -7733,6 +7940,7 @@ impl Engine {
                 }
                 ArtifactKind::Mcp => m.mcp.contains_key(id),
                 ArtifactKind::Hook => m.hooks.contains_key(id),
+                ArtifactKind::Recipe => m.recipes.contains_key(id),
             };
             if found {
                 return Some(file);
@@ -7810,6 +8018,7 @@ impl Engine {
             ArtifactKind::Skill => SkmError::UnknownSkill(detail),
             ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
             ArtifactKind::Hook => SkmError::UnknownHook(detail),
+            ArtifactKind::Recipe => SkmError::UnknownRecipe(detail),
         }
     }
 

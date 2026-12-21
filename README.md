@@ -31,7 +31,7 @@ Under the hood, `skm` uses a content-addressed store, declarative manifests (`sk
 * **Safe reconciliation:** content-addressed `blake3` store, ownership ledger (`state.json`) with file locking, unmanaged-path/key and drift conflict guards, per-conflict `Adopt` / `Replace` / `Skip` resolution.
 * **Flexible sources:** Git URLs and shorthands, local paths, team presets, and registry references (`registry:<provider>/<skill-id>` or bare `<skill-id>`).
 * **Registries:** private/static `catalog.json` or `catalog.toml` catalogs from local files, Git repos, or HTTPS URLs, plus a TTL-cached public community index gated by `enable_public`.
-* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, Doctor, MCP, and Hooks tabs, with non-blocking async I/O.
+* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, Doctor, MCP, Hooks, and Recipes tabs, with non-blocking async I/O.
 * **CLI parity:** every operation is scriptable with `--json` output and stable exit codes.
 
 ## Installation
@@ -121,7 +121,7 @@ Run `skm` with no subcommand inside an interactive terminal to open the TUI. Out
 
 Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Hooks`.
 
-The Matrix, MCP, and Hooks tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
+The Matrix, MCP, Hooks, and Recipes tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
 
 Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates.
 
@@ -155,7 +155,7 @@ Common keys:
 | `U` | Check upstream updates; press `U` again to apply available updates in-TUI |
 | `g` | Toggle Global vs. Project scope (if no `skm.toml` exists, previews existing project skills before initializing) |
 | `r` | Refresh filesystem scan and SyncPlan |
-| `Tab` / `Shift+Tab` / `1`–`6` | Switch tabs |
+| `Tab` / `Shift+Tab` / `1`–`7` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
 | Text inputs | `←/→`, `Home`/`End`, `Delete`, `Ctrl+A`/`Ctrl+E`, `Ctrl+W`, `Ctrl+K`; `Ctrl+U` clears the Matrix filter; bracketed paste inserts cleanly (on legacy Windows consoles paste may arrive as individual keystrokes) |
 | Preview scrolling | `PgUp`/`PgDn`, `J`/`K`, `Ctrl+d`/`Ctrl+u`, or mouse wheel; the title shows `[first-last/total]` when content overflows |
@@ -169,7 +169,8 @@ Other tab keys:
 * **Agents:** `p` pin/unpin, `i` ignore/unignore, `o` open the user TOML override, `a` toggle undetected agents.
 * **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `i` previews existing unmanaged agent skills, MCP servers, and native command hooks, then lets you toggle items (`j/k`, `Space`, `a`) before importing the selected set; `r` re-runs checks.
 * **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets), and `+` / `n` open the Add MCP Server form (ID, stdio command or HTTP/SSE URL, env/headers with inline secret-literal validation, and target agents). The form applies through the normal Instant/Staged flow.
-* **Hooks (`6`):** `Space` enable an available recipe (such as `rtk`) or toggle a native command hook per agent, `a` toggle all compatible agents, `d` remove/uninstall, and `+` / `n` open the Add Native Command Hook form (ID, event picker with plain-language descriptions, optional matcher, command, and target agents). Missing recipe binaries show the recipe's optional `homepage` and `install_hint` in Hook Details and `skm hooks recipes`.
+* **Hooks (`6`):** toggle a native command hook per agent with `Space`, `a` toggle all compatible agents, `d` remove, and `+` / `n` open the Add Native Command Hook form (ID, event picker with plain-language descriptions, optional matcher, command, and target agents).
+* **Recipes (`7`):** `Space` enable an available recipe/integration (such as `rtk`, written to `[recipes.<id>]`) or disable/uninstall a configured recipe, `d` remove, and `Enter`/`p` toggle the details drawer. Legacy `[hooks.<id>] kind = "recipe"` entries still appear here and remain manageable. Missing recipe binaries show the recipe's optional `homepage` and `install_hint` in Recipe Details and `skm recipes available`.
 * **Accessibility:** set `tui.ascii_glyphs = true` in `config.toml` to replace status glyphs with ASCII fallbacks (`* ~ + > x ! ? -`) and ASCII legends, and `tui.monochrome = true` to drop all colors while preserving emphasis with bold/reverse text and bold+underline for the focused cell. The preview drawers spell out the focused cell state in plain language, and `skm status --json` is the screen-reader-friendly plain-text equivalent.
 
 ## Manifest & lockfile
@@ -206,9 +207,8 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
 env = { DATABASE_URL = "${TEAM_DB_URL}" }
 agents = ["claude", "cursor", "agy"]
 
-[hooks.rtk]
-kind = "recipe"
-recipe = "rtk"
+[recipes.rtk]
+recipe = "rtk"                # optional alias; defaults to the section ID
 
 [hooks.lint-guard]
 kind = "command"
@@ -218,13 +218,14 @@ command = "./scripts/lint-guard.sh"
 agents = "all"
 ```
 
-* **`skm.local.toml`** is a gitignored personal override file merged on top of `skm.toml`; it can override skills, MCP servers, hooks, and local presets.
+* **`skm.local.toml`** is a gitignored personal override file merged on top of `skm.toml`; it can override skills, MCP servers, hooks, recipes, and local presets.
+* **Recipes vs. hooks:** `[recipes.<id>]` is a first-class recipe/integration artifact recorded in the ledger as `artifact_kind = "recipe"`. Legacy `[hooks.<id>] kind = "recipe"` entries remain supported and keep their historical `hook` ledger kind; an ID cannot be declared in both sections.
 * **`skm.lock`** pins preset commits and skill Git commits plus `blake3` content hashes. Sync verifies pinned content before deploying.
 * **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
 * **MCP safety & verification:** `skm mcp add` validates http/https URL shapes (including `${VAR}` placeholders), rejects a stdio command that is not on `PATH` unless `--allow-missing-binary` is passed (persisted in the manifest for agents with a different environment), previews the command or redacted `scheme://host[:port]` endpoint and affected agents before writing (prompting in a TTY; `--yes` skips), and notes that config was written without runtime verification. Run `skm mcp test [id]` to probe stdio servers with an MCP `initialize` handshake and timeout (process tree killed on timeout) or remote endpoints with a timeout-bounded TCP reachability check (reported as `warn` because `skm` does not perform a full remote MCP handshake); stdio health checks prompt in a TTY and require `--yes` non-interactively. Results use plain-language `ok`/`warn`/`error` and a non-zero exit code when issues are found. `skm mcp list`/`skm status` label `synced` as configuration written, not a running-server check, and `skm doctor` reports missing commands and invalid URLs.
 * **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code, Antigravity, Grok Build, Copilot CLI, and the standard JSON/TOML agents, `${env:VAR}` for legacy Cursor, VS Code, and Windsurf, `{env:VAR}` for OpenCode). Codex does not interpolate values, so `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`; anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex. An invalid server is skipped on its own and never blocks the rest of the sync.
-* **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
-* **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`. For a tool run through a runtime, that is the runtime, and two optional fields read the tool's own version for `skm hooks recipes`. Status checks can differ per scope, like install and uninstall commands:
+* **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) in `[recipes.*]` or legacy recipe hooks are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
+* **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`. For a tool run through a runtime, that is the runtime, and two optional fields read the tool's own version for `skm recipes available`. Status checks can differ per scope, like install and uninstall commands:
 
   ```toml
   id = "agy-fast"
@@ -384,7 +385,8 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm registry <list\|add\|remove\|enable\|disable\|public>` | Manage registry sources in `config.toml` without hand-editing; `skm registry public on\|off` toggles the public community index |
 | `skm preset <list\|remove>` | List installed preset bundles (`--scope`, `-g`, `--json`) or remove a preset bundle and unlink its skills (`--no-sync` to skip syncing) |
 | `skm mcp <list\|add\|test\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--yes`, `--json`) |
-| `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`); `skm hooks recipes` checks global status, `--project` checks the current workspace |
+| `skm recipes <list\|available\|enable\|remove>` | Manage external recipes/integrations in `[recipes.<id>]` (e.g. `skm recipes enable rtk`, `skm recipes remove rtk`); `list` shows configured recipes, `available` checks recipe binary/health status (`--project` checks the current workspace, `--json` for JSON) |
+| `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`) and legacy `[hooks.<id>] kind = "recipe"` entries (`skm hooks enable rtk`, `skm hooks recipes` remains an alias for `skm recipes available`) |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Global option: pass `-v` / `--verbose` on any command to stream raw Git transfer output during network fetches and show extra diagnostic details (such as matched agent probes in `skm agents`).
