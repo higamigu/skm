@@ -111,6 +111,7 @@ pub enum ConflictResolution {
 pub enum ConflictReason {
     UnmanagedExisting,
     LocalEditsDetected,
+    UnreadableManagedCopy,
     BrokenLink,
     UnmanagedConfigKey {
         key: String,
@@ -545,11 +546,19 @@ impl ArtifactAdapter for SkillAdapter {
                 // Guard local edits on managed copy before removal unless forced.
                 // Fail closed: if the copy cannot be hashed (unreadable, unstatable, or
                 // replaced by a non-directory), treat it as drifted and keep it.
-                let drifted = entry.strategy == DeployedStrategy::Copy
-                    && entry.target_path.exists()
-                    && hash_directory(&entry.target_path)
-                        .map(|actual| actual != entry.content_hash)
-                        .unwrap_or(true);
+                let mut unreadable = false;
+                let drifted =
+                    if entry.strategy == DeployedStrategy::Copy && entry.target_path.exists() {
+                        match hash_directory(&entry.target_path) {
+                            Ok(actual) => actual != entry.content_hash,
+                            Err(_) => {
+                                unreadable = true;
+                                true
+                            }
+                        }
+                    } else {
+                        false
+                    };
                 if drifted
                     && (resolution == Some(ConflictResolution::Skip)
                         || !(ctx.force || resolution_forces))
@@ -558,7 +567,11 @@ impl ArtifactAdapter for SkillAdapter {
                         artifact_id: entry.artifact_id.clone(),
                         agent_ids: entry.agent_ids.clone(),
                         target: entry.target_path.clone(),
-                        reason: ConflictReason::LocalEditsDetected,
+                        reason: if unreadable {
+                            ConflictReason::UnreadableManagedCopy
+                        } else {
+                            ConflictReason::LocalEditsDetected
+                        },
                     });
                     continue;
                 }

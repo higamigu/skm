@@ -6928,84 +6928,112 @@ fn entry_config_format(
     }
 }
 
-fn uninstall_dir_override_var(label: &str) -> &'static str {
-    match label {
-        "config" => "SKM_CONFIG_DIR",
-        "data" => "SKM_DATA_DIR",
-        "cache" => "SKM_CACHE_DIR",
-        _ => "",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UninstallDirKind {
+    Config,
+    Data,
+    Cache,
+}
+
+impl UninstallDirKind {
+    fn all() -> [Self; 3] {
+        [Self::Config, Self::Data, Self::Cache]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Data => "data",
+            Self::Cache => "cache",
+        }
+    }
+
+    fn env_var(self) -> &'static str {
+        match self {
+            Self::Config => "SKM_CONFIG_DIR",
+            Self::Data => "SKM_DATA_DIR",
+            Self::Cache => "SKM_CACHE_DIR",
+        }
+    }
+
+    fn path(self, paths: &AppPaths) -> &Path {
+        match self {
+            Self::Config => &paths.config_dir,
+            Self::Data => &paths.data_dir,
+            Self::Cache => &paths.cache_dir,
+        }
+    }
+
+    fn known_files(self) -> &'static [&'static str] {
+        match self {
+            // Avoid generic names like config.toml so an unrelated directory (e.g. ~/.cargo)
+            // cannot masquerade as an skm directory.
+            Self::Config => &["skm.toml", "skm.local.toml", "skm.lock", "skm.local.lock"],
+            Self::Data => &["state.json", "state.json.bak"],
+            Self::Cache => &[],
+        }
+    }
+
+    fn known_dirs(self) -> &'static [&'static str] {
+        match self {
+            Self::Config => &[],
+            Self::Data => &[],
+            Self::Cache => &["git", "registries"],
+        }
     }
 }
 
 fn dir_matches_env_override(var: &str, dir: &Path) -> bool {
-    if var.is_empty() {
-        return false;
-    }
     std::env::var(var)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .is_some_and(|value| PathBuf::from(value) == dir)
 }
 
-/// Returns true when an env-overridden directory carries a marker or recognizable skm-owned
-/// files. Default skm directories are not required to carry these; they are already trusted
-/// by their OS-standard location.
-fn uninstall_dir_looks_skm_owned(label: &str, dir: &Path) -> bool {
+/// Returns true when an env-overridden directory carries a marker, recognizable skm-owned
+/// files, or is empty (nothing to lose). Default skm directories are not required to carry
+/// these; they are already trusted by their OS-standard location.
+fn uninstall_dir_looks_skm_owned(kind: UninstallDirKind, dir: &Path) -> bool {
     if dir.join(".skm-owned").is_file() {
         return true;
     }
-    let known_files: &[&str] = match label {
-        "config" => &[
-            "config.toml",
-            "skm.toml",
-            "skm.local.toml",
-            "skm.lock",
-            "skm.local.lock",
-        ],
-        "data" => &["state.json", "state.json.bak", "state.lock"],
-        "cache" => &[],
-        _ => &[],
-    };
-    if known_files.iter().any(|name| dir.join(name).is_file()) {
+    if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none()) {
         return true;
     }
-    let known_dirs: &[&str] = match label {
-        "config" => &["agents", "recipes"],
-        "data" => &["store", "locks"],
-        "cache" => &["git", "registries"],
-        _ => &[],
-    };
-    known_dirs.iter().any(|name| dir.join(name).is_dir())
+    if kind
+        .known_files()
+        .iter()
+        .any(|name| dir.join(name).is_file())
+    {
+        return true;
+    }
+    kind.known_dirs().iter().any(|name| dir.join(name).is_dir())
 }
 
 fn validate_uninstall_dirs(paths: &AppPaths) -> Result<()> {
-    let overridden = [
-        dir_matches_env_override(uninstall_dir_override_var("config"), &paths.config_dir),
-        dir_matches_env_override(uninstall_dir_override_var("data"), &paths.data_dir),
-        dir_matches_env_override(uninstall_dir_override_var("cache"), &paths.cache_dir),
-    ];
-    validate_uninstall_dirs_impl(paths, overridden)
+    let overridden: Vec<UninstallDirKind> = UninstallDirKind::all()
+        .into_iter()
+        .filter(|kind| dir_matches_env_override(kind.env_var(), kind.path(paths)))
+        .collect();
+    validate_uninstall_dirs_impl(paths, &overridden)
 }
 
-fn validate_uninstall_dirs_impl(paths: &AppPaths, overridden: [bool; 3]) -> Result<()> {
-    let dirs: Vec<(&str, PathBuf, bool)> = [
-        ("config", &paths.config_dir, overridden[0]),
-        ("data", &paths.data_dir, overridden[1]),
-        ("cache", &paths.cache_dir, overridden[2]),
-    ]
-    .into_iter()
-    .filter(|(_, dir, _)| dir.exists())
-    .map(|(label, dir, is_overridden)| {
-        (
-            label,
-            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()),
-            is_overridden,
-        )
-    })
-    .collect();
+fn validate_uninstall_dirs_impl(paths: &AppPaths, overridden: &[UninstallDirKind]) -> Result<()> {
+    let dirs: Vec<(UninstallDirKind, PathBuf)> = UninstallDirKind::all()
+        .into_iter()
+        .filter(|kind| kind.path(paths).exists())
+        .map(|kind| {
+            let dir = kind.path(paths);
+            (
+                kind,
+                std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+            )
+        })
+        .collect();
     let home =
         skm_core::config::home_dir().map(|home| std::fs::canonicalize(&home).unwrap_or(home));
-    for (label, dir, is_overridden) in &dirs {
+    for (kind, dir) in &dirs {
+        let label = kind.label();
         if dir.parent().is_none() {
             return Err(SkmError::InvalidArgument(format!(
                 "refusing to remove skm {label} directory {}: it is a filesystem root",
@@ -7027,17 +7055,18 @@ fn validate_uninstall_dirs_impl(paths: &AppPaths, overridden: [bool; 3]) -> Resu
                 )));
             }
         }
-        for (other_label, other, _) in &dirs {
+        for (other_kind, other) in &dirs {
             if other != dir && other.starts_with(dir) {
                 return Err(SkmError::InvalidArgument(format!(
-                    "refusing to remove skm {label} directory {}: it contains skm {other_label} directory {}",
+                    "refusing to remove skm {label} directory {}: it contains skm {} directory {}",
                     dir.display(),
+                    other_kind.label(),
                     other.display()
                 )));
             }
         }
-        if *is_overridden && !uninstall_dir_looks_skm_owned(label, dir) {
-            let var = uninstall_dir_override_var(label);
+        if overridden.contains(kind) && !uninstall_dir_looks_skm_owned(*kind, dir) {
+            let var = kind.env_var();
             return Err(SkmError::InvalidArgument(format!(
                 "refusing to remove overridden skm {label} directory {} ({var} is set): it does not look skm-owned (no .skm-owned marker or known skm files). Unset {var} or remove the directory manually if intended",
                 dir.display()
@@ -7245,14 +7274,14 @@ fn run_uninstall_command(
                     skipped_modified += 1;
                     if dry_run {
                         println!(
-                            "  {} deployment {} (local modifications; pass --force to remove)",
+                            "  {} deployment {} (local modifications or unreadable; pass --force to remove)",
                             ansi.yellow("would skip"),
                             entry.target_path.display()
                         );
                     } else {
                         kept_entries.push(entry.clone());
                         eprintln!(
-                            "Warning: managed copy at {} has local modifications; skipping (pass --force to remove it)",
+                            "Warning: managed copy at {} has local modifications or could not be read; skipping (pass --force to remove it)",
                             entry.target_path.display()
                         );
                     }
@@ -9385,21 +9414,43 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("keep.txt"), "user data").unwrap();
         }
-        assert!(validate_uninstall_dirs_impl(&paths, [false, false, false]).is_ok());
+        let overridden = |kind: UninstallDirKind| [kind];
+        assert!(validate_uninstall_dirs_impl(&paths, &[]).is_ok());
 
-        let err = validate_uninstall_dirs_impl(&paths, [false, true, false])
+        // Generic config.toml alone is not enough to prove an override is skm-owned.
+        std::fs::write(paths.config_dir.join("config.toml"), "schema_version = 1\n").unwrap();
+        assert!(
+            validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Config)).is_err()
+        );
+
+        let err = validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Data))
             .unwrap_err()
             .to_string();
         assert!(err.contains("SKM_DATA_DIR"), "{err}");
         assert!(err.contains("skm-owned"), "{err}");
 
         std::fs::write(paths.data_dir.join(".skm-owned"), "").unwrap();
-        assert!(validate_uninstall_dirs_impl(&paths, [false, true, false]).is_ok());
+        assert!(validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Data)).is_ok());
 
-        std::fs::write(paths.config_dir.join("config.toml"), "schema_version = 1\n").unwrap();
-        assert!(validate_uninstall_dirs_impl(&paths, [true, false, false]).is_ok());
+        std::fs::write(paths.config_dir.join("skm.toml"), "schema_version = 1\n").unwrap();
+        assert!(
+            validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Config)).is_ok()
+        );
 
         std::fs::create_dir_all(paths.cache_dir.join("git")).unwrap();
-        assert!(validate_uninstall_dirs_impl(&paths, [false, false, true]).is_ok());
+        assert!(validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Cache)).is_ok());
+
+        // An empty overridden directory has nothing to lose and is safe to remove.
+        let empty = tempfile::TempDir::new().unwrap();
+        let empty_paths = AppPaths {
+            config_dir: tmp.path().join("config2"),
+            data_dir: tmp.path().join("data2"),
+            cache_dir: empty.path().join("empty-cache"),
+        };
+        std::fs::create_dir_all(&empty_paths.cache_dir).unwrap();
+        assert!(
+            validate_uninstall_dirs_impl(&empty_paths, &overridden(UninstallDirKind::Cache))
+                .is_ok()
+        );
     }
 }

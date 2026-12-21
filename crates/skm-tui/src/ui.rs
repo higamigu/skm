@@ -3939,8 +3939,11 @@ fn render_conflict_guidance(
         );
         let adopt_desc = if is_config {
             "Take ownership in skm and overwrite this entry in the config file with skm's definition; managed on future syncs."
-        } else if matches!(reason, ConflictReason::LocalEditsDetected) {
-            "Overwrite local edits with skm's version (or remove if unstaged) and keep managing this target."
+        } else if matches!(
+            reason,
+            ConflictReason::LocalEditsDetected | ConflictReason::UnreadableManagedCopy
+        ) {
+            "Overwrite local edits (or an unreadable copy) with skm's version (or remove if unstaged) and keep managing this target."
         } else {
             "Take ownership in skm by replacing the existing path with skm's version; managed on future syncs."
         };
