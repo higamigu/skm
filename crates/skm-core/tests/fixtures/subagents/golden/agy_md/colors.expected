@@ -1,0 +1,8 @@
+---
+name: palette
+description: Tests color mapping.
+subagent: true
+mainAgent: false
+---
+# Palette
+Body.

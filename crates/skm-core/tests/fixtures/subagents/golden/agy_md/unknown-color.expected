@@ -1,0 +1,8 @@
+---
+name: unknown-color
+description: Tests unknown color.
+subagent: true
+mainAgent: false
+---
+# Unknown Color
+Body.

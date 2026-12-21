@@ -1,28 +1,27 @@
 use crate::agents::SubagentFormat;
 use crate::discovery::{ParsedSubagent, SubagentFrontmatter};
-use crate::error::{Result, SkmError};
+use crate::error::Result;
 use crate::store::validate_skill_id;
 use serde::{Deserialize, Serialize};
+use toml_edit::DocumentMut;
 
 /// Bumped whenever any renderer output changes, so the next sync re-renders and re-deploys.
 /// Subagent ledger entries store this version in `LedgerEntry.managed_value_json`; Doctor's
 /// stale-render check and the SubagentAdapter both compare against that marker.
 pub const RENDERER_VERSION: u32 = 1;
 
-/// Formats with a renderer implemented in the current release. Formats not yet implemented
-/// (for example Codex/Antigravity before their renderers land) are reported as
-/// `unsupported_format` notices instead of failing a whole sync.
-pub fn is_format_implemented(format: SubagentFormat) -> bool {
-    matches!(
-        format,
-        SubagentFormat::ClaudeMd | SubagentFormat::CursorMd | SubagentFormat::OpencodeMd
-    )
+/// Formats with a renderer implemented in the current release. All five descriptor formats
+/// are implemented; this hook still lets future formats report `unsupported_format` notices
+/// instead of failing a whole sync.
+pub fn is_format_implemented(_format: SubagentFormat) -> bool {
+    true
 }
 
 pub const NOTICE_RESTRICTION_DROPPED: &str = "restriction_dropped";
 pub const NOTICE_MODEL_DROPPED: &str = "model_dropped";
 pub const NOTICE_COLOR_DROPPED: &str = "color_dropped";
 pub const NOTICE_TOOL_UNMAPPED: &str = "tool_unmapped";
+pub const NOTICE_RESERVED_BUILTIN_NAME: &str = "reserved_builtin_name";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderNotice {
@@ -115,12 +114,8 @@ pub fn render(
         SubagentFormat::ClaudeMd => render_claude_md(parsed, id),
         SubagentFormat::CursorMd => render_cursor_md(parsed, id, &mut notices),
         SubagentFormat::OpencodeMd => render_opencode_md(parsed, &mut notices),
-        SubagentFormat::CodexToml | SubagentFormat::AgyMd => {
-            return Err(SkmError::InvalidArgument(format!(
-                "subagent format '{}' is not implemented yet",
-                format.as_str()
-            )));
-        }
+        SubagentFormat::CodexToml => render_codex_toml(parsed, id, &mut notices),
+        SubagentFormat::AgyMd => render_agy_md(parsed, id, &mut notices),
     };
     Ok(RenderedSubagent {
         files: vec![RenderedFile {
@@ -238,6 +233,136 @@ fn render_opencode_md(parsed: &ParsedSubagent, notices: &mut Vec<RenderNotice>) 
         allowed_actions.clear();
     }
     markdown_document(&fields, &parsed.body)
+}
+
+fn render_codex_toml(parsed: &ParsedSubagent, id: &str, notices: &mut Vec<RenderNotice>) -> String {
+    let fm = &parsed.frontmatter;
+    let mut doc = DocumentMut::new();
+    doc["name"] = toml_edit::value(id);
+    doc["description"] = toml_edit::value(fm.description.as_str());
+    doc["developer_instructions"] = toml_edit::value(parsed.body.as_str());
+    match analyze_tool_restriction(fm) {
+        ToolRestriction::Unrestricted => {}
+        ToolRestriction::Restricted { read_only: true } => {
+            doc["sandbox_mode"] = toml_edit::value("read-only");
+        }
+        ToolRestriction::Restricted { read_only: false } => {
+            notices.push(RenderNotice {
+                code: NOTICE_RESTRICTION_DROPPED.into(),
+                message: "codex_toml: Codex cannot express a writable tool allowlist; installed with the parent session's sandbox permissions".into(),
+            });
+        }
+    }
+    if fm.model.is_some() {
+        notices.push(RenderNotice {
+            code: NOTICE_MODEL_DROPPED.into(),
+            message:
+                "codex_toml: model is dropped because Claude model aliases are not Codex models"
+                    .into(),
+        });
+    }
+    doc.to_string()
+}
+
+const AGY_TOOL_ORDER: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "manage_task",
+    "search_web",
+];
+const AGY_RESERVED_BUILTINS: &[&str] =
+    &["default", "self", "research", "browser", "image-generator"];
+
+fn render_agy_md(parsed: &ParsedSubagent, id: &str, notices: &mut Vec<RenderNotice>) -> String {
+    let fm = &parsed.frontmatter;
+    let mut fields = vec![
+        format!("name: {}", yaml_scalar(id)),
+        format!("description: {}", yaml_scalar(&fm.description)),
+        "subagent: true".to_string(),
+        "mainAgent: false".to_string(),
+    ];
+    if let Some(tools) = &fm.tools {
+        let (mapped, unmapped) = map_agy_tools(tools);
+        if mapped.is_empty() {
+            notices.push(RenderNotice {
+                code: NOTICE_RESTRICTION_DROPPED.into(),
+                message: if unmapped.is_empty() {
+                    "agy_md: source has an empty tools allowlist with no Antigravity equivalent; tool restriction dropped".into()
+                } else {
+                    format!(
+                        "agy_md: source tools {} have no Antigravity equivalent; tool restriction dropped",
+                        unmapped.join(", ")
+                    )
+                },
+            });
+        } else {
+            fields.push("tools:".to_string());
+            for tool in mapped {
+                fields.push(format!("  - {tool}"));
+            }
+            if !unmapped.is_empty() {
+                notices.push(RenderNotice {
+                    code: NOTICE_TOOL_UNMAPPED.into(),
+                    message: format!(
+                        "agy_md: dropped unmapped source tool(s): {}",
+                        unmapped.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(model) = &fm.model {
+        notices.push(RenderNotice {
+            code: NOTICE_MODEL_DROPPED.into(),
+            message: format!(
+                "agy_md: model '{model}' is not an Antigravity model tier (inherit, flash, pro); dropped"
+            ),
+        });
+    }
+    if AGY_RESERVED_BUILTINS.contains(&id) {
+        notices.push(RenderNotice {
+            code: NOTICE_RESERVED_BUILTIN_NAME.into(),
+            message: format!(
+                "agy_md: '{id}' matches an Antigravity built-in subagent name and will shadow it"
+            ),
+        });
+    }
+    markdown_document(&fields, &parsed.body)
+}
+
+fn map_agy_tools(tools: &[String]) -> (Vec<&'static str>, Vec<String>) {
+    let mut mapped: Vec<&'static str> = Vec::new();
+    let mut unmapped: Vec<String> = Vec::new();
+    for tool in tools {
+        let targets: &[&str] = match tool.as_str() {
+            "Read" | "Glob" | "Grep" => &["read_file"],
+            "Edit" | "MultiEdit" => &["edit_file"],
+            "Write" => &["write_file"],
+            "Bash" => &["run_command", "manage_task"],
+            "WebSearch" | "WebFetch" => &["search_web"],
+            _ => &[],
+        };
+        if targets.is_empty() {
+            if !unmapped.contains(tool) {
+                unmapped.push(tool.clone());
+            }
+        } else {
+            for target in targets {
+                if !mapped.contains(target) {
+                    mapped.push(target);
+                }
+            }
+        }
+    }
+    mapped.sort_by_key(|tool| {
+        AGY_TOOL_ORDER
+            .iter()
+            .position(|item| item == tool)
+            .unwrap_or(usize::MAX)
+    });
+    (mapped, unmapped)
 }
 
 fn map_opencode_actions(tools: &[String]) -> (Vec<&'static str>, Vec<String>) {
@@ -394,6 +519,9 @@ mod tests {
             "body-frontmatter" => "frontmatter-body",
             "special-description" => "special-description",
             "unmapped-tool" => "unmapped-tool",
+            "all-unmapped" => "all-unmapped",
+            "model-color" => "model-color",
+            "codex-escape" => "codex-escape",
             other => panic!("unknown fixture {other}"),
         }
     }
@@ -403,7 +531,10 @@ mod tests {
             let id = case_id(name);
             let rendered = render(&fixture(name), id, format).unwrap();
             assert_eq!(rendered.files.len(), 1, "{format:?}/{name}");
-            assert_eq!(rendered.files[0].file_name, format!("{id}.md"));
+            assert_eq!(
+                rendered.files[0].file_name,
+                format!("{id}.{}", format_extension(format))
+            );
             assert_eq!(
                 rendered.files[0].contents,
                 golden(format, name),
@@ -476,11 +607,99 @@ mod tests {
     }
 
     #[test]
+    fn renders_codex_toml_goldens_and_notices() {
+        assert_format_goldens(
+            SubagentFormat::CodexToml,
+            &[
+                ("unrestricted", &[]),
+                ("read-only", &[]),
+                ("restricted-writable", &["restriction_dropped"]),
+                ("colors", &[]),
+                ("hex-color", &[]),
+                ("unknown-color", &[]),
+                ("model", &["model_dropped"]),
+                ("body-frontmatter", &[]),
+                ("special-description", &[]),
+                ("unmapped-tool", &[]),
+                ("all-unmapped", &[]),
+                ("model-color", &["model_dropped"]),
+                ("codex-escape", &[]),
+            ],
+        );
+    }
+
+    #[test]
+    fn codex_toml_output_round_trips_through_toml_parser() {
+        for (name, _) in [
+            ("unrestricted", ()),
+            ("read-only", ()),
+            ("restricted-writable", ()),
+            ("body-frontmatter", ()),
+            ("special-description", ()),
+            ("codex-escape", ()),
+        ] {
+            let parsed = fixture(name);
+            let id = case_id(name);
+            let rendered = render(&parsed, id, SubagentFormat::CodexToml).unwrap();
+            let doc: toml::Value = toml::from_str(&rendered.files[0].contents)
+                .unwrap_or_else(|e| panic!("{name} did not parse: {e}"));
+            assert_eq!(doc["name"].as_str(), Some(id), "{name}");
+            assert_eq!(
+                doc["description"].as_str(),
+                Some(parsed.frontmatter.description.as_str()),
+                "{name}"
+            );
+            assert_eq!(
+                doc["developer_instructions"].as_str(),
+                Some(parsed.body.as_str()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_agy_md_goldens_and_reserved_builtin_notice() {
+        assert_format_goldens(
+            SubagentFormat::AgyMd,
+            &[
+                ("unrestricted", &[]),
+                ("read-only", &[]),
+                ("restricted-writable", &[]),
+                ("colors", &[]),
+                ("hex-color", &[]),
+                ("unknown-color", &[]),
+                ("model", &["model_dropped"]),
+                ("body-frontmatter", &[]),
+                ("special-description", &[]),
+                ("unmapped-tool", &["tool_unmapped"]),
+                ("all-unmapped", &["restriction_dropped"]),
+                ("model-color", &["model_dropped"]),
+                ("codex-escape", &[]),
+            ],
+        );
+        let parsed = fixture("unrestricted");
+        let reserved = render(&parsed, "research", SubagentFormat::AgyMd).unwrap();
+        assert_eq!(
+            reserved.files[0].contents,
+            golden(SubagentFormat::AgyMd, "reserved-builtin")
+        );
+        assert_eq!(
+            reserved
+                .notices
+                .iter()
+                .map(|notice| notice.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reserved_builtin_name"]
+        );
+    }
+
+    #[test]
     fn render_rejects_invalid_id() {
         let parsed = fixture("unrestricted");
         assert!(render(&parsed, "../evil", SubagentFormat::ClaudeMd).is_err());
-        assert!(!is_format_implemented(SubagentFormat::CodexToml));
-        assert!(is_format_implemented(SubagentFormat::ClaudeMd));
+        for format in SubagentFormat::ALL {
+            assert!(is_format_implemented(format));
+        }
     }
 
     #[test]

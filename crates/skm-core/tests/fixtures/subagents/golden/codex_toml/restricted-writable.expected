@@ -1,0 +1,6 @@
+name = "implementer"
+description = "Implements focused fixes."
+developer_instructions = """
+# Implementer
+Make the smallest correct change.
+"""

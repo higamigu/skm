@@ -1,0 +1,8 @@
+---
+name: model-persona
+description: Tests model handling.
+subagent: true
+mainAgent: false
+---
+# Model Persona
+Body.
