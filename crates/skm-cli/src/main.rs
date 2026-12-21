@@ -5038,12 +5038,9 @@ fn confirm_new_recipe_installs(
                 entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
             })
             .collect();
-        let legacy_hash = skm_core::adapters::mcp::hash_json_value(&serde_json::json!({
-            "recipe_id": recipe_id,
-            "binary": binary,
-            "install_cmd": command,
-            "scope": scope,
-        }));
+        let legacy_hash = skm_core::adapters::hooks::recipe_content_hash_parts(
+            recipe_id, binary, command, scope, None,
+        );
         if recipe_install_is_recorded(
             &entries,
             hook_id,
