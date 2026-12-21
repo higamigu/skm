@@ -563,6 +563,7 @@ pub struct App {
     pub selected_hook_agent: usize,
     pub selected_recipe: usize,
     pub selected_recipe_agent: usize,
+    local_recipe_ids: HashSet<String>,
     pub preview_visible: bool,
     pub preview_scroll: u16,
     pub(crate) preview_max_scroll: Cell<u16>,
@@ -690,6 +691,7 @@ impl App {
             selected_hook_agent: 0,
             selected_recipe: 0,
             selected_recipe_agent: 0,
+            local_recipe_ids: HashSet::new(),
             preview_visible: config.tui.preview_pane,
             preview_scroll: 0,
             preview_max_scroll: Cell::new(0),
@@ -1278,6 +1280,7 @@ impl App {
             self.last_recipe_outputs.clear();
         }
         self.scope = payload.scope;
+        self.refresh_local_recipe_ids();
         self.status = Some(payload.status);
         self.all_agents = payload.all_agents;
         self.refresh_discover_presets();
@@ -2452,33 +2455,34 @@ impl App {
         items
     }
 
+    fn refresh_local_recipe_ids(&mut self) {
+        self.local_recipe_ids.clear();
+        let Some(path) = self.local_manifest_path() else {
+            return;
+        };
+        let Ok(manifest) = Manifest::load(&path) else {
+            return;
+        };
+        for (id, spec) in &manifest.recipes {
+            self.local_recipe_ids.insert(id.clone());
+            if let Some(recipe) = &spec.recipe {
+                self.local_recipe_ids.insert(recipe.clone());
+            }
+        }
+        for (id, spec) in &manifest.hooks {
+            if !matches!(spec.resolved_kind(), Some(HookKind::Command)) {
+                self.local_recipe_ids.insert(id.clone());
+                if let Some(recipe) = &spec.recipe {
+                    self.local_recipe_ids.insert(recipe.clone());
+                }
+            }
+        }
+    }
+
     pub fn recipe_items(&self) -> Vec<HookListItem> {
         let mut items = Vec::new();
         let mut configured_recipe_ids: HashSet<String> = HashSet::new();
         let mut configured_ids: HashSet<String> = HashSet::new();
-        let mut declared_ids: HashSet<String> = HashSet::new();
-        for path in [self.base_manifest_path(), self.local_manifest_path()]
-            .into_iter()
-            .flatten()
-        {
-            if let Ok(manifest) = Manifest::load(&path) {
-                for (id, spec) in &manifest.recipes {
-                    declared_ids.insert(id.clone());
-                    if let Some(recipe) = &spec.recipe {
-                        declared_ids.insert(recipe.clone());
-                    }
-                }
-                for (id, spec) in &manifest.hooks {
-                    if matches!(spec.resolved_kind(), Some(HookKind::Recipe)) {
-                        declared_ids.insert(id.clone());
-                        if let Some(recipe) = &spec.recipe {
-                            declared_ids.insert(recipe.clone());
-                        }
-                    }
-                }
-            }
-        }
-
         if let Some(status) = &self.status {
             for row in status.recipe_rows.iter().chain(
                 status
@@ -2544,7 +2548,7 @@ impl App {
             for recipe in &status.recipes {
                 if !configured_recipe_ids.contains(&recipe.descriptor.id)
                     && !configured_ids.contains(&recipe.descriptor.id)
-                    && !declared_ids.contains(&recipe.descriptor.id)
+                    && !self.local_recipe_ids.contains(&recipe.descriptor.id)
                 {
                     let staged_uninstall = uninstalling_recipes.contains(&recipe.descriptor.id);
                     items.push(HookListItem::AvailableRecipe {
