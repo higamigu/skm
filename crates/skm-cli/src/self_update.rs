@@ -125,6 +125,17 @@ fn package_manager_hint(path: &Path) -> Option<&'static str> {
     }
 }
 
+#[cfg(windows)]
+fn cleanup_stale_old_binary(current: &Path) {
+    if let Some(name) = current.file_name().and_then(|n| n.to_str()) {
+        let old = current.with_file_name(format!("{name}.old"));
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+#[cfg(not(windows))]
+fn cleanup_stale_old_binary(_current: &Path) {}
+
 async fn fetch_latest_version(client: &reqwest::Client, repo: &str) -> Result<String> {
     let url = format!("{}/repos/{repo}/releases/latest", api_base());
     let resp = client
@@ -319,7 +330,9 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         return Ok(0);
     }
     let current_exe = std::env::current_exe()?;
-    if let Some(manager) = package_manager_hint(&current_exe) {
+    cleanup_stale_old_binary(&current_exe);
+    let resolved_exe = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
+    if let Some(manager) = package_manager_hint(&resolved_exe) {
         return Err(SkmError::InvalidArgument(format!(
             "skm at {} appears to be managed by {manager}; update it with {manager} instead of `skm self-update`.",
             current_exe.display()
