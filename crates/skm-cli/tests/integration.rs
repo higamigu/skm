@@ -2685,6 +2685,96 @@ agents = ["claude"]
 }
 
 #[test]
+fn doctor_restores_corrupt_ledger_backup_and_flags_tracked_deployments() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    assert!(env.skm(ws.path(), &["sync"]).status.success());
+    let ledger_path = env.data_dir.join("state.json");
+    let backup_path = env.data_dir.join("state.json.bak");
+    std::fs::copy(&ledger_path, &backup_path).unwrap();
+
+    // Tracked deployment is reported by doctor.
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "-f", ".claude/skills/demo"])
+            .current_dir(ws.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["commit", "-m", "track deployment"])
+            .current_dir(ws.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let doc = env.skm(ws.path(), &["doctor", "--json"]);
+    assert_eq!(doc.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "tracked_deployment"),
+        "{report}"
+    );
+
+    // Corrupt ledger is detected and restored from backup with --fix.
+    std::fs::write(&ledger_path, "{not json").unwrap();
+    let corrupt = env.skm(ws.path(), &["doctor", "--json"]);
+    assert_eq!(corrupt.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&corrupt.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "corrupt_ledger"),
+        "{report}"
+    );
+    let fixed = env.skm(ws.path(), &["doctor", "--fix"]);
+    assert!(
+        matches!(fixed.status.code(), Some(0) | Some(2)),
+        "stderr: {}",
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    let restored = std::fs::read_to_string(&ledger_path).unwrap();
+    assert!(restored.contains("demo"), "{restored}");
+}
+
+#[test]
 fn agy_global_deploys_managed_copy_while_other_agents_symlink() {
     let env = TestEnv::new();
     env.write_config(
