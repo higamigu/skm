@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, 
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     ConflictKey, ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus,
+    PresetHookPreview, PresetMcpPreview,
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{HookKind, McpTransport};
@@ -4615,11 +4616,17 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
     let Some(pending) = &app.pending_install else {
         return;
     };
-    let has_warnings = pending.previews.iter().any(|p| p.has_blocking_risks());
+    let has_warnings = pending.previews.iter().any(|p| p.has_blocking_risks())
+        || pending
+            .preset_preview
+            .as_ref()
+            .is_some_and(|p| p.has_blocking_risks());
     let rect = centered_rect(80, 78, area);
     frame.render_widget(Clear, rect);
     let title = if has_warnings {
         " Review Security Warnings & Confirm Install "
+    } else if pending.preset_preview.is_some() {
+        " Confirm Preset Install "
     } else {
         " Confirm Skill Install "
     };
@@ -4657,6 +4664,37 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(""),
     ];
+
+    if let Some(preset) = &pending.preset_preview {
+        let id = sanitize_remote_text(&preset.preset_id);
+        let title = match preset
+            .name
+            .as_deref()
+            .map(sanitize_remote_text)
+            .filter(|n| !n.is_empty() && n != &id)
+        {
+            Some(name) => format!("{name} ({id})"),
+            None => id,
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Preset: ", Style::default().fg(Color::Gray)),
+            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        ]));
+        let short_commit: String = preset.resolved_commit.chars().take(10).collect();
+        let mut src_txt = format!("  Source: {}", sanitize_remote_text(&preset.source));
+        if let Some(r) = &preset.ref_name {
+            src_txt.push_str(&format!("  ref: {}", sanitize_remote_text(r)));
+        }
+        if !preset.path.is_empty() {
+            src_txt.push_str(&format!("  path: {}", sanitize_remote_text(&preset.path)));
+        }
+        src_txt.push_str(&format!("  @{short_commit}"));
+        lines.push(Line::from(Span::styled(
+            src_txt,
+            Style::default().fg(Color::Gray),
+        )));
+        lines.push(Line::from(""));
+    }
 
     for preview in &pending.previews {
         let clean_id = sanitize_remote_text(&preview.skill_id);
@@ -4783,6 +4821,29 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(""));
     }
 
+    if let Some(preset) = &pending.preset_preview {
+        if !preset.hooks.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("Hooks ({}):", preset.hooks.len()),
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            for hook in &preset.hooks {
+                push_preset_hook_preview_lines(&mut lines, hook);
+            }
+            lines.push(Line::from(""));
+        }
+        if !preset.mcp.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("MCP servers ({}):", preset.mcp.len()),
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            for server in &preset.mcp {
+                push_preset_mcp_preview_lines(&mut lines, server);
+            }
+            lines.push(Line::from(""));
+        }
+    }
+
     let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
     let content_width = chunks[0].width.max(1);
     let visible_height = chunks[0].height as usize;
@@ -4809,6 +4870,144 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
         ))),
         chunks[1],
     );
+}
+
+fn push_preset_risk_lines(
+    lines: &mut Vec<Line<'static>>,
+    risks: &[skm_core::security::RiskFinding],
+) {
+    use skm_core::registry::sanitize_remote_text;
+    use skm_core::security::RiskSeverity;
+
+    for risk in risks {
+        let (badge, color) = match risk.severity {
+            RiskSeverity::High => ("[HIGH]", Color::Red),
+            RiskSeverity::Medium => ("[WARN]", Color::Yellow),
+            RiskSeverity::Info => ("[INFO]", Color::DarkGray),
+        };
+        let loc = match risk.line {
+            Some(l) => format!("{}:{l}", sanitize_remote_text(&risk.file)),
+            None => sanitize_remote_text(&risk.file),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {badge} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{} ({loc}): {}",
+                    risk.category.label(),
+                    sanitize_remote_text(&risk.summary)
+                ),
+                Style::default().fg(color),
+            ),
+        ]));
+        if let Some(snip) = &risk.snippet {
+            lines.push(Line::from(Span::styled(
+                format!("    {}", sanitize_remote_text(snip)),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+}
+
+fn push_preset_hook_preview_lines(lines: &mut Vec<Line<'static>>, hook: &PresetHookPreview) {
+    use skm_core::registry::sanitize_remote_text;
+
+    let kind = hook.kind.map(|k| k.as_str()).unwrap_or("invalid");
+    lines.push(Line::from(Span::styled(
+        format!("  {} [{kind}]", sanitize_remote_text(&hook.hook_id)),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    if let Some(recipe) = &hook.recipe_id {
+        lines.push(Line::from(Span::styled(
+            format!("    Recipe: {}", sanitize_remote_text(recipe)),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if let Some(binary) = &hook.binary {
+        lines.push(Line::from(Span::styled(
+            format!("    Program: {}", sanitize_remote_text(binary)),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if !hook.install_cmd.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    Install command: {}",
+                sanitize_remote_text(&hook.install_cmd.join(" "))
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if let Some(event) = hook.event {
+        let matcher = hook
+            .matcher
+            .as_deref()
+            .map(sanitize_remote_text)
+            .map(|m| format!("  matcher: {m}"))
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!("    Event: {}{matcher}", event.as_str()),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if let Some(command) = &hook.command {
+        lines.push(Line::from(Span::styled(
+            format!("    Command: {}", sanitize_remote_text(command)),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    push_preset_risk_lines(lines, &hook.risks);
+}
+
+fn push_preset_mcp_preview_lines(lines: &mut Vec<Line<'static>>, server: &PresetMcpPreview) {
+    use skm_core::registry::sanitize_remote_text;
+
+    lines.push(Line::from(Span::styled(
+        format!(
+            "  {} [{}]",
+            sanitize_remote_text(&server.mcp_id),
+            server.transport.as_str()
+        ),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    let cmdline = skm_core::adapters::mcp::redact_mcp_command_line(
+        server.command.as_deref(),
+        Some(server.args.as_slice()),
+    );
+    if !cmdline.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("    Command: {}", sanitize_remote_text(&cmdline)),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if let Some(url) = &server.url {
+        lines.push(Line::from(Span::styled(
+            format!("    URL: {}", sanitize_remote_text(url)),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if !server.env_vars.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    Env vars: {}",
+                sanitize_remote_text(&server.env_vars.join(", "))
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if !server.headers.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    Headers: {}",
+                sanitize_remote_text(&server.headers.join(", "))
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    push_preset_risk_lines(lines, &server.risks);
 }
 
 fn collect_recipe_touches_for_scope(
@@ -4928,6 +5127,24 @@ fn render_update_review_modal(frame: &mut Frame, app: &App, area: Rect) {
                 format!("  Skills:  {skills_txt}"),
                 Style::default().fg(Color::Gray),
             )));
+        }
+        if !diff.preset_hooks.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  Hooks changed ({}):", diff.preset_hooks.len()),
+                Style::default().fg(Color::Gray),
+            )));
+            for hook in &diff.preset_hooks {
+                push_preset_hook_preview_lines(&mut lines, hook);
+            }
+        }
+        if !diff.preset_mcp.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  MCP servers changed ({}):", diff.preset_mcp.len()),
+                Style::default().fg(Color::Gray),
+            )));
+            for server in &diff.preset_mcp {
+                push_preset_mcp_preview_lines(&mut lines, server);
+            }
         }
         match &diff.compare_url {
             Some(url) => lines.push(Line::from(Span::styled(

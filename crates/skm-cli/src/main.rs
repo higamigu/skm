@@ -9,8 +9,8 @@ use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_roo
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill, Engine, HookCellStatus,
-    InitProjectPreview, McpCellStatus, SkillAgentUpdate, SkillInspection, SyncOptions,
-    SyncProgress, detect_uninitialized_project_dir,
+    InitProjectPreview, McpCellStatus, PresetAddPreview, PresetHookPreview, PresetMcpPreview,
+    SkillAgentUpdate, SkillInspection, SyncOptions, SyncProgress, detect_uninitialized_project_dir,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::import::{
@@ -1372,20 +1372,13 @@ async fn run_add_command(
             "Previewing preset '{preset_id}' from {}...",
             shorten_source(&preset_spec.source)
         ));
-        let previews = engine.preview_preset_add(scope, ws, &preset_id, &preset_spec)?;
+        let plan = engine.plan_preset_add(scope, ws, &preset_id, &preset_spec, local)?;
         progress.clear();
-        if !confirm_skill_install(
-            &previews,
-            &scope_label,
-            interactive,
-            yes,
-            false,
-            previews.len() > 1,
-        )? {
+        if !confirm_preset_install(plan.preview(), &scope_label, interactive, yes)? {
             println!("Cancelled.");
             return Ok(0);
         }
-        engine.add_preset(scope, ws, &preset_id, &preset_spec, local)?;
+        engine.apply_preset_add_plan(&plan)?;
         println!(
             "{} preset '{}' to {} ({})",
             ansi.green("Added"),
@@ -4081,6 +4074,257 @@ fn format_install_previews(
     out
 }
 
+fn append_risk_findings(
+    out: &mut String,
+    risks: &[skm_core::security::RiskFinding],
+    ansi: &Ansi,
+    indent: &str,
+) {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    if risks.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{indent}{}",
+        ansi.yellow(&format!("Security warnings ({}):", risks.len()))
+    );
+    for risk in risks {
+        let badge = match risk.severity {
+            RiskSeverity::High => ansi.red("[HIGH]"),
+            RiskSeverity::Medium => ansi.yellow("[WARN]"),
+            RiskSeverity::Info => ansi.dim("[INFO]"),
+        };
+        let loc = match risk.line {
+            Some(l) => format!("{}:{l}", sanitize_remote_text(&risk.file)),
+            None => sanitize_remote_text(&risk.file),
+        };
+        let _ = writeln!(
+            out,
+            "{indent}  {badge} {} ({loc}): {}",
+            risk.category.label(),
+            sanitize_remote_text(&risk.summary)
+        );
+        if let Some(snip) = &risk.snippet {
+            let _ = writeln!(out, "{indent}    {}", ansi.dim(&sanitize_remote_text(snip)));
+        }
+    }
+}
+
+fn format_preset_hook_entry(h: &PresetHookPreview, ansi: &Ansi, indent: &str) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let kind = h.kind.map(|k| k.as_str()).unwrap_or("invalid");
+    let _ = writeln!(
+        out,
+        "{indent}{} [{kind}]",
+        ansi.bold(&sanitize_remote_text(&h.hook_id))
+    );
+    let detail = format!("{indent}  ");
+    if let Some(recipe) = &h.recipe_id {
+        let _ = writeln!(out, "{detail}Recipe: {}", sanitize_remote_text(recipe));
+    }
+    if let Some(binary) = &h.binary {
+        let _ = writeln!(out, "{detail}Program: {}", sanitize_remote_text(binary));
+    }
+    if !h.install_cmd.is_empty() {
+        let _ = writeln!(
+            out,
+            "{detail}Install command: {}",
+            sanitize_remote_text(&h.install_cmd.join(" "))
+        );
+    }
+    if let Some(event) = h.event {
+        let matcher = h
+            .matcher
+            .as_deref()
+            .map(sanitize_remote_text)
+            .map(|m| format!("  matcher: {m}"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "{detail}Event: {}{matcher}", event.as_str());
+    }
+    if let Some(command) = &h.command {
+        let _ = writeln!(out, "{detail}Command: {}", sanitize_remote_text(command));
+    }
+    append_risk_findings(&mut out, &h.risks, ansi, &detail);
+    out
+}
+
+fn format_preset_mcp_entry(m: &PresetMcpPreview, ansi: &Ansi, indent: &str) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{indent}{} [{}]",
+        ansi.bold(&sanitize_remote_text(&m.mcp_id)),
+        m.transport.as_str()
+    );
+    let detail = format!("{indent}  ");
+    let cmdline = redact_mcp_command_line(m.command.as_deref(), Some(m.args.as_slice()));
+    if !cmdline.is_empty() {
+        let _ = writeln!(out, "{detail}Command: {}", sanitize_remote_text(&cmdline));
+    }
+    if let Some(url) = &m.url {
+        let _ = writeln!(out, "{detail}URL: {}", sanitize_remote_text(url));
+    }
+    if !m.env_vars.is_empty() {
+        let _ = writeln!(
+            out,
+            "{detail}Env vars: {}",
+            sanitize_remote_text(&m.env_vars.join(", "))
+        );
+    }
+    if !m.headers.is_empty() {
+        let _ = writeln!(
+            out,
+            "{detail}Headers: {}",
+            sanitize_remote_text(&m.headers.join(", "))
+        );
+    }
+    append_risk_findings(&mut out, &m.risks, ansi, &detail);
+    out
+}
+
+fn format_preset_add_preview(preview: &PresetAddPreview, scope_label: &str, ansi: &Ansi) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let id = sanitize_remote_text(&preview.preset_id);
+    let title = match preview
+        .name
+        .as_deref()
+        .map(sanitize_remote_text)
+        .filter(|n| !n.is_empty() && n != &id)
+    {
+        Some(name) => format!("{name} ({id})"),
+        None => id,
+    };
+    let _ = writeln!(
+        out,
+        "{} {} → {scope_label}:",
+        ansi.bold("Preset preview"),
+        ansi.bold(&title)
+    );
+    let short_commit: String = preview.resolved_commit.chars().take(10).collect();
+    let mut src_parts = vec![format!("source: {}", sanitize_remote_text(&preview.source))];
+    if let Some(r) = &preview.ref_name {
+        src_parts.push(format!("ref: {}", sanitize_remote_text(r)));
+    }
+    src_parts.push(format!("path: {}", sanitize_remote_text(&preview.path)));
+    src_parts.push(format!("commit: {}", sanitize_remote_text(&short_commit)));
+    let _ = writeln!(out, "  {}", src_parts.join("  "));
+
+    if !preview.skills.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            format_install_previews(&preview.skills, scope_label, ansi)
+        );
+    }
+    if !preview.hooks.is_empty() {
+        let _ = writeln!(out, "\n  {} ({}):", ansi.bold("Hooks"), preview.hooks.len());
+        for hook in &preview.hooks {
+            out.push_str(&format_preset_hook_entry(hook, ansi, "    "));
+        }
+    }
+    if !preview.mcp.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n  {} ({}):",
+            ansi.bold("MCP servers"),
+            preview.mcp.len()
+        );
+        for server in &preview.mcp {
+            out.push_str(&format_preset_mcp_entry(server, ansi, "    "));
+        }
+    }
+    out
+}
+
+fn evaluate_preset_consent(
+    preview: &PresetAddPreview,
+    interactive: bool,
+    yes: bool,
+) -> InstallConsentDecision {
+    if preview.artifact_count() == 0 {
+        return InstallConsentDecision::Proceed {
+            show_preview: false,
+        };
+    }
+    let blocking_risk_count = preview.blocking_risk_count();
+    let has_blocking_risks = blocking_risk_count > 0;
+    let is_bulk = preview.skills.len() > 1;
+    let needs_consent = !yes && (interactive || has_blocking_risks || is_bulk);
+    if !needs_consent {
+        return InstallConsentDecision::Proceed {
+            show_preview: has_blocking_risks,
+        };
+    }
+    if interactive {
+        return InstallConsentDecision::PromptInteractive { has_blocking_risks };
+    }
+    let mut reasons = Vec::new();
+    if has_blocking_risks {
+        reasons.push(format!(
+            "preset content triggered {blocking_risk_count} security warning(s) (review the preview above and re-run with `--yes` to install)"
+        ));
+    }
+    if is_bulk {
+        reasons.push(format!(
+            "bulk preset install adds {} skills at once (pass `--yes` or select specific skills with `-s <skill>`)",
+            preview.skills.len()
+        ));
+    }
+    InstallConsentDecision::RequireYes(format!(
+        "confirmation required before installing: {}",
+        reasons.join("; ")
+    ))
+}
+
+fn confirm_preset_install(
+    preview: &PresetAddPreview,
+    scope_label: &str,
+    interactive: bool,
+    yes: bool,
+) -> Result<bool> {
+    match evaluate_preset_consent(preview, interactive, yes) {
+        InstallConsentDecision::Proceed { show_preview } => {
+            if show_preview {
+                let ansi = Ansi::stderr();
+                eprint!("{}", format_preset_add_preview(preview, scope_label, &ansi));
+            }
+            Ok(true)
+        }
+        InstallConsentDecision::RequireYes(msg) => {
+            let ansi = Ansi::stderr();
+            eprint!("{}", format_preset_add_preview(preview, scope_label, &ansi));
+            Err(SkmError::InvalidArgument(msg))
+        }
+        InstallConsentDecision::PromptInteractive { has_blocking_risks } => {
+            let ansi = Ansi::stderr();
+            eprint!("{}", format_preset_add_preview(preview, scope_label, &ansi));
+            let prompt = if has_blocking_risks {
+                "Review the warnings above. Install anyway? [y/N]: "
+            } else {
+                "Install? [y/N]: "
+            };
+            eprint!("\n{prompt}");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let answer = line.trim().to_ascii_lowercase();
+            Ok(answer == "y" || answer == "yes")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InstallConsentDecision {
     Proceed { show_preview: bool },
@@ -4201,15 +4445,7 @@ fn evaluate_update_consent(
     if diffs.is_empty() || yes {
         return UpdateConsentDecision::Proceed;
     }
-    let blocking_count: usize = diffs
-        .iter()
-        .map(|d| {
-            d.risks
-                .iter()
-                .filter(|r| matches!(r.severity, RiskSeverity::High | RiskSeverity::Medium))
-                .count()
-        })
-        .sum();
+    let blocking_count: usize = diffs.iter().map(|d| d.blocking_risk_count()).sum();
     let has_blocking_risks = blocking_count > 0;
     if interactive {
         UpdateConsentDecision::PromptInteractive { has_blocking_risks }
@@ -4267,6 +4503,28 @@ fn format_update_diffs(diffs: &[skm_core::engine::SkillUpdateDiff], ansi: &Ansi)
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(out, "  Skills:   {skills_str}");
+        }
+        if !d.preset_hooks.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {} ({}):",
+                ansi.bold("Hooks changed"),
+                d.preset_hooks.len()
+            );
+            for hook in &d.preset_hooks {
+                out.push_str(&format_preset_hook_entry(hook, ansi, "    "));
+            }
+        }
+        if !d.preset_mcp.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {} ({}):",
+                ansi.bold("MCP servers changed"),
+                d.preset_mcp.len()
+            );
+            for server in &d.preset_mcp {
+                out.push_str(&format_preset_mcp_entry(server, ansi, "    "));
+            }
         }
         match &d.compare_url {
             Some(url) => {
@@ -6545,6 +6803,8 @@ mod tests {
             risks_truncated: 0,
             is_preset: false,
             preset_skills: Vec::new(),
+            preset_hooks: Vec::new(),
+            preset_mcp: Vec::new(),
             recovery_note: "Recovery: pin ref in skm.toml.".into(),
         };
 

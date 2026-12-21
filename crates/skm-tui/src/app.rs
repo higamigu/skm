@@ -16,7 +16,7 @@ use skm_core::import::ImportPreview;
 use skm_core::ledger::{ArtifactKind, LedgerScope};
 use skm_core::manifest::{
     AgentSelection, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
-    PresetSpec, remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
+    remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
     set_hook_agents_in_manifest, set_hook_enabled_in_manifest, set_mcp_agents_in_manifest,
     set_mcp_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
     upsert_hook_in_manifest, upsert_mcp_in_manifest,
@@ -173,8 +173,7 @@ pub enum PendingInstallAction {
         plan: Box<skm_core::engine::SkillAddPlan>,
     },
     Preset {
-        preset_id: String,
-        spec: PresetSpec,
+        plan: Box<skm_core::engine::PresetAddPlan>,
     },
 }
 
@@ -184,6 +183,8 @@ pub struct PendingInstall {
     pub scope: LedgerScope,
     pub action: PendingInstallAction,
     pub previews: Vec<skm_core::security::SkillInstallPreview>,
+    /// Preset provenance plus hook/MCP previews when confirming a preset add.
+    pub preset_preview: Option<skm_core::engine::PresetAddPreview>,
     pub scroll: u16,
     pub max_scroll: Cell<Option<u16>>,
     pub page_height: Cell<u16>,
@@ -1855,23 +1856,21 @@ impl App {
                         plan,
                     },
                     previews,
+                    preset_preview: None,
                     scroll: 0,
                     max_scroll: Cell::new(None),
                     page_height: Cell::new(10),
                 });
                 self.modal = Some(ModalState::InstallConfirm);
             }
-            crate::worker::AddError::ConfirmPreset {
-                scope,
-                preset_id,
-                spec,
-                previews,
-            } => {
+            crate::worker::AddError::ConfirmPreset { scope, plan } => {
+                let preview = plan.preview().clone();
                 self.source_picker = None;
                 self.pending_install = Some(PendingInstall {
                     scope,
-                    action: PendingInstallAction::Preset { preset_id, spec },
-                    previews,
+                    action: PendingInstallAction::Preset { plan },
+                    previews: preview.skills.clone(),
+                    preset_preview: Some(preview),
                     scroll: 0,
                     max_scroll: Cell::new(None),
                     page_height: Cell::new(10),
@@ -1905,13 +1904,12 @@ impl App {
                 workspace_root: self.workspace_root.clone(),
                 plan,
             }),
-            PendingInstallAction::Preset { preset_id, spec } => {
+            PendingInstallAction::Preset { plan } => {
                 self.commands.push_back(Command::ConfirmAddPreset {
                     request_id: id,
                     scope: pending.scope,
                     workspace_root: self.workspace_root.clone(),
-                    preset_id,
-                    spec,
+                    plan,
                 });
             }
         }
