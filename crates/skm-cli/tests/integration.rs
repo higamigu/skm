@@ -9060,7 +9060,9 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
     let out = env.skm(ws.path(), &["subagents", "list", "--json"]);
     assert!(out.status.success());
     let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let listed_reports = listed.as_array().unwrap();
+    assert_eq!(listed_reports.len(), 1);
+    assert_eq!(listed_reports[0]["subagents"].as_array().unwrap().len(), 2);
     let out = env.skm(ws.path(), &["subagents", "list"]);
     let listed_human = String::from_utf8_lossy(&out.stdout);
     assert!(
