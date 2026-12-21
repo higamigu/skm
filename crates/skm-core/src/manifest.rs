@@ -411,6 +411,9 @@ pub struct ResolvedSkillEntry {
     pub agents: AgentSelection,
     pub from_preset: Option<String>,
     pub is_local_override: bool,
+    /// True when this skill's source/revision originates from `skm.local.toml` (so its
+    /// reviewed commit/hash is tracked in the local lockfile instead of the shared lockfile).
+    pub is_local_origin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -561,6 +564,7 @@ fn resolve_manifest_with_disabled(
                     spec: spec.clone(),
                     from_preset: Some(preset_id.clone()),
                     is_local_override: false,
+                    is_local_origin: false,
                 },
             );
         }
@@ -697,6 +701,10 @@ fn apply_skill_overlay(
     overlay: &SkillSpec,
     is_local: bool,
 ) {
+    let overlay_has_origin = overlay.source.is_some()
+        || overlay.subpath.is_some()
+        || overlay.ref_name.is_some()
+        || overlay.path.is_some();
     if let Some(existing) = merged.get_mut(skill_id) {
         if overlay.source.is_some() {
             existing.spec.source = overlay.source.clone();
@@ -723,6 +731,9 @@ fn apply_skill_overlay(
         if overlay.registry.is_some() {
             existing.spec.registry = overlay.registry.clone();
         }
+        if overlay_has_origin {
+            existing.is_local_origin = is_local;
+        }
         if is_local {
             existing.is_local_override = true;
         }
@@ -735,6 +746,7 @@ fn apply_skill_overlay(
                 spec: overlay.clone(),
                 from_preset: None,
                 is_local_override: is_local,
+                is_local_origin: is_local,
             },
         );
     }
