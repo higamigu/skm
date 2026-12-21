@@ -389,6 +389,67 @@ fn replace_binary(current: &Path, new_bin: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_gh_attestation_verify(
+    gh: &Path,
+    archive: &Path,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    let mut cmd = Command::new(gh);
+    cmd.args(["attestation", "verify", "--repo", repo, "--"])
+        .arg(archive);
+    if let Some(token) = token {
+        cmd.env("GH_TOKEN", token);
+    }
+    let output = cmd.output().map_err(|e| {
+        SkmError::Other(anyhow::anyhow!(
+            "failed to run `gh attestation verify`: {e}"
+        ))
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or("gh attestation verify failed");
+    Err(SkmError::Other(anyhow::anyhow!(
+        "GitHub artifact attestation verification failed for {}: {detail}. Ensure `gh` is authenticated (`gh auth login`) or GITHUB_TOKEN/GH_TOKEN is set.",
+        archive.display()
+    )))
+}
+
+fn verify_release_artifact_attestation(
+    archive: &Path,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    let asset = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("release artifact");
+    if github_base() != "https://github.com" || api_base() != "https://api.github.com" {
+        eprintln!(
+            "Warning: skipping GitHub artifact attestation verification for {asset} (non-default release host). Checksum verification was still attempted."
+        );
+        return Ok(());
+    }
+    let gh = match which::which("gh") {
+        Ok(path) => path,
+        Err(_) => {
+            eprintln!(
+                "Warning: GitHub CLI (`gh`) not found; skipping GitHub artifact attestation verification for {asset}. Install `gh` to verify release build provenance (checksum verification was still attempted)."
+            );
+            return Ok(());
+        }
+    };
+    run_gh_attestation_verify(&gh, archive, repo, token)?;
+    println!("Verified GitHub artifact attestation for {asset}");
+    Ok(())
+}
+
 pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32> {
     let current = env!("CARGO_PKG_VERSION");
     let repo = repo();
@@ -502,6 +563,8 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
     } else {
         eprintln!("Warning: SHA256SUMS not available; skipping checksum verification.");
     }
+
+    verify_release_artifact_attestation(&archive, &repo, token.as_deref())?;
 
     extract_archive(&archive, tmp.path())?;
     let binary_name = if cfg!(windows) { "skm.exe" } else { "skm" };
@@ -652,6 +715,55 @@ mod tests {
         assert!(err.contains("403"), "{err}");
         assert!(err.contains("unauthenticated"), "{err}");
         assert!(err.contains("GITHUB_TOKEN"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_attestation_verification_passes_archive_without_exposing_token_in_args() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let args_out = tmp.path().join("args.txt");
+        let token_out = tmp.path().join("token.txt");
+        let gh = tmp.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$GH_TOKEN\" > '{}'\nexit 0\n",
+                args_out.display(),
+                token_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = tmp.path().join("skm-1.2.3-x86_64-unknown-linux-gnu.tar.gz");
+        std::fs::write(&archive, b"archive").unwrap();
+
+        run_gh_attestation_verify(&gh, &archive, "owner/repo", Some("secret-token")).unwrap();
+
+        let args = std::fs::read_to_string(&args_out).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args[0], "attestation");
+        assert_eq!(args[1], "verify");
+        assert!(args.contains(&"--repo") && args.contains(&"owner/repo"));
+        assert_eq!(args.last(), Some(&archive.to_string_lossy().as_ref()));
+        assert!(!args.iter().any(|arg| arg.contains("secret-token")));
+        assert_eq!(
+            std::fs::read_to_string(&token_out).unwrap(),
+            "secret-token",
+            "token must be passed via environment, not argv"
+        );
+
+        std::fs::write(&gh, "#!/bin/sh\necho 'attestation not found' >&2\nexit 1\n").unwrap();
+        let err = run_gh_attestation_verify(&gh, &archive, "owner/repo", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("GitHub artifact attestation verification failed"),
+            "{err}"
+        );
+        assert!(err.contains("attestation not found"), "{err}");
+        assert!(err.contains("gh auth login"), "{err}");
     }
 
     #[test]
