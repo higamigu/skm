@@ -1,6 +1,7 @@
 use crate::error::{Result, SkmError};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -220,6 +221,14 @@ pub struct AgentsConfigSection {
     pub overrides: AgentOverridesConfig,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdatesConfig {
+    /// Map of Git host to compare-link style. Values can be `github`, `gitlab`, or a URL
+    /// template using `{host}`, `{repo}`, `{old}`, and `{new}` placeholders.
+    #[serde(default)]
+    pub compare_urls: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalConfig {
     #[serde(default = "default_schema_version")]
@@ -232,6 +241,8 @@ pub struct GlobalConfig {
     pub registries: RegistriesConfig,
     #[serde(default)]
     pub agents: AgentsConfigSection,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
 }
 
 impl Default for GlobalConfig {
@@ -242,6 +253,7 @@ impl Default for GlobalConfig {
             deploy: DeployConfig::default(),
             registries: RegistriesConfig::default(),
             agents: AgentsConfigSection::default(),
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -698,6 +710,46 @@ fn matches_git_ceiling(dir: &Path, ceilings: &[(PathBuf, Option<PathBuf>)]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_config_loads_compare_url_host_map() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"
+schema_version = 1
+
+[updates.compare_urls]
+"github.enterprise.test" = "github"
+"gitlab.internal.test" = "gitlab"
+"code.internal.test" = "https://code.internal.test/{repo}/compare/{old}...{new}"
+"#,
+        )
+        .unwrap();
+        let config = GlobalConfig::load(&paths).unwrap();
+        assert_eq!(
+            config
+                .updates
+                .compare_urls
+                .get("github.enterprise.test")
+                .map(String::as_str),
+            Some("github")
+        );
+        assert_eq!(
+            config
+                .updates
+                .compare_urls
+                .get("code.internal.test")
+                .map(String::as_str),
+            Some("https://code.internal.test/{repo}/compare/{old}...{new}")
+        );
+    }
 
     #[test]
     fn expand_path_handles_tilde_and_env() {

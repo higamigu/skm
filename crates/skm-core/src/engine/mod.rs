@@ -2798,7 +2798,7 @@ impl Engine {
         workspace_root: Option<&Path>,
         skill_filter: Option<&str>,
     ) -> Result<Vec<SkillUpdateDiff>> {
-        use crate::git::{FileChange, FileChangeKind, upstream_compare_url};
+        use crate::git::{FileChange, FileChangeKind, upstream_compare_url_with_hosts};
         use crate::security::{
             RiskCategory, RiskFinding, RiskSeverity, build_skill_md_preview, is_script_file,
             scan_skill_contents_with_extra,
@@ -2916,9 +2916,14 @@ impl Engine {
                 None => "SKILL.md".to_string(),
             };
 
-            let compare_url = current
-                .as_deref()
-                .and_then(|old| upstream_compare_url(source, old, &latest.resolved_commit));
+            let compare_url = current.as_deref().and_then(|old| {
+                upstream_compare_url_with_hosts(
+                    source,
+                    old,
+                    &latest.resolved_commit,
+                    &self.config.updates.compare_urls,
+                )
+            });
 
             let mut file_changes = Vec::new();
             let mut file_changes_truncated = 0usize;
@@ -3450,9 +3455,14 @@ impl Engine {
                 }
             }
 
-            let compare_url = current
-                .as_deref()
-                .and_then(|old| upstream_compare_url(&spec.source, old, &latest.resolved_commit));
+            let compare_url = current.as_deref().and_then(|old| {
+                upstream_compare_url_with_hosts(
+                    &spec.source,
+                    old,
+                    &latest.resolved_commit,
+                    &self.config.updates.compare_urls,
+                )
+            });
 
             let mut file_changes = Vec::new();
             let mut file_changes_truncated = 0usize;
