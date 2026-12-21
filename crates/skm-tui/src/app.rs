@@ -458,6 +458,7 @@ pub struct SubagentListRow {
     pub from_preset: Option<String>,
     pub agent_selection: Option<AgentSelection>,
     pub locked_commit: Option<String>,
+    pub update_available: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,6 +682,7 @@ pub struct App {
     pub undo_stack: Vec<UndoEntry>,
     pending_add_undo: Option<UndoEntry>,
     pub update_available: HashSet<String>,
+    pub update_available_subagents: HashSet<String>,
     pub updates_checked: bool,
     pub mouse_enabled: bool,
     pub updates_last_checked: Option<Instant>,
@@ -816,6 +818,7 @@ impl App {
             undo_stack: Vec::new(),
             pending_add_undo: None,
             update_available: HashSet::new(),
+            update_available_subagents: HashSet::new(),
             updates_checked: false,
             mouse_enabled: config.tui.mouse,
             updates_last_checked: None,
@@ -1173,6 +1176,9 @@ impl App {
     fn handle_update_action(&mut self) {
         if self.updates_checked && !self.update_available.is_empty() {
             self.request_preview_updates();
+        } else if self.updates_checked && !self.update_available_subagents.is_empty() {
+            self.toast_info("Applying subagent updates…");
+            self.request_apply_updates_for_scope(self.scope);
         } else {
             self.request_check_updates();
         }
@@ -1438,7 +1444,11 @@ impl App {
             .ops
             .iter()
             .filter_map(|op| match op {
-                SyncOp::Remove { artifact_id, .. } => Some(artifact_id.as_str()),
+                SyncOp::Remove {
+                    artifact_id,
+                    target,
+                    ..
+                } if !target_is_subagent_target(artifact_id, target) => Some(artifact_id.as_str()),
                 _ => None,
             })
             .collect();
@@ -1502,10 +1512,13 @@ impl App {
                     Ok(items) => {
                         self.update_check_error = None;
                         let mut available: HashSet<String> = HashSet::new();
+                        let mut available_subagents: HashSet<String> = HashSet::new();
                         let mut preset_updates: HashSet<String> = HashSet::new();
                         for item in items.iter().filter(|i| i.has_update) {
                             if let Some(preset_id) = item.skill_id.strip_prefix("preset:") {
                                 preset_updates.insert(preset_id.to_string());
+                            } else if item.kind == ArtifactKind::Subagent {
+                                available_subagents.insert(item.skill_id.clone());
                             } else {
                                 available.insert(item.skill_id.clone());
                             }
@@ -1520,16 +1533,29 @@ impl App {
                                     available.insert(skill_id.clone());
                                 }
                             }
+                            for (subagent_id, detail) in &self.subagent_details {
+                                if detail
+                                    .from_preset
+                                    .as_ref()
+                                    .is_some_and(|p| preset_updates.contains(p))
+                                {
+                                    available_subagents.insert(subagent_id.clone());
+                                }
+                            }
                         }
                         self.update_available = available;
+                        self.update_available_subagents = available_subagents;
                         self.updates_checked = true;
-                        let count = self.update_available.len();
+                        let count =
+                            self.update_available.len() + self.update_available_subagents.len();
                         if !was_auto {
                             if count == 0 {
-                                self.toast_info("All Git-sourced skills are up to date");
+                                self.toast_info(
+                                    "All Git-sourced skills and subagents are up to date",
+                                );
                             } else {
                                 self.toast_info(format!(
-                                    "{count} skill(s) have upstream updates — press U again to review & apply"
+                                    "{count} item(s) have upstream updates — press U again to review & apply"
                                 ));
                             }
                         }
@@ -1557,10 +1583,16 @@ impl App {
                 match result {
                     Ok(diffs) if diffs.is_empty() => {
                         self.update_available.clear();
+                        self.update_available_subagents.clear();
                         self.updates_checked = true;
                         self.updates_last_checked = Some(Instant::now());
                         self.update_check_error = None;
-                        self.toast_info("All Git-sourced skills are already up to date");
+                        if !self.update_available_subagents.is_empty() {
+                            self.toast_info("Applying subagent updates…");
+                            self.request_apply_updates_for_scope(scope);
+                        } else {
+                            self.toast_info("All Git-sourced skills are already up to date");
+                        }
                     }
                     Ok(diffs) => {
                         self.pending_update_review = Some(PendingUpdateReview {
@@ -1631,8 +1663,10 @@ impl App {
                     Ok(outcome) => {
                         let applied = outcome.report.applied_ops;
                         let skipped = outcome.report.skipped_conflicts;
+                        let had_subagent_updates = !self.update_available_subagents.is_empty();
                         self.apply_refresh(outcome.refresh);
                         self.update_available.clear();
+                        self.update_available_subagents.clear();
                         self.updates_checked = true;
                         self.updates_last_checked = Some(Instant::now());
                         self.update_check_error = None;
@@ -1643,6 +1677,8 @@ impl App {
                             if self.modal.is_none() {
                                 self.open_diff_modal();
                             }
+                        } else if had_subagent_updates {
+                            self.toast_info(format!("Updated ({applied} op(s) applied)"));
                         } else {
                             self.toast_info(format!("Updated skills ({applied} op(s) applied)"));
                         }
@@ -1859,7 +1895,10 @@ impl App {
                 self.discover.source_loading = false;
                 match result {
                     Ok(discovered) => {
-                        self.discover.source_error = None;
+                        self.discover.source_error = discovered.warning.clone();
+                        if let Some(warning) = &discovered.warning {
+                            self.toast_error(format!("Discover warning: {warning}"));
+                        }
                         let has_skills = !discovered.skills.is_empty();
                         let has_subagents = !discovered.subagents.is_empty();
                         if !has_skills && !has_subagents {
@@ -1992,6 +2031,7 @@ impl App {
                             self.undo_stack.push(undo);
                         }
                         self.update_available.clear();
+                        self.update_available_subagents.clear();
                         self.discover.query.clear();
                         self.discover.query_cursor = 0;
                         self.discover.source_input.clear();
@@ -2088,6 +2128,7 @@ impl App {
             self.undo_stack.retain(|e| e.scope != scope);
         }
         self.update_available.clear();
+        self.update_available_subagents.clear();
         if skipped > 0 {
             self.toast_error(format!(
                 "{applied_summary}; {skipped} conflict(s) need review"
@@ -2254,6 +2295,7 @@ impl App {
             self.undo_stack.push(undo);
         }
         self.update_available.clear();
+        self.update_available_subagents.clear();
         self.discover.query.clear();
         self.discover.query_cursor = 0;
         self.discover.source_input.clear();
@@ -2290,6 +2332,7 @@ impl App {
             self.undo_stack.push(undo);
         }
         self.update_available.clear();
+        self.update_available_subagents.clear();
         self.discover.query.clear();
         self.discover.query_cursor = 0;
         self.discover.source_input.clear();
@@ -2377,8 +2420,13 @@ impl App {
         }
         // Ghost rows for skills staged for removal whose manifest entry is already gone
         for op in &self.plan.ops {
-            if let SyncOp::Remove { artifact_id, .. } = op
+            if let SyncOp::Remove {
+                artifact_id,
+                target,
+                ..
+            } = op
                 && !map.contains_key(artifact_id)
+                && !target_is_subagent_target(artifact_id, target)
             {
                 let detail = detail_for(artifact_id);
                 let badge = detail
@@ -2446,37 +2494,45 @@ impl App {
     ) -> CellGlyph {
         let mut staged: Option<CellGlyph> = None;
         for op in &self.plan.ops {
-            let (id, agent_ids, glyph) = match op {
+            let (id, agent_ids, target, glyph) = match op {
                 SyncOp::Install {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
                 }
                 | SyncOp::Update {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
                 }
                 | SyncOp::Adopt {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
-                } => (artifact_id, agent_ids, CellGlyph::StagedAdd),
+                } => (artifact_id, agent_ids, target, CellGlyph::StagedAdd),
                 SyncOp::Remove {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
-                } => (artifact_id, agent_ids, CellGlyph::StagedRemove),
+                } => (artifact_id, agent_ids, target, CellGlyph::StagedRemove),
                 SyncOp::SkipConflict {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
-                } => (artifact_id, agent_ids, CellGlyph::Conflict),
+                } => (artifact_id, agent_ids, target, CellGlyph::Conflict),
                 SyncOp::UpdateGitExclude { .. }
                 | SyncOp::PatchConfig { .. }
                 | SyncOp::RunHookRecipe { .. }
                 | SyncOp::Notice { .. } => continue,
             };
+            if target_is_subagent_target(id, target) {
+                continue;
+            }
             if id == skill_id && agent_ids.iter().any(|a| a == agent_id) {
                 let replace = match staged {
                     None => true,
@@ -2514,6 +2570,7 @@ impl App {
                 reason,
             } = op
                 && artifact_id == skill_id
+                && !target_is_subagent_target(artifact_id, target)
                 && agent_ids.iter().any(|a| a == agent_id)
             {
                 return Some((
@@ -2678,12 +2735,14 @@ impl App {
                         locked_commit: detail
                             .and_then(|d| d.locked_commit.clone())
                             .or_else(|| row.locked_commit.clone()),
+                        update_available: self
+                            .update_available_subagents
+                            .contains(&row.subagent_id),
                     },
                 );
             }
         }
-        // Ghost rows for subagents staged for removal. Skill targets are directories without
-        // an extension, while subagent targets are single `<id>.md`/`<id>.toml` files.
+        // Ghost rows for subagents staged for removal, identified by their single-file target.
         for op in &self.plan.ops {
             if let SyncOp::Remove {
                 artifact_id,
@@ -2691,7 +2750,7 @@ impl App {
                 ..
             } = op
                 && !map.contains_key(artifact_id)
-                && target.extension().is_some()
+                && target_is_subagent_target(artifact_id, target)
             {
                 let detail = self.subagent_details.get(artifact_id);
                 map.insert(
@@ -2707,6 +2766,7 @@ impl App {
                         from_preset: detail.and_then(|d| d.from_preset.clone()),
                         agent_selection: detail.map(|d| d.agent_selection.clone()),
                         locked_commit: detail.and_then(|d| d.locked_commit.clone()),
+                        update_available: self.update_available_subagents.contains(artifact_id),
                     },
                 );
             }
@@ -2738,37 +2798,50 @@ impl App {
         }
         let mut staged: Option<SubagentCellGlyph> = None;
         for op in &self.plan.ops {
-            let (id, agent_ids, glyph) = match op {
+            let (id, agent_ids, target, glyph) = match op {
                 SyncOp::Install {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
                 }
                 | SyncOp::Update {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
                 }
                 | SyncOp::Adopt {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
-                } => (artifact_id, agent_ids, SubagentCellGlyph::StagedAdd),
+                } => (artifact_id, agent_ids, target, SubagentCellGlyph::StagedAdd),
                 SyncOp::Remove {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
-                } => (artifact_id, agent_ids, SubagentCellGlyph::StagedRemove),
+                } => (
+                    artifact_id,
+                    agent_ids,
+                    target,
+                    SubagentCellGlyph::StagedRemove,
+                ),
                 SyncOp::SkipConflict {
                     artifact_id,
                     agent_ids,
+                    target,
                     ..
-                } => (artifact_id, agent_ids, SubagentCellGlyph::Conflict),
+                } => (artifact_id, agent_ids, target, SubagentCellGlyph::Conflict),
                 SyncOp::UpdateGitExclude { .. }
                 | SyncOp::PatchConfig { .. }
                 | SyncOp::RunHookRecipe { .. }
                 | SyncOp::Notice { .. } => continue,
             };
+            if !target_is_subagent_target(id, target) {
+                continue;
+            }
             if id == subagent_id && agent_ids.iter().any(|a| a == agent_id) {
                 let replace = match staged {
                     None => true,
@@ -3646,6 +3719,7 @@ impl App {
         self.subagent_details.clear();
         self.last_recipe_outputs.clear();
         self.update_available.clear();
+        self.update_available_subagents.clear();
         self.updates_checked = false;
         self.updates_request = None;
         self.checking_updates = false;
@@ -6822,6 +6896,16 @@ pub fn toggle_all_agents_selection(
     } else {
         AgentSelection::All
     }
+}
+
+/// True when a sync op target is the single-file deploy target for a subagent
+/// (`<artifact_id>.md` or `<artifact_id>.toml`), distinguishing subagent ops from skill
+/// directory targets that may share the same artifact ID.
+pub fn target_is_subagent_target(artifact_id: &str, target: &Path) -> bool {
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.strip_suffix(".md") == Some(artifact_id) || name.strip_suffix(".toml") == Some(artifact_id)
 }
 
 pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
