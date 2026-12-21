@@ -9151,3 +9151,52 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
     let completions = String::from_utf8_lossy(&out.stdout);
     assert!(completions.contains("subagents"), "{completions}");
 }
+
+#[test]
+fn doctor_subagent_warning_only_report_exits_2() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["cursor"]
+ignored = ["agy", "claude", "claude-desktop", "cline", "codex", "copilot", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join("personas")).unwrap();
+    std::fs::write(
+        ws.path().join("personas/implementer.md"),
+        "---\nname: Implementer\ndescription: Implements\ntools: Read, Write\n---\n# Implementer\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n[subagents.implementer]\npath = \"./personas/implementer.md\"\n",
+    )
+    .unwrap();
+
+    let out = env.skm(ws.path(), &["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diags = report["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| {
+            d["code"] == "subagent_restriction_dropped"
+                && d["severity"] == "warning"
+                && d["fixed"] == false
+        }),
+        "{report}"
+    );
+
+    let out = env.skm(ws.path(), &["doctor", "--fix", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| { d["code"] == "subagent_restriction_dropped" && d["fixed"] == false })
+    );
+}
