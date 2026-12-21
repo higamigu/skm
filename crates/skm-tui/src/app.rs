@@ -2874,16 +2874,22 @@ impl App {
     }
 
     fn push_undo_snapshot_paths(&mut self, paths: &[PathBuf]) {
-        let Some((first, rest)) = paths.split_first() else {
+        let mut unique: Vec<&PathBuf> = Vec::new();
+        for path in paths {
+            if !unique.contains(&path) {
+                unique.push(path);
+            }
+        }
+        let Some((first, rest)) = unique.split_first() else {
             return;
         };
         self.undo_stack.push(UndoEntry {
             scope: self.scope,
-            path: first.clone(),
+            path: (*first).clone(),
             previous: std::fs::read(first).ok(),
             extra_paths: rest
                 .iter()
-                .map(|path| (path.clone(), std::fs::read(path).ok()))
+                .map(|path| ((*path).clone(), std::fs::read(path).ok()))
                 .collect(),
             from_add: false,
         });
