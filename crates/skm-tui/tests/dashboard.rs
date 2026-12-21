@@ -4470,6 +4470,8 @@ agents = ["claude"]
     env.write_manifest(base);
     std::fs::write(env.ws.join("skm.local.toml"), local).unwrap();
     let mut app = env.new_app();
+    // Staged mode: without rtk on PATH, instant apply has a skipped conflict and opens the
+    // Diff modal, which handles the `u` key instead of undo.
     app.instant_apply = false;
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
