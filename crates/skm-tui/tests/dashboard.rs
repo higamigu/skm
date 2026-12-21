@@ -4470,6 +4470,7 @@ agents = ["claude"]
     env.write_manifest(base);
     std::fs::write(env.ws.join("skm.local.toml"), local).unwrap();
     let mut app = env.new_app();
+    app.instant_apply = false;
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
