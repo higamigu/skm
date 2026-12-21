@@ -1542,7 +1542,7 @@ impl Engine {
             resolved
                 .skills
                 .get(&s.id)
-                .is_some_and(|e| !e.is_local_origin)
+                .is_some_and(|e| !e.is_local_origin || e.has_shared_origin)
         });
         if lockfile.skills.len() != before_len {
             lock_dirty = true;
@@ -5684,6 +5684,18 @@ impl Engine {
             &plan.entries,
             replace,
         )?;
+        for (_skill_id, spec) in &plan.entries {
+            if let Some(local_raw) = &spec.path {
+                let dir = normalize_lexical_path(&resolve_local_path(&plan.base_dir, local_raw));
+                if !dir.is_dir() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "local skill path does not exist: {}",
+                        dir.display()
+                    )));
+                }
+                validate_leaf_tree_no_escape(&dir)?;
+            }
+        }
         let is_local_target = plan.target_manifest == plan.base_dir.join("skm.local.toml");
         let lock_path = if is_local_target {
             self.local_lockfile_path_for_manifest(&plan.target_manifest)?
@@ -6660,10 +6672,13 @@ impl Engine {
         }
         ledger.save_atomic(&self.paths.ledger_file())?;
 
-        if lock_path.exists() {
+        if !local_override_file && lock_path.exists() {
             let mut lockfile = Lockfile::load(&lock_path)?;
+            let before = lockfile.skills.len();
             lockfile.remove_skill(skill_id);
-            lockfile.save_atomic(&lock_path)?;
+            if lockfile.skills.len() != before {
+                lockfile.save_atomic(&lock_path)?;
+            }
         }
         let local_lock_path = self.local_lockfile_path(scope, workspace_root)?;
         if local_lock_path.exists() {
@@ -7234,9 +7249,10 @@ fn compute_desired_exclude_entries(
 
     if !entries.is_empty() || workspace_root.join("skm.local.toml").exists() {
         entries.push("skm.local.toml".to_string());
+        entries.push("skm.local.lock".to_string());
     }
     if workspace_root.join("skm.local.lock").exists()
-        || workspace_root.join("skm.local.toml").exists()
+        && !entries.iter().any(|e| e == "skm.local.lock")
     {
         entries.push("skm.local.lock".to_string());
     }
@@ -11188,6 +11204,7 @@ skill_name = "demo"
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
+        run_git(&ws, &["init", "-b", "main"]);
         let repo = tmp.path().join("upstream");
         std::fs::create_dir_all(repo.join("skills/localpin")).unwrap();
         std::fs::write(
@@ -11264,6 +11281,11 @@ skill_name = "demo"
         engine
             .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
             .unwrap();
+        let exclude = std::fs::read_to_string(ws.join(".git/info/exclude")).unwrap_or_default();
+        assert!(
+            exclude.contains("skm.local.lock"),
+            "local lockfile must be git-excluded: {exclude}"
+        );
         let deployed =
             std::fs::read_to_string(ws.join(".claude/skills/localpin/SKILL.md")).unwrap();
         assert!(deployed.contains("# Version 1"), "{deployed}");
@@ -11301,6 +11323,138 @@ skill_name = "demo"
                 "local update must not churn shared skm.lock:\n{lock}"
             );
         }
+    }
+
+    #[test]
+    fn local_origin_override_preserves_shared_lock_entry() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let repo = tmp.path().join("upstream");
+        std::fs::create_dir_all(repo.join("skills/shared")).unwrap();
+        std::fs::write(
+            repo.join("skills/shared/SKILL.md"),
+            "---\nname: shared\ndescription: Shared\n---\n# Version 1\n",
+        )
+        .unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v1"]);
+        let v1 = run_git(&repo, &["rev-parse", "HEAD"]);
+        let repo_url = format!("file://{}", repo.to_string_lossy().replace('\\', "/"));
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[skills.shared]\nsource = \"{repo_url}\"\nsubpath = \"skills/shared\"\nref = \"main\"\nagents = [\"claude\"]\n"
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let shared_lock_before = std::fs::read_to_string(ws.join("skm.lock")).unwrap();
+        assert!(shared_lock_before.contains(&v1), "{shared_lock_before}");
+
+        std::fs::write(
+            repo.join("skills/shared/SKILL.md"),
+            "---\nname: shared\ndescription: Shared\n---\n# Version 2\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "v2"]);
+        let v2 = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            format!(
+                "schema_version = 1\n[skills.shared]\nsource = \"{repo_url}\"\nsubpath = \"skills/shared\"\nref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let deployed = std::fs::read_to_string(ws.join(".claude/skills/shared/SKILL.md")).unwrap();
+        assert!(deployed.contains("# Version 2"), "{deployed}");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("skm.lock")).unwrap(),
+            shared_lock_before,
+            "local origin override must not churn the shared skm.lock"
+        );
+        let local_lock = std::fs::read_to_string(ws.join("skm.local.lock")).unwrap();
+        assert!(
+            local_lock.contains("shared") && local_lock.contains(&v2),
+            "{local_lock}"
+        );
+
+        // Removing the local override restores the preserved shared pin.
+        std::fs::write(ws.join("skm.local.toml"), "schema_version = 1\n").unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let deployed = std::fs::read_to_string(ws.join(".claude/skills/shared/SKILL.md")).unwrap();
+        assert!(deployed.contains("# Version 1"), "{deployed}");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("skm.lock")).unwrap(),
+            shared_lock_before
+        );
+    }
+
+    #[test]
+    fn remove_local_only_skill_does_not_rewrite_shared_lock() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "shared-snap", "# Shared");
+        write_skill(&ws.join("local-only"), "local-only", "# Local");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[skills.shared-snap]\npath = \"./src-skill\"\nlink_mode = \"snapshot\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n[skills.local-only]\npath = \"./local-only\"\nlink_mode = \"direct\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let lock_path = ws.join("skm.lock");
+        let mut lock_with_comment = std::fs::read_to_string(&lock_path).unwrap();
+        lock_with_comment.push_str("# keep shared lock formatting\n");
+        std::fs::write(&lock_path, &lock_with_comment).unwrap();
+
+        engine
+            .remove_skill(LedgerScope::Project, Some(&ws), "local-only", true, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            lock_with_comment,
+            "removing a local-only skill must not rewrite shared skm.lock"
+        );
+        let local_lock = std::fs::read_to_string(ws.join("skm.local.lock")).unwrap_or_default();
+        assert!(!local_lock.contains("local-only"), "{local_lock}");
     }
 
     #[test]
