@@ -278,7 +278,7 @@ Enables any team to host a private skill marketplace or onboarding bundle inside
     {
       "id": "growth-hacker",
       "name": "Growth Hacker",
-      "kind": "subagent",               // "skill" (default) | "subagent"
+      "kind": "subagent",
       "source": "git@git.company.com:marketing/agency-agents.git",
       "subpath": "marketing/marketing-growth-hacker.md",
       "default_ref": "main"
@@ -341,7 +341,7 @@ project_dir = ".agents/plugins"
 
 > **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_format`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `windsurf_mcp`, `copilot_mcp`, and `vscode_mcp` (with `${env:VAR}` interpolation for Cursor, Windsurf, and VS Code). Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
 >
-> `[subagents]` is optional and requires `global_dir`, `project_dir`, and `format` (plus `supports_symlinks`); an unknown `format` is a descriptor validation error, and omitting the section marks the agent unsupported for subagents (`unsupported_agent` notice / `—` in the TUI grid). Paths expand like `[skills]` directories, including `env_home` overrides (`CODEX_HOME`, `AGY_HOME`) and user descriptor overrides; custom agents can add subagent support with TOML only. Built-in formats: `claude` → `claude_md`, `cursor` → `cursor_md`, `opencode` → `opencode_md`, `codex` → `codex_toml`, `agy` → `agy_md` (managed copy because `supports_symlinks = false`); other built-ins omit `[subagents]`.
+> `[subagents]` is optional and requires `global_dir`, `project_dir`, and `format`; `supports_symlinks` defaults to `true` (`false` forces managed copies). An unknown `format` is a descriptor validation error, and omitting the section marks the agent unsupported for subagents (`unsupported_agent` notice / `—` in the TUI grid). Paths expand like `[skills]` directories, including `env_home` overrides (`CODEX_HOME`, `AGY_HOME`) and user descriptor overrides; custom agents can add subagent support with TOML only. Built-in formats: `claude` → `claude_md`, `cursor` → `cursor_md`, `opencode` → `opencode_md`, `codex` → `codex_toml`, `agy` → `agy_md` (managed copy because `supports_symlinks = false`); other built-ins omit `[subagents]`.
 
 ### Built-In v1 Agent Matrix
 
