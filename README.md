@@ -184,7 +184,7 @@ Other tab keys:
 
 ## Subagents
 
-Subagents are single `.md` files: YAML frontmatter (`name`, `description`, and a non-empty body with the system prompt), plus optional `tools`, `model`, and `color`. skm stores those as first-class artifacts under `[subagents.<id>]`, locks them in `[[subagents]]`, renders them into each agent's native format, and deploys them per agent. skm only installs and updates files; it does not run or route subagents, and it does not edit subagent content.
+Subagents are single `.md` files: YAML frontmatter (`name`, `description`) plus a non-empty body with the system prompt, and optional `tools`, `model`, and `color`. skm stores those as first-class artifacts under `[subagents.<id>]`, locks them in `[[subagents]]`, renders them into each agent's native format, and deploys them per agent. skm only installs and updates files; it does not run or route subagents, and it does not edit subagent content.
 
 ```markdown
 ---
@@ -205,7 +205,7 @@ Only `name`, `description`, and a non-empty body are required. Other frontmatter
 
 | Agent | Format | Global target | Project target | Deploy notes |
 |---|---|---|---|---|
-| `claude` (Claude Code) | `claude_md` | `~/.claude/agents/<id>.md` | `.claude/agents/<id>.md` | Symlink/copy |
+| `claude` (Claude Code) | `claude_md` | `~/.claude/agents/<id>.md` (or `$CLAUDE_CONFIG_DIR/agents`) | `.claude/agents/<id>.md` | Symlink/copy |
 | `cursor` (legacy) | `cursor_md` | `~/.cursor/agents/<id>.md` | `.cursor/agents/<id>.md` | Symlink/copy; Cursor's CLI and Cloud Agents do not read `~/.cursor/agents` |
 | `opencode` | `opencode_md` | `~/.config/opencode/agents/<id>.md` | `.opencode/agents/<id>.md` | Symlink/copy; files are written flat because nested paths change the OpenCode ID |
 | `codex` (Codex CLI) | `codex_toml` | `~/.codex/agents/<id>.toml` (or `$CODEX_HOME/agents`) | `.codex/agents/<id>.toml` | Symlink/copy; TOML source built with `toml_edit` |
@@ -223,14 +223,14 @@ skm subagents add msitarzewski/agency-agents --subagent marketing-growth-hacker
 
 # Local file, custom ID, registry entry, and presets
 skm subagents add ./personas/reviewer.md --as code-reviewer
-skm subagents add registry:company/org/catalog/solo-subagent
+skm subagents add registry:company/growth-hacker
 skm add github:org/agent-kit --preset   # preset.toml may include [subagents.<id>]
 
 skm subagents list                 # Subagents x Agents status matrix (--json for rows)
 skm subagents remove marketing-growth-hacker
 ```
 
-`skm subagents add` accepts Git shorthands/URLs, local files or directories, and registry references (`registry:<provider>/<id>` or a bare ID), plus `--subdir <dir>` (repeatable), `--subagent <id>` (repeatable), `--all`, `--as <id>`, `--ref <ref>`, `-g`/`--global`, `-l`/`--local`, `--no-sync`, `--replace`, and `--json`. Multi-subagent sources with no selection print the candidate list off a TTY and open a picker on a TTY. Subagent IDs are the slugified file stems; two candidates with the same ID in one source is an error that lists both paths and suggests `--subdir` or `--as`.
+`skm subagents add` accepts Git shorthands/URLs, local files or directories, and registry references (`registry:<provider>/<id>` or a bare ID), plus `--subdir <dir>` (repeatable), `--subagent <id>` (repeatable), `--all`, `--as <id>`, `--ref <ref>`, `-g`/`--global`, `-l`/`--local`, `--no-sync`, `--replace`, and `--json`. Multi-subagent sources with no selection print the candidate list off a TTY and open a picker on a TTY. Subagent IDs are the slugified file stems; two candidates with the same ID in one source is an error that lists both paths and suggests narrowing the source with `--subdir <dir>` (use `--as <id>` to rename a single selected subagent).
 
 `skm sync`, `skm update`, `skm status`, `skm agents`, and `skm doctor` include subagents with no extra flags. `skm update <id>` accepts subagent IDs (use `--kind skill|subagent` when one ID is both). `skm update --check` reports Git-sourced subagent updates with a `[subagent]` marker and exit code `2`; content-diff preview (`--check --diff`) is currently skill/preset-only. `skm status` prints a separate Subagents × Agents matrix, and `skm agents` shows each agent's subagent format or `—`.
 
@@ -241,8 +241,8 @@ The source body is always carried into the rendered file. The display `name` is 
 | Format | What is emitted | What is dropped or warned |
 |---|---|---|
 | `claude_md` | `name: <id>`, `description`, `tools`, `model`, `color`, body unchanged | Unknown source keys |
-| `cursor_md` | `name: <id>`, `description`, body; accepted Cursor model IDs/`inherit`; `readonly: true` for read-only tool lists | Non-Cursor model aliases (`model_dropped`); a restricted **writable** tool list cannot be expressed (`restriction_dropped`, installed with full tool access) |
-| `opencode_md` | `description`, `mode: subagent`, `#RRGGBB` color (named colors mapped), mapped permissions (`deny *`, then allow mapped actions) | `model` unless it is a `provider/model` ID; unknown color (`color_dropped`); unmapped tools (`tool_unmapped`, denied) |
+| `cursor_md` | `name: <id>`, `description`, body; accepted Cursor model IDs/`inherit`/`fast`; `readonly: true` for read-only tool lists | Non-Cursor model aliases (`model_dropped`); a restricted **writable** tool list cannot be expressed (`restriction_dropped`, installed with full tool access) |
+| `opencode_md` | `description`, `mode: subagent`, `#RRGGBB` color (named colors mapped), mapped permissions (`deny *`, then allow mapped actions) | `model` unless it is a `provider/model` ID (`model_dropped`); unknown color (`color_dropped`); unmapped tools (`tool_unmapped`, denied) |
 | `codex_toml` | `name`, `description`, `developer_instructions` with the exact body; `sandbox_mode = "read-only"` for read-only sources; body escaping handled by `toml_edit` | `model` (`model_dropped`); restricted writable lists (`restriction_dropped`); current Codex subagents inherit the parent sandbox, so read-only also emits `restriction_dropped` (the field is written for forward compatibility) |
 | `agy_md` | `name: <id>`, `description`, `subagent: true`, `mainAgent: false`, body; tools mapped to Antigravity names (`Read`/`Glob`/`Grep` → `read_file`, `Edit`/`MultiEdit` → `edit_file`, `Write` → `write_file`, `Bash` → `run_command` + `manage_task`, `WebSearch`/`WebFetch` → `search_web`) | Unmapped tools (`tool_unmapped`, omitted rather than written verbatim); no mapped tools (`restriction_dropped`, `tools` omitted); `model` (`model_dropped`); reserved built-in IDs (`default`, `self`, `research`, `browser`, `image-generator`) warn (`reserved_builtin_name`) |
 
@@ -379,6 +379,14 @@ Static catalog example:
       "source": "git@git.company.com:infra/deploy-skill.git",
       "subpath": "skills/internal-deploy",
       "default_ref": "v2.1.0"
+    },
+    {
+      "id": "growth-hacker",
+      "name": "Growth Hacker",
+      "kind": "subagent",
+      "source": "git@git.company.com:marketing/agency-agents.git",
+      "subpath": "marketing/marketing-growth-hacker.md",
+      "default_ref": "main"
     }
   ]
 }
@@ -415,7 +423,7 @@ Preset commits and `preset.toml` content hashes are locked in `skm.lock`; `skm u
 
 Built-in agent descriptors live in [`agents/`](agents/) and are embedded into the binary. Override a built-in or define a custom agent by dropping `<config>/agents/<id>.toml` (see [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md) for the descriptor schema).
 
-To add subagent support to a custom agent, add a `[subagents]` table to its descriptor (omit it and skm treats the agent as unsupported for subagents). `format` is one of `claude_md`, `cursor_md`, `opencode_md`, `codex_toml`, or `agy_md`; `supports_symlinks = false` forces managed copies; `env_home` and user overrides work the same way as `[skills]` directories:
+To add subagent support to a custom agent, add a `[subagents]` table to its descriptor (omit it and skm treats the agent as unsupported for subagents). `format` is one of `claude_md`, `cursor_md`, `opencode_md`, `codex_toml`, or `agy_md`; `supports_symlinks = false` forces managed copies; `env_home` and user overrides work the same way as `[skills]` directories, except that an `env_home` override resolves to a fixed `agents` subfolder under that home (for example `$CODEX_HOME/agents`, `$CLAUDE_CONFIG_DIR/agents`, or `$AGY_HOME/agents`) rather than reusing `global_dir`:
 
 ```toml
 [subagents]
@@ -425,7 +433,7 @@ format = "claude_md"
 supports_symlinks = true
 ```
 
-Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Built-in descriptors honor agent config-home overrides where the agent supports them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `AGY_HOME`, `COPILOT_HOME`, `GEMINI_CLI_HOME`, `CLINE_DIR`). Setting `CLAUDE_CONFIG_DIR` moves Claude Code's skills, MCP, and hooks targets to that folder; existing ledger entries under `~/.claude` are left in place and should be re-synced or removed before switching. Claude Desktop keeps using its own platform config folder and fixed `~/.claude/skills` folder regardless of `CLAUDE_CONFIG_DIR`. For agents that are not installed or were detected only via `PATH`, `skm agents` prints the plain-language locations it checked (including when no agents are detected). Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
+Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Built-in descriptors honor agent config-home overrides where the agent supports them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `AGY_HOME`, `COPILOT_HOME`, `GEMINI_CLI_HOME`, `CLINE_DIR`). Setting `CLAUDE_CONFIG_DIR` moves Claude Code's skills, subagents, MCP, and hooks targets to that folder; existing ledger entries under `~/.claude` are left in place and should be re-synced or removed before switching. Claude Desktop keeps using its own platform config folder and fixed `~/.claude/skills` folder regardless of `CLAUDE_CONFIG_DIR`. For agents that are not installed or were detected only via `PATH`, `skm agents` prints the plain-language locations it checked (including when no agents are detected). Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
 
 Deployment fallback when `deploy.default_strategy = "auto"`:
 
@@ -495,7 +503,7 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm mcp <list\|add\|test\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`, `--env-file <path>` for stdio servers); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--yes`, `--json`) |
 | `skm recipes <list\|available\|enable\|remove>` | Manage external recipes/integrations in `[recipes.<id>]` (e.g. `skm recipes enable rtk`, `skm recipes remove rtk`); `list` shows configured recipes, `available` checks recipe binary/health status (`--project` checks the current workspace, `--json` for JSON) |
 | `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`) and legacy `[hooks.<id>] kind = "recipe"` entries (`skm hooks enable rtk`, `skm hooks recipes` remains an alias for `skm recipes available`) |
-| `skm subagents <list\|add\|remove>` | Manage subagents deployed to supported agents (`skm subagents add <source>` with `--subagent`, `--subdir`, `--all`, `--as`, `--ref`, `-g`/`-l`, `--no-sync`, `--replace`, `--json`; aliases `ls`/`rm`); `list` shows the Subagents × Agents matrix (`--scope`, `--json`); `remove <id>` unlinks managed targets (`-g`/`-l`, `--force`) |
+| `skm subagents <list\|add\|remove>` | Manage subagents deployed to supported agents (`skm subagents add <source>` with `--subagent`, `--subdir`, `--all`, `--as`, `--ref`, `-g`/`-l`, `--no-sync`, `--replace`, `--json`; aliases `ls`/`rm`); `list` shows the Subagents × Agents matrix (`--scope`, `-g`/`--global`, `--project`, `--json`); `remove <id>` unlinks managed targets (`-g`/`-l`, `--force`) |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Global option: pass `-v` / `--verbose` on any command to stream raw Git transfer output during network fetches and show extra diagnostic details (such as matched agent probes in `skm agents`).
@@ -557,7 +565,7 @@ Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `sk
 ## Glossary
 
 * **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`). The manifests are independent — project scope does not inherit global entries — but agents merge global + project config at runtime, with project entries shadowing global ones on collisions. Use `--scope all` to view or sync both scopes. In a project folder without `skm.toml`, write commands warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` explicitly to skip the prompt/warning.
-* **Agent vs. Subagent:** An **agent** is a coding tool skm deploys to (Claude Code, Codex CLI, OpenCode, Cursor, Antigravity; descriptors in `agents/*.toml`, managed with `skm agents` and the Agents tab). A **subagent** is a single Markdown file containing a specialized assistant prompt that an agent can delegate work to; skm installs and converts subagents per agent (`[subagents.<id>]`, `skm subagents ...`, the Subagents tab).
+* **Agent vs. Subagent:** An **agent** is any detected coding tool skm deploys to (for example Claude Code, Codex CLI, OpenCode, Cursor, Antigravity, Pi, or a custom TOML descriptor in `agents/*.toml`; managed with `skm agents` and the Agents tab). A **subagent** is a single Markdown file containing a specialized assistant prompt that an agent can delegate work to; skm installs and converts subagents per agent (`[subagents.<id>]`, `skm subagents ...`, the Subagents tab).
 * **Preset:** A shareable bundle (`preset.toml` in a Git repo) declaring a curated set of skills, subagents, MCP servers, or hooks so a team can install and update the same setup together.
 * **Registry:** A searchable catalog of skills and subagents (such as the public community index on `skills.sh` or a private `catalog.json` / `catalog.toml`, whose entries may set `kind = "subagent"`) so you can search and install by name instead of full Git URLs.
 * **Linked / Copy / Shared (`●` / `◐` / `⫘`):** How a skill is placed into an agent's directory. **Linked** (`●`) creates a symlink (or Windows directory junction) to `skm`'s central store. **Copy** (`◐`) writes a managed copy of the files (used in `vendored` projects or when symlinks aren't supported). **Shared** (`⫘`) means an agent automatically sees a skill placed in a shared project folder (like `.agents/skills`) by another agent.
