@@ -161,7 +161,7 @@ async fn fetch_latest_version(client: &reqwest::Client, repo: &str) -> Result<St
     Ok(tag.trim_start_matches('v').to_string())
 }
 
-async fn sha256_file(path: &Path) -> Result<Option<String>> {
+fn sha256_file(path: &Path) -> Result<Option<String>> {
     #[cfg(unix)]
     {
         for (bin, args) in [
@@ -228,7 +228,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
                 archive.display()
             )));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -301,7 +301,12 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
     }
     let cmp = compare_versions(&target_version, current);
     if check {
-        println!("skm {current} (latest release: v{target_version})");
+        let label = if version.is_some() {
+            "requested release"
+        } else {
+            "latest release"
+        };
+        println!("skm {current} ({label}: v{target_version})");
         if cmp == Ordering::Greater {
             println!("Update available: run `skm self-update`.");
         } else {
@@ -360,7 +365,7 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
             (name == asset).then(|| hash.to_ascii_lowercase())
         });
         if let Some(expected) = expected {
-            if let Some(actual) = sha256_file(&archive).await? {
+            if let Some(actual) = sha256_file(&archive)? {
                 if actual != expected {
                     return Err(SkmError::Other(anyhow::anyhow!(
                         "checksum verification failed for {asset}"

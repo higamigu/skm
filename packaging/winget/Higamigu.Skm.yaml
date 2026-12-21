@@ -4,7 +4,7 @@ PackageIdentifier: Higamigu.Skm
 PackageVersion: "{{VERSION}}"
 PackageName: skm
 Publisher: Higamigu
-License: MIT OR Apache-2.0
+License: MIT
 ShortDescription: Agent-agnostic skills manager for AI coding agents
 PackageUrl: https://github.com/higamigu/skm
 Installers:
