@@ -72,8 +72,14 @@ pub enum SkmError {
     #[error("{path}: {message}")]
     SkillMd { path: PathBuf, message: String },
 
+    #[error("{path}: {message}")]
+    SubagentMd { path: PathBuf, message: String },
+
     #[error("{}", format_skill_id_conflict(.conflicts))]
     SkillIdConflict { conflicts: Vec<SkillSourceConflict> },
+
+    #[error("{}", format_subagent_id_conflict(.conflicts))]
+    SubagentIdConflict { conflicts: Vec<SkillSourceConflict> },
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -95,7 +101,7 @@ impl SkmError {
     /// successful result rather than an error.
     pub fn exit_code(&self) -> i32 {
         match self {
-            SkmError::SkillIdConflict { .. } => 4,
+            SkmError::SkillIdConflict { .. } | SkmError::SubagentIdConflict { .. } => 4,
             SkmError::InvalidArgument(_)
             | SkmError::SelectionRequired(_)
             | SkmError::UnknownAgent(_)
@@ -120,6 +126,29 @@ fn format_skill_id_conflict(conflicts: &[SkillSourceConflict]) -> String {
     } else {
         let mut out = format!(
             "{} skill(s) already exist from different sources:",
+            conflicts.len()
+        );
+        for c in conflicts {
+            out.push_str(&format!(
+                "\n  - '{}':\n      current: {}\n      new:     {}",
+                c.skill_id, c.existing_source, c.new_source
+            ));
+        }
+        out.push_str("\n\nRe-run with `--replace` to use the new sources instead, or keep both by renaming the colliding IDs in the manifest.");
+        out
+    }
+}
+
+fn format_subagent_id_conflict(conflicts: &[SkillSourceConflict]) -> String {
+    if conflicts.len() == 1 {
+        let c = &conflicts[0];
+        format!(
+            "subagent '{}' already exists from a different source:\n  current: {}\n  new:     {}\n\nRe-run with `--replace` to use the new source instead, or keep both by renaming one subagent in the manifest (for example `[subagents.{}-2]`).",
+            c.skill_id, c.existing_source, c.new_source, c.skill_id
+        )
+    } else {
+        let mut out = format!(
+            "{} subagent(s) already exist from different sources:",
             conflicts.len()
         );
         for c in conflicts {

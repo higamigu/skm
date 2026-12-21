@@ -23,6 +23,18 @@ pub struct MaterializedSkill {
 }
 
 #[derive(Debug, Clone)]
+pub struct MaterializedSubagent {
+    pub id: String,
+    pub display_name: String,
+    /// The source file to render from: the live local file for direct mode, otherwise
+    /// `<store blob>/source.md`.
+    pub source_file: PathBuf,
+    pub store_blob_path: Option<PathBuf>,
+    pub content_hash: String,
+    pub is_local_direct: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PlanContext {
     pub scope: LedgerScope,
     pub workspace_root: Option<PathBuf>,
