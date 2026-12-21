@@ -4,8 +4,9 @@ use skm_core::config::{AppPaths, GlobalConfig, expand_path};
 use skm_core::discovery::parse_skill_md_str;
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
-    ConflictKey, ConflictResolution, DoctorReport, Engine, InitProjectPreview, SkillAddPlan,
-    SourceSkillCandidate, StatusReport, SyncExecutionReport, SyncOptions, UpdateCheckItem,
+    ConflictKey, ConflictResolution, DoctorReport, Engine, InitProjectPreview, PresetAddPlan,
+    SkillAddPlan, SourceSkillCandidate, StatusReport, SyncExecutionReport, SyncOptions,
+    UpdateCheckItem,
 };
 use skm_core::error::{SkillSourceConflict, SkmError};
 use skm_core::import::{
@@ -124,12 +125,11 @@ pub enum AddError {
         previews: Vec<skm_core::security::SkillInstallPreview>,
         plan: Box<SkillAddPlan>,
     },
-    /// A preset expansion needs explicit confirmation (multiple skills or blocking risks).
+    /// A remote preset add requires explicit confirmation after previewing its provenance,
+    /// expanded skills, hooks, and MCP servers.
     ConfirmPreset {
         scope: LedgerScope,
-        preset_id: String,
-        spec: PresetSpec,
-        previews: Vec<skm_core::security::SkillInstallPreview>,
+        plan: Box<PresetAddPlan>,
     },
     Failed(String),
 }
@@ -148,11 +148,13 @@ impl std::fmt::Display for AddError {
             AddError::ConfirmInstall { previews, .. } => {
                 write!(f, "confirmation required for {} skill(s)", previews.len())
             }
-            AddError::ConfirmPreset { previews, .. } => {
+            AddError::ConfirmPreset { plan, .. } => {
                 write!(
                     f,
-                    "confirmation required for preset with {} skill(s)",
-                    previews.len()
+                    "confirmation required for preset with {} skill(s), {} hook(s), and {} MCP server(s)",
+                    plan.preview().skills.len(),
+                    plan.preview().hooks.len(),
+                    plan.preview().mcp.len()
                 )
             }
             AddError::Failed(msg) => f.write_str(msg),
@@ -327,8 +329,7 @@ pub enum Command {
         request_id: u64,
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
-        preset_id: String,
-        spec: PresetSpec,
+        plan: Box<PresetAddPlan>,
     },
 }
 
@@ -1119,18 +1120,13 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                     ref_name: parsed.ref_name,
                     path: "preset.toml".to_string(),
                 };
-                let previews = engine
-                    .preview_preset_add(scope, workspace_root.as_deref(), &preset_id, &spec)
+                let plan = engine
+                    .plan_preset_add(scope, workspace_root.as_deref(), &preset_id, &spec, false)
                     .map_err(|e| e.to_string())?;
-                if previews.len() > 1 || previews.iter().any(|p| p.has_blocking_risks()) {
-                    return Err(AddError::ConfirmPreset {
-                        scope,
-                        preset_id,
-                        spec,
-                        previews,
-                    });
-                }
-                apply_preset_add_and_sync(&engine, &paths, scope, workspace_root, preset_id, spec)
+                Err(AddError::ConfirmPreset {
+                    scope,
+                    plan: Box::new(plan),
+                })
             })
             .await;
             vec![Event::PresetAdded { request_id, result }]
@@ -1139,13 +1135,12 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             request_id,
             scope,
             workspace_root,
-            preset_id,
-            spec,
+            plan,
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
-                apply_preset_add_and_sync(&engine, &paths, scope, workspace_root, preset_id, spec)
+                apply_preset_add_and_sync(&engine, &paths, scope, workspace_root, *plan)
             })
             .await;
             vec![Event::PresetAdded { request_id, result }]
@@ -1158,11 +1153,11 @@ fn apply_preset_add_and_sync(
     paths: &AppPaths,
     scope: LedgerScope,
     workspace_root: Option<PathBuf>,
-    preset_id: String,
-    spec: PresetSpec,
+    plan: PresetAddPlan,
 ) -> Result<PresetAddOutcome, AddError> {
+    let preset_id = plan.preset_id().to_string();
     engine
-        .add_preset(scope, workspace_root.as_deref(), &preset_id, &spec, false)
+        .apply_preset_add_plan(&plan)
         .map_err(|e| e.to_string())?;
     let report = engine
         .sync(scope, workspace_root.as_deref(), &SyncOptions::default())

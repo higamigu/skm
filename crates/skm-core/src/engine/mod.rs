@@ -9,8 +9,8 @@ use crate::adapters::hooks::{
 };
 use crate::adapters::mcp::{
     McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path_in,
-    redact_mcp_command_line, render_mcp_entry, validate_mcp_secrets, validate_mcp_spec,
-    validate_mcp_url,
+    redact_mcp_command_line, redact_mcp_url, render_mcp_entry, validate_mcp_secrets,
+    validate_mcp_spec, validate_mcp_url,
 };
 use crate::adapters::patcher::{
     ConfigFormat, JsoncConfigPatcher, TomlConfigPatcher, encode_key_path, patcher_for_format,
@@ -434,17 +434,42 @@ pub struct SkillUpdateDiff {
     pub is_preset: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preset_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_hooks: Vec<PresetHookPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_mcp: Vec<PresetMcpPreview>,
     pub recovery_note: String,
 }
 
 impl SkillUpdateDiff {
+    /// Number of High/Medium findings across skill content and preset-provided hooks/MCP.
+    pub fn blocking_risk_count(&self) -> usize {
+        let count = |risks: &[crate::security::RiskFinding]| {
+            risks
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.severity,
+                        crate::security::RiskSeverity::High | crate::security::RiskSeverity::Medium
+                    )
+                })
+                .count()
+        };
+        count(&self.risks)
+            + self
+                .preset_hooks
+                .iter()
+                .map(|h| count(&h.risks))
+                .sum::<usize>()
+            + self
+                .preset_mcp
+                .iter()
+                .map(|m| count(&m.risks))
+                .sum::<usize>()
+    }
+
     pub fn has_blocking_risks(&self) -> bool {
-        self.risks.iter().any(|r| {
-            matches!(
-                r.severity,
-                crate::security::RiskSeverity::High | crate::security::RiskSeverity::Medium
-            )
-        })
+        self.blocking_risk_count() > 0
     }
 }
 
@@ -666,6 +691,166 @@ impl SkillAddPlan {
             spec.agents = Some(selection.clone());
         }
         self
+    }
+}
+
+/// Preview of a preset-provided hook (native command or external recipe).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetHookPreview {
+    pub hook_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<HookKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<HookEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub agents: AgentSelection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risks: Vec<crate::security::RiskFinding>,
+}
+
+impl PresetHookPreview {
+    pub fn blocking_risk_count(&self) -> usize {
+        self.risks
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.severity,
+                    crate::security::RiskSeverity::High | crate::security::RiskSeverity::Medium
+                )
+            })
+            .count()
+    }
+}
+
+/// Preview of a preset-provided MCP server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetMcpPreview {
+    pub mcp_id: String,
+    pub transport: McpTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
+    pub agents: AgentSelection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risks: Vec<crate::security::RiskFinding>,
+}
+
+impl PresetMcpPreview {
+    pub fn blocking_risk_count(&self) -> usize {
+        self.risks
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.severity,
+                    crate::security::RiskSeverity::High | crate::security::RiskSeverity::Medium
+                )
+            })
+            .count()
+    }
+}
+
+/// Complete preview of adding a preset: provenance, expanded skills, hooks, and MCP servers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetAddPreview {
+    pub preset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+    pub path: String,
+    pub resolved_commit: String,
+    pub content_hash: String,
+    #[serde(default)]
+    pub skills: Vec<crate::security::SkillInstallPreview>,
+    #[serde(default)]
+    pub hooks: Vec<PresetHookPreview>,
+    #[serde(default)]
+    pub mcp: Vec<PresetMcpPreview>,
+}
+
+impl PresetAddPreview {
+    pub fn artifact_count(&self) -> usize {
+        self.skills.len() + self.hooks.len() + self.mcp.len()
+    }
+
+    pub fn blocking_risk_count(&self) -> usize {
+        let skill_risks: usize = self
+            .skills
+            .iter()
+            .map(|p| {
+                p.risks
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.severity,
+                            crate::security::RiskSeverity::High
+                                | crate::security::RiskSeverity::Medium
+                        )
+                    })
+                    .count()
+            })
+            .sum();
+        skill_risks
+            + self
+                .hooks
+                .iter()
+                .map(PresetHookPreview::blocking_risk_count)
+                .sum::<usize>()
+            + self
+                .mcp
+                .iter()
+                .map(PresetMcpPreview::blocking_risk_count)
+                .sum::<usize>()
+    }
+
+    pub fn has_blocking_risks(&self) -> bool {
+        self.blocking_risk_count() > 0
+    }
+}
+
+/// Resolved preset add plan captured during preview so applying and syncing deploy exactly the
+/// revision and expanded skill commits the user reviewed.
+#[derive(Debug, Clone)]
+pub struct PresetAddPlan {
+    target_manifest: PathBuf,
+    base_manifest: PathBuf,
+    local_manifest: PathBuf,
+    preset_id: String,
+    spec: PresetSpec,
+    preview: PresetAddPreview,
+    entries: Vec<(String, SkillSpec)>,
+    pub(crate) pinned_commits: BTreeMap<String, String>,
+    preset_canonical_source: String,
+    preset_resolved_commit: String,
+    preset_content_hash: String,
+}
+
+impl PresetAddPlan {
+    pub fn preview(&self) -> &PresetAddPreview {
+        &self.preview
+    }
+
+    pub fn preset_id(&self) -> &str {
+        &self.preset_id
     }
 }
 
@@ -2528,6 +2713,7 @@ impl Engine {
             .filter(|a| a.state.included_in_sync())
             .map(|a| a.descriptor.id.clone())
             .collect();
+        let probed_recipes = crate::recipes::probe_recipes(&self.paths)?;
 
         let uninspected = |file: &str, summary: String| RiskFinding {
             category: RiskCategory::UninspectedContent,
@@ -2867,6 +3053,8 @@ impl Engine {
                 risks_truncated,
                 is_preset: false,
                 preset_skills: Vec::new(),
+                preset_hooks: Vec::new(),
+                preset_mcp: Vec::new(),
                 recovery_note,
             });
         }
@@ -2901,6 +3089,42 @@ impl Engine {
                 .show_file(&latest.canonical_url, &latest.resolved_commit, &spec.path)
                 .ok()
                 .and_then(|raw| toml::from_str::<PresetManifest>(&raw).ok());
+
+            let mut preset_hooks: Vec<PresetHookPreview> = Vec::new();
+            let mut preset_mcp: Vec<PresetMcpPreview> = Vec::new();
+            if let Some(new_p) = &new_preset {
+                for (hook_id, hook_spec) in &new_p.hooks {
+                    if !hook_spec.enabled.unwrap_or(true) {
+                        continue;
+                    }
+                    let unchanged = old_preset
+                        .as_ref()
+                        .and_then(|p| p.hooks.get(hook_id))
+                        .is_some_and(|old| old == hook_spec);
+                    if unchanged {
+                        continue;
+                    }
+                    preset_hooks.push(build_preset_hook_preview(
+                        scope,
+                        hook_id,
+                        hook_spec,
+                        &probed_recipes,
+                    ));
+                }
+                for (mcp_id, mcp_spec) in &new_p.mcp {
+                    if !mcp_spec.enabled.unwrap_or(true) {
+                        continue;
+                    }
+                    let unchanged = old_preset
+                        .as_ref()
+                        .and_then(|p| p.mcp.get(mcp_id))
+                        .is_some_and(|old| old == mcp_spec);
+                    if unchanged {
+                        continue;
+                    }
+                    preset_mcp.push(build_preset_mcp_preview(mcp_id, mcp_spec));
+                }
+            }
 
             let mut preset_skills_set: std::collections::BTreeSet<String> = resolved
                 .skills
@@ -3073,6 +3297,8 @@ impl Engine {
                 risks_truncated: preset_risks_truncated,
                 is_preset: true,
                 preset_skills,
+                preset_hooks,
+                preset_mcp,
                 recovery_note,
             });
         }
@@ -5340,66 +5566,18 @@ impl Engine {
         })
     }
 
-    /// Resolves a preset and builds install previews (provenance, files, and security findings)
-    /// for every enabled skill it expands to, without mutating any manifest or lockfile.
-    pub fn preview_preset_add(
-        &self,
-        scope: LedgerScope,
-        workspace_root: Option<&Path>,
-        preset_id: &str,
-        spec: &PresetSpec,
-    ) -> Result<Vec<crate::security::SkillInstallPreview>> {
-        if spec.source.trim().is_empty() {
-            return Err(SkmError::InvalidArgument(format!(
-                "preset '{preset_id}' has an empty source"
-            )));
-        }
-        let checkout =
-            self.git
-                .ensure_commit(&spec.source, spec.ref_name.as_deref(), None, true)?;
-        let raw = self.git.show_file(
-            &checkout.canonical_url,
-            &checkout.resolved_commit,
-            &spec.path,
-        )?;
-        let preset: PresetManifest = toml::from_str(&raw).map_err(|e| SkmError::Manifest {
-            path: PathBuf::from(format!("preset:{preset_id}:{}", spec.path)),
-            message: e.to_string(),
-        })?;
-        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let base_dir = match scope {
-            LedgerScope::Project => workspace_root
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.paths.config_dir.clone()),
-            LedgerScope::Global => self.paths.config_dir.clone(),
-        };
-        let entries: Vec<(String, SkillSpec)> = preset
-            .skills
-            .into_iter()
-            .filter(|(_, skill)| skill.enabled.unwrap_or(true))
-            .collect();
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut plan = SkillAddPlan {
-            target_manifest: base_path,
-            sibling_manifest: local_path,
-            base_dir,
-            entries,
-            pinned_commits: BTreeMap::new(),
-        };
-        self.preview_skill_add_plan(&mut plan, None, false)
-    }
-
-    /// Registers a preset (`[presets.<id>]`) in the target manifest without syncing.
-    pub fn add_preset(
+    /// Resolves a preset and builds a complete preview (provenance, expanded skills, hooks, MCP
+    /// servers, and security findings) without mutating any manifest, lockfile, or store blob.
+    /// The returned plan captures previewed commits so [`Engine::apply_preset_add_plan`] and the
+    /// following sync deploy exactly what the user reviewed.
+    pub fn plan_preset_add(
         &self,
         scope: LedgerScope,
         workspace_root: Option<&Path>,
         preset_id: &str,
         spec: &PresetSpec,
         local_override_file: bool,
-    ) -> Result<String> {
+    ) -> Result<PresetAddPlan> {
         validate_skill_id(preset_id)?;
         if spec.source.trim().is_empty() {
             return Err(SkmError::InvalidArgument(format!(
@@ -5408,13 +5586,172 @@ impl Engine {
         }
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
         let target_manifest = if local_override_file {
-            local_path
+            local_path.clone()
         } else {
-            base_path
+            base_path.clone()
         };
-        let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
-        crate::manifest::upsert_preset_in_manifest(&target_manifest, preset_id, spec)?;
-        Ok(preset_id.to_string())
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+        let checkout =
+            self.git
+                .ensure_commit(&spec.source, spec.ref_name.as_deref(), None, true)?;
+        let raw = self.git.show_file(
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &spec.path,
+        )?;
+        let preset_content_hash = format!("blake3:{}", blake3::hash(raw.as_bytes()).to_hex());
+        let preset: PresetManifest = toml::from_str(&raw).map_err(|e| SkmError::Manifest {
+            path: PathBuf::from(format!("preset:{preset_id}:{}", spec.path)),
+            message: e.to_string(),
+        })?;
+
+        let entries: Vec<(String, SkillSpec)> = preset
+            .skills
+            .iter()
+            .filter(|(_, skill)| skill.enabled.unwrap_or(true))
+            .map(|(id, skill)| (id.clone(), skill.clone()))
+            .collect();
+        let mut skill_plan = SkillAddPlan {
+            target_manifest: base_path.clone(),
+            sibling_manifest: local_path.clone(),
+            base_dir: base_dir.clone(),
+            entries: entries.clone(),
+            pinned_commits: BTreeMap::new(),
+        };
+        let skill_previews = if entries.is_empty() {
+            Vec::new()
+        } else {
+            self.preview_skill_add_plan(&mut skill_plan, None, false)?
+        };
+
+        let probed_recipes = crate::recipes::probe_recipes(&self.paths)?;
+        let hooks: Vec<PresetHookPreview> = preset
+            .hooks
+            .iter()
+            .filter(|(_, hook)| hook.enabled.unwrap_or(true))
+            .map(|(id, hook)| build_preset_hook_preview(scope, id, hook, &probed_recipes))
+            .collect();
+        let mcp: Vec<PresetMcpPreview> = preset
+            .mcp
+            .iter()
+            .filter(|(_, server)| server.enabled.unwrap_or(true))
+            .map(|(id, server)| build_preset_mcp_preview(id, server))
+            .collect();
+
+        let preview = PresetAddPreview {
+            preset_id: preset_id.to_string(),
+            name: preset.name,
+            source: spec.source.clone(),
+            ref_name: spec.ref_name.clone(),
+            path: spec.path.clone(),
+            resolved_commit: checkout.resolved_commit.clone(),
+            content_hash: preset_content_hash.clone(),
+            skills: skill_previews,
+            hooks,
+            mcp,
+        };
+        Ok(PresetAddPlan {
+            target_manifest,
+            base_manifest: base_path,
+            local_manifest: local_path,
+            preset_id: preset_id.to_string(),
+            spec: spec.clone(),
+            preview,
+            entries,
+            pinned_commits: skill_plan.pinned_commits,
+            preset_canonical_source: checkout.canonical_url,
+            preset_resolved_commit: checkout.resolved_commit,
+            preset_content_hash,
+        })
+    }
+
+    /// Applies a previewed preset add: writes `[presets.<id>]` and seeds `skm.lock` with the
+    /// previewed preset commit/hash and the pinned commits/content hashes of expanded skills.
+    pub fn apply_preset_add_plan(&self, plan: &PresetAddPlan) -> Result<String> {
+        let _operation_lock = self.acquire_operation_lock_for_manifest(&plan.target_manifest)?;
+        let lock_path = self.lockfile_path_for_manifest(&plan.target_manifest)?;
+        let mut lockfile = Lockfile::load(&lock_path)?;
+        let mut lock_dirty = false;
+
+        let locked_preset = LockedPreset {
+            id: plan.preset_id.clone(),
+            source: plan.preset_canonical_source.clone(),
+            path: plan.spec.path.clone(),
+            ref_name: plan.spec.ref_name.clone(),
+            resolved_commit: plan.preset_resolved_commit.clone(),
+            content_hash: plan.preset_content_hash.clone(),
+        };
+        if lockfile.find_preset(&plan.preset_id) != Some(&locked_preset) {
+            lockfile.upsert_preset(locked_preset);
+            lock_dirty = true;
+        }
+
+        let base_manifest = Manifest::load(&plan.base_manifest)?;
+        let local_manifest = if plan.local_manifest.exists() {
+            Some(Manifest::load(&plan.local_manifest)?)
+        } else {
+            None
+        };
+        for (skill_id, spec) in &plan.entries {
+            // Explicit base/local entries override the preset; never clobber their lock entries.
+            if base_manifest.skills.contains_key(skill_id)
+                || local_manifest
+                    .as_ref()
+                    .is_some_and(|m| m.skills.contains_key(skill_id))
+            {
+                continue;
+            }
+            let Some(commit) = plan.pinned_commits.get(skill_id) else {
+                continue;
+            };
+            let Some(source) = spec.source.as_deref() else {
+                continue;
+            };
+            let parsed_source = crate::git::parse_source_shorthand(source);
+            let canonical_source = GitClient::normalize_source_url(&parsed_source.source);
+            let tmp_export = tempfile::TempDir::new()?;
+            self.git.export_tree(
+                &canonical_source,
+                commit,
+                spec.subpath.as_deref(),
+                tmp_export.path(),
+            )?;
+            let parsed = parse_skill_md(&tmp_export.path().join("SKILL.md"))?;
+            let blob = self.store.ingest_directory(tmp_export.path())?;
+            let author = crate::registry::infer_author_from_source(&canonical_source);
+            let new_locked = LockedSkill {
+                id: skill_id.clone(),
+                source_kind: LockedSourceKind::Git,
+                source: canonical_source,
+                subpath: spec.subpath.clone(),
+                ref_name: spec.ref_name.clone(),
+                resolved_commit: Some(commit.clone()),
+                content_hash: blob.content_hash,
+                skill_name: parsed.frontmatter.name,
+                from_preset: Some(plan.preset_id.clone()),
+                registry: spec.registry.clone(),
+                author,
+            };
+            if lockfile.find_skill(skill_id) != Some(&new_locked) {
+                lockfile.upsert_skill(new_locked);
+                lock_dirty = true;
+            }
+        }
+
+        crate::manifest::upsert_preset_in_manifest(
+            &plan.target_manifest,
+            &plan.preset_id,
+            &plan.spec,
+        )?;
+        if lock_dirty {
+            lockfile.save_atomic(&lock_path)?;
+        }
+        Ok(plan.preset_id.clone())
     }
 
     /// Removes a skill from the manifest, unlinks all managed targets for it, and optionally purges its store blob.
@@ -6834,6 +7171,186 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+fn build_preset_hook_preview(
+    scope: LedgerScope,
+    hook_id: &str,
+    spec: &HookSpec,
+    recipes: &[ResolvedRecipe],
+) -> PresetHookPreview {
+    use crate::security::{RiskCategory, RiskFinding, RiskSeverity};
+
+    let kind = spec.resolved_kind();
+    let resolved = resolve_recipe_for_hook(hook_id, spec, recipes).ok();
+    let recipe_id = spec
+        .recipe
+        .clone()
+        .or_else(|| matches!(kind, Some(HookKind::Recipe)).then(|| hook_id.to_string()));
+    let binary = spec
+        .binary
+        .clone()
+        .or_else(|| resolved.as_ref().map(|(d, _)| d.binary.clone()));
+    let install_cmd = spec.install_cmd.clone().unwrap_or_else(|| {
+        resolved
+            .as_ref()
+            .map(|(d, _)| d.install_command_for(scope))
+            .unwrap_or_default()
+    });
+    let status_cmd = spec.status_cmd.clone().unwrap_or_else(|| {
+        resolved
+            .as_ref()
+            .map(|(d, _)| d.status_command_for(scope))
+            .unwrap_or_default()
+    });
+    let command = spec.command.clone();
+    let file = format!("hooks.{hook_id}");
+    let mut risks = Vec::new();
+    if spec.enabled.unwrap_or(true) {
+        match kind {
+            Some(HookKind::Recipe) => {
+                let has_inline = spec.binary.is_some()
+                    || spec.install_cmd.is_some()
+                    || spec.uninstall_cmd.is_some()
+                    || spec.status_cmd.is_some();
+                if has_inline {
+                    let snippet = spec
+                        .install_cmd
+                        .as_ref()
+                        .or(spec.uninstall_cmd.as_ref())
+                        .or(spec.status_cmd.as_ref())
+                        .map(|c| c.join(" "))
+                        .or_else(|| spec.binary.clone());
+                    risks.push(RiskFinding {
+                        category: RiskCategory::ShellExecution,
+                        severity: RiskSeverity::High,
+                        file: file.clone(),
+                        line: None,
+                        summary: "preset supplies inline recipe commands; skm will not run commands from team presets".to_string(),
+                        snippet,
+                    });
+                } else if let Some((desc, _)) = &resolved {
+                    let snippet = (!install_cmd.is_empty()).then(|| install_cmd.join(" "));
+                    risks.push(RiskFinding {
+                        category: RiskCategory::ShellExecution,
+                        severity: RiskSeverity::Medium,
+                        file: file.clone(),
+                        line: None,
+                        summary: format!(
+                            "preset references recipe '{}' which may run external program '{}'",
+                            desc.id, desc.binary
+                        ),
+                        snippet,
+                    });
+                } else {
+                    let rid = recipe_id.clone().unwrap_or_else(|| hook_id.to_string());
+                    risks.push(RiskFinding {
+                        category: RiskCategory::ShellExecution,
+                        severity: RiskSeverity::Medium,
+                        file: file.clone(),
+                        line: None,
+                        summary: format!("preset references unknown recipe '{rid}'"),
+                        snippet: None,
+                    });
+                }
+            }
+            Some(HookKind::Command) => {
+                let event = spec.event.map(|e| e.as_str()).unwrap_or("agent");
+                risks.push(RiskFinding {
+                    category: RiskCategory::ShellExecution,
+                    severity: RiskSeverity::High,
+                    file: file.clone(),
+                    line: None,
+                    summary: format!("preset hook runs a shell command on {event} events"),
+                    snippet: command
+                        .as_ref()
+                        .map(|c| crate::registry::sanitize_remote_text(c)),
+                });
+            }
+            None => risks.push(RiskFinding {
+                category: RiskCategory::ShellExecution,
+                severity: RiskSeverity::Medium,
+                file,
+                line: None,
+                summary: "preset hook is missing a valid kind/event/command".to_string(),
+                snippet: None,
+            }),
+        }
+    }
+    PresetHookPreview {
+        hook_id: hook_id.to_string(),
+        kind,
+        recipe_id,
+        binary,
+        install_cmd,
+        status_cmd,
+        event: spec.event,
+        matcher: spec.matcher.clone(),
+        command,
+        agents: spec.agents.clone().unwrap_or(AgentSelection::All),
+        risks,
+    }
+}
+
+fn build_preset_mcp_preview(mcp_id: &str, spec: &McpServerSpec) -> PresetMcpPreview {
+    use crate::security::{RiskCategory, RiskFinding, RiskSeverity};
+
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    let command = spec.command.clone();
+    let args = spec.args.clone().unwrap_or_default();
+    let url = spec.url.as_deref().map(redact_mcp_url);
+    let env_vars = collect_mcp_env_refs(spec);
+    let headers = spec
+        .headers
+        .as_ref()
+        .map(|h| h.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut risks = Vec::new();
+    if spec.enabled.unwrap_or(true) {
+        let file = format!("mcp.{mcp_id}");
+        match transport {
+            McpTransport::Stdio => {
+                let cmdline = redact_mcp_command_line(command.as_deref(), Some(args.as_slice()));
+                let summary = if cmdline.is_empty() {
+                    format!("preset MCP server '{mcp_id}' has no command")
+                } else {
+                    format!("preset MCP server starts external command '{cmdline}'")
+                };
+                risks.push(RiskFinding {
+                    category: RiskCategory::ShellExecution,
+                    severity: RiskSeverity::Medium,
+                    file,
+                    line: None,
+                    summary,
+                    snippet: (!cmdline.is_empty()).then_some(cmdline),
+                });
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                let shown = url.clone().unwrap_or_else(|| "<missing URL>".to_string());
+                risks.push(RiskFinding {
+                    category: RiskCategory::NetworkAccess,
+                    severity: RiskSeverity::Medium,
+                    file,
+                    line: None,
+                    summary: format!(
+                        "preset MCP server connects agents to remote endpoint '{shown}'"
+                    ),
+                    snippet: Some(shown),
+                });
+            }
+        }
+    }
+    PresetMcpPreview {
+        mcp_id: mcp_id.to_string(),
+        transport,
+        command,
+        args,
+        url,
+        env_vars,
+        headers,
+        agents: spec.agents.clone().unwrap_or(AgentSelection::All),
+        risks,
     }
 }
 

@@ -22,6 +22,7 @@ pub enum RiskCategory {
     CredentialAccess,
     PromptOverride,
     ShellExecution,
+    NetworkAccess,
     UninspectedContent,
     ExecutableScript,
 }
@@ -33,6 +34,7 @@ impl RiskCategory {
             RiskCategory::CredentialAccess => "credential/secret access",
             RiskCategory::PromptOverride => "instruction override",
             RiskCategory::ShellExecution => "shell execution",
+            RiskCategory::NetworkAccess => "network access",
             RiskCategory::UninspectedContent => "uninspected content",
             RiskCategory::ExecutableScript => "supporting script",
         }
