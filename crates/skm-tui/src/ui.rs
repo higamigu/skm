@@ -599,6 +599,7 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
         })
         .unwrap_or(0);
     let update_count = app.update_available.len();
+    let subagent_update_count = app.update_available_subagents.len();
 
     let tab_specs: Vec<(Tab, &str, String, String)> = Tab::ALL
         .iter()
@@ -615,11 +616,17 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
             };
             let full = match tab {
                 Tab::Matrix if update_count > 0 => format!("{full_base} ↑{update_count}"),
+                Tab::Subagents if subagent_update_count > 0 => {
+                    format!("{full_base} ↑{subagent_update_count}")
+                }
                 Tab::Doctor if doctor_issues > 0 => format!("{full_base} ({doctor_issues})"),
                 _ => full_base.to_string(),
             };
             let short = match tab {
                 Tab::Matrix if update_count > 0 => format!("{short_base}↑{update_count}"),
+                Tab::Subagents if subagent_update_count > 0 => {
+                    format!("{short_base}↑{subagent_update_count}")
+                }
                 Tab::Doctor if doctor_issues > 0 => format!("{short_base}({doctor_issues})"),
                 _ => short_base.to_string(),
             };
@@ -2733,6 +2740,14 @@ fn render_subagents_grid(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::DarkGray),
                 ));
             }
+            if row.update_available {
+                name_spans.push(Span::styled(
+                    " ↑",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             if row.is_removed {
                 name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
             }
@@ -2962,6 +2977,11 @@ fn render_subagent_preview(frame: &mut Frame, app: &App, area: Rect) {
                     )));
                 }
             }
+        } else if let Some(err) = detail.and_then(|d| d.render_errors.get(agent.id())) {
+            lines.push(Line::from(Span::styled(
+                format!("Render error: {}", sanitize_remote_text(err)),
+                Style::default().fg(Color::Red),
+            )));
         } else if !agent.supports_subagents() {
             lines.push(Line::from(Span::styled(
                 "Subagents not supported by this agent",
@@ -3787,7 +3807,11 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Red),
         ))
     } else {
-        let hints = format_footer_hints(app.tab, !app.update_available.is_empty(), left_w as usize);
+        let hints = format_footer_hints(
+            app.tab,
+            !app.update_available.is_empty() || !app.update_available_subagents.is_empty(),
+            left_w as usize,
+        );
         Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
     };
     frame.render_widget(Paragraph::new(left), chunks[0]);
@@ -3924,7 +3948,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  Hooks: + / n       Open the Add Native Command Hook form"),
         Line::from("  Hooks: d / Enter,p Remove hook / toggle preview"),
         Line::from("  Subagents: h/j/k/l Navigate subagents and agent columns"),
-        Line::from("  Subagents: Space/a Toggle subagent for agent / all agent columns"),
+        Line::from(
+            "  Subagents: Space/a Toggle subagent for focused agent / all subagent-capable agents",
+        ),
         Line::from("  Subagents: d/Enter,p Remove focused subagent / toggle preview drawer"),
         Line::from("  Recipes: h/j/k/l   Navigate recipes/integrations and agent columns"),
         Line::from("  Recipes: Space / d Enable an available recipe or remove/uninstall it"),

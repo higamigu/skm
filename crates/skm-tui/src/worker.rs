@@ -97,12 +97,15 @@ pub struct SubagentDetail {
     pub parse_error: Option<String>,
     /// Rendered output and notices keyed by agent ID for every agent that supports subagents.
     pub rendered: BTreeMap<String, SubagentRenderedDetail>,
+    /// Render failures keyed by agent ID.
+    pub render_errors: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredSource {
     pub skills: Vec<SourceSkillCandidate>,
     pub subagents: Vec<SourceSubagentCandidate>,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1172,16 +1175,24 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let subagents =
                     engine.discover_subagent_source(&base_dir, &source, ref_name.as_deref(), &[]);
                 match (skills, subagents) {
-                    (Ok(skills), Ok(subagents)) => Ok(DiscoveredSource { skills, subagents }),
-                    (Ok(skills), Err(_)) => Ok(DiscoveredSource {
+                    (Ok(skills), Ok(subagents)) => Ok(DiscoveredSource {
+                        skills,
+                        subagents,
+                        warning: None,
+                    }),
+                    (Ok(skills), Err(subagent_error)) => Ok(DiscoveredSource {
                         skills,
                         subagents: Vec::new(),
+                        warning: Some(format!("Subagent scan failed: {subagent_error}")),
                     }),
-                    (Err(_), Ok(subagents)) => Ok(DiscoveredSource {
+                    (Err(skill_error), Ok(subagents)) => Ok(DiscoveredSource {
                         skills: Vec::new(),
                         subagents,
+                        warning: Some(format!("Skill scan failed: {skill_error}")),
                     }),
-                    (Err(e), Err(_)) => Err(e.to_string()),
+                    (Err(skill_error), Err(subagent_error)) => Err(format!(
+                        "{skill_error}; subagent scan failed: {subagent_error}"
+                    )),
                 }
             })
             .await;
@@ -1683,6 +1694,7 @@ pub fn build_refresh(
                 let mut description = None;
                 let mut parse_error = None;
                 let mut rendered = BTreeMap::new();
+                let mut render_errors = BTreeMap::new();
                 if let Some(path) = source_file
                     && path.is_file()
                 {
@@ -1697,18 +1709,23 @@ pub fn build_refresh(
                                         let Some(format) = agent.subagent_format() else {
                                             continue;
                                         };
-                                        if let Ok(out) =
-                                            skm_core::subagents::render(&parsed, id, format)
-                                            && let Some(file) = out.files.into_iter().next()
-                                        {
-                                            rendered.insert(
-                                                agent.id().to_string(),
-                                                SubagentRenderedDetail {
-                                                    format,
-                                                    contents: file.contents,
-                                                    notices: out.notices,
-                                                },
-                                            );
+                                        match skm_core::subagents::render(&parsed, id, format) {
+                                            Ok(out) => {
+                                                if let Some(file) = out.files.into_iter().next() {
+                                                    rendered.insert(
+                                                        agent.id().to_string(),
+                                                        SubagentRenderedDetail {
+                                                            format,
+                                                            contents: file.contents,
+                                                            notices: out.notices,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                render_errors
+                                                    .insert(agent.id().to_string(), e.to_string());
+                                            }
                                         }
                                     }
                                 }
@@ -1735,6 +1752,7 @@ pub fn build_refresh(
                         source_body,
                         parse_error,
                         rendered,
+                        render_errors,
                     },
                 );
             }

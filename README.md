@@ -127,7 +127,7 @@ Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Ho
 
 The Matrix, MCP, Hooks, Subagents, and Recipes tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
 
-Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates.
+Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates. Git-sourced subagent updates are included in the same check and show `↑` on the Subagents tab and rows.
 
 Cell glyphs:
 
@@ -309,7 +309,7 @@ skm add internal-deploy
 
 The public community index requires a keyword of at least 2 characters; browsing without a keyword (`skm search --list` or bare `skm search`) searches enabled team/static catalogs only. Tag filters apply to static catalogs because community index entries currently expose no tags. Search results show `[official]` / `[verified]` markers when a registry exposes those flags. When a static catalog entry omits `description`, skm falls back to the skill's `SKILL.md` frontmatter description (cached after first read). Bare `<skill-id>` references resolve against enabled registry sources in configured priority order. `--ref` can override a catalog entry's `default_ref` during `skm add`.
 
-Catalog entries may set `"kind": "subagent"` (default `"skill"`) with `subpath` pointing at the subagent Markdown file. `skm search` displays the `KIND` column, and `skm subagents add registry:<provider>/<id>` (or a bare ID) installs the subagent; a bare ID that matches entries of both kinds asks which one to use. The public community index does not currently advertise a subagent kind, so subagents are private/static-catalog only for now.
+Catalog entries may set `"kind": "subagent"` (default `"skill"`) with `subpath` pointing at the subagent Markdown file. `skm search` displays the `KIND` column, and `skm subagents add registry:<provider>/<id>` (or a bare ID) installs the subagent. Bare IDs match an exact entry ID, then a case-insensitive display name, then the final segment of an entry ID; ambiguous matches ask for a specific ID, and a bare ID that matches entries of both kinds asks which kind to use. The public community index does not currently advertise a subagent kind, so subagents are private/static-catalog only for now.
 
 ## Presets
 
