@@ -660,7 +660,7 @@ fn git_authorization_header(token: &str) -> String {
     format!("Authorization: Basic {encoded}")
 }
 
-fn git_header_config_env(header: &str) -> Vec<(String, String)> {
+fn git_header_config_env(host: &str, header: &str) -> Vec<(String, String)> {
     let count = match std::env::var("GIT_CONFIG_COUNT") {
         Ok(raw) => match raw.trim().parse::<usize>() {
             Ok(count) => count,
@@ -672,7 +672,7 @@ fn git_header_config_env(header: &str) -> Vec<(String, String)> {
         ("GIT_CONFIG_COUNT".to_string(), (count + 1).to_string()),
         (
             format!("GIT_CONFIG_KEY_{count}"),
-            "http.extraHeader".to_string(),
+            format!("http.https://{host}/.extraHeader"),
         ),
         (format!("GIT_CONFIG_VALUE_{count}"), header.to_string()),
     ]
@@ -701,7 +701,7 @@ fn github_auth_env_for_with(
     if git_has_existing_https_auth(bare_dir, canonical_url, github_hosts, askpass, extra_envs) {
         return Vec::new();
     }
-    git_header_config_env(&git_authorization_header(token))
+    git_header_config_env(&host, &git_authorization_header(token))
 }
 
 fn github_auth_env_for(
@@ -3100,7 +3100,7 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
                 bare.to_str().unwrap(),
                 "config",
                 "--get-all",
-                "http.extraHeader",
+                "http.https://github.com/.extraHeader",
             ],
             None,
             &refs,
@@ -3109,6 +3109,22 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         assert_eq!(
             header.trim(),
             "Authorization: Basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0LXRva2Vu"
+        );
+        assert!(
+            run_git(
+                &[
+                    "--git-dir",
+                    bare.to_str().unwrap(),
+                    "config",
+                    "--get-all",
+                    "http.extraHeader",
+                ],
+                None,
+                &refs,
+            )
+            .map(|out| out.trim().is_empty())
+            .unwrap_or(true),
+            "header must be scoped to the GitHub host URL"
         );
 
         assert!(
