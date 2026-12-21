@@ -245,6 +245,10 @@ fn render_codex_toml(parsed: &ParsedSubagent, id: &str, notices: &mut Vec<Render
         ToolRestriction::Unrestricted => {}
         ToolRestriction::Restricted { read_only: true } => {
             doc["sandbox_mode"] = toml_edit::value("read-only");
+            notices.push(RenderNotice {
+                code: NOTICE_RESTRICTION_DROPPED.into(),
+                message: "codex_toml: Codex subagents inherit the parent session's sandbox; read-only cannot be enforced".into(),
+            });
         }
         ToolRestriction::Restricted { read_only: false } => {
             notices.push(RenderNotice {
@@ -522,6 +526,7 @@ mod tests {
             "all-unmapped" => "all-unmapped",
             "model-color" => "model-color",
             "codex-escape" => "codex-escape",
+            "codex-no-newline" => "codex-no-newline",
             other => panic!("unknown fixture {other}"),
         }
     }
@@ -612,7 +617,7 @@ mod tests {
             SubagentFormat::CodexToml,
             &[
                 ("unrestricted", &[]),
-                ("read-only", &[]),
+                ("read-only", &["restriction_dropped"]),
                 ("restricted-writable", &["restriction_dropped"]),
                 ("colors", &[]),
                 ("hex-color", &[]),
@@ -620,8 +625,8 @@ mod tests {
                 ("model", &["model_dropped"]),
                 ("body-frontmatter", &[]),
                 ("special-description", &[]),
-                ("unmapped-tool", &[]),
-                ("all-unmapped", &[]),
+                ("unmapped-tool", &["restriction_dropped"]),
+                ("all-unmapped", &["restriction_dropped"]),
                 ("model-color", &["model_dropped"]),
                 ("codex-escape", &[]),
             ],
@@ -637,6 +642,7 @@ mod tests {
             ("body-frontmatter", ()),
             ("special-description", ()),
             ("codex-escape", ()),
+            ("codex-no-newline", ()),
         ] {
             let parsed = fixture(name);
             let id = case_id(name);
