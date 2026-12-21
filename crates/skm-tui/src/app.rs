@@ -1,6 +1,6 @@
 use crate::worker::{
     ApplyOutcome, Command, DoctorFixOutcome, Event, HookDetail, McpDetail, OverrideAction,
-    RefreshPayload, SkillDetail,
+    RefreshPayload, SkillDetail, SubagentDetail,
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -10,16 +10,17 @@ use skm_core::config::{AppPaths, GlobalConfig, atomic_write};
 use skm_core::engine::plan::{ConflictKey, ConflictReason, RecipeAction, SyncOp, SyncPlan};
 use skm_core::engine::{
     CellStatus, ConflictResolution, HookCellStatus, HookStatusRow, InitProjectPreview,
-    McpCellStatus,
+    McpCellStatus, SourceSubagentCandidate, SubagentAddPlan, SubagentCellStatus,
 };
 use skm_core::import::ImportPreview;
 use skm_core::ledger::{ArtifactKind, LedgerScope, StateLock};
 use skm_core::manifest::{
     AgentSelection, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
     RecipeSpec, remove_hook_from_manifest, remove_mcp_from_manifest, remove_recipe_from_manifest,
-    remove_skill_from_manifest, set_hook_agents_in_manifest, set_hook_enabled_in_manifest,
-    set_mcp_agents_in_manifest, set_mcp_enabled_in_manifest, set_recipe_enabled_in_manifest,
-    set_skill_agents_in_manifest, set_skill_enabled_in_manifest, upsert_hook_in_manifest,
+    remove_skill_from_manifest, remove_subagent_from_manifest, set_hook_agents_in_manifest,
+    set_hook_enabled_in_manifest, set_mcp_agents_in_manifest, set_mcp_enabled_in_manifest,
+    set_recipe_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
+    set_subagent_agents_in_manifest, set_subagent_enabled_in_manifest, upsert_hook_in_manifest,
     upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook,
 };
 use skm_core::recipes::ResolvedRecipe;
@@ -37,17 +38,19 @@ pub enum Tab {
     Doctor,
     Mcp,
     Hooks,
+    Subagents,
     Recipes,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Matrix,
         Tab::Discover,
         Tab::Agents,
         Tab::Doctor,
         Tab::Mcp,
         Tab::Hooks,
+        Tab::Subagents,
         Tab::Recipes,
     ];
 }
@@ -58,6 +61,8 @@ pub enum ModalState {
     Help,
     QuitConfirm,
     SourcePicker,
+    SubagentPicker,
+    SourceKindPicker,
     InitProject,
     ReplaceConfirm,
     InstallConfirm,
@@ -214,6 +219,29 @@ pub struct SourcePicker {
     pub candidates: Vec<skm_core::engine::SourceSkillCandidate>,
     pub selected: usize,
     pub chosen: BTreeSet<usize>,
+}
+#[derive(Debug, Clone)]
+pub struct SubagentPicker {
+    pub source: String,
+    pub ref_name: Option<String>,
+    pub candidates: Vec<SourceSubagentCandidate>,
+    pub selected: usize,
+    pub chosen: BTreeSet<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceKindChoice {
+    pub source: String,
+    pub ref_name: Option<String>,
+    pub skills: Vec<skm_core::engine::SourceSkillCandidate>,
+    pub subagents: Vec<SourceSubagentCandidate>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingReplaceSubagent {
+    pub conflicts: Vec<skm_core::error::SkillSourceConflict>,
+    pub plan: Box<SubagentAddPlan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +449,75 @@ impl McpCellGlyph {
 }
 
 #[derive(Debug, Clone)]
+pub struct SubagentListRow {
+    pub subagent_id: String,
+    pub source_badge: String,
+    pub source: Option<String>,
+    pub cells: BTreeMap<String, SubagentCellStatus>,
+    pub is_removed: bool,
+    pub from_preset: Option<String>,
+    pub agent_selection: Option<AgentSelection>,
+    pub locked_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentCellGlyph {
+    Linked,
+    Copied,
+    StagedAdd,
+    StagedRemove,
+    Conflict,
+    Unsupported,
+    Off,
+}
+
+impl SubagentCellGlyph {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            SubagentCellGlyph::Linked => "●",
+            SubagentCellGlyph::Copied => "◐",
+            SubagentCellGlyph::StagedAdd => "◇",
+            SubagentCellGlyph::StagedRemove => "×",
+            SubagentCellGlyph::Conflict => "⚠",
+            SubagentCellGlyph::Unsupported => "—",
+            SubagentCellGlyph::Off => "○",
+        }
+    }
+
+    pub fn ascii_symbol(self) -> &'static str {
+        match self {
+            SubagentCellGlyph::Linked => "*",
+            SubagentCellGlyph::Copied => "~",
+            SubagentCellGlyph::StagedAdd => ">",
+            SubagentCellGlyph::StagedRemove => "x",
+            SubagentCellGlyph::Conflict => "!",
+            SubagentCellGlyph::Unsupported => "?",
+            SubagentCellGlyph::Off => "-",
+        }
+    }
+
+    pub fn symbol_for(self, ascii: bool) -> &'static str {
+        if ascii {
+            self.ascii_symbol()
+        } else {
+            self.symbol()
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubagentCellGlyph::Linked => "linked",
+            SubagentCellGlyph::Copied => "copied",
+            SubagentCellGlyph::StagedAdd => "staged add",
+            SubagentCellGlyph::StagedRemove => "staged remove",
+            SubagentCellGlyph::Conflict => "conflict",
+            SubagentCellGlyph::Unsupported => "unsupported by agent",
+            SubagentCellGlyph::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum HookListItem {
     Configured {
         row: Box<HookStatusRow>,
@@ -524,6 +621,7 @@ pub struct App {
     pub details: BTreeMap<String, SkillDetail>,
     pub mcp_details: BTreeMap<String, McpDetail>,
     pub hook_details: BTreeMap<String, HookDetail>,
+    pub subagent_details: BTreeMap<String, SubagentDetail>,
     pub last_recipe_outputs: BTreeMap<String, String>,
     pub detail_error: Option<String>,
     pub doctor: Option<skm_core::engine::DoctorReport>,
@@ -541,7 +639,10 @@ pub struct App {
     pub(crate) help_page_height: Cell<u16>,
     pub diff_modal: DiffModal,
     pub source_picker: Option<SourcePicker>,
+    pub subagent_picker: Option<SubagentPicker>,
+    pub source_kind_choice: Option<SourceKindChoice>,
     pub pending_replace: Option<PendingReplace>,
+    pub pending_replace_subagent: Option<PendingReplaceSubagent>,
     pub pending_install: Option<PendingInstall>,
     pub pending_update_review: Option<PendingUpdateReview>,
     pub pending_recipe_action: Option<PendingRecipeAction>,
@@ -566,6 +667,8 @@ pub struct App {
     pub selected_mcp_agent: usize,
     pub selected_hook: usize,
     pub selected_hook_agent: usize,
+    pub selected_subagent: usize,
+    pub selected_subagent_agent: usize,
     pub selected_recipe: usize,
     pub selected_recipe_agent: usize,
     local_recipe_ids: HashSet<String>,
@@ -656,6 +759,7 @@ impl App {
             details: BTreeMap::new(),
             mcp_details: BTreeMap::new(),
             hook_details: BTreeMap::new(),
+            subagent_details: BTreeMap::new(),
             last_recipe_outputs: BTreeMap::new(),
             detail_error: None,
             doctor: None,
@@ -673,7 +777,10 @@ impl App {
             help_page_height: Cell::new(10),
             diff_modal: DiffModal::default(),
             source_picker: None,
+            subagent_picker: None,
+            source_kind_choice: None,
             pending_replace: None,
+            pending_replace_subagent: None,
             pending_install: None,
             pending_update_review: None,
             pending_recipe_action: None,
@@ -695,6 +802,8 @@ impl App {
             selected_mcp_agent: 0,
             selected_hook: 0,
             selected_hook_agent: 0,
+            selected_subagent: 0,
+            selected_subagent_agent: 0,
             selected_recipe: 0,
             selected_recipe_agent: 0,
             local_recipe_ids: HashSet::new(),
@@ -1258,6 +1367,26 @@ impl App {
         });
     }
 
+    fn request_add_source_subagents(
+        &mut self,
+        source: String,
+        ref_name: Option<String>,
+        subagents: Vec<SourceSubagentCandidate>,
+    ) {
+        let id = self.next_id();
+        self.discover.add_request = Some(id);
+        self.discover.add_loading = true;
+        self.capture_add_undo();
+        self.commands.push_back(Command::AddSourceSubagents {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+            source,
+            ref_name,
+            subagents,
+        });
+    }
+
     fn request_add_registry_skill(
         &mut self,
         provider_id: String,
@@ -1286,6 +1415,7 @@ impl App {
             self.details.clear();
             self.mcp_details.clear();
             self.hook_details.clear();
+            self.subagent_details.clear();
             self.last_recipe_outputs.clear();
         }
         self.scope = payload.scope;
@@ -1300,6 +1430,7 @@ impl App {
         self.detail_error = payload.detail_error;
         self.mcp_details = payload.mcp_details;
         self.hook_details = payload.hook_details;
+        self.subagent_details = payload.subagent_details;
 
         // Retain only active skills from the payload and ghost rows still staged for removal
         let ghost_ids: HashSet<&str> = self
@@ -1727,19 +1858,47 @@ impl App {
                 }
                 self.discover.source_loading = false;
                 match result {
-                    Ok(candidates) => {
+                    Ok(discovered) => {
                         self.discover.source_error = None;
-                        if candidates.is_empty() {
-                            self.toast_error(format!("No skills found in {source}"));
-                        } else if candidates.len() == 1 {
-                            let candidate = candidates[0].clone();
+                        let has_skills = !discovered.skills.is_empty();
+                        let has_subagents = !discovered.subagents.is_empty();
+                        if !has_skills && !has_subagents {
+                            self.toast_error(format!("No skills or subagents found in {source}"));
+                        } else if has_skills && has_subagents {
+                            self.source_kind_choice = Some(SourceKindChoice {
+                                source,
+                                ref_name: None,
+                                skills: discovered.skills,
+                                subagents: discovered.subagents,
+                                selected: 0,
+                            });
+                            self.modal = Some(ModalState::SourceKindPicker);
+                        } else if has_subagents {
+                            if discovered.subagents.len() == 1 {
+                                let candidate = discovered.subagents[0].clone();
+                                self.toast_info(format!("Adding subagent '{}'", candidate.id));
+                                self.request_add_source_subagents(source, None, vec![candidate]);
+                            } else {
+                                let chosen: BTreeSet<usize> =
+                                    (0..discovered.subagents.len()).collect();
+                                self.subagent_picker = Some(SubagentPicker {
+                                    source,
+                                    ref_name: None,
+                                    candidates: discovered.subagents,
+                                    selected: 0,
+                                    chosen,
+                                });
+                                self.modal = Some(ModalState::SubagentPicker);
+                            }
+                        } else if discovered.skills.len() == 1 {
+                            let candidate = discovered.skills[0].clone();
                             self.toast_info(format!("Adding skill '{}'", candidate.name));
                             self.request_add_source_skills(source, None, vec![candidate]);
                         } else {
-                            let chosen: BTreeSet<usize> = (0..candidates.len()).collect();
+                            let chosen: BTreeSet<usize> = (0..discovered.skills.len()).collect();
                             self.source_picker = Some(SourcePicker {
                                 source,
-                                candidates,
+                                candidates: discovered.skills,
                                 selected: 0,
                                 chosen,
                             });
@@ -1765,6 +1924,36 @@ impl App {
                         }
                         self.finish_add(outcome, "Added");
                     }
+                    Err(e) => self.handle_add_error(e),
+                }
+            }
+            Event::SourceSubagentsAdded { request_id, result } => {
+                if self.discover.add_request.is_some_and(|id| id != request_id) {
+                    return;
+                }
+                self.discover.add_loading = false;
+                match result {
+                    Ok(outcome) => {
+                        self.subagent_picker = None;
+                        self.source_kind_choice = None;
+                        if matches!(
+                            self.modal,
+                            Some(ModalState::SubagentPicker | ModalState::SourceKindPicker)
+                        ) {
+                            self.modal = None;
+                        }
+                        self.finish_subagent_add(outcome, "Added");
+                    }
+                    Err(e) => self.handle_add_error(e),
+                }
+            }
+            Event::SubagentsReplaced { request_id, result } => {
+                if self.discover.add_request.is_some_and(|id| id != request_id) {
+                    return;
+                }
+                self.discover.add_loading = false;
+                match result {
+                    Ok(outcome) => self.finish_subagent_add(outcome, "Replaced"),
                     Err(e) => self.handle_add_error(e),
                 }
             }
@@ -1932,7 +2121,16 @@ impl App {
         match err {
             crate::worker::AddError::Conflict { conflicts, plan } => {
                 self.source_picker = None;
+                self.subagent_picker = None;
+                self.source_kind_choice = None;
                 self.pending_replace = Some(PendingReplace { conflicts, plan });
+                self.modal = Some(ModalState::ReplaceConfirm);
+            }
+            crate::worker::AddError::SubagentConflict { conflicts, plan } => {
+                self.source_picker = None;
+                self.subagent_picker = None;
+                self.source_kind_choice = None;
+                self.pending_replace_subagent = Some(PendingReplaceSubagent { conflicts, plan });
                 self.modal = Some(ModalState::ReplaceConfirm);
             }
             crate::worker::AddError::ConfirmInstall {
@@ -2018,25 +2216,33 @@ impl App {
 
     fn confirm_pending_replace(&mut self) {
         self.modal = None;
-        let Some(pending) = self.pending_replace.take() else {
-            return;
-        };
         let id = self.next_id();
-        self.discover.add_request = Some(id);
-        self.discover.add_loading = true;
-        self.commands.push_back(Command::ReplaceSkills {
-            request_id: id,
-            scope: self.scope,
-            workspace_root: self.workspace_root.clone(),
-            plan: pending.plan,
-        });
+        if let Some(pending) = self.pending_replace.take() {
+            self.discover.add_request = Some(id);
+            self.discover.add_loading = true;
+            self.commands.push_back(Command::ReplaceSkills {
+                request_id: id,
+                scope: self.scope,
+                workspace_root: self.workspace_root.clone(),
+                plan: pending.plan,
+            });
+        } else if let Some(pending) = self.pending_replace_subagent.take() {
+            self.discover.add_request = Some(id);
+            self.discover.add_loading = true;
+            self.commands.push_back(Command::ReplaceSubagents {
+                request_id: id,
+                scope: self.scope,
+                workspace_root: self.workspace_root.clone(),
+                plan: pending.plan,
+            });
+        }
     }
 
     fn cancel_pending_replace(&mut self) {
         self.modal = None;
-        if self.pending_replace.take().is_some() {
+        if self.pending_replace.take().is_some() || self.pending_replace_subagent.take().is_some() {
             self.pending_add_undo = None;
-            self.toast_info("Add cancelled; existing skills kept");
+            self.toast_info("Add cancelled; existing entries kept");
         }
     }
 
@@ -2070,6 +2276,42 @@ impl App {
         } else {
             self.toast_info(format!(
                 "{verb} {} skill(s): {}",
+                added.len(),
+                added.join(", ")
+            ));
+        }
+    }
+
+    fn finish_subagent_add(&mut self, outcome: crate::worker::AddOutcome, verb: &str) {
+        let added = outcome.added.clone();
+        let skipped = outcome.report.skipped_conflicts;
+        self.apply_refresh(outcome.refresh);
+        if let Some(undo) = self.pending_add_undo.take() {
+            self.undo_stack.push(undo);
+        }
+        self.update_available.clear();
+        self.discover.query.clear();
+        self.discover.query_cursor = 0;
+        self.discover.source_input.clear();
+        self.discover.source_cursor = 0;
+        self.discover.results.clear();
+        self.discover.preview = None;
+        self.discover.preview_error = None;
+        self.discover.preview_loading = false;
+        self.discover.preview_request = None;
+        self.tab = Tab::Subagents;
+        if skipped > 0 {
+            self.toast_error(format!(
+                "{verb} {} subagent(s): {}; {skipped} conflict(s) need review",
+                added.len(),
+                added.join(", ")
+            ));
+            if self.modal.is_none() {
+                self.open_diff_modal();
+            }
+        } else {
+            self.toast_info(format!(
+                "{verb} {} subagent(s): {}",
                 added.len(),
                 added.join(", ")
             ));
@@ -2401,6 +2643,153 @@ impl App {
             McpCellStatus::Conflict => McpCellGlyph::Conflict,
             McpCellStatus::Unsupported => McpCellGlyph::Unsupported,
             McpCellStatus::Off => McpCellGlyph::Off,
+        }
+    }
+
+    pub fn subagent_rows(&self) -> Vec<SubagentListRow> {
+        let mut map: BTreeMap<String, SubagentListRow> = BTreeMap::new();
+        if let Some(status) = &self.status {
+            for row in &status.subagents {
+                let detail = self.subagent_details.get(&row.subagent_id);
+                let source_badge = detail.map(|d| d.source_badge.clone()).unwrap_or_else(|| {
+                    if row.from_preset.is_some() {
+                        "preset".to_string()
+                    } else if row.source.as_deref().is_some_and(|s| {
+                        s.starts_with("./")
+                            || s.starts_with("../")
+                            || s.starts_with('/')
+                            || s.starts_with("~/")
+                    }) {
+                        "local".to_string()
+                    } else {
+                        "git".to_string()
+                    }
+                });
+                map.insert(
+                    row.subagent_id.clone(),
+                    SubagentListRow {
+                        subagent_id: row.subagent_id.clone(),
+                        source_badge,
+                        source: row.source.clone(),
+                        cells: row.cells.clone(),
+                        is_removed: false,
+                        from_preset: row.from_preset.clone(),
+                        agent_selection: detail.map(|d| d.agent_selection.clone()),
+                        locked_commit: detail
+                            .and_then(|d| d.locked_commit.clone())
+                            .or_else(|| row.locked_commit.clone()),
+                    },
+                );
+            }
+        }
+        // Ghost rows for subagents staged for removal. Skill targets are directories without
+        // an extension, while subagent targets are single `<id>.md`/`<id>.toml` files.
+        for op in &self.plan.ops {
+            if let SyncOp::Remove {
+                artifact_id,
+                target,
+                ..
+            } = op
+                && !map.contains_key(artifact_id)
+                && target.extension().is_some()
+            {
+                let detail = self.subagent_details.get(artifact_id);
+                map.insert(
+                    artifact_id.clone(),
+                    SubagentListRow {
+                        subagent_id: artifact_id.clone(),
+                        source_badge: detail
+                            .map(|d| d.source_badge.clone())
+                            .unwrap_or_else(|| "git".to_string()),
+                        source: detail.and_then(|d| d.source_hint.clone()),
+                        cells: BTreeMap::new(),
+                        is_removed: true,
+                        from_preset: detail.and_then(|d| d.from_preset.clone()),
+                        agent_selection: detail.map(|d| d.agent_selection.clone()),
+                        locked_commit: detail.and_then(|d| d.locked_commit.clone()),
+                    },
+                );
+            }
+        }
+        map.into_values().collect()
+    }
+
+    pub fn filtered_subagent_rows(&self) -> Vec<SubagentListRow> {
+        self.subagent_rows()
+            .into_iter()
+            .filter(|row| fuzzy_match(&row.subagent_id, &self.filter))
+            .collect()
+    }
+
+    pub fn selected_subagent_row(&self) -> Option<SubagentListRow> {
+        self.filtered_subagent_rows()
+            .get(self.selected_subagent)
+            .cloned()
+    }
+
+    pub fn subagent_cell_glyph(
+        &self,
+        subagent_id: &str,
+        agent_id: &str,
+        base: SubagentCellStatus,
+    ) -> SubagentCellGlyph {
+        if base == SubagentCellStatus::Unsupported {
+            return SubagentCellGlyph::Unsupported;
+        }
+        let mut staged: Option<SubagentCellGlyph> = None;
+        for op in &self.plan.ops {
+            let (id, agent_ids, glyph) = match op {
+                SyncOp::Install {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                }
+                | SyncOp::Update {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                }
+                | SyncOp::Adopt {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                } => (artifact_id, agent_ids, SubagentCellGlyph::StagedAdd),
+                SyncOp::Remove {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                } => (artifact_id, agent_ids, SubagentCellGlyph::StagedRemove),
+                SyncOp::SkipConflict {
+                    artifact_id,
+                    agent_ids,
+                    ..
+                } => (artifact_id, agent_ids, SubagentCellGlyph::Conflict),
+                SyncOp::UpdateGitExclude { .. }
+                | SyncOp::PatchConfig { .. }
+                | SyncOp::RunHookRecipe { .. }
+                | SyncOp::Notice { .. } => continue,
+            };
+            if id == subagent_id && agent_ids.iter().any(|a| a == agent_id) {
+                let replace = match staged {
+                    None => true,
+                    Some(SubagentCellGlyph::Conflict) => false,
+                    _ => glyph == SubagentCellGlyph::Conflict,
+                };
+                if replace {
+                    staged = Some(glyph);
+                }
+            }
+        }
+        if let Some(glyph) = staged {
+            return glyph;
+        }
+        match base {
+            SubagentCellStatus::Linked => SubagentCellGlyph::Linked,
+            SubagentCellStatus::Copied => SubagentCellGlyph::Copied,
+            SubagentCellStatus::Pending => SubagentCellGlyph::StagedAdd,
+            SubagentCellStatus::Conflict => SubagentCellGlyph::Conflict,
+            SubagentCellStatus::Unsupported => SubagentCellGlyph::Unsupported,
+            SubagentCellStatus::Off => SubagentCellGlyph::Off,
         }
     }
 
@@ -2796,6 +3185,17 @@ impl App {
         } else if self.selected_recipe >= recipe_len {
             self.selected_recipe = recipe_len - 1;
         }
+        let subagent_len = self.filtered_subagent_rows().len();
+        if subagent_len == 0 {
+            self.selected_subagent = 0;
+        } else if self.selected_subagent >= subagent_len {
+            self.selected_subagent = subagent_len - 1;
+        }
+        if agent_len == 0 {
+            self.selected_subagent_agent = 0;
+        } else if self.selected_subagent_agent >= agent_len {
+            self.selected_subagent_agent = agent_len - 1;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -2850,6 +3250,10 @@ impl App {
 
     fn hook_manifest_path(&self, hook_id: &str) -> Option<PathBuf> {
         self.manifest_path_for_entry(|m| m.hooks.contains_key(hook_id))
+    }
+
+    fn subagent_manifest_path(&self, subagent_id: &str) -> Option<PathBuf> {
+        self.manifest_path_for_entry(|m| m.subagents.contains_key(subagent_id))
     }
 
     fn recipe_manifest_path(
@@ -3176,7 +3580,7 @@ impl App {
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.reset_preview_scroll();
-        if tab != Tab::Matrix {
+        if !matches!(tab, Tab::Matrix | Tab::Subagents) {
             self.filter_editing = false;
         }
         if tab == Tab::Discover {
@@ -3191,7 +3595,8 @@ impl App {
             Tab::Agents => Tab::Doctor,
             Tab::Doctor => Tab::Mcp,
             Tab::Mcp => Tab::Hooks,
-            Tab::Hooks => Tab::Recipes,
+            Tab::Hooks => Tab::Subagents,
+            Tab::Subagents => Tab::Recipes,
             Tab::Recipes => Tab::Matrix,
         };
         self.set_tab(next);
@@ -3205,7 +3610,8 @@ impl App {
             Tab::Doctor => Tab::Agents,
             Tab::Mcp => Tab::Doctor,
             Tab::Hooks => Tab::Mcp,
-            Tab::Recipes => Tab::Hooks,
+            Tab::Subagents => Tab::Hooks,
+            Tab::Recipes => Tab::Subagents,
         };
         self.set_tab(prev);
     }
@@ -3230,11 +3636,14 @@ impl App {
         self.selected_mcp_agent = 0;
         self.selected_hook = 0;
         self.selected_hook_agent = 0;
+        self.selected_subagent = 0;
+        self.selected_subagent_agent = 0;
         self.selected_recipe = 0;
         self.selected_recipe_agent = 0;
         self.details.clear();
         self.mcp_details.clear();
         self.hook_details.clear();
+        self.subagent_details.clear();
         self.last_recipe_outputs.clear();
         self.update_available.clear();
         self.updates_checked = false;
@@ -3316,9 +3725,10 @@ impl App {
             }
             return;
         }
-        if self.tab == Tab::Matrix && self.filter_editing {
+        if matches!(self.tab, Tab::Matrix | Tab::Subagents) && self.filter_editing {
             insert_text_at_cursor(&mut self.filter, &mut self.filter_cursor, &paste);
             self.selected_skill = 0;
+            self.selected_subagent = 0;
             self.clamp_selection();
         } else if self.tab == Tab::Discover {
             match self.discover.focus {
@@ -3465,6 +3875,17 @@ impl App {
                     self.reset_preview_scroll();
                 }
             }
+            Tab::Subagents => {
+                let len = self.filtered_subagent_rows().len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.selected_subagent = self.selected_subagent.saturating_sub(1);
+                    } else {
+                        self.selected_subagent = (self.selected_subagent + 1).min(len - 1);
+                    }
+                    self.reset_preview_scroll();
+                }
+            }
             Tab::Recipes => {
                 let len = self.recipe_items().len();
                 if len > 0 {
@@ -3566,6 +3987,21 @@ impl App {
                     self.reset_preview_scroll();
                 }
             }
+            crate::ui::HitAction::SubagentRow(idx) => {
+                if idx < self.filtered_subagent_rows().len() {
+                    self.selected_subagent = idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::SubagentCell(idx, col_idx) => {
+                if self.selected_subagent == idx && self.selected_subagent_agent == col_idx {
+                    self.toggle_focused_subagent_agent();
+                } else if idx < self.filtered_subagent_rows().len() {
+                    self.selected_subagent = idx;
+                    self.selected_subagent_agent = col_idx;
+                    self.reset_preview_scroll();
+                }
+            }
             crate::ui::HitAction::RecipeRow(idx) => {
                 if idx < self.recipe_items().len() {
                     self.selected_recipe = idx;
@@ -3607,7 +4043,7 @@ impl App {
             self.handle_modal_key(key);
             return;
         }
-        // Alt+1..6 switches tabs globally, even while a text input has focus.
+        // Alt+1..8 switches tabs globally, even while a text input has focus.
         if alt
             && !ctrl
             && let KeyCode::Char(c) = key.code
@@ -3617,7 +4053,7 @@ impl App {
             self.set_tab(tab);
             return;
         }
-        if self.tab == Tab::Matrix && self.filter_editing {
+        if matches!(self.tab, Tab::Matrix | Tab::Subagents) && self.filter_editing {
             match key.code {
                 KeyCode::Enter => {
                     self.filter_editing = false;
@@ -3627,6 +4063,7 @@ impl App {
                     self.filter_cursor = 0;
                     self.filter_editing = false;
                     self.selected_skill = 0;
+                    self.selected_subagent = 0;
                     self.clamp_selection();
                 }
                 _ => {
@@ -3635,6 +4072,7 @@ impl App {
                         && changed
                     {
                         self.selected_skill = 0;
+                        self.selected_subagent = 0;
                         self.clamp_selection();
                     }
                 }
@@ -3717,6 +4155,7 @@ impl App {
                 self.filter.clear();
                 self.filter_cursor = 0;
                 self.selected_skill = 0;
+                self.selected_subagent = 0;
                 self.clamp_selection();
             }
             return;
@@ -3727,6 +4166,7 @@ impl App {
             Tab::Doctor => self.handle_doctor_key(key),
             Tab::Mcp => self.handle_mcp_key(key),
             Tab::Hooks => self.handle_hooks_key(key),
+            Tab::Subagents => self.handle_subagents_key(key),
             Tab::Recipes => self.handle_recipes_key(key),
             Tab::Discover => {}
         }
@@ -3783,6 +4223,8 @@ impl App {
             },
             ModalState::DiffApply => self.handle_diff_modal_key(key),
             ModalState::SourcePicker => self.handle_source_picker_key(key),
+            ModalState::SubagentPicker => self.handle_subagent_picker_key(key),
+            ModalState::SourceKindPicker => self.handle_source_kind_picker_key(key),
             ModalState::ReplaceConfirm => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_pending_replace(),
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -4346,6 +4788,131 @@ impl App {
                 self.source_picker = None;
                 self.modal = None;
                 self.request_add_source_skills(source, None, selected);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_subagent_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = self.subagent_picker.as_mut() else {
+            self.modal = None;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.subagent_picker = None;
+                self.modal = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !picker.candidates.is_empty() {
+                    picker.selected = (picker.selected + 1).min(picker.candidates.len() - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => {
+                if picker.chosen.contains(&picker.selected) {
+                    picker.chosen.remove(&picker.selected);
+                } else {
+                    picker.chosen.insert(picker.selected);
+                }
+            }
+            KeyCode::Char('a') => {
+                if picker.chosen.len() == picker.candidates.len() {
+                    picker.chosen.clear();
+                } else {
+                    picker.chosen = (0..picker.candidates.len()).collect();
+                }
+            }
+            KeyCode::Enter => {
+                if picker.chosen.is_empty() {
+                    self.toast_error("Select at least one subagent with Space");
+                    return;
+                }
+                let source = picker.source.clone();
+                let ref_name = picker.ref_name.clone();
+                let selected: Vec<SourceSubagentCandidate> = picker
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| picker.chosen.contains(idx))
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                self.subagent_picker = None;
+                self.modal = None;
+                self.request_add_source_subagents(source, ref_name, selected);
+            }
+            _ => {}
+        }
+    }
+
+    fn choose_source_kind(&mut self, subagents: bool) {
+        let Some(choice) = self.source_kind_choice.take() else {
+            self.modal = None;
+            return;
+        };
+        self.modal = None;
+        if subagents {
+            if choice.subagents.len() == 1 {
+                let candidate = choice.subagents[0].clone();
+                self.toast_info(format!("Adding subagent '{}'", candidate.id));
+                self.request_add_source_subagents(choice.source, choice.ref_name, vec![candidate]);
+            } else {
+                let chosen: BTreeSet<usize> = (0..choice.subagents.len()).collect();
+                self.subagent_picker = Some(SubagentPicker {
+                    source: choice.source,
+                    ref_name: choice.ref_name,
+                    candidates: choice.subagents,
+                    selected: 0,
+                    chosen,
+                });
+                self.modal = Some(ModalState::SubagentPicker);
+            }
+        } else if choice.skills.len() == 1 {
+            let candidate = choice.skills[0].clone();
+            self.toast_info(format!("Adding skill '{}'", candidate.name));
+            self.request_add_source_skills(choice.source, choice.ref_name, vec![candidate]);
+        } else {
+            let chosen: BTreeSet<usize> = (0..choice.skills.len()).collect();
+            self.source_picker = Some(SourcePicker {
+                source: choice.source,
+                candidates: choice.skills,
+                selected: 0,
+                chosen,
+            });
+            self.modal = Some(ModalState::SourcePicker);
+        }
+    }
+
+    fn handle_source_kind_picker_key(&mut self, key: KeyEvent) {
+        let Some(choice) = self.source_kind_choice.as_mut() else {
+            self.modal = None;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.source_kind_choice = None;
+                self.modal = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                choice.selected = (choice.selected + 1).min(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::Left => {
+                choice.selected = 0;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('1') => {
+                self.choose_source_kind(false);
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') | KeyCode::Char('2') => {
+                self.choose_source_kind(true);
+            }
+            KeyCode::Enter => {
+                let subagents = self
+                    .source_kind_choice
+                    .as_ref()
+                    .is_some_and(|choice| choice.selected == 1);
+                self.choose_source_kind(subagents);
             }
             _ => {}
         }
@@ -5235,6 +5802,217 @@ impl App {
         }
     }
 
+    fn handle_subagents_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('d') {
+            self.scroll_preview(10);
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('u') {
+            self.scroll_preview(-10);
+            return;
+        }
+        match key.code {
+            KeyCode::PageDown => self.scroll_preview(10),
+            KeyCode::PageUp => self.scroll_preview(-10),
+            KeyCode::Char('J') => self.scroll_preview(2),
+            KeyCode::Char('K') => self.scroll_preview(-2),
+            KeyCode::Char('/') => {
+                self.filter_editing = true;
+                self.filter_cursor = self.filter.graphemes(true).count();
+            }
+            KeyCode::Char('p') => {
+                self.preview_visible = !self.preview_visible;
+                self.reset_preview_scroll();
+            }
+            KeyCode::Enter => {
+                self.preview_visible = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let len = self.filtered_subagent_rows().len();
+                if len > 0 {
+                    self.selected_subagent = (self.selected_subagent + 1).min(len - 1);
+                    self.reset_preview_scroll();
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_subagent = self.selected_subagent.saturating_sub(1);
+                self.reset_preview_scroll();
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                let len = self.visible_agents().len();
+                if len > 0 {
+                    self.selected_subagent_agent = (self.selected_subagent_agent + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.selected_subagent_agent = self.selected_subagent_agent.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => self.toggle_focused_subagent_agent(),
+            KeyCode::Char('a') => self.toggle_all_subagent_agents(),
+            KeyCode::Char('d') => self.stage_remove_focused_subagent(),
+            _ => {}
+        }
+    }
+
+    fn toggle_focused_subagent_agent(&mut self) {
+        let Some(row) = self.selected_subagent_row() else {
+            return;
+        };
+        if row.is_removed {
+            self.toast_error("Subagent is staged for removal; press u to undo");
+            return;
+        }
+        let agents = self.visible_agents();
+        let Some(agent) = agents.get(self.selected_subagent_agent).copied() else {
+            self.toast_error("No visible agent selected");
+            return;
+        };
+        let agent_id = agent.id().to_string();
+        if !agent.supports_subagents() {
+            self.toast_error(format!("Agent '{agent_id}' does not support subagents"));
+            return;
+        }
+        if !agent.state.included_in_sync() {
+            self.toast_error(format!(
+                "Agent '{agent_id}' is passive in this scope; pin it in Agents (3) first"
+            ));
+            return;
+        }
+        let current = row.agent_selection.clone().unwrap_or(AgentSelection::All);
+        let next = toggle_agent_in_selection(&current, &agent_id);
+        if next == current {
+            return;
+        }
+        let Some(base_path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        let _lock = match self.manifest_lock(&base_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.toast_error(format!("Failed to lock skm.toml: {e}"));
+                return;
+            }
+        };
+        let Some(path) = self.subagent_manifest_path(&row.subagent_id) else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        self.push_undo_snapshot(&path);
+        if let Err(e) = set_subagent_agents_in_manifest(&path, &row.subagent_id, &next) {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        if let Some(detail) = self.subagent_details.get_mut(&row.subagent_id) {
+            detail.agent_selection = next;
+        }
+        self.after_manifest_edit();
+    }
+
+    fn toggle_all_subagent_agents(&mut self) {
+        let Some(row) = self.selected_subagent_row() else {
+            return;
+        };
+        if row.is_removed {
+            self.toast_error("Subagent is staged for removal; press u to undo");
+            return;
+        }
+        let active_ids: Vec<String> = self
+            .visible_agents()
+            .into_iter()
+            .filter(|a| a.state.included_in_sync() && a.supports_subagents())
+            .map(|a| a.id().to_string())
+            .collect();
+        if active_ids.is_empty() {
+            self.toast_error("No active subagent-capable agents available");
+            return;
+        }
+        let current = row.agent_selection.clone().unwrap_or(AgentSelection::All);
+        let next = toggle_all_agents_selection(&current, &active_ids);
+        if next == current {
+            return;
+        }
+        let Some(base_path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        let _lock = match self.manifest_lock(&base_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.toast_error(format!("Failed to lock skm.toml: {e}"));
+                return;
+            }
+        };
+        let Some(path) = self.subagent_manifest_path(&row.subagent_id) else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        self.push_undo_snapshot(&path);
+        if let Err(e) = set_subagent_agents_in_manifest(&path, &row.subagent_id, &next) {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        if let Some(detail) = self.subagent_details.get_mut(&row.subagent_id) {
+            detail.agent_selection = next;
+        }
+        self.after_manifest_edit();
+    }
+
+    fn stage_remove_focused_subagent(&mut self) {
+        let Some(row) = self.selected_subagent_row() else {
+            return;
+        };
+        if row.is_removed {
+            self.toast_info("Subagent is already staged for removal");
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        let _lock = match self.manifest_lock(&path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.toast_error(format!("Failed to lock skm.toml: {e}"));
+                return;
+            }
+        };
+        let detail = self.subagent_details.get(&row.subagent_id).cloned();
+        let base_manifest = match Manifest::load(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.toast_error(format!("Failed to read manifest: {e}"));
+                return;
+            }
+        };
+        let in_base = base_manifest.subagents.contains_key(&row.subagent_id);
+        let from_preset = detail
+            .as_ref()
+            .and_then(|d| d.from_preset.as_ref())
+            .is_some();
+        let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
+        self.push_undo_snapshot(&path);
+        let result = if in_base && !from_preset && !local_override {
+            remove_subagent_from_manifest(&path, &row.subagent_id).map(|_| ())
+        } else {
+            set_subagent_enabled_in_manifest(&path, &row.subagent_id, false)
+        };
+        if let Err(e) = result {
+            self.undo_stack.pop();
+            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            return;
+        }
+        if self.selected_subagent > 0
+            && self.filtered_subagent_rows().len() <= self.selected_subagent
+        {
+            self.selected_subagent -= 1;
+        }
+        self.after_manifest_edit();
+    }
+
     fn toggle_focused_recipe(&mut self) {
         let Some(item) = self.selected_recipe_item() else {
             return;
@@ -6110,7 +6888,8 @@ pub fn tab_for_digit(c: char) -> Option<Tab> {
         '4' => Some(Tab::Doctor),
         '5' => Some(Tab::Mcp),
         '6' => Some(Tab::Hooks),
-        '7' => Some(Tab::Recipes),
+        '7' => Some(Tab::Subagents),
+        '8' => Some(Tab::Recipes),
         _ => None,
     }
 }

@@ -2360,11 +2360,11 @@ agents = ["claude", "opencode"]
     );
 
     // Switch to Tab 7 (Recipes) -> shows available rtk recipe; Space opens RecipeConfirm
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('8'));
     assert_eq!(app.tab, Tab::Recipes);
     let recipes_screen = render_text(&app, 140, 35);
     assert!(
-        recipes_screen.contains("7: Recipes"),
+        recipes_screen.contains("8: Recipes"),
         "recipes: {recipes_screen}"
     );
     assert!(recipes_screen.contains("rtk"), "recipes: {recipes_screen}");
@@ -2703,8 +2703,8 @@ async fn discover_keeps_digits_in_input_and_switches_tabs_with_alt_digits() {
     assert_eq!(app.tab, Tab::Discover);
     let discover_screen = render_text(&app, 140, 35);
     assert!(
-        discover_screen.contains("Tab/Alt+1-7"),
-        "Discover footer should advertise Tab/Alt+1-7 tab switching:\n{discover_screen}"
+        discover_screen.contains("Tab/Alt+1-8"),
+        "Discover footer should advertise Tab/Alt+1-8 tab switching:\n{discover_screen}"
     );
 
     // A leading digit in an empty input is text, not a tab switch: pasted/typed queries such as
@@ -2918,7 +2918,7 @@ async fn help_overlay_scrolls_at_80x24_and_lists_mcp_hooks_and_picker() {
     );
     assert!(combined.contains("Picker: Space"), "{combined}");
     assert!(
-        combined.contains("MCP (5), Hooks (6) & Recipes (7)"),
+        combined.contains("MCP (5), Hooks (6), Subagents (7) & Recipes (8)"),
         "{combined}"
     );
     assert!(combined.contains("MCP: Space / a"), "{combined}");
@@ -3032,7 +3032,7 @@ install_hint = "Install missing-tool from https://example.com/missing-tool and r
     let mut app = env.new_app();
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('8'));
     let idx = app
         .recipe_items()
         .iter()
@@ -3857,16 +3857,17 @@ async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncat
         "sync badge truncated at 80x24: {top_bar:?}"
     );
 
-    // Tab bar must fit all 6 tabs cleanly at 80x24
+    // Tab bar must fit all 8 tabs cleanly at 80x24 (compact `N:Label` form at this width)
     let tab_bar = lines[1];
     for expected in [
-        "1: Matrix",
-        "2: Discover",
-        "3: Agents",
-        "4: Doctor",
-        "5: MCP",
-        "6: Hooks",
-        "7: Recipes",
+        "1:Matrix",
+        "2:Discover",
+        "3:Agents",
+        "4:Doctor",
+        "5:MCP",
+        "6:Hooks",
+        "7:Subagents",
+        "8:Recipes",
     ] {
         assert!(
             tab_bar.contains(expected),
@@ -3885,6 +3886,7 @@ async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncat
         Tab::Doctor,
         Tab::Mcp,
         Tab::Hooks,
+        Tab::Subagents,
         Tab::Recipes,
     ] {
         app.set_tab(tab);
@@ -4153,7 +4155,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
     pump(&mut app, &mut worker).await;
 
     // Switch to Hooks tab and press Space on available `rtk` recipe in Instant mode.
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('8'));
     assert_eq!(app.tab, Tab::Recipes);
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
@@ -4355,10 +4357,10 @@ agents = ["claude"]
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('8'));
     assert_eq!(app.tab, Tab::Recipes);
     let recipes_screen = render_text(&app, 140, 35);
-    assert!(recipes_screen.contains("7: Recipes"), "{recipes_screen}");
+    assert!(recipes_screen.contains("8: Recipes"), "{recipes_screen}");
     assert!(recipes_screen.contains("rtk"), "{recipes_screen}");
     assert!(recipes_screen.contains("legacy-recipe"), "{recipes_screen}");
     let ids: Vec<String> = app
@@ -4394,7 +4396,7 @@ agents = ["claude"]
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('8'));
     assert_eq!(app.tab, Tab::Recipes);
     let idx = app
         .recipe_items()
@@ -4445,7 +4447,7 @@ enabled = false
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
 
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('8'));
     assert!(
         !app.recipe_items().iter().any(|item| item.id() == "rtk"),
         "locally disabled recipe should not be offered as available"
@@ -4615,4 +4617,279 @@ agents = ["claude"]
         marker.exists(),
         "approved recipe install command should run"
     );
+}
+
+#[tokio::test]
+async fn subagents_tab_switches_toggles_cell_stages_op_and_undoes() {
+    let env = TuiEnv::all_ignored_except(&["claude", "codex", "pi"]);
+    let dir = env.ws.join("agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\ntools: Read, Write\nmodel: sonnet\n---\n# Reviewer\nReview carefully.\n",
+    )
+    .unwrap();
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[subagents.reviewer]
+path = "./agents/reviewer.md"
+link_mode = "snapshot"
+agents = ["pi"]
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // 7 opens Subagents, 8 opens Recipes, and Tab cycles Hooks -> Subagents -> Recipes.
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Subagents);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("7: Subagents"), "{screen}");
+    assert!(screen.contains("Subagents × Agents"), "{screen}");
+    assert!(screen.contains("reviewer"), "{screen}");
+    press(&mut app, KeyCode::Char('8'));
+    assert_eq!(app.tab, Tab::Recipes);
+    press(&mut app, KeyCode::Char('6'));
+    assert_eq!(app.tab, Tab::Hooks);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Subagents);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Recipes);
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Subagents);
+
+    // Pi has no [subagents] descriptor: its cell is explicitly unsupported.
+    let row = app
+        .status
+        .as_ref()
+        .unwrap()
+        .subagents
+        .iter()
+        .find(|r| r.subagent_id == "reviewer")
+        .cloned()
+        .expect("reviewer status row");
+    assert_eq!(
+        row.cells.get("pi"),
+        Some(&skm_core::engine::SubagentCellStatus::Unsupported)
+    );
+
+    // Staged mode: Space toggles this subagent for the focused claude column and stages install.
+    press(&mut app, KeyCode::Char('m'));
+    assert!(!app.instant_apply);
+    let claude_idx = app
+        .visible_agents()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .expect("claude visible");
+    app.selected_subagent_agent = claude_idx;
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(
+        manifest.contains("agents = [\"claude\", \"pi\"]"),
+        "{manifest}"
+    );
+    assert!(
+        app.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Install {
+                artifact_id,
+                agent_ids,
+                ..
+            } if artifact_id == "reviewer" && agent_ids.iter().any(|a| a == "claude")
+        )),
+        "expected staged Install for reviewer/claude: {:?}",
+        app.plan.ops
+    );
+
+    // Undo restores the manifest selection and drops the staged install.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("agents = [\"pi\"]"), "{manifest}");
+    assert!(
+        !app.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Install {
+                artifact_id,
+                agent_ids,
+                ..
+            } if artifact_id == "reviewer" && agent_ids.iter().any(|a| a == "claude")
+        )),
+        "staged install should be gone after undo"
+    );
+}
+
+#[tokio::test]
+async fn subagents_preview_shows_source_body_and_rendered_output_for_focused_agent() {
+    let env = TuiEnv::all_ignored_except(&["claude", "codex"]);
+    let dir = env.ws.join("agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\ntools: Read, Edit\nmodel: sonnet\n---\n# Reviewer\nReview carefully.\n",
+    )
+    .unwrap();
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[subagents.reviewer]
+path = "./agents/reviewer.md"
+link_mode = "snapshot"
+agents = ["claude", "codex"]
+"#,
+    );
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Subagents);
+    assert!(app.preview_visible);
+
+    // Focus Codex: preview shows its rendered TOML output, notices, and source body.
+    let codex_idx = app
+        .visible_agents()
+        .iter()
+        .position(|a| a.id() == "codex")
+        .expect("codex visible");
+    app.selected_subagent_agent = codex_idx;
+    let screen = render_text(&app, 180, 45);
+    assert!(screen.contains("Rendered output:"), "{screen}");
+    assert!(screen.contains("developer_instructions"), "{screen}");
+    assert!(screen.contains("name = \"reviewer\""), "{screen}");
+    assert!(screen.contains("Notices:"), "{screen}");
+    assert!(screen.contains("model_dropped"), "{screen}");
+    assert!(screen.contains("── Source body ──"), "{screen}");
+    assert!(screen.contains("# Reviewer"), "{screen}");
+    assert!(screen.contains("Review carefully."), "{screen}");
+
+    // Focus Claude: native Markdown rendering is shown instead.
+    let claude_idx = app
+        .visible_agents()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .expect("claude visible");
+    app.selected_subagent_agent = claude_idx;
+    let screen = render_text(&app, 180, 45);
+    assert!(screen.contains("format: claude_md"), "{screen}");
+    assert!(screen.contains("name: reviewer"), "{screen}");
+    assert!(screen.contains("tools: \"Read, Edit\""), "{screen}");
+}
+
+#[tokio::test]
+async fn discover_subagent_only_source_opens_subagent_picker_and_adds() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let pack = env.ws.join("subagent-pack");
+    std::fs::create_dir_all(pack.join("marketing")).unwrap();
+    std::fs::create_dir_all(pack.join("eng")).unwrap();
+    std::fs::write(
+        pack.join("marketing/growth.md"),
+        "---\nname: Growth Hacker\ndescription: Growth\n---\n# Growth\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack.join("eng/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews\n---\n# Reviewer\nBody\n",
+    )
+    .unwrap();
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, "./subagent-pack");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::SubagentPicker));
+    let picker = app.subagent_picker.as_ref().expect("subagent picker");
+    let mut ids: Vec<&str> = picker.candidates.iter().map(|c| c.id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["growth", "reviewer"]);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("Select subagents"), "{screen}");
+    assert!(screen.contains("growth"), "{screen}");
+    assert!(screen.contains("reviewer"), "{screen}");
+
+    // Keep only reviewer selected and add it.
+    let reviewer_idx = picker
+        .candidates
+        .iter()
+        .position(|c| c.id == "reviewer")
+        .unwrap();
+    app.subagent_picker.as_mut().unwrap().selected = reviewer_idx;
+    app.subagent_picker.as_mut().unwrap().chosen.clear();
+    app.subagent_picker
+        .as_mut()
+        .unwrap()
+        .chosen
+        .insert(reviewer_idx);
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    assert_eq!(app.tab, Tab::Subagents);
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[subagents.reviewer]"), "{manifest}");
+    assert!(!manifest.contains("[subagents.growth]"), "{manifest}");
+    let deployed = std::fs::read_to_string(env.ws.join(".claude/agents/reviewer.md")).unwrap();
+    assert!(deployed.contains("name: reviewer"), "{deployed}");
+}
+
+#[tokio::test]
+async fn discover_source_with_both_kinds_asks_which_kind_to_add() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let pack = env.ws.join("mixed-pack");
+    std::fs::create_dir_all(pack.join("skills/one")).unwrap();
+    std::fs::write(
+        pack.join("skills/one/SKILL.md"),
+        "---\nname: one-skill\ndescription: One\n---\n# One\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(pack.join("agents")).unwrap();
+    std::fs::write(
+        pack.join("agents/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews\n---\n# Reviewer\nBody\n",
+    )
+    .unwrap();
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"vendored\"\n");
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'u');
+    type_text(&mut app, "./mixed-pack");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::SourceKindPicker));
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains("What kind of items should be added?"),
+        "{screen}"
+    );
+    assert!(screen.contains("Skills (1)"), "{screen}");
+    assert!(screen.contains("Subagents (1)"), "{screen}");
+
+    // Choose Subagents: only the subagent is added, not the skill.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, None);
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("[subagents.reviewer]"), "{manifest}");
+    assert!(!manifest.contains("[skills.one-skill]"), "{manifest}");
+    assert!(env.ws.join(".claude/agents/reviewer.md").is_file());
+    assert!(!env.ws.join(".claude/skills/one-skill").exists());
 }

@@ -1,6 +1,6 @@
 use crate::app::{
-    App, CellGlyph, DiscoverFocus, HookCellGlyph, HookListItem, McpCellGlyph, ModalState, Tab,
-    conflict_is_resolvable, conflict_reason_plain, plan_groups,
+    App, CellGlyph, DiscoverFocus, HookCellGlyph, HookListItem, McpCellGlyph, ModalState,
+    SubagentCellGlyph, Tab, conflict_is_resolvable, conflict_reason_plain, plan_groups,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, 
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     ConflictKey, ConflictResolution, DiagnosticSeverity, HookCellStatus, McpCellStatus,
-    PresetHookPreview, PresetMcpPreview,
+    PresetHookPreview, PresetMcpPreview, SubagentCellStatus,
 };
 use skm_core::ledger::LedgerScope;
 use skm_core::manifest::{HookKind, McpTransport};
@@ -28,6 +28,8 @@ pub enum HitAction {
     McpCell(usize, usize),
     HookRow(usize),
     HookCell(usize, usize),
+    SubagentRow(usize),
+    SubagentCell(usize, usize),
     RecipeRow(usize),
     RecipeCell(usize, usize),
 }
@@ -282,6 +284,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         Tab::Doctor => render_doctor_tab(frame, app, chunks[2]),
         Tab::Mcp => render_mcp_tab(frame, app, chunks[2]),
         Tab::Hooks => render_hooks_tab(frame, app, chunks[2]),
+        Tab::Subagents => render_subagents_tab(frame, app, chunks[2]),
         Tab::Recipes => render_recipes_tab(frame, app, chunks[2]),
     }
     render_footer(frame, app, chunks[3]);
@@ -607,7 +610,8 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
                 Tab::Doctor => ("4", "Doctor", "Doc"),
                 Tab::Mcp => ("5", "MCP", "MCP"),
                 Tab::Hooks => ("6", "Hooks", "Hook"),
-                Tab::Recipes => ("7", "Recipes", "Rcp"),
+                Tab::Subagents => ("7", "Subagents", "Sub"),
+                Tab::Recipes => ("8", "Recipes", "Rcp"),
             };
             let full = match tab {
                 Tab::Matrix if update_count > 0 => format!("{full_base} ↑{update_count}"),
@@ -2562,6 +2566,448 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
+// Subagents tab (7: Subagents — 2-pane layout: Subagents x Agents | Details)
+// ---------------------------------------------------------------------------
+
+fn render_subagents_tab(frame: &mut Frame, app: &App, area: Rect) {
+    let split = split_with_preview(area, app.preview_visible);
+    render_subagents_grid(frame, app, split.grid);
+    if let Some(p_area) = split.preview {
+        render_subagent_preview(frame, app, p_area);
+    }
+    if let Some(hint_area) = split.hidden_hint {
+        render_preview_hidden_hint(frame, hint_area);
+    }
+}
+
+fn render_subagents_grid(frame: &mut Frame, app: &App, area: Rect) {
+    let rows_data = app.filtered_subagent_rows();
+    let total = app.subagent_rows().len();
+    let block = Block::bordered().title(format!(
+        " Subagents × Agents ({}/{}) ",
+        rows_data.len(),
+        total
+    ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let filter_line = if app.filter_editing {
+        let (before, after) = input_cursor_parts(&app.filter, app.filter_cursor);
+        Line::from(vec![
+            Span::styled(
+                "Filter: ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(before),
+            Span::styled("▌", Style::default().fg(Color::Yellow)),
+            Span::raw(after),
+        ])
+    } else if !app.filter.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(Color::Yellow)),
+            Span::raw(app.filter.clone()),
+            Span::styled("  (Esc clears)", Style::default().fg(Color::DarkGray)),
+        ])
+    } else {
+        let hint = pick_fitting_str(
+            chunks[0].width as usize,
+            &[
+                "/ filter · Space toggle · a all · d remove · m mode · + add via Discover (2)",
+                "/ filter · Space toggle · a all · d remove · m mode",
+                "/ filter · Space toggle · a all · d remove",
+            ],
+        );
+        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray)))
+    };
+    frame.render_widget(Paragraph::new(filter_line), chunks[0]);
+
+    let subagent_legend = if app.ascii_glyphs {
+        pick_fitting_str(
+            chunks[2].width as usize,
+            &[
+                "* linked  ~ copied  > pending  x remove  ! conflict  ? unsupported  - off",
+                "* sync  ~ copy  > pend  x del  ! conf  ? unsup  - off",
+            ],
+        )
+    } else {
+        pick_fitting_str(
+            chunks[2].width as usize,
+            &[
+                "● linked  ◐ copied  ◇ pending  × remove  ⚠ conflict  — unsupported  ○ off",
+                "● sync  ◐ copy  ◇ pend  × del  ⚠ conf  — unsup  ○ off",
+            ],
+        )
+    };
+
+    if rows_data.is_empty() {
+        let msg = if total == 0 {
+            "No subagents configured yet.\nRun `skm subagents add <source>` or paste a source in Discover (2)."
+        } else {
+            "No subagents match the filter."
+        };
+        frame.render_widget(
+            Paragraph::new(msg)
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true }),
+            chunks[1],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                subagent_legend,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            chunks[2],
+        );
+        return;
+    }
+    let visible = app.visible_agents();
+    if visible.is_empty() {
+        render_no_agents_state(frame, app, chunks[1]);
+        return;
+    }
+
+    let mut header_cells = vec![ratatui::widgets::Cell::from("Subagent")];
+    let mut label_widths: Vec<u16> = Vec::new();
+    for (col_idx, agent) in visible.iter().enumerate() {
+        let focus_mod = if col_idx == app.selected_subagent_agent {
+            Modifier::UNDERLINED
+        } else {
+            Modifier::empty()
+        };
+        let label = agent.id().to_string();
+        label_widths.push(label.chars().count() as u16);
+        let color = if agent.supports_subagents() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        header_cells.push(ratatui::widgets::Cell::from(Span::styled(
+            label,
+            Style::default()
+                .fg(color)
+                .add_modifier(Modifier::BOLD | focus_mod),
+        )));
+    }
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
+
+    let table_rows: Vec<Row> = rows_data
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let mut name_spans = vec![
+                Span::styled(
+                    row.subagent_id.clone(),
+                    Style::default().add_modifier(if row.is_removed {
+                        Modifier::BOLD | Modifier::CROSSED_OUT
+                    } else {
+                        Modifier::BOLD
+                    }),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "[{}]",
+                        skm_core::registry::sanitize_remote_text(&row.source_badge)
+                    ),
+                    Style::default().fg(if row.from_preset.is_some() {
+                        Color::Magenta
+                    } else {
+                        Color::Cyan
+                    }),
+                ),
+            ];
+            if let Some(preset) = &row.from_preset {
+                name_spans.push(Span::styled(
+                    format!(" preset:{preset}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            if row.is_removed {
+                name_spans.push(Span::styled(" ×", Style::default().fg(Color::Red)));
+            }
+            let mut cells = vec![ratatui::widgets::Cell::from(Line::from(name_spans))];
+            for (col_idx, agent) in visible.iter().enumerate() {
+                let base = row
+                    .cells
+                    .get(agent.id())
+                    .copied()
+                    .unwrap_or(SubagentCellStatus::Off);
+                let glyph = app.subagent_cell_glyph(&row.subagent_id, agent.id(), base);
+                let mut style = match glyph {
+                    SubagentCellGlyph::Linked => Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                    SubagentCellGlyph::Copied => Style::default().fg(Color::Green),
+                    SubagentCellGlyph::StagedAdd => Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    SubagentCellGlyph::StagedRemove => {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    }
+                    SubagentCellGlyph::Conflict => {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    }
+                    SubagentCellGlyph::Unsupported | SubagentCellGlyph::Off => {
+                        Style::default().fg(Color::DarkGray)
+                    }
+                };
+                if idx == app.selected_subagent && col_idx == app.selected_subagent_agent {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                cells.push(ratatui::widgets::Cell::from(
+                    Line::from(Span::styled(
+                        glyph.symbol_for(app.ascii_glyphs).to_string(),
+                        style,
+                    ))
+                    .centered(),
+                ));
+            }
+            let mut r = Row::new(cells);
+            if idx == app.selected_subagent {
+                r = r.style(Style::default().bg(Color::DarkGray));
+            }
+            r
+        })
+        .collect();
+
+    let agent_widths: Vec<u16> = label_widths.iter().map(|w| (*w).max(3)).collect();
+    let mut widths = vec![Constraint::Min(20)];
+    for w in &agent_widths {
+        widths.push(Constraint::Length(*w));
+    }
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .column_spacing(1);
+    frame.render_widget(table, chunks[1]);
+    let subagent_cols = table_column_rects(chunks[1].x, chunks[1].width, 20, &agent_widths, 1);
+    for idx in 0..rows_data.len() {
+        let row_y = chunks[1].y.saturating_add(1 + idx as u16);
+        if row_y < chunks[1].y.saturating_add(chunks[1].height) {
+            record_hit(
+                app,
+                Rect {
+                    x: chunks[1].x,
+                    y: row_y,
+                    width: chunks[1].width,
+                    height: 1,
+                },
+                HitAction::SubagentRow(idx),
+            );
+            for (col_idx, (col_x, col_w)) in subagent_cols.iter().enumerate() {
+                record_hit(
+                    app,
+                    Rect {
+                        x: *col_x,
+                        y: row_y,
+                        width: *col_w,
+                        height: 1,
+                    },
+                    HitAction::SubagentCell(idx, col_idx),
+                );
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            subagent_legend,
+            Style::default().fg(Color::DarkGray),
+        ))),
+        chunks[2],
+    );
+}
+
+fn render_subagent_preview(frame: &mut Frame, app: &App, area: Rect) {
+    use skm_core::registry::{sanitize_remote_text, sanitize_terminal_multiline};
+    let Some(row) = app.selected_subagent_row() else {
+        render_scrollable_preview(
+            frame,
+            app,
+            area,
+            "Subagent Details (p)",
+            vec![Line::from(Span::styled(
+                "No subagent selected.",
+                Style::default().fg(Color::DarkGray),
+            ))],
+        );
+        return;
+    };
+    let detail = app.subagent_details.get(&row.subagent_id);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            row.subagent_id.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("[{}]", sanitize_remote_text(&row.source_badge)),
+            Style::default().fg(Color::Cyan),
+        ),
+    ])];
+    if let Some(detail) = detail {
+        if let Some(name) = detail
+            .name
+            .as_deref()
+            .map(sanitize_remote_text)
+            .filter(|n| !n.is_empty())
+        {
+            lines.push(Line::from(Span::styled(
+                format!("name: {name}"),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        if let Some(desc) = detail
+            .description
+            .as_deref()
+            .map(sanitize_remote_text)
+            .filter(|d| !d.is_empty())
+        {
+            lines.push(Line::from(desc));
+        }
+        if let Some(src) = &detail.source_hint {
+            lines.push(Line::from(Span::styled(
+                format!("source: {}", sanitize_remote_text(src)),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        if let Some(preset) = &detail.from_preset {
+            lines.push(Line::from(Span::styled(
+                format!("from preset: {}", sanitize_remote_text(preset)),
+                Style::default().fg(Color::Magenta),
+            )));
+        }
+        if let Some(commit) = &detail.locked_commit {
+            lines.push(Line::from(Span::styled(
+                format!("commit: {}", short_hash(commit)),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        if let Some(err) = &detail.parse_error {
+            lines.push(Line::from(Span::styled(
+                format!("parse error: {}", sanitize_remote_text(err)),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+    if let Some(agent) = app.visible_agents().get(app.selected_subagent_agent) {
+        let base = row
+            .cells
+            .get(agent.id())
+            .copied()
+            .unwrap_or(SubagentCellStatus::Off);
+        let glyph = app.subagent_cell_glyph(&row.subagent_id, agent.id(), base);
+        lines.push(Line::from(Span::styled(
+            format!(
+                "selected cell ({}): {} {}",
+                agent.id(),
+                glyph.symbol_for(app.ascii_glyphs),
+                glyph.label()
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("── Agent: {} ──", agent.id()),
+            Style::default().fg(Color::DarkGray),
+        )));
+        if let Some(rendered) = detail.and_then(|d| d.rendered.get(agent.id())) {
+            lines.push(Line::from(format!(
+                "format: {}",
+                skm_core::registry::sanitize_remote_text(rendered.format.as_str())
+            )));
+            if let Some(dir) = agent.target_subagents_dir(app.scope, app.workspace_root.as_deref())
+            {
+                let ext = skm_core::subagents::format_extension(rendered.format);
+                lines.push(Line::from(format!(
+                    "file: {}",
+                    dir.join(format!("{}.{ext}", row.subagent_id)).display()
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Rendered output:",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for line in sanitize_terminal_multiline(&rendered.contents).lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            if !rendered.notices.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Notices:",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for notice in &rendered.notices {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {}: {}",
+                            sanitize_remote_text(&notice.code),
+                            sanitize_remote_text(&notice.message)
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+        } else if !agent.supports_subagents() {
+            lines.push(Line::from(Span::styled(
+                "Subagents not supported by this agent",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "No rendered output (source unavailable or invalid)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "── Source body ──",
+        Style::default().fg(Color::DarkGray),
+    )));
+    match detail {
+        Some(detail) => {
+            if let Some(body) = &detail.source_body {
+                for line in sanitize_terminal_multiline(body).lines() {
+                    lines.push(Line::from(Span::styled(
+                        line.to_string(),
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
+            } else if detail.source_raw.is_some() {
+                lines.push(Line::from(Span::styled(
+                    "(source has no parsed body)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "(source unavailable)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        None => lines.push(Line::from(Span::styled(
+            "(source unavailable)",
+            Style::default().fg(Color::DarkGray),
+        ))),
+    }
+    render_scrollable_preview(frame, app, area, "Subagent Details (p)", lines);
+}
+
+// ---------------------------------------------------------------------------
 // Hooks (6) and Recipes (7) tabs — 2-pane layout: Items x Agents | Details
 // ---------------------------------------------------------------------------
 
@@ -3186,7 +3632,7 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
                 "Enter add",
                 "Ctrl+p preview",
                 "Ctrl+u source",
-                "Tab/Alt+1-7 tabs",
+                "Tab/Alt+1-8 tabs",
             ],
             &["Esc back"],
         ),
@@ -3219,6 +3665,18 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
         Tab::Hooks => (
             &[
                 "+ add hook",
+                "Space toggle",
+                "a all",
+                "d remove",
+                "u undo",
+                "s diff",
+                "m mode",
+            ],
+            &["? help", "q quit"],
+        ),
+        Tab::Subagents => (
+            &[
+                "/ filter",
                 "Space toggle",
                 "a all",
                 "d remove",
@@ -3350,6 +3808,8 @@ fn render_modal(frame: &mut Frame, app: &App, modal: ModalState, area: Rect) {
         ModalState::QuitConfirm => render_quit_modal(frame, app, area),
         ModalState::DiffApply => render_diff_modal(frame, app, area),
         ModalState::SourcePicker => render_source_picker(frame, app, area),
+        ModalState::SubagentPicker => render_subagent_picker(frame, app, area),
+        ModalState::SourceKindPicker => render_source_kind_picker(frame, app, area),
         ModalState::InitProject => render_init_modal(frame, app, area),
         ModalState::ReplaceConfirm => render_replace_modal(frame, app, area),
         ModalState::InstallConfirm => render_install_confirm_modal(frame, app, area),
@@ -3400,7 +3860,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
         section("Global"),
         Line::from(
-            "  1-7 / Alt+1-7      Switch tabs (use Alt+1-7 or Tab while typing in Discover)",
+            "  1-8 / Alt+1-8      Switch tabs (use Alt+1-8 or Tab while typing in Discover)",
         ),
         Line::from("  Tab / Shift+Tab    Cycle tabs forward / backward"),
         Line::from("  g                  Toggle Global vs Project scope (or initialize project)"),
@@ -3442,6 +3902,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  Picker: j/k        Move through discovered skills"),
         Line::from("  Picker: Space / a  Toggle skill / select or deselect all"),
         Line::from("  Picker: Enter/Esc  Add selected skills / cancel"),
+        Line::from(
+            "  Both kinds         Pasting a source with skills and subagents asks which kind to add",
+        ),
         Line::from(""),
         section("Agents (3) & Doctor (4)"),
         Line::from("  Agents: j/k        Move across detected and undetected agents"),
@@ -3451,7 +3914,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
             "  Doctor: j/k / f / i  Move diagnostics / repair safe / import existing agent configs",
         ),
         Line::from(""),
-        section("MCP (5), Hooks (6) & Recipes (7)"),
+        section("MCP (5), Hooks (6), Subagents (7) & Recipes (8)"),
         Line::from("  MCP: h/j/k/l       Navigate MCP servers and agent columns"),
         Line::from("  MCP: Space / a     Toggle server for focused agent / all MCP agents"),
         Line::from("  MCP: + / n         Open the Add MCP Server form"),
@@ -3460,6 +3923,9 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  Hooks: Space / a   Toggle hook for agent / all agents"),
         Line::from("  Hooks: + / n       Open the Add Native Command Hook form"),
         Line::from("  Hooks: d / Enter,p Remove hook / toggle preview"),
+        Line::from("  Subagents: h/j/k/l Navigate subagents and agent columns"),
+        Line::from("  Subagents: Space/a Toggle subagent for agent / all agent columns"),
+        Line::from("  Subagents: d/Enter,p Remove focused subagent / toggle preview drawer"),
         Line::from("  Recipes: h/j/k/l   Navigate recipes/integrations and agent columns"),
         Line::from("  Recipes: Space / d Enable an available recipe or remove/uninstall it"),
         Line::from("  Recipes: Enter,p   Toggle recipe preview"),
@@ -3481,7 +3947,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Cyan),
         )),
         Line::from(Span::styled(
-            "  ⚠ conflict  ⊘ hooks unsupported  — MCP unsupported  ○ off",
+            "  ⚠ conflict  ⊘ hooks unsupported  — MCP/subagents unsupported  ○ off",
             Style::default().fg(Color::Cyan),
         )),
         Line::from(Span::styled(
@@ -4084,6 +4550,147 @@ fn render_source_picker(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn render_subagent_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(picker) = &app.subagent_picker else {
+        return;
+    };
+    let rect = centered_rect(78, 72, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered().title(format!(
+        " Select subagents from {} ",
+        skm_core::registry::sanitize_remote_text(&picker.source)
+    ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let items: Vec<ListItem> = picker
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, candidate)| {
+            let mark = if picker.chosen.contains(&idx) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let mut spans = vec![
+                Span::styled(
+                    format!("{mark} {}", candidate.id),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  ({})",
+                        skm_core::registry::sanitize_remote_text(&candidate.display_name)
+                    ),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(
+                    format!(
+                        "  {}",
+                        skm_core::registry::sanitize_remote_text(&candidate.rel_subpath)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
+            if let Some(desc) = candidate
+                .description
+                .as_deref()
+                .map(skm_core::registry::sanitize_remote_text)
+                .filter(|d| !d.is_empty())
+            {
+                spans.push(Span::styled(
+                    format!(" — {desc}"),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let selected = if picker.candidates.is_empty() {
+        None
+    } else {
+        Some(picker.selected.min(picker.candidates.len() - 1))
+    };
+    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(list, chunks[0], &mut state);
+    let picker_footer = pick_fitting_str(
+        chunks[1].width as usize,
+        &[
+            "j/k move · Space toggle · a select/deselect all · Enter add selected · Esc cancel",
+            "j/k · Space toggle · a all · Enter add · Esc cancel",
+        ],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            picker_footer,
+            Style::default().fg(Color::Yellow),
+        ))),
+        chunks[1],
+    );
+}
+
+fn render_source_kind_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(choice) = &app.source_kind_choice else {
+        return;
+    };
+    let rect = centered_rect(64, 34, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(" What kind of items should be added? ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+    let mut lines = vec![
+        Line::from(format!(
+            "Source: {}",
+            skm_core::registry::sanitize_remote_text(&choice.source)
+        )),
+        Line::from(format!(
+            "This source contains {} skill(s) and {} subagent(s).",
+            choice.skills.len(),
+            choice.subagents.len()
+        )),
+        Line::from(""),
+    ];
+    for (idx, label) in [
+        format!("Skills ({})", choice.skills.len()),
+        format!("Subagents ({})", choice.subagents.len()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = if idx == choice.selected { "›" } else { " " };
+        let style = if idx == choice.selected {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {marker} {label} "),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "j/k move · Enter choose · s Skills · u Subagents · Esc cancel",
+        Style::default().fg(Color::Yellow),
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 fn mcp_transport_label(transport: McpTransport) -> &'static str {
     match transport {
         McpTransport::Stdio => "command (stdio)",
@@ -4326,24 +4933,34 @@ fn render_hook_add_modal(frame: &mut Frame, app: &App, area: Rect) {
 fn render_replace_modal(frame: &mut Frame, app: &App, area: Rect) {
     let rect = centered_rect(72, 40, area);
     frame.render_widget(Clear, rect);
+    let is_subagent = app.pending_replace.is_none();
     let block = Block::bordered()
-        .title(" Skill ID already in use ")
+        .title(if is_subagent {
+            " Subagent ID already in use "
+        } else {
+            " Skill ID already in use "
+        })
         .border_style(Style::default().fg(Color::Yellow));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let Some(pending) = app.pending_replace.as_ref() else {
+    let conflicts = if let Some(pending) = app.pending_replace.as_ref() {
+        &pending.conflicts
+    } else if let Some(pending) = app.pending_replace_subagent.as_ref() {
+        &pending.conflicts
+    } else {
         return;
     };
+    let noun = if is_subagent { "subagent" } else { "skill" };
     let dim = Style::default().fg(Color::Gray);
-    let mut lines = vec![Line::from(if pending.conflicts.len() == 1 {
-        "This skill ID is already defined from a different source:".to_string()
+    let mut lines = vec![Line::from(if conflicts.len() == 1 {
+        format!("This {noun} ID is already defined from a different source:")
     } else {
         format!(
-            "{} skill IDs are already defined from different sources:",
-            pending.conflicts.len()
+            "{} {noun} IDs are already defined from different sources:",
+            conflicts.len()
         )
     })];
-    for c in &pending.conflicts {
+    for c in conflicts {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             c.skill_id.clone(),
