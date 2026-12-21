@@ -61,6 +61,10 @@ impl AppPaths {
         self.config_dir.join("skm.lock")
     }
 
+    pub fn global_local_lock_file(&self) -> PathBuf {
+        self.config_dir.join("skm.local.lock")
+    }
+
     pub fn user_agents_dir(&self) -> PathBuf {
         self.config_dir.join("agents")
     }
