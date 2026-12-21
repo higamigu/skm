@@ -3360,6 +3360,231 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 
 #[cfg(unix)]
 #[test]
+fn sync_reconfirms_when_recorded_recipe_install_command_or_binary_changes() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("recipe-marker.log");
+    let marker_arg = toml_path(&marker);
+    let write_recipe = |binary: &str, cmd: &str| {
+        std::fs::write(
+            ws.path().join("skm.local.toml"),
+            format!(
+                r#"schema_version = 1
+[hooks.mytool]
+kind = "recipe"
+binary = "{binary}"
+install_cmd = ["{binary}", "-c", "{cmd}"]
+uninstall_cmd = ["{binary}", "-c", "true"]
+agents = ["claude"]
+"#
+            ),
+        )
+        .unwrap();
+    };
+
+    write_recipe("sh", &format!("echo v1 >> {marker_arg}"));
+    let first = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        first.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("v1"));
+    let again = env.skm(ws.path(), &["sync"]);
+    assert!(
+        again.status.success(),
+        "recorded unchanged recipe should not re-prompt: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+
+    // Changing the install command requires fresh confirmation and previews the new command.
+    write_recipe("sh", &format!("echo v2 >> {marker_arg}"));
+    let blocked = env.skm(ws.path(), &["sync"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(err.contains("echo v2"), "{err}");
+    assert!(err.contains("--yes"), "{err}");
+    assert!(!std::fs::read_to_string(&marker).unwrap().contains("v2"));
+    let allowed = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("v2"));
+
+    // Changing the recipe binary also invalidates the recorded consent.
+    write_recipe("bash", &format!("echo v3 >> {marker_arg}"));
+    let blocked = env.skm(ws.path(), &["sync"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(err.contains("bash"), "{err}");
+    assert!(err.contains("echo v3"), "{err}");
+    assert!(!std::fs::read_to_string(&marker).unwrap().contains("v3"));
+    let allowed = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("v3"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_reconfirms_changed_legacy_and_per_agent_recipe_entries() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("mytool.log");
+    let marker_arg = toml_path(&marker);
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    let write_recipe = |cmd: &str| {
+        std::fs::write(
+            recipes_dir.join("mytool.toml"),
+            format!(
+                r#"schema_version = 1
+id = "mytool"
+name = "My Tool"
+binary = "sh"
+install_cmd = ["sh", "-c", "{cmd}"]
+uninstall_cmd = ["sh", "-c", "true"]
+supported_agents = ["claude"]
+
+[agents.claude]
+install_cmd = ["sh", "-c", "{cmd}"]
+uninstall_cmd = ["sh", "-c", "true"]
+"#
+            ),
+        )
+        .unwrap();
+    };
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"schema_version = 1
+[hooks.mytool]
+kind = "recipe"
+recipe = "mytool"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let legacy_hash_for = |cmd: &str| {
+        let paths = skm_core::config::AppPaths {
+            config_dir: env.config_dir.clone(),
+            data_dir: env.data_dir.clone(),
+            cache_dir: env.cache_dir.clone(),
+        };
+        let recipes = skm_core::recipes::load_recipes(&paths).unwrap();
+        let desc = recipes
+            .iter()
+            .find(|(d, _)| d.id == "mytool")
+            .unwrap()
+            .0
+            .clone();
+        assert!(
+            desc.install_command_for(skm_core::ledger::LedgerScope::Project)
+                .join(" ")
+                .contains(cmd)
+        );
+        skm_core::adapters::hooks::recipe_content_hash(
+            &desc,
+            skm_core::ledger::LedgerScope::Project,
+        )
+    };
+    let rewrite_ledger_legacy = |legacy_hash: &str| {
+        let ledger_path = env.data_dir.join("state.json");
+        let mut ledger: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        let entries = ledger["entries"].as_array_mut().unwrap();
+        let entry = entries
+            .iter_mut()
+            .find(|e| e["artifact_id"] == "mytool" && e["strategy"] == "recipe")
+            .expect("mytool ledger entry");
+        entry["managed_key"] = "recipe:mytool".into();
+        entry["agent_ids"] = serde_json::json!(["claude"]);
+        entry["content_hash"] = legacy_hash.into();
+        std::fs::write(&ledger_path, serde_json::to_string_pretty(&ledger).unwrap()).unwrap();
+    };
+
+    let cmd_v1 = format!("echo v1 >> {marker_arg}");
+    write_recipe(&cmd_v1);
+    let initial = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        initial.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let legacy_v1 = legacy_hash_for(&cmd_v1);
+
+    // An unchanged legacy whole-recipe entry migrates without re-prompting.
+    rewrite_ledger_legacy(&legacy_v1);
+    let unchanged_legacy = env.skm(ws.path(), &["sync"]);
+    assert!(
+        unchanged_legacy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&unchanged_legacy.stderr)
+    );
+
+    // A changed command behind a legacy entry must require fresh confirmation.
+    rewrite_ledger_legacy(&legacy_v1);
+    let cmd_v2 = format!("echo v2 >> {marker_arg}");
+    write_recipe(&cmd_v2);
+    let blocked = env.skm(ws.path(), &["sync"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(err.contains("echo v2"), "{err}");
+    assert!(!std::fs::read_to_string(&marker).unwrap().contains("v2"));
+    let allowed = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("v2"));
+
+    // Per-agent entries also re-confirm when the command changes.
+    let cmd_v3 = format!("echo v3 >> {marker_arg}");
+    write_recipe(&cmd_v3);
+    let blocked = env.skm(ws.path(), &["sync"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(err.contains("echo v3"), "{err}");
+    assert!(!std::fs::read_to_string(&marker).unwrap().contains("v3"));
+    let allowed = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("v3"));
+}
+
+#[cfg(unix)]
+#[test]
 fn rtk_recipe_runs_per_agent_install_uninstall_and_checks_status_output() {
     let env = TestEnv::new();
     env.write_config(
@@ -3772,7 +3997,23 @@ ignored = ["agy", "codex", "cursor", "pi"]
     entries.retain(|e| !is_rtk(e));
     legacy["managed_key"] = "recipe:rtk".into();
     legacy["agent_ids"] = serde_json::json!(["claude", "opencode"]);
-    legacy["content_hash"] = "legacy".into();
+    let paths = skm_core::config::AppPaths {
+        config_dir: env.config_dir.clone(),
+        data_dir: env.data_dir.clone(),
+        cache_dir: env.cache_dir.clone(),
+    };
+    let recipes = skm_core::recipes::load_recipes(&paths).unwrap();
+    let rtk_desc = recipes
+        .iter()
+        .find(|(d, _)| d.id == "rtk")
+        .unwrap()
+        .0
+        .clone();
+    legacy["content_hash"] = skm_core::adapters::hooks::recipe_content_hash(
+        &rtk_desc,
+        skm_core::ledger::LedgerScope::Global,
+    )
+    .into();
     entries.push(legacy);
     std::fs::write(&ledger_path, serde_json::to_string_pretty(&ledger).unwrap()).unwrap();
     std::fs::remove_file(env.home_dir.join(".rtk-opencode-hook")).unwrap();
