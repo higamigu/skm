@@ -4,7 +4,7 @@ use skm_core::adapters::mcp::{
     collect_mcp_env_refs, mcp_command_on_path_in, redact_mcp_command_line, redact_mcp_url,
     validate_mcp_spec,
 };
-use skm_core::agents::{AgentState, probe_agents};
+use skm_core::agents::{AgentState, ResolvedAgent, probe_agents};
 use skm_core::config::{AppPaths, GlobalConfig, find_git_root, find_workspace_root};
 use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
@@ -2402,8 +2402,8 @@ fn run_sync_command(
             }
 
             let agents = probe_agents(&paths, &config, workspace_root.as_deref())?;
-            let shown: Vec<_> = agents
-                .into_iter()
+            let shown: Vec<&ResolvedAgent> = agents
+                .iter()
                 .filter(|a| {
                     all || matches!(
                         a.state,
@@ -2424,12 +2424,12 @@ fn run_sync_command(
                 let ansi = Ansi::stdout();
                 if verbose {
                     println!(
-                        "{:<12} {:<20} {:<32} {:<30} PROBE",
+                        "{:<14} {:<20} {:<32} {:<30} PROBE",
                         "ID", "NAME", "STATUS", "SKILLS FOLDER"
                     );
                     for a in &shown {
                         println!(
-                            "{:<12} {:<20} {:<32} {:<30} {}",
+                            "{:<14} {:<20} {:<32} {:<30} {}",
                             a.id(),
                             a.descriptor.name,
                             a.state.plain_label(),
@@ -2438,10 +2438,10 @@ fn run_sync_command(
                         );
                     }
                 } else {
-                    println!("{:<12} {:<20} {:<32} SKILLS FOLDER", "ID", "NAME", "STATUS");
+                    println!("{:<14} {:<20} {:<32} SKILLS FOLDER", "ID", "NAME", "STATUS");
                     for a in &shown {
                         println!(
-                            "{:<12} {:<20} {:<32} {}",
+                            "{:<14} {:<20} {:<32} {}",
                             a.id(),
                             a.descriptor.name,
                             a.state.plain_label(),
@@ -2449,36 +2449,42 @@ fn run_sync_command(
                         );
                     }
                 }
-                let needs_checked_locations: Vec<_> = shown
-                    .iter()
-                    .filter(|a| {
-                        a.state == AgentState::NotFound
-                            || a.matched_probe
-                                .as_deref()
-                                .is_some_and(|p| p.starts_with("binary:"))
-                    })
-                    .collect();
+                let needs_checked = |a: &&ResolvedAgent| {
+                    a.state == AgentState::NotFound
+                        || a.matched_probe
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("binary:"))
+                };
+                let print_checked = |list: &[&ResolvedAgent]| {
+                    if list.is_empty() {
+                        return;
+                    }
+                    println!("Where skm looked:");
+                    for a in list {
+                        let reason = if a.state == AgentState::NotFound {
+                            "Not installed"
+                        } else {
+                            "Found on PATH"
+                        };
+                        let locations = if a.checked_locations.is_empty() {
+                            "no probe locations configured".to_string()
+                        } else {
+                            a.checked_locations.join("; ")
+                        };
+                        println!("  {} ({reason}): {locations}", a.id());
+                    }
+                };
                 if shown.is_empty() {
                     println!(
                         "No agents detected. Run `skm agents --all` to see all supported agents."
                     );
+                    let checked: Vec<&ResolvedAgent> =
+                        agents.iter().filter(needs_checked).collect();
+                    print_checked(&checked);
                 } else {
-                    if !needs_checked_locations.is_empty() {
-                        println!("Where skm looked:");
-                        for a in needs_checked_locations {
-                            let reason = if a.state == AgentState::NotFound {
-                                "Not installed"
-                            } else {
-                                "Found on PATH"
-                            };
-                            let locations = if a.checked_locations.is_empty() {
-                                "no probe locations configured".to_string()
-                            } else {
-                                a.checked_locations.join("; ")
-                            };
-                            println!("  {} ({reason}): {locations}", a.id());
-                        }
-                    }
+                    let checked: Vec<&ResolvedAgent> =
+                        shown.iter().copied().filter(needs_checked).collect();
+                    print_checked(&checked);
                     println!(
                         "{}",
                         ansi.dim(
@@ -2489,6 +2495,14 @@ fn run_sync_command(
                         println!(
                             "{}",
                             ansi.dim("Tip: pass `--verbose` to inspect detection probes.")
+                        );
+                    }
+                    if !all && agents.iter().any(|a| a.state == AgentState::NotFound) {
+                        println!(
+                            "{}",
+                            ansi.dim(
+                                "Tip: pass `--all` to include undetected agents and their checked locations."
+                            )
                         );
                     }
                 }

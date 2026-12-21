@@ -121,6 +121,8 @@ pub struct AgentMcpConfig {
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
+    pub project_format: Option<String>,
+    #[serde(default)]
     pub root_key: Option<String>,
     #[serde(default)]
     pub project_root_key: Option<String>,
@@ -316,6 +318,18 @@ impl ResolvedAgent {
 
     pub fn mcp_format(&self) -> Option<crate::adapters::patcher::ConfigFormat> {
         let raw = self.descriptor.mcp.as_ref()?.format.as_deref()?;
+        crate::adapters::patcher::ConfigFormat::parse_format(raw).ok()
+    }
+
+    pub fn mcp_format_for_scope(
+        &self,
+        scope: LedgerScope,
+    ) -> Option<crate::adapters::patcher::ConfigFormat> {
+        let mcp = self.descriptor.mcp.as_ref()?;
+        let raw = match scope {
+            LedgerScope::Project => mcp.project_format.as_deref().or(mcp.format.as_deref()),
+            LedgerScope::Global => mcp.format.as_deref(),
+        }?;
         crate::adapters::patcher::ConfigFormat::parse_format(raw).ok()
     }
 
@@ -776,6 +790,7 @@ mod tests {
         );
         assert!(windsurf_mcp.project_file.is_none());
         assert_eq!(windsurf_mcp.format.as_deref(), Some("jsonc"));
+        assert_eq!(windsurf_mcp.adapter.as_deref(), Some("windsurf_mcp"));
 
         let copilot = get("copilot");
         assert_eq!(copilot.name, "VS Code / Copilot");
@@ -797,6 +812,7 @@ mod tests {
         );
         assert_eq!(copilot_mcp.root_key.as_deref(), Some("mcpServers"));
         assert_eq!(copilot_mcp.project_root_key.as_deref(), Some("servers"));
+        assert_eq!(copilot_mcp.project_format.as_deref(), Some("jsonc"));
         assert_eq!(copilot_mcp.adapter.as_deref(), Some("copilot_mcp"));
         assert_eq!(copilot_mcp.project_adapter.as_deref(), Some("vscode_mcp"));
 
@@ -1023,6 +1039,14 @@ project_dir = ".gemini/skills"
         assert_eq!(
             copilot.mcp_adapter_name_for_scope(LedgerScope::Project),
             Some("vscode_mcp")
+        );
+        assert_eq!(
+            copilot.mcp_format_for_scope(LedgerScope::Project),
+            Some(crate::adapters::patcher::ConfigFormat::Jsonc)
+        );
+        assert_eq!(
+            copilot.mcp_format_for_scope(LedgerScope::Global),
+            Some(crate::adapters::patcher::ConfigFormat::Json)
         );
         assert_eq!(
             copilot.target_mcp_file(LedgerScope::Project, Some(Path::new("/ws"))),
