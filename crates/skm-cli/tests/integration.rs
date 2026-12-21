@@ -9529,6 +9529,34 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("reviewer"), "{stdout}");
 
+    // --kind filters check results to the requested artifact kind.
+    let out = env.skm(
+        ws.path(),
+        &["update", "--check", "--kind", "subagent", "reviewer"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("reviewer"), "{stdout}");
+    let out = env.skm(
+        ws.path(),
+        &["update", "--check", "--kind", "skill", "reviewer"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("No Git-sourced skills or subagents to check."),
+        "{stdout}"
+    );
+
+    // --check --diff for subagents points at #250 instead of reporting an unknown skill.
+    let out = env.skm(ws.path(), &["update", "--check", "--diff", "reviewer"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--diff") && stderr.contains("#250"),
+        "{stderr}"
+    );
+
     let out = env.skm(ws.path(), &["update", "reviewer", "--yes"]);
     assert!(
         out.status.success(),
