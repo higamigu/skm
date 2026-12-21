@@ -5824,6 +5824,42 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn add_rejects_local_skill_with_escaping_nested_symlink() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let skill = ws.path().join("bad-skill");
+    std::fs::create_dir_all(skill.join("scripts")).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: bad-skill\ndescription: Bad\n---\n# Bad\n",
+    )
+    .unwrap();
+    let outside = env.home_dir.join("outside.txt");
+    std::fs::write(&outside, "outside").unwrap();
+    std::os::unix::fs::symlink(&outside, skill.join("scripts/escape.txt")).unwrap();
+
+    let out = env.skm(ws.path(), &["add", "./bad-skill"]);
+    assert!(!out.status.success(), "add must reject escaping symlink");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("symlink escapes skill directory boundary"),
+        "{err}"
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(!manifest.contains("bad-skill"), "{manifest}");
+}
+
 #[test]
 fn add_prints_agent_specific_onboarding_next_steps() {
     let env = TestEnv::new();

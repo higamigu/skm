@@ -201,6 +201,12 @@ fn discover_skills_impl(
                 continue;
             };
 
+        // Plain discovery validates the full skill tree so an escaping nested symlink is
+        // rejected before preview/add instead of failing later during project sync.
+        if !follow_symlinked_leaves {
+            crate::store::validate_leaf_tree_no_escape(&leaf_dir)?;
+        }
+
         let parsed = match parse_skill_md(&skill_md_path) {
             Ok(p) => p,
             Err(e) => {
@@ -511,6 +517,28 @@ mod tests {
         let found = discover_skills(&scan_root).unwrap();
         let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["symlink-md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_rejects_skill_with_escaping_nested_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let skill = tmp.path().join("skills/bad-skill");
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: bad-skill\ndescription: Bad\n---\n# Bad\n",
+        )
+        .unwrap();
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, skill.join("scripts/escape.txt")).unwrap();
+
+        let err = discover_skills(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("symlink escapes skill directory boundary"),
+            "{err}"
+        );
     }
 
     #[test]
