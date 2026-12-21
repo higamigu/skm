@@ -2239,6 +2239,175 @@ fn self_update_check_reports_latest_release() {
 }
 
 #[test]
+fn registry_cli_manages_sources_and_public_index() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+
+    let initial = env.skm(ws.path(), &["registry", "list", "--json"]);
+    assert!(initial.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&initial.stdout).unwrap();
+    assert_eq!(json["enable_public"], true);
+    assert_eq!(json["sources"][0]["id"], "community");
+
+    let add = env.skm(
+        ws.path(),
+        &[
+            "registry",
+            "add",
+            "team",
+            "--provider",
+            "static",
+            "--url",
+            "https://example.com/catalog.json",
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let duplicate = env.skm(
+        ws.path(),
+        &[
+            "registry",
+            "add",
+            "team",
+            "--provider",
+            "static",
+            "--url",
+            "https://example.com/other.json",
+        ],
+    );
+    assert_eq!(duplicate.status.code(), Some(3));
+
+    let list = env.skm(ws.path(), &["registry", "list", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let team = json["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "team")
+        .unwrap();
+    assert_eq!(team["provider"], "static");
+    assert_eq!(team["enabled"], true);
+
+    assert!(
+        env.skm(ws.path(), &["registry", "disable", "team"])
+            .status
+            .success()
+    );
+    let list = env.skm(ws.path(), &["registry", "list", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(
+        json["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "team")
+            .unwrap()["enabled"],
+        false
+    );
+    assert!(
+        env.skm(ws.path(), &["registry", "enable", "team"])
+            .status
+            .success()
+    );
+    assert!(
+        env.skm(ws.path(), &["registry", "public", "off"])
+            .status
+            .success()
+    );
+    let list = env.skm(ws.path(), &["registry", "list", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(json["enable_public"], false);
+    assert!(
+        env.skm(ws.path(), &["registry", "remove", "team"])
+            .status
+            .success()
+    );
+    let missing = env.skm(ws.path(), &["registry", "remove", "team"]);
+    assert_eq!(missing.status.code(), Some(3));
+}
+
+#[test]
+fn preset_cli_lists_and_removes_installed_presets() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[presets.team]
+source = "github:acme/presets"
+ref = "v1"
+path = "preset.toml"
+"#,
+    )
+    .unwrap();
+
+    let list = env.skm(ws.path(), &["preset", "list", "--json"]);
+    assert!(
+        list.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "team");
+    assert_eq!(rows[0]["source"], "github:acme/presets");
+    assert_eq!(rows[0]["scope"], "project");
+
+    let remove = env.skm(ws.path(), &["preset", "remove", "team", "--no-sync"]);
+    assert!(
+        remove.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(!manifest.contains("[presets.team]"), "{manifest}");
+    let list_after = env.skm(ws.path(), &["preset", "list", "--json"]);
+    let rows_after: serde_json::Value = serde_json::from_slice(&list_after.stdout).unwrap();
+    assert_eq!(rows_after.as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn new_command_scaffolds_and_registers_local_skill() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    std::fs::write(ws.path().join("skm.toml"), "schema_version = 1\n").unwrap();
+
+    let out = env.skm(ws.path(), &["new", "my-skill"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let skill_md = ws.path().join("skills/my-skill/SKILL.md");
+    let content = std::fs::read_to_string(&skill_md).unwrap();
+    assert!(content.contains("name: my-skill"), "{content}");
+    assert!(content.contains("description:"), "{content}");
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[skills.my-skill]"), "{manifest}");
+    assert!(
+        manifest.contains("path = \"./skills/my-skill\""),
+        "{manifest}"
+    );
+    assert!(ws.path().join(".claude/skills/my-skill/SKILL.md").is_file());
+
+    let again = env.skm(ws.path(), &["new", "my-skill", "--no-sync"]);
+    assert_eq!(again.status.code(), Some(3));
+}
+
+#[test]
 fn uninstall_dry_run_then_removes_managed_deployments_and_skm_files() {
     let env = TestEnv::new();
     env.write_config(

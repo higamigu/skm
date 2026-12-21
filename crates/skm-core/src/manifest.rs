@@ -1180,6 +1180,22 @@ pub fn upsert_preset_in_manifest(path: &Path, id: &str, spec: &PresetSpec) -> Re
     atomic_write(path, doc.to_string().as_bytes())
 }
 
+pub fn remove_preset_from_manifest(path: &Path, id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = load_or_new_doc(path)?;
+    let removed = if let Some(presets) = doc.get_mut("presets").and_then(Item::as_table_mut) {
+        presets.remove(id).is_some()
+    } else {
+        false
+    };
+    if removed {
+        atomic_write(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
+}
+
 pub fn remove_skill_from_manifest(path: &Path, id: &str) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
