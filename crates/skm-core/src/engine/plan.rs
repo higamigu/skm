@@ -542,12 +542,14 @@ impl ArtifactAdapter for SkillAdapter {
                     resolution,
                     Some(ConflictResolution::Adopt | ConflictResolution::Replace)
                 );
-                // Guard local edits on managed copy before removal unless forced
+                // Guard local edits on managed copy before removal unless forced.
+                // Fail closed: if the copy cannot be hashed (unreadable, unstatable, or
+                // replaced by a non-directory), treat it as drifted and keep it.
                 let drifted = entry.strategy == DeployedStrategy::Copy
                     && entry.target_path.exists()
                     && hash_directory(&entry.target_path)
                         .map(|actual| actual != entry.content_hash)
-                        .unwrap_or(false);
+                        .unwrap_or(true);
                 if drifted
                     && (resolution == Some(ConflictResolution::Skip)
                         || !(ctx.force || resolution_forces))
