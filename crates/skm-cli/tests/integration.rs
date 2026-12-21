@@ -2764,11 +2764,51 @@ agents = ["claude"]
             .any(|d| d["code"] == "corrupt_ledger"),
         "{report}"
     );
-    let fixed = env.skm(ws.path(), &["doctor", "--fix"]);
+    let fixed = env.skm(ws.path(), &["doctor", "--fix", "--json"]);
     assert!(
         matches!(fixed.status.code(), Some(0) | Some(2)),
         "stderr: {}",
         String::from_utf8_lossy(&fixed.stderr)
+    );
+    let fixed_report: serde_json::Value = serde_json::from_slice(&fixed.stdout).unwrap();
+    assert!(
+        fixed_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "corrupt_ledger" && d["fixed"] == true),
+        "{fixed_report}"
+    );
+    let restored = std::fs::read_to_string(&ledger_path).unwrap();
+    assert!(restored.contains("demo"), "{restored}");
+
+    // A deleted state.json is also restored from the backup with --fix.
+    std::fs::remove_file(&ledger_path).unwrap();
+    let missing = env.skm(ws.path(), &["doctor", "--json"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "missing_ledger"),
+        "{report}"
+    );
+    let fixed_missing = env.skm(ws.path(), &["doctor", "--fix", "--json"]);
+    assert!(
+        matches!(fixed_missing.status.code(), Some(0) | Some(2)),
+        "stderr: {}",
+        String::from_utf8_lossy(&fixed_missing.stderr)
+    );
+    let fixed_report: serde_json::Value = serde_json::from_slice(&fixed_missing.stdout).unwrap();
+    assert!(
+        fixed_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "missing_ledger" && d["fixed"] == true),
+        "{fixed_report}"
     );
     let restored = std::fs::read_to_string(&ledger_path).unwrap();
     assert!(restored.contains("demo"), "{restored}");

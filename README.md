@@ -438,7 +438,7 @@ Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `sk
 ## Recovery, clones & machine migration
 
 * **Ledger backup:** every rewrite of `state.json` keeps the previous copy as `state.json.bak` in `SKM_DATA_DIR`. If `state.json` is missing or corrupt, `skm doctor` reports it and `skm doctor --fix` restores the backup when available; otherwise run `skm sync --adopt` to re-register deployments that are still on disk.
-* **Fresh clone workflow:** commit `skm.toml`, `skm.lock`, and your local skill source folders (not deployed agent folders such as `.claude/skills`). After cloning, run `skm sync` to deploy everything; `skm doctor` warns if deployment folders were accidentally committed (`git rm --cached -r <path>`).
+* **Fresh clone workflow:** commit `skm.toml`, `skm.lock`, and your local skill source folders (not deployed agent folders such as `.claude/skills`). After cloning, run `skm sync` to deploy everything; on the machine that deployed them, `skm doctor` warns if deployment folders were accidentally committed (`git rm --cached -r <path>`).
 * **Moving machines:** copy `SKM_CONFIG_DIR` (config, global manifest, lockfile, custom agents/recipes), `SKM_DATA_DIR` (store blobs and `state.json`), and optionally `SKM_CACHE_DIR` to the same locations on the new machine, then run `skm doctor` and `skm sync`. Project repositories only need `skm.toml` + `skm.lock`; run `skm sync` after cloning.
 * **Conflicts:** `skm sync --adopt` keeps the files already on disk and records them as skm-managed; `skm sync --force` overwrites them with skm's version. Prefer `--adopt` for deployments copied from another machine, and `--force` when restoring drifted managed copies.
 
