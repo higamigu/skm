@@ -2812,6 +2812,27 @@ agents = ["claude"]
     );
     let restored = std::fs::read_to_string(&ledger_path).unwrap();
     assert!(restored.contains("demo"), "{restored}");
+
+    // Corrupt ledger with no backup is moved aside and reset by --fix, then sync --adopt works.
+    std::fs::remove_file(&backup_path).unwrap();
+    std::fs::write(&ledger_path, "{not json").unwrap();
+    let fixed_reset = env.skm(ws.path(), &["doctor", "--fix", "--json"]);
+    let fixed_report: serde_json::Value = serde_json::from_slice(&fixed_reset.stdout).unwrap();
+    assert!(
+        fixed_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "corrupt_ledger" && d["fixed"] == true),
+        "{fixed_report}"
+    );
+    assert!(env.data_dir.join("state.json.corrupt").is_file());
+    let adopt = env.skm(ws.path(), &["sync", "--adopt"]);
+    assert!(
+        adopt.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&adopt.stderr)
+    );
 }
 
 #[test]
