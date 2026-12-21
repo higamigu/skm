@@ -6081,13 +6081,25 @@ fn run_new_command(
             )));
         }
     }
-    if let Ok(engine) = Engine::open(paths.clone())
-        && let Ok(resolved) = engine.resolved_manifest_cached(scope, workspace_root)
-        && resolved.skills.contains_key(skill_id)
-    {
-        return Err(SkmError::InvalidArgument(format!(
-            "skill '{skill_id}' is already provided by a preset or existing manifest entry; choose another name"
-        )));
+    // Best-effort check for skills coming from cached presets; uncached presets are
+    // caught by the manifest/local checks above or during sync.
+    match Engine::open(paths.clone()) {
+        Ok(engine) => match engine.resolved_manifest_cached(scope, workspace_root) {
+            Ok(resolved) if resolved.skills.contains_key(skill_id) => {
+                return Err(SkmError::InvalidArgument(format!(
+                    "skill '{skill_id}' is already provided by a preset or existing manifest entry; choose another name"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not check preset-provided skill IDs for '{skill_id}': {err}"
+                );
+            }
+        },
+        Err(err) => {
+            eprintln!("Warning: could not check preset-provided skill IDs for '{skill_id}': {err}");
+        }
     }
     std::fs::create_dir_all(&dest)?;
     let content = format!(
