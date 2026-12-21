@@ -576,6 +576,8 @@ Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `sk
 
 ## Development
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community guidelines.
+
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace
