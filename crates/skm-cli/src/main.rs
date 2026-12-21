@@ -6255,6 +6255,12 @@ fn run_update_command(
     }
 
     if args.check {
+        if is_subagent_update && args.diff {
+            return Err(SkmError::InvalidArgument(
+                "`--diff` is not yet available for subagents (see #250); use `skm update --check <subagent-id>`"
+                    .into(),
+            ));
+        }
         let mut progress = ProgressLine::stderr(!args.json);
         progress.update("Checking for upstream updates...");
         let mut matched_any = false;
@@ -6350,6 +6356,9 @@ fn run_update_command(
         progress.clear();
         if !matched_any && let Some(target_id) = args.id {
             return Err(SkmError::UnknownSkill(target_id));
+        }
+        if let Some(kind) = update_kind {
+            all_items.retain(|item| item.kind == kind);
         }
         let has_updates = all_items.iter().any(|i| i.has_update);
         if args.json {
