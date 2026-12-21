@@ -337,7 +337,7 @@ project_plugins_dir = ".agents/plugins"
 ### Auto-Detection Engine & State Machine
 
 * **Performance budget:** Startup probing performs only `PATH` lookups (`which`) and `stat()` checks in parallel across descriptors—**zero subprocess spawns**—keeping cold boot latency well under 50 ms. Optional version probes (`--version`) run asynchronously in the background or on demand via `skm doctor`.
-* **Path expansion:** Expands `~`, `$ENV_VAR` (Unix), `%ENV_VAR%` (Windows), and agent-specific `env_home` overrides consistently across OSes.
+* **Path expansion:** Expands `~`, `$ENV_VAR` (Unix), `%ENV_VAR%` (Windows), and agent-specific `env_home` overrides consistently across OSes (with optional `env_home_subdir` when the env var names a home containing a config subdirectory, e.g. `GEMINI_CLI_HOME` + `.gemini`). `skm agents` also reports plain-language checked locations for undetected or `PATH`-only agents.
 
 | State | Detection Condition | Matrix Visibility | Included in `sync` |
 |---|---|---|---|

@@ -42,8 +42,15 @@ impl TestEnv {
             .env("SKM_DATA_DIR", &self.data_dir)
             .env("SKM_CACHE_DIR", &self.cache_dir)
             .env("HOME", &self.home_dir)
-            // Keep CODEX_HOME isolated so Codex recipe tests never touch a developer's real home
+            // Keep agent config-home overrides isolated so tests never touch a developer's
+            // real agent config and detection stays hermetic.
             .env_remove("CODEX_HOME")
+            .env_remove("AGY_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("GROK_HOME")
+            .env_remove("COPILOT_HOME")
+            .env_remove("GEMINI_CLI_HOME")
+            .env_remove("CLINE_DIR")
             // Keep PATH minimal so system binaries don't leak unexpected agents into hermetic tests
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .args(args);
@@ -1754,6 +1761,180 @@ command = "./lint.sh"
             .unwrap()
             .contains("legacy")
     );
+}
+
+#[test]
+fn agents_report_relocated_config_homes_and_checked_locations() {
+    let env = TestEnv::new();
+    let empty_bin = TempDir::new().unwrap();
+    let empty_path = empty_bin.path().to_string_lossy().to_string();
+    let claude_home = TempDir::new().unwrap();
+    let grok_home = TempDir::new().unwrap();
+    std::fs::create_dir_all(claude_home.path().join("skills")).unwrap();
+    std::fs::create_dir_all(grok_home.path().join("skills")).unwrap();
+    let ws = TempDir::new().unwrap();
+
+    let claude_arg = toml_path(claude_home.path());
+    let grok_arg = toml_path(grok_home.path());
+    let out = env.skm_with_env(
+        ws.path(),
+        &["agents", "--all", "--json"],
+        &[
+            ("PATH", &empty_path),
+            ("CLAUDE_CONFIG_DIR", &claude_arg),
+            ("GROK_HOME", &grok_arg),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let agents: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let find = |id: &str| {
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["descriptor"]["id"] == id)
+            .unwrap()
+    };
+    let claude = find("claude");
+    assert_eq!(claude["state"], "config_only");
+    assert_eq!(
+        claude["resolved_global_skills_dir"],
+        claude_home.path().join("skills").to_string_lossy().as_ref()
+    );
+    assert!(
+        claude["matched_probe"]
+            .as_str()
+            .unwrap()
+            .contains("$CLAUDE_CONFIG_DIR"),
+        "{claude}"
+    );
+    assert!(
+        claude["checked_locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("$CLAUDE_CONFIG_DIR")),
+        "{claude}"
+    );
+    let grok = find("grok");
+    assert_eq!(grok["state"], "config_only");
+    assert_eq!(
+        grok["resolved_global_skills_dir"],
+        grok_home.path().join("skills").to_string_lossy().as_ref()
+    );
+
+    // Plain-language output for agents that are not installed lists the checked locations.
+    let human = env.skm_with_env(ws.path(), &["agents", "--all"], &[("PATH", &empty_path)]);
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("Where skm looked:"), "{stdout}");
+    assert!(stdout.contains("agy (Not installed):"), "{stdout}");
+    assert!(stdout.contains("binary `agy` on PATH"), "{stdout}");
+    assert!(stdout.contains("config folder"), "{stdout}");
+    assert!(!stdout.contains("shared_project_dir:"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_found_only_on_path_report_checked_locations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let fake_bin = TempDir::new().unwrap();
+    let claude_bin = fake_bin.path().join("claude");
+    std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&claude_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&claude_bin, perms).unwrap();
+    let path_env = fake_bin.path().to_string_lossy().to_string();
+    let ws = TempDir::new().unwrap();
+
+    let out = env.skm_with_env(ws.path(), &["agents", "--all"], &[("PATH", &path_env)]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Where skm looked:"), "{stdout}");
+    assert!(
+        stdout.contains("claude (Found on PATH): binary `claude` on PATH"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("config folder"), "{stdout}");
+    assert!(stdout.contains("$CLAUDE_CONFIG_DIR (unset)"), "{stdout}");
+}
+
+#[test]
+fn relocated_config_homes_receive_global_skills_and_mcp() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "grok"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let claude_home = TempDir::new().unwrap();
+    let grok_home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    let skill_arg = toml_path(&skill_dir);
+    std::fs::write(
+        env.config_dir.join("skm.toml"),
+        format!(
+            r#"
+schema_version = 1
+[skills.demo]
+path = "{skill_arg}"
+link_mode = "snapshot"
+agents = ["claude", "grok"]
+
+[mcp.demo]
+command = "npx"
+args = ["-y", "demo-mcp"]
+allow_missing_binary = true
+
+[mcp.demo.env]
+TOKEN = "${{DEMO_TOKEN}}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let claude_arg = toml_path(claude_home.path());
+    let grok_arg = toml_path(grok_home.path());
+    let out = env.skm_with_env(
+        ws.path(),
+        &["sync", "--global"],
+        &[("CLAUDE_CONFIG_DIR", &claude_arg), ("GROK_HOME", &grok_arg)],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(claude_home.path().join("skills/demo/SKILL.md").is_file());
+    assert!(
+        grok_home.path().join("skills/demo/SKILL.md").is_file(),
+        "grok skills should follow GROK_HOME"
+    );
+    assert!(
+        !env.home_dir.join(".claude/skills/demo").exists(),
+        "default ~/.claude/skills must stay untouched when CLAUDE_CONFIG_DIR is set"
+    );
+    let claude_mcp = std::fs::read_to_string(claude_home.path().join(".claude.json")).unwrap();
+    assert!(claude_mcp.contains("demo"), "{claude_mcp}");
+    let grok_mcp = std::fs::read_to_string(grok_home.path().join("config.toml")).unwrap();
+    assert!(grok_mcp.contains("[mcp_servers.demo]"), "{grok_mcp}");
 }
 
 #[test]

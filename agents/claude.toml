@@ -5,6 +5,7 @@ name = "Claude Code"
 [detect]
 binaries = ["claude"]
 config_dirs = ["~/.claude"]
+env_home = "CLAUDE_CONFIG_DIR"
 
 [detect.app_paths]
 macos = []

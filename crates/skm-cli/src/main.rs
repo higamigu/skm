@@ -2449,11 +2449,36 @@ fn run_sync_command(
                         );
                     }
                 }
+                let needs_checked_locations: Vec<_> = shown
+                    .iter()
+                    .filter(|a| {
+                        a.state == AgentState::NotFound
+                            || a.matched_probe
+                                .as_deref()
+                                .is_some_and(|p| p.starts_with("binary:"))
+                    })
+                    .collect();
                 if shown.is_empty() {
                     println!(
                         "No agents detected. Run `skm agents --all` to see all supported agents."
                     );
                 } else {
+                    if !needs_checked_locations.is_empty() {
+                        println!("Where skm looked:");
+                        for a in needs_checked_locations {
+                            let reason = if a.state == AgentState::NotFound {
+                                "Not installed"
+                            } else {
+                                "Found on PATH"
+                            };
+                            let locations = if a.checked_locations.is_empty() {
+                                "no probe locations configured".to_string()
+                            } else {
+                                a.checked_locations.join("; ")
+                            };
+                            println!("  {} ({reason}): {locations}", a.id());
+                        }
+                    }
                     println!(
                         "{}",
                         ansi.dim(

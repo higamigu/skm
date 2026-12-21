@@ -33,6 +33,10 @@ pub struct AgentDetectConfig {
     pub config_dirs: Vec<String>,
     #[serde(default)]
     pub env_home: Option<String>,
+    /// Optional subdirectory under the env home override (e.g. `GEMINI_CLI_HOME` points at
+    /// a home directory whose config lives in `.gemini/`).
+    #[serde(default)]
+    pub env_home_subdir: Option<String>,
     #[serde(default)]
     pub app_paths: AppPathsDetect,
 }
@@ -168,6 +172,9 @@ pub struct ResolvedAgent {
     pub descriptor: AgentDescriptor,
     pub state: AgentState,
     pub matched_probe: Option<String>,
+    /// Plain-language list of locations inspected during detection, for self-diagnosis.
+    #[serde(default)]
+    pub checked_locations: Vec<String>,
     pub resolved_global_skills_dir: PathBuf,
     pub resolved_project_skills_dir: Option<PathBuf>,
     pub resolved_shared_project_skills_dir: Option<PathBuf>,
@@ -353,7 +360,7 @@ pub fn probe_agents(
         let shared_project_dir = workspace_root
             .and_then(|ws| desc.skills.shared_project_dir.as_ref().map(|s| ws.join(s)));
 
-        let (state, matched_probe) = detect_agent_state(
+        let (state, matched_probe, checked_locations) = detect_agent_state(
             &desc,
             config,
             project_dir.as_deref(),
@@ -364,6 +371,7 @@ pub fn probe_agents(
             descriptor: desc,
             state,
             matched_probe,
+            checked_locations,
             resolved_global_skills_dir: global_dir,
             resolved_project_skills_dir: project_dir,
             resolved_shared_project_skills_dir: shared_project_dir,
@@ -374,30 +382,66 @@ pub fn probe_agents(
     Ok(resolved)
 }
 
-fn resolve_agent_global_dir(desc: &AgentDescriptor) -> PathBuf {
-    if let Some(env_var) = &desc.detect.env_home
-        && let Ok(home_override) = std::env::var(env_var)
-        && !home_override.trim().is_empty()
+fn env_home_path_for(desc: &AgentDescriptor, env_value: Option<&str>) -> Option<PathBuf> {
+    let raw = env_value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::from(raw);
+    if let Some(subdir) = desc.detect.env_home_subdir.as_deref()
+        && !subdir.is_empty()
     {
-        return PathBuf::from(home_override).join("skills");
+        path.push(subdir);
+    }
+    Some(path)
+}
+
+fn current_env_home(desc: &AgentDescriptor) -> Option<(String, PathBuf)> {
+    let var = desc.detect.env_home.as_ref()?;
+    let raw = std::env::var(var).ok();
+    env_home_path_for(desc, raw.as_deref()).map(|path| (var.clone(), path))
+}
+
+fn resolve_agent_global_dir(desc: &AgentDescriptor) -> PathBuf {
+    let env_value = desc
+        .detect
+        .env_home
+        .as_ref()
+        .and_then(|var| std::env::var(var).ok());
+    resolve_agent_global_dir_with_env(desc, env_value.as_deref())
+}
+
+fn resolve_agent_global_dir_with_env(desc: &AgentDescriptor, env_value: Option<&str>) -> PathBuf {
+    if let Some(home) = env_home_path_for(desc, env_value) {
+        return home.join("skills");
     }
     expand_path(&desc.skills.global_dir)
 }
 
 fn resolve_agent_global_file(desc: &AgentDescriptor, raw_file: &str) -> PathBuf {
-    if let Some(env_var) = &desc.detect.env_home
-        && let Ok(home_override) = std::env::var(env_var)
-        && !home_override.trim().is_empty()
-    {
+    let env_value = desc
+        .detect
+        .env_home
+        .as_ref()
+        .and_then(|var| std::env::var(var).ok());
+    resolve_agent_global_file_with_env(desc, raw_file, env_value.as_deref())
+}
+
+fn resolve_agent_global_file_with_env(
+    desc: &AgentDescriptor,
+    raw_file: &str,
+    env_value: Option<&str>,
+) -> PathBuf {
+    if let Some(home) = env_home_path_for(desc, env_value) {
         let expanded_file = expand_path(raw_file);
         for cfg_dir in &desc.detect.config_dirs {
             let expanded_cfg = expand_path(cfg_dir);
             if let Ok(rel) = expanded_file.strip_prefix(&expanded_cfg) {
-                return PathBuf::from(&home_override).join(rel);
+                return home.join(rel);
             }
         }
         if let Some(fname) = expanded_file.file_name() {
-            return PathBuf::from(home_override).join(fname);
+            return home.join(fname);
         }
     }
     expand_path(raw_file)
@@ -408,7 +452,44 @@ fn detect_agent_state(
     config: &GlobalConfig,
     project_dir: Option<&Path>,
     shared_project_dir: Option<&Path>,
-) -> (AgentState, Option<String>) {
+) -> (AgentState, Option<String>, Vec<String>) {
+    let mut checked = Vec::new();
+    for bin in &desc.detect.binaries {
+        checked.push(format!("binary `{bin}` on PATH"));
+    }
+    for raw in current_os_app_paths(&desc.detect.app_paths) {
+        checked.push(format!("app path {}", expand_path(raw).display()));
+    }
+    let env_probe = if let Some(var) = &desc.detect.env_home {
+        match current_env_home(desc) {
+            Some((_, path)) => {
+                checked.push(format!("${var} ({})", path.display()));
+                path.exists()
+                    .then(|| format!("env_home: ${var} ({})", path.display()))
+            }
+            None => {
+                checked.push(format!("${var} (unset)"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut config_probe = None;
+    for cfg_dir in &desc.detect.config_dirs {
+        let expanded = expand_path(cfg_dir);
+        checked.push(format!("config folder {}", expanded.display()));
+        if config_probe.is_none() && expanded.exists() {
+            config_probe = Some(format!("config_dir: {}", expanded.display()));
+        }
+    }
+    if let Some(proj) = project_dir {
+        checked.push(format!("project skills folder {}", proj.display()));
+    }
+    if let Some(shared) = shared_project_dir {
+        checked.push(format!("shared project skills folder {}", shared.display()));
+    }
+
     if config
         .agents
         .overrides
@@ -416,7 +497,11 @@ fn detect_agent_state(
         .iter()
         .any(|id| id == &desc.id)
     {
-        return (AgentState::Ignored, Some("override: ignored".into()));
+        return (
+            AgentState::Ignored,
+            Some("override: ignored".into()),
+            checked,
+        );
     }
     if config
         .agents
@@ -426,33 +511,18 @@ fn detect_agent_state(
         .any(|id| id == &desc.id)
     {
         let probe = find_binary_or_app_probe(desc).unwrap_or_else(|| "override: pinned".into());
-        return (AgentState::Pinned, Some(probe));
+        return (AgentState::Pinned, Some(probe), checked);
     }
 
     if let Some(probe) = find_binary_or_app_probe(desc) {
-        return (AgentState::Active, Some(probe));
+        return (AgentState::Active, Some(probe), checked);
     }
 
-    // Check env_home or config_dirs
-    if let Some(env_var) = &desc.detect.env_home
-        && let Ok(val) = std::env::var(env_var)
-    {
-        let p = PathBuf::from(&val);
-        if !val.trim().is_empty() && p.exists() {
-            return (
-                AgentState::ConfigOnly,
-                Some(format!("env_home: ${env_var} ({})", p.display())),
-            );
-        }
+    if let Some(probe) = env_probe {
+        return (AgentState::ConfigOnly, Some(probe), checked);
     }
-    for cfg_dir in &desc.detect.config_dirs {
-        let expanded = expand_path(cfg_dir);
-        if expanded.exists() {
-            return (
-                AgentState::ConfigOnly,
-                Some(format!("config_dir: {}", expanded.display())),
-            );
-        }
+    if let Some(probe) = config_probe {
+        return (AgentState::ConfigOnly, Some(probe), checked);
     }
 
     // Check project dir visibility
@@ -462,6 +532,7 @@ fn detect_agent_state(
         return (
             AgentState::ProjectVisible,
             Some(format!("project_dir: {}", proj.display())),
+            checked,
         );
     }
     if let Some(shared) = shared_project_dir
@@ -470,10 +541,11 @@ fn detect_agent_state(
         return (
             AgentState::ProjectVisible,
             Some(format!("shared_project_dir: {}", shared.display())),
+            checked,
         );
     }
 
-    (AgentState::NotFound, None)
+    (AgentState::NotFound, None, checked)
 }
 
 fn find_binary_or_app_probe(desc: &AgentDescriptor) -> Option<String> {
@@ -570,6 +642,94 @@ mod tests {
 
         let cursor = descs.iter().find(|(d, _)| d.id == "cursor").unwrap();
         assert!(cursor.0.name.contains("legacy"));
+    }
+
+    #[test]
+    fn relocated_config_homes_redirect_skills_mcp_and_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let descs = load_descriptors(&paths).unwrap();
+        let claude = descs
+            .iter()
+            .find(|(d, _)| d.id == "claude")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(
+            resolve_agent_global_dir_with_env(&claude, Some("/work/.claude-work")),
+            PathBuf::from("/work/.claude-work/skills")
+        );
+        assert_eq!(
+            resolve_agent_global_file_with_env(
+                &claude,
+                "~/.claude.json",
+                Some("/work/.claude-work")
+            ),
+            PathBuf::from("/work/.claude-work/.claude.json")
+        );
+        assert_eq!(
+            resolve_agent_global_file_with_env(
+                &claude,
+                "~/.claude/settings.json",
+                Some("/work/.claude-work")
+            ),
+            PathBuf::from("/work/.claude-work/settings.json")
+        );
+        // An unset/empty override falls back to the default paths.
+        assert_eq!(
+            resolve_agent_global_dir_with_env(&claude, Some("  ")),
+            expand_path("~/.claude/skills")
+        );
+        assert_eq!(
+            resolve_agent_global_file_with_env(&claude, "~/.claude.json", None),
+            expand_path("~/.claude.json")
+        );
+
+        let grok = descs
+            .iter()
+            .find(|(d, _)| d.id == "grok")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(
+            resolve_agent_global_file_with_env(
+                &grok,
+                "~/.grok/hooks/skm.json",
+                Some("/work/grok-home")
+            ),
+            PathBuf::from("/work/grok-home/hooks/skm.json")
+        );
+
+        let with_subdir: AgentDescriptor = toml::from_str(
+            r#"
+schema_version = 1
+id = "gemini"
+name = "Gemini CLI"
+[detect]
+env_home = "GEMINI_CLI_HOME"
+env_home_subdir = ".gemini"
+[skills]
+global_dir = "~/.gemini/skills"
+project_dir = ".gemini/skills"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_agent_global_dir_with_env(&with_subdir, Some("/home/u")),
+            PathBuf::from("/home/u/.gemini/skills")
+        );
+        assert_eq!(
+            resolve_agent_global_file_with_env(
+                &with_subdir,
+                "~/.gemini/settings.json",
+                Some("/home/u")
+            ),
+            PathBuf::from("/home/u/.gemini/settings.json")
+        );
     }
 
     #[test]
