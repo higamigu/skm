@@ -368,7 +368,7 @@ impl ArtifactAdapter for HookAdapter {
             .collect();
 
         let mut ops = Vec::new();
-        let mut desired_recipe_keys: BTreeSet<(ArtifactKind, PathBuf, String)> = BTreeSet::new();
+        let mut desired_recipe_keys: BTreeSet<(PathBuf, String)> = BTreeSet::new();
         // Hooks that keep per-agent ledger keys this sync; only these may drop a legacy
         // whole-recipe key (`recipe:<id>`) without running its uninstall command.
         let mut per_agent_recipe_hooks: BTreeSet<String> = BTreeSet::new();
@@ -508,20 +508,17 @@ impl ArtifactAdapter for HookAdapter {
                 // Do not resolve or probe anything: even `binary --version` would run
                 // an executable chosen by an untrusted manifest. Preserve existing ledger
                 // keys so an earlier install is kept, not uninstalled.
-                for e in ledger.entries_for_scope(
-                    ctx.scope,
-                    ctx.workspace_root.as_deref(),
-                    artifact_kind,
-                ) {
+                for e in [ArtifactKind::Hook, ArtifactKind::Recipe]
+                    .into_iter()
+                    .flat_map(|kind| {
+                        ledger.entries_for_scope(ctx.scope, ctx.workspace_root.as_deref(), kind)
+                    })
+                {
                     if e.strategy == DeployedStrategy::Recipe
                         && e.artifact_id == *hook_id
                         && let Some(mk) = &e.managed_key
                     {
-                        desired_recipe_keys.insert((
-                            artifact_kind,
-                            e.target_path.clone(),
-                            mk.clone(),
-                        ));
+                        desired_recipe_keys.insert((e.target_path.clone(), mk.clone()));
                     }
                 }
                 ops.push(SyncOp::SkipConflict {
@@ -565,21 +562,21 @@ impl ArtifactAdapter for HookAdapter {
 
             // Keep existing keys alive if the binary is missing / version too low so
             // sync reports a conflict rather than uninstalling a prior install.
-            let preserve_existing_keys =
-                |desired_keys: &mut BTreeSet<(ArtifactKind, PathBuf, String)>| {
-                    for e in ledger.entries_for_scope(
-                        ctx.scope,
-                        ctx.workspace_root.as_deref(),
-                        artifact_kind,
-                    ) {
-                        if e.strategy == DeployedStrategy::Recipe
-                            && e.artifact_id == *hook_id
-                            && let Some(mk) = &e.managed_key
-                        {
-                            desired_keys.insert((artifact_kind, e.target_path.clone(), mk.clone()));
-                        }
+            let preserve_existing_keys = |desired_keys: &mut BTreeSet<(PathBuf, String)>| {
+                for e in [ArtifactKind::Hook, ArtifactKind::Recipe]
+                    .into_iter()
+                    .flat_map(|kind| {
+                        ledger.entries_for_scope(ctx.scope, ctx.workspace_root.as_deref(), kind)
+                    })
+                {
+                    if e.strategy == DeployedStrategy::Recipe
+                        && e.artifact_id == *hook_id
+                        && let Some(mk) = &e.managed_key
+                    {
+                        desired_keys.insert((e.target_path.clone(), mk.clone()));
                     }
-                };
+                }
+            };
 
             if binary_path.is_none() {
                 preserve_existing_keys(&mut desired_recipe_keys);
@@ -627,18 +624,14 @@ impl ArtifactAdapter for HookAdapter {
                 } else if has_legacy_key && !all_supported_agents.is_empty() {
                     // An agent filter excludes every supported agent: keep the legacy
                     // install until an unfiltered sync migrates it.
-                    desired_recipe_keys.insert((
-                        artifact_kind,
-                        target.clone(),
-                        recipe_managed_key(hook_id),
-                    ));
+                    desired_recipe_keys.insert((target.clone(), recipe_managed_key(hook_id)));
                 }
                 // Emit one RunHookRecipe per supported active agent so each agent runs
                 // its own flags (e.g. `--opencode`, `--agent cursor`, `--codex`) and is
                 // tracked independently in the ledger.
                 for agent_id in &supported_agents {
                     let mkey = recipe_agent_managed_key(hook_id, agent_id);
-                    desired_recipe_keys.insert((artifact_kind, target.clone(), mkey.clone()));
+                    desired_recipe_keys.insert((target.clone(), mkey.clone()));
                     let install_cmd = desc.install_command_for_agent(ctx.scope, agent_id);
                     if install_cmd.is_empty() {
                         return Err(SkmError::InvalidArgument(format!(
@@ -661,8 +654,13 @@ impl ArtifactAdapter for HookAdapter {
                     let existing = ledger.find_by_target_and_key(&target, &mkey);
                     let needs_run = match existing {
                         None => true,
-                        Some(e) => e.content_hash != content_hash,
+                        Some(e) => {
+                            e.content_hash != content_hash || e.artifact_kind != artifact_kind
+                        }
                     };
+                    let rekey_only = existing.is_some_and(|e| {
+                        e.artifact_kind != artifact_kind && e.content_hash == content_hash
+                    });
                     if needs_run {
                         ops.push(SyncOp::RunHookRecipe {
                             artifact_kind,
@@ -670,7 +668,7 @@ impl ArtifactAdapter for HookAdapter {
                             recipe_id: desc.id.clone(),
                             action: RecipeAction::Install,
                             binary: desc.binary.clone(),
-                            command: install_cmd,
+                            command: if rekey_only { Vec::new() } else { install_cmd },
                             working_dir: working_dir.clone(),
                             agent_ids: vec![agent_id.clone()],
                             content_hash,
@@ -693,13 +691,13 @@ impl ArtifactAdapter for HookAdapter {
                 if !desc.supported_agents.is_empty() && supported_agents.is_empty() {
                     if !all_supported_agents.is_empty() {
                         // Only an agent filter excluded this hook: keep its install.
-                        desired_recipe_keys.insert((artifact_kind, target.clone(), mkey));
+                        desired_recipe_keys.insert((target.clone(), mkey));
                     }
                     // Otherwise no matched agent is supported, so an existing install
                     // falls through to the removal pass and is uninstalled.
                     continue;
                 }
-                desired_recipe_keys.insert((artifact_kind, target.clone(), mkey.clone()));
+                desired_recipe_keys.insert((target.clone(), mkey.clone()));
                 let install_cmd = desc.install_command_for(ctx.scope);
                 if install_cmd.is_empty() {
                     return Err(SkmError::InvalidArgument(format!(
@@ -722,14 +720,23 @@ impl ArtifactAdapter for HookAdapter {
                 // Compare and record the unfiltered agent list: one shared command serves
                 // every supported agent, so `--agent` must not narrow the ledger entry.
                 let existing = ledger.find_by_target_and_key(&target, &mkey);
+                let agents_match = existing.is_some_and(|e| {
+                    e.agent_ids.iter().collect::<BTreeSet<_>>()
+                        == all_supported_agents.iter().collect::<BTreeSet<_>>()
+                });
                 let needs_run = match existing {
                     None => true,
                     Some(e) => {
                         e.content_hash != content_hash
-                            || e.agent_ids.iter().collect::<BTreeSet<_>>()
-                                != all_supported_agents.iter().collect::<BTreeSet<_>>()
+                            || !agents_match
+                            || e.artifact_kind != artifact_kind
                     }
                 };
+                let rekey_only = existing.is_some_and(|e| {
+                    e.artifact_kind != artifact_kind
+                        && e.content_hash == content_hash
+                        && agents_match
+                });
                 if needs_run {
                     ops.push(SyncOp::RunHookRecipe {
                         artifact_kind,
@@ -737,7 +744,7 @@ impl ArtifactAdapter for HookAdapter {
                         recipe_id: desc.id,
                         action: RecipeAction::Install,
                         binary: desc.binary,
-                        command: install_cmd,
+                        command: if rekey_only { Vec::new() } else { install_cmd },
                         working_dir,
                         agent_ids: all_supported_agents,
                         content_hash,
@@ -1058,11 +1065,9 @@ impl ArtifactAdapter for HookAdapter {
             };
             match entry.strategy {
                 DeployedStrategy::Recipe => {
-                    if desired_recipe_keys.contains(&(
-                        artifact_kind,
-                        entry.target_path.clone(),
-                        managed_key.clone(),
-                    )) {
+                    if desired_recipe_keys
+                        .contains(&(entry.target_path.clone(), managed_key.clone()))
+                    {
                         continue;
                     }
                     if let Some(filter) = &ctx.agent_filter {
