@@ -7020,10 +7020,10 @@ impl Engine {
                     && entry.target_path.exists()
                     && hash_directory(&entry.target_path)
                         .map(|actual| actual != entry.content_hash)
-                        .unwrap_or(false)
+                        .unwrap_or(true)
                 {
                     return Err(SkmError::Other(anyhow::anyhow!(
-                        "managed copy for '{skill_id}' at {} has local modifications; pass --force to remove anyway",
+                        "managed copy for '{skill_id}' at {} has local modifications or could not be verified; pass --force to remove anyway",
                         entry.target_path.display()
                     )));
                 }
@@ -13673,6 +13673,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         let disabled = build_preset_mcp_preview("remote", &http, false);
         assert!(disabled.risks.is_empty());
     }
+
     #[test]
     fn sync_prune_keeps_unhashable_managed_copy_as_drifted() {
         let (tmp, paths) = test_env();
@@ -13720,7 +13721,7 @@ agents = ["claude"]
             dry.plan.ops.iter().any(|op| matches!(
                 op,
                 SyncOp::SkipConflict {
-                    reason: ConflictReason::LocalEditsDetected,
+                    reason: ConflictReason::UnreadableManagedCopy,
                     ..
                 }
             )),
@@ -13741,5 +13742,44 @@ agents = ["claude"]
             .unwrap();
         assert_eq!(applied.skipped_conflicts, 1);
         assert!(target.is_file(), "hash-failing managed copy must be kept");
+    }
+
+    #[test]
+    fn remove_skill_fails_closed_when_managed_copy_cannot_be_hashed() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "safe-skill", "# Canonical");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.safe-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/skills/safe-skill");
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::write(&target, "not a directory").unwrap();
+
+        let err = engine
+            .remove_skill(LedgerScope::Project, Some(&ws), "safe-skill", false, false)
+            .expect_err("unhashable managed copy must not be removed without --force");
+        assert!(err.to_string().contains("--force"), "{err}");
+        assert!(target.is_file(), "hash-failing managed copy must be kept");
+        assert!(
+            std::fs::read_to_string(ws.join("skm.toml"))
+                .unwrap()
+                .contains("safe-skill")
+        );
     }
 }
