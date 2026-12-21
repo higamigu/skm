@@ -47,6 +47,10 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -72,6 +76,10 @@ jobs:
           else
             tar -czf "${ASSET_BASE}.tar.gz" -C "${RELEASE_DIR}" skm
           fi
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: skm-*
       - uses: actions/upload-artifact@v7
         with:
           name: skm-${{ matrix.target }}
@@ -132,6 +140,10 @@ jobs:
     name: Build macOS archives
     needs: preflight
     runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -148,6 +160,10 @@ jobs:
             cargo build --release --locked --bin skm --target "$target"
             tar -czf "skm-${VERSION}-${target}.tar.gz" -C "target/${target}/release" skm
           done
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: skm-*-apple-darwin.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: skm-macos

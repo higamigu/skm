@@ -60,12 +60,12 @@ Homebrew, Scoop, and Winget manifest templates live under [`packaging/`](packagi
 
 ```bash
 skm self-update --check   # report current vs latest release
-skm self-update           # download, verify SHA256SUMS, and replace the current binary
+skm self-update           # download, verify SHA256SUMS + build attestation (gh), and replace the current binary
 skm uninstall --dry-run   # preview managed deployments/configs that would be removed
 skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
 ```
 
-`skm self-update` honors `GITHUB_TOKEN` (falling back to `GH_TOKEN`) as a Bearer token for GitHub API and release asset requests to `api.github.com`/`github.com`; tokens are never sent to custom `SKM_API_URL`/`SKM_GITHUB_URL` hosts. On HTTP 403, set `GITHUB_TOKEN` or wait for the rate limit reset.
+`skm self-update` honors `GITHUB_TOKEN` (falling back to `GH_TOKEN`) as a Bearer token for GitHub API and release asset requests to `api.github.com`/`github.com`; tokens are never sent to custom `SKM_API_URL`/`SKM_GITHUB_URL` hosts. On HTTP 403, set `GITHUB_TOKEN` or wait for the rate limit reset. After verifying `SHA256SUMS`, self-update verifies the downloaded archive's GitHub artifact attestation with `gh attestation verify` when the GitHub CLI is installed; a failed attestation check aborts the update, while a missing `gh` or a custom release host prints a clear warning.
 
 `skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, `--force` to remove managed copies with local edits, or remove the binary manually afterwards if desired. When `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` are overridden via environment variables, uninstall only deletes those directories if they are empty or look skm-owned (see [Configuration & storage paths](#configuration--storage-paths)); keep them with `--keep-files` or remove an unrecognized directory manually if intended. `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
 
@@ -383,7 +383,7 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm agents` | List agents, detection status, and paths, and manage overrides; `--all`, `-v`/`--verbose` (show matched probes), `--pin`, `--ignore`, `--reset`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
-| `skm self-update` | Update the `skm` binary from GitHub Releases (verifies `SHA256SUMS` when available); `--check`, `--version <v>` |
+| `skm self-update` | Update the `skm` binary from GitHub Releases (verifies `SHA256SUMS` when available and checks GitHub artifact attestations with `gh attestation verify`); `--check`, `--version <v>` |
 | `skm uninstall` | Unlink all skm-managed deployments/config entries and remove skm config/data/cache files; `--dry-run`, `--yes`, `--keep-files` |
 | `skm new <name>` | Scaffold a local skill (`./skills/<name>/SKILL.md` or global `local-skills/<name>`) with valid frontmatter, register it in the manifest, and sync unless `--no-sync`; `-g`/`--global` |
 | `skm registry <list\|add\|remove\|enable\|disable\|public>` | Manage registry sources in `config.toml` without hand-editing; `skm registry public on\|off` toggles the public community index |
