@@ -50,7 +50,7 @@ Installs the latest GitHub Release binary to `~/.local/bin`. Configure with envi
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/higamigu/skm/main/install.ps1 | iex"
 ```
 
-Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin` and adds that directory to your user `PATH` (set `SKM_NO_PATH_PROMPT=1` to skip the automatic `PATH` update). Supports both x86_64 and ARM64 Windows. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
+Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin` and adds that directory to your user `PATH` (set `SKM_MODIFY_PATH=0` to skip the automatic `PATH` update; `SKM_NO_PATH_PROMPT=1` is kept as an alias). Supports both x86_64 and ARM64 Windows. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
 
 ### Package managers
 
@@ -65,7 +65,7 @@ skm uninstall --dry-run   # preview managed deployments/configs that would be re
 skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
 ```
 
-`skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, or remove the binary manually afterwards if desired.
+`skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, `--force` to remove managed copies with local edits, or remove the binary manually afterwards if desired. `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
 
 ### From source
 

@@ -71,7 +71,7 @@ try {
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not (($UserPath -split ';') -contains $InstallDir)) {
     if ($env:SKM_NO_PATH_PROMPT -or $env:SKM_MODIFY_PATH -eq "0") {
-      Write-Host "Add $InstallDir to your PATH to run 'skm' directly (re-run without SKM_NO_PATH_PROMPT to update it automatically)."
+      Write-Host "Add $InstallDir to your PATH to run 'skm' directly (re-run with SKM_MODIFY_PATH=1 to update it automatically)."
     } else {
       $NewUserPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
       [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
