@@ -474,6 +474,8 @@ pub struct PresetManifest {
     #[serde(default)]
     pub skills: BTreeMap<String, SkillSpec>,
     #[serde(default)]
+    pub subagents: BTreeMap<String, SubagentSpec>,
+    #[serde(default)]
     pub mcp: BTreeMap<String, McpServerSpec>,
     #[serde(default)]
     pub hooks: BTreeMap<String, HookSpec>,
@@ -717,8 +719,43 @@ fn resolve_manifest_with_disabled(
         merged.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
     }
 
-    // 4b. Resolve subagents (base -> local, filter enabled=false)
+    // 4b. Resolve subagents (presets -> base -> local, filter enabled=false)
+    let explicit_subagent_override_ids: HashSet<&str> = base
+        .subagents
+        .keys()
+        .map(String::as_str)
+        .chain(
+            local
+                .into_iter()
+                .flat_map(|l| l.subagents.keys().map(String::as_str)),
+        )
+        .collect();
     let mut merged_subagents: BTreeMap<String, ResolvedSubagentEntry> = BTreeMap::new();
+    for (preset_id, preset_manifest) in expanded_presets {
+        for (subagent_id, spec) in &preset_manifest.subagents {
+            if let Some(existing) = merged_subagents.get(subagent_id)
+                && !explicit_subagent_override_ids.contains(subagent_id.as_str())
+            {
+                return Err(SkmError::PresetCollision {
+                    skill_id: subagent_id.clone(),
+                    first: existing.from_preset.clone().unwrap_or_default(),
+                    second: preset_id.clone(),
+                });
+            }
+            merged_subagents.insert(
+                subagent_id.clone(),
+                ResolvedSubagentEntry {
+                    id: subagent_id.clone(),
+                    agents: spec.agents.clone().unwrap_or(AgentSelection::All),
+                    spec: spec.clone(),
+                    from_preset: Some(preset_id.clone()),
+                    is_local_override: false,
+                    is_local_origin: false,
+                    has_shared_origin: base.presets.contains_key(preset_id),
+                },
+            );
+        }
+    }
     for (subagent_id, spec) in &base.subagents {
         apply_subagent_overlay(&mut merged_subagents, subagent_id, spec, false);
     }
@@ -1857,6 +1894,28 @@ pub fn remove_mcp_from_manifest(path: &Path, id: &str) -> Result<bool> {
     Ok(removed)
 }
 
+/// Losslessly updates `[subagents.<id>].agents` in `skm.toml` or `skm.local.toml`.
+pub fn set_subagent_agents_in_manifest(
+    path: &Path,
+    id: &str,
+    selection: &AgentSelection,
+) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "subagents", id)?;
+    entry["agents"] = agent_selection_to_item(selection);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+/// Losslessly updates `[subagents.<id>].enabled` in `skm.toml` or `skm.local.toml`.
+pub fn set_subagent_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "subagents", id)?;
+    entry["enabled"] = toml_edit::value(enabled);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
 pub fn set_mcp_agents_in_manifest(path: &Path, id: &str, selection: &AgentSelection) -> Result<()> {
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
@@ -2616,12 +2675,108 @@ agents = "all"
                 schema_version: 1,
                 name: None,
                 skills: preset_skills,
+                subagents: BTreeMap::new(),
                 mcp: BTreeMap::new(),
                 hooks: BTreeMap::new(),
             },
         );
         let resolved = resolve_manifest(&parsed, None, &presets).unwrap();
         assert!(!resolved.skills.contains_key("alpha"));
+    }
+
+    #[test]
+    fn preset_subagents_merge_with_from_preset_and_collisions() {
+        let preset: PresetManifest = toml::from_str(
+            r#"
+schema_version = 1
+name = "Team"
+
+[subagents.reviewer]
+source = "github:org/agents"
+subpath = "agents/reviewer.md"
+ref = "main"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        assert!(preset.subagents.contains_key("reviewer"));
+        let mut presets = BTreeMap::new();
+        presets.insert("team".into(), preset);
+        let resolved = resolve_manifest(&Manifest::default(), None, &presets).unwrap();
+        let entry = &resolved.subagents["reviewer"];
+        assert_eq!(entry.from_preset.as_deref(), Some("team"));
+        assert_eq!(entry.spec.subpath.as_deref(), Some("agents/reviewer.md"));
+        assert_eq!(entry.agents, AgentSelection::Only(vec!["claude".into()]));
+
+        // Field-only base overlay keeps preset provenance and overrides agents.
+        let mut base = Manifest::default();
+        base.subagents.insert(
+            "reviewer".into(),
+            SubagentSpec {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_manifest(&base, None, &presets).unwrap();
+        assert!(!resolved.subagents.contains_key("reviewer"));
+
+        // Two presets defining the same subagent collide unless base/local overrides it.
+        let mut second: PresetManifest = toml::from_str(
+            r#"
+schema_version = 1
+[subagents.reviewer]
+source = "github:org/other"
+subpath = "agents/reviewer.md"
+"#,
+        )
+        .unwrap();
+        second.name = None;
+        let mut colliding = presets.clone();
+        colliding.insert("other".into(), second);
+        let err = resolve_manifest(&Manifest::default(), None, &colliding).unwrap_err();
+        assert!(matches!(err, SkmError::PresetCollision { .. }));
+
+        let mut override_base = Manifest::default();
+        override_base.subagents.insert(
+            "reviewer".into(),
+            SubagentSpec {
+                agents: Some(AgentSelection::Only(vec!["codex".into()])),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_manifest(&override_base, None, &colliding).unwrap();
+        assert_eq!(
+            resolved.subagents["reviewer"].agents,
+            AgentSelection::Only(vec!["codex".into()])
+        );
+    }
+
+    #[test]
+    fn subagent_agent_and_enabled_setters_preserve_entry() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("skm.toml");
+        std::fs::write(
+            &path,
+            "# keep me\nschema_version = 1\n[subagents.reviewer]\npath = \"./agents/reviewer.md\"\n",
+        )
+        .unwrap();
+        set_subagent_agents_in_manifest(
+            &path,
+            "reviewer",
+            &AgentSelection::Only(vec!["claude".into()]),
+        )
+        .unwrap();
+        set_subagent_enabled_in_manifest(&path, "reviewer", false).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep me"), "{raw}");
+        let parsed = Manifest::load(&path).unwrap();
+        let spec = &parsed.subagents["reviewer"];
+        assert_eq!(spec.path.as_deref(), Some("./agents/reviewer.md"));
+        assert_eq!(
+            spec.agents,
+            Some(AgentSelection::Only(vec!["claude".into()]))
+        );
+        assert_eq!(spec.enabled, Some(false));
     }
 
     #[test]
@@ -2729,6 +2884,7 @@ agents = "all"
                 schema_version: 1,
                 name: None,
                 skills: p1_skills,
+                subagents: BTreeMap::new(),
                 mcp: BTreeMap::new(),
                 hooks: BTreeMap::new(),
             },
@@ -2739,6 +2895,7 @@ agents = "all"
                 schema_version: 1,
                 name: None,
                 skills: p2_skills,
+                subagents: BTreeMap::new(),
                 mcp: BTreeMap::new(),
                 hooks: BTreeMap::new(),
             },

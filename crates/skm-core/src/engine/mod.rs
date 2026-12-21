@@ -1010,7 +1010,23 @@ impl PresetMcpPreview {
     }
 }
 
-/// Complete preview of adding a preset: provenance, expanded skills, hooks, and MCP servers.
+/// Preview of a preset-provided subagent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetSubagentPreview {
+    pub subagent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+    pub agents: AgentSelection,
+}
+
+/// Complete preview of adding a preset: provenance, expanded skills, subagents, hooks, and MCP servers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresetAddPreview {
     pub preset_id: String,
@@ -1025,6 +1041,8 @@ pub struct PresetAddPreview {
     #[serde(default)]
     pub skills: Vec<crate::security::SkillInstallPreview>,
     #[serde(default)]
+    pub subagents: Vec<PresetSubagentPreview>,
+    #[serde(default)]
     pub hooks: Vec<PresetHookPreview>,
     #[serde(default)]
     pub mcp: Vec<PresetMcpPreview>,
@@ -1032,7 +1050,7 @@ pub struct PresetAddPreview {
 
 impl PresetAddPreview {
     pub fn artifact_count(&self) -> usize {
-        self.skills.len() + self.hooks.len() + self.mcp.len()
+        self.skills.len() + self.subagents.len() + self.hooks.len() + self.mcp.len()
     }
 
     pub fn blocking_risk_count(&self) -> usize {
@@ -1081,7 +1099,9 @@ pub struct PresetAddPlan {
     spec: PresetSpec,
     preview: PresetAddPreview,
     entries: Vec<(String, SkillSpec)>,
+    subagent_entries: Vec<(String, SubagentSpec)>,
     pub(crate) pinned_commits: BTreeMap<String, String>,
+    subagent_pinned_commits: BTreeMap<String, String>,
     preset_canonical_source: String,
     preset_resolved_commit: String,
     preset_content_hash: String,
@@ -2127,8 +2147,14 @@ impl Engine {
                     ))
                 })?;
             let canonical_source = GitClient::normalize_source_url(source);
-            let force_this =
-                force_fetch && update_filter.is_none_or(|filter| filter == subagent_id);
+            let force_this = force_fetch
+                && match update_filter {
+                    None => true,
+                    Some(filter) => {
+                        let preset_filter = filter.strip_prefix("preset:").unwrap_or(filter);
+                        subagent_id == filter || entry.from_preset.as_deref() == Some(preset_filter)
+                    }
+                };
             let existing_lock = if force_this {
                 None
             } else {
@@ -7186,6 +7212,206 @@ impl Engine {
         })
     }
 
+    /// Plans installing a single subagent advertised by a registry catalog entry.
+    ///
+    /// `entry.subpath` names the Markdown file inside the catalogue's source; when it is
+    /// absent the source is discovered and the best candidate matching the entry ID/name is
+    /// chosen. Git entries are pinned to the resolved commit.
+    pub fn plan_add_registry_subagent(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        provider_id: &str,
+        entry: &crate::registry::RegistryEntry,
+        local_override_file: bool,
+        rename_as: Option<&str>,
+    ) -> Result<SubagentAddPlan> {
+        if entry.kind != crate::registry::RegistryEntryKind::Subagent {
+            return Err(SkmError::InvalidArgument(format!(
+                "registry entry '{}' is a {}, not a subagent",
+                entry.id,
+                entry.kind.as_str()
+            )));
+        }
+        let leaf_id = entry.id.rsplit('/').next().unwrap_or(&entry.id).trim();
+        validate_skill_id(leaf_id)?;
+        let out_id = rename_as.unwrap_or(leaf_id);
+        validate_skill_id(out_id)?;
+        let source = entry.source.trim();
+        if source.is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "registry entry '{}' has an empty source",
+                entry.id
+            )));
+        }
+        let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+        let (target_manifest, sibling_manifest) = if local_override_file {
+            (local_path, base_path)
+        } else {
+            (base_path, local_path)
+        };
+        let base_dir = match scope {
+            LedgerScope::Project => workspace_root
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.config_dir.clone()),
+            LedgerScope::Global => self.paths.config_dir.clone(),
+        };
+
+        // Local catalog sources (files or directories) reuse the normal local add path.
+        let candidate_local = resolve_local_path(&base_dir, source);
+        if candidate_local.exists()
+            && (candidate_local.is_file() || !candidate_local.join("HEAD").is_file())
+        {
+            let entry_subpath = entry
+                .subpath
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".");
+            let (source_arg, file_path) = if candidate_local.is_file() {
+                (source.to_string(), candidate_local.clone())
+            } else if candidate_local.is_dir() {
+                let file_path = match entry_subpath {
+                    Some(subpath) => candidate_local.join(subpath),
+                    None => {
+                        let candidates = self.discover_subagent_source(
+                            &base_dir,
+                            source,
+                            entry.default_ref.as_deref(),
+                            &[],
+                        )?;
+                        let candidate = candidates
+                            .iter()
+                            .find(|candidate| candidate.id == leaf_id)
+                            .or_else(|| {
+                                candidates
+                                    .iter()
+                                    .find(|candidate| candidate.id.eq_ignore_ascii_case(leaf_id))
+                            })
+                            .or_else(|| {
+                                candidates.iter().find(|candidate| {
+                                    candidate
+                                        .display_name
+                                        .eq_ignore_ascii_case(entry.name.trim())
+                                })
+                            })
+                            .ok_or_else(|| SkmError::UnknownSkill(entry.id.clone()))?;
+                        candidate_local.join(&candidate.rel_subpath)
+                    }
+                };
+                let rel = file_path
+                    .strip_prefix(&candidate_local)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| file_path.to_string_lossy().replace('\\', "/"));
+                (
+                    format!("{}/{}", source.trim_end_matches('/'), rel),
+                    file_path,
+                )
+            } else {
+                return Err(SkmError::InvalidArgument(format!(
+                    "registry subagent source '{}' is not a file or directory",
+                    source
+                )));
+            };
+            if !file_path.is_file() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "registry subagent file does not exist: {}",
+                    file_path.display()
+                )));
+            }
+            let opts = AddSubagentOptions {
+                source: &source_arg,
+                subagent_filters: &[],
+                subdirs: &[],
+                all: false,
+                rename_as: Some(out_id),
+                ref_name: entry.default_ref.as_deref(),
+                local_override_file,
+                replace: false,
+            };
+            let mut plan = self.plan_add_subagents(scope, workspace_root, &opts)?;
+            for (_, spec) in &mut plan.entries {
+                spec.registry = Some(provider_id.to_string());
+            }
+            return Ok(plan);
+        }
+
+        let parsed_source = crate::git::parse_source_shorthand(source);
+        let effective_source = parsed_source.source.as_str();
+        let effective_ref = entry
+            .default_ref
+            .as_deref()
+            .or(parsed_source.ref_name.as_deref());
+        let subpath = match entry
+            .subpath
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            Some(subpath) => subpath.replace('\\', "/"),
+            None => {
+                let candidates =
+                    self.discover_subagent_source(&base_dir, source, effective_ref, &[])?;
+                let candidate = candidates
+                    .iter()
+                    .find(|candidate| candidate.id == leaf_id)
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|candidate| candidate.id.eq_ignore_ascii_case(leaf_id))
+                    })
+                    .or_else(|| {
+                        candidates.iter().find(|candidate| {
+                            candidate
+                                .display_name
+                                .eq_ignore_ascii_case(entry.name.trim())
+                        })
+                    })
+                    .ok_or_else(|| SkmError::UnknownSkill(entry.id.clone()))?;
+                if candidate.rel_subpath == "." {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "registry subagent '{}' does not resolve to a file path; set subpath in the catalog entry",
+                        entry.id
+                    )));
+                }
+                candidate.rel_subpath.replace('\\', "/")
+            }
+        };
+        let checkout = self
+            .git
+            .ensure_commit(effective_source, effective_ref, None, true)?;
+        let contents = self.git.read_files_at_commit(
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            std::slice::from_ref(&subpath),
+        )?;
+        let raw = contents.first().ok_or_else(|| {
+            SkmError::InvalidArgument(format!(
+                "registry subagent '{}' file not found at {}",
+                entry.id, subpath
+            ))
+        })?;
+        parse_subagent_md_str(raw, Path::new(&subpath))?;
+
+        let spec = SubagentSpec {
+            source: Some(effective_source.to_string()),
+            subpath: Some(subpath),
+            ref_name: effective_ref.map(str::to_string),
+            agents: Some(AgentSelection::All),
+            registry: Some(provider_id.to_string()),
+            ..Default::default()
+        };
+        let mut pinned_commits = BTreeMap::new();
+        pinned_commits.insert(out_id.to_string(), checkout.resolved_commit);
+        Ok(SubagentAddPlan {
+            target_manifest,
+            sibling_manifest,
+            base_dir,
+            entries: vec![(out_id.to_string(), spec)],
+            skipped: Vec::new(),
+            pinned_commits,
+        })
+    }
+
     /// Inspects planned skills read-only before installing, returning provenance metadata,
     /// supporting file lists, a bounded `SKILL.md` preview, and security risk findings.
     pub fn preview_skill_add_plan(
@@ -8186,6 +8412,111 @@ impl Engine {
             self.preview_skill_add_plan(&mut skill_plan, None, false)?
         };
 
+        let subagent_entries: Vec<(String, SubagentSpec)> = preset
+            .subagents
+            .iter()
+            .filter(|(id, subagent)| {
+                preset_artifact_enabled(
+                    local_manifest
+                        .as_ref()
+                        .and_then(|m| m.subagents.get(*id))
+                        .and_then(|s| s.enabled),
+                    base_manifest.subagents.get(*id).and_then(|s| s.enabled),
+                    subagent.enabled,
+                )
+            })
+            .map(|(id, subagent)| (id.clone(), subagent.clone()))
+            .collect();
+        let mut subagent_pinned_commits = BTreeMap::new();
+        let mut subagents: Vec<PresetSubagentPreview> = Vec::new();
+        for (subagent_id, subagent) in &subagent_entries {
+            validate_skill_id(subagent_id)?;
+            let agents = effective_agent_selection(
+                local_manifest
+                    .as_ref()
+                    .and_then(|m| m.subagents.get(subagent_id))
+                    .and_then(|s| s.agents.clone()),
+                base_manifest
+                    .subagents
+                    .get(subagent_id)
+                    .and_then(|s| s.agents.clone()),
+                subagent.agents.clone(),
+            );
+            let (name, description, source_display, subpath, ref_name) = if let Some(path) =
+                &subagent.path
+            {
+                let resolved_path = resolve_local_path(&base_dir, path);
+                if !resolved_path.is_file() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "local subagent '{subagent_id}' path does not exist or is not a file: {}",
+                        resolved_path.display()
+                    )));
+                }
+                let raw = std::fs::read_to_string(&resolved_path)?;
+                let parsed = parse_subagent_md_str(&raw, &resolved_path)?;
+                (
+                    Some(parsed.frontmatter.name),
+                    Some(parsed.frontmatter.description),
+                    path.clone(),
+                    None,
+                    None,
+                )
+            } else if let Some(source) = &subagent.source {
+                if source.trim().is_empty() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "preset subagent '{subagent_id}' has an empty source"
+                    )));
+                }
+                let subpath = subagent
+                        .subpath
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .ok_or_else(|| {
+                            SkmError::InvalidArgument(format!(
+                                "preset subagent '{subagent_id}' git source must specify 'subpath' pointing to a Markdown file"
+                            ))
+                        })?
+                        .replace('\\', "/");
+                let parsed_source = crate::git::parse_source_shorthand(source);
+                let effective_source = parsed_source.source.as_str();
+                let effective_ref = subagent
+                    .ref_name
+                    .as_deref()
+                    .or(parsed_source.ref_name.as_deref());
+                let checkout =
+                    self.git
+                        .ensure_commit(effective_source, effective_ref, None, true)?;
+                let raw = self.git.show_file(
+                    &checkout.canonical_url,
+                    &checkout.resolved_commit,
+                    &subpath,
+                )?;
+                let parsed = parse_subagent_md_str(&raw, Path::new(&subpath))?;
+                subagent_pinned_commits.insert(subagent_id.clone(), checkout.resolved_commit);
+                (
+                    Some(parsed.frontmatter.name),
+                    Some(parsed.frontmatter.description),
+                    source.clone(),
+                    Some(subpath),
+                    effective_ref.map(str::to_string),
+                )
+            } else {
+                return Err(SkmError::InvalidArgument(format!(
+                    "preset subagent '{subagent_id}' must specify either 'source' or 'path'"
+                )));
+            };
+            subagents.push(PresetSubagentPreview {
+                subagent_id: subagent_id.clone(),
+                name,
+                description,
+                source: source_display,
+                subpath,
+                ref_name,
+                agents,
+            });
+        }
+
         let probed_recipes = crate::recipes::probe_recipes(&self.paths)?;
         let hooks: Vec<PresetHookPreview> = preset
             .hooks
@@ -8253,6 +8584,7 @@ impl Engine {
             resolved_commit: checkout.resolved_commit.clone(),
             content_hash: preset_content_hash.clone(),
             skills: skill_previews,
+            subagents,
             hooks,
             mcp,
         };
@@ -8264,7 +8596,9 @@ impl Engine {
             spec: spec.clone(),
             preview,
             entries,
+            subagent_entries,
             pinned_commits: skill_plan.pinned_commits,
+            subagent_pinned_commits,
             preset_canonical_source: checkout.canonical_url,
             preset_resolved_commit: checkout.resolved_commit,
             preset_content_hash,
@@ -8359,6 +8693,69 @@ impl Engine {
             };
             if lockfile.find_skill(skill_id) != Some(&new_locked) {
                 lockfile.upsert_skill(new_locked);
+                lock_dirty = true;
+            }
+        }
+
+        for (subagent_id, spec) in &plan.subagent_entries {
+            let base_spec = base_manifest.subagents.get(subagent_id);
+            let local_spec = local_manifest
+                .as_ref()
+                .and_then(|m| m.subagents.get(subagent_id));
+            let effective_enabled = local_spec
+                .and_then(|s| s.enabled)
+                .or(base_spec.and_then(|s| s.enabled));
+            if effective_enabled == Some(false) {
+                continue;
+            }
+            let overrides_origin = |spec: Option<&SubagentSpec>| {
+                spec.is_some_and(|s| {
+                    s.source.is_some()
+                        || s.path.is_some()
+                        || s.subpath.is_some()
+                        || s.ref_name.is_some()
+                })
+            };
+            if overrides_origin(base_spec) || overrides_origin(local_spec) {
+                continue;
+            }
+            if let Some(existing) = lockfile.find_subagent(subagent_id)
+                && existing.from_preset.as_deref() != Some(plan.preset_id.as_str())
+            {
+                continue;
+            }
+            let Some(commit) = plan.subagent_pinned_commits.get(subagent_id) else {
+                continue;
+            };
+            let Some(source) = spec.source.as_deref() else {
+                continue;
+            };
+            let Some(subpath) = spec
+                .subpath
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+            else {
+                continue;
+            };
+            let parsed_source = crate::git::parse_source_shorthand(source);
+            let canonical_source = GitClient::normalize_source_url(&parsed_source.source);
+            let raw = self.git.show_file(&canonical_source, commit, subpath)?;
+            let parsed = parse_subagent_md_str(&raw, Path::new(subpath))?;
+            let (content_hash, _) = self.ingest_subagent_source_bytes(raw.as_bytes(), false)?;
+            let new_locked = LockedSubagent {
+                id: subagent_id.clone(),
+                source_kind: LockedSourceKind::Git,
+                source: canonical_source,
+                subpath: Some(subpath.to_string()),
+                ref_name: spec.ref_name.clone(),
+                resolved_commit: Some(commit.clone()),
+                content_hash,
+                display_name: parsed.frontmatter.name,
+                from_preset: Some(plan.preset_id.clone()),
+            };
+            if lockfile.find_subagent(subagent_id) != Some(&new_locked) {
+                lockfile.upsert_subagent(new_locked);
                 lock_dirty = true;
             }
         }
@@ -10855,6 +11252,7 @@ mod tests {
         std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
 
         let entry = RegistryEntry {
+            kind: Default::default(),
             id: "remote-one".into(),
             name: "Remote One".into(),
             author: None,
@@ -10934,6 +11332,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
         let entry = RegistryEntry {
+            kind: Default::default(),
             id: "owner/repository/caveman".into(),
             name: "Caveman display name".into(),
             author: None,
@@ -10964,6 +11363,7 @@ mod tests {
         );
 
         let unrelated = RegistryEntry {
+            kind: Default::default(),
             id: "missing".into(),
             name: "missing".into(),
             source: work.join("skills/other").to_string_lossy().into_owned(),
@@ -11820,6 +12220,7 @@ agents = ["claude", "claud"]
 
         // Registry/Git: same source + same subpath with updated ref is idempotent; different subpath conflicts
         let reg_v1 = RegistryEntry {
+            kind: Default::default(),
             id: "reg-skill".into(),
             name: "Reg Skill".into(),
             author: None,
@@ -16291,6 +16692,206 @@ link_mode = "snapshot"
             assert_eq!(locked.display_name, display);
             assert_eq!(locked.content_hash, mat.content_hash);
         }
+    }
+
+    #[test]
+    fn registry_subagent_entry_plans_installs_and_locks() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        write_subagent_file(&work.join("agents/reviewer.md"), "Reviewer", "Reviews code");
+        git(&["add", "."]);
+        git(&["commit", "-m", "reviewer"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let bare = tmp.path().join("bare.git");
+        let work_arg = work.to_string_lossy().replace('\\', "/");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let out = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["clone", "--bare", &work_arg, &bare_arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let entry = crate::registry::RegistryEntry {
+            kind: crate::registry::RegistryEntryKind::Subagent,
+            id: "org/catalog/reviewer".into(),
+            name: "Reviewer".into(),
+            author: Some("org".into()),
+            description: Some("Reviews code".into()),
+            installs: None,
+            tags: vec![],
+            source: bare_arg.clone(),
+            subpath: Some("agents/reviewer.md".into()),
+            default_ref: Some("main".into()),
+            verified: None,
+            official: None,
+        };
+        let plan = engine
+            .plan_add_registry_subagent(
+                LedgerScope::Project,
+                Some(&ws),
+                "company",
+                &entry,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(plan.subagent_ids().collect::<Vec<_>>(), vec!["reviewer"]);
+        let added = engine.apply_subagent_add_plan(&plan, false).unwrap();
+        assert_eq!(added, vec!["reviewer"]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        let spec = &manifest.subagents["reviewer"];
+        assert_eq!(spec.source.as_deref(), Some(bare_arg.as_str()));
+        assert_eq!(spec.subpath.as_deref(), Some("agents/reviewer.md"));
+        assert_eq!(spec.ref_name.as_deref(), Some("main"));
+        assert_eq!(spec.registry.as_deref(), Some("company"));
+        let lockfile = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        let locked = lockfile.find_subagent("reviewer").unwrap();
+        assert_eq!(locked.resolved_commit.as_deref(), Some(commit.as_str()));
+        assert_eq!(locked.display_name, "Reviewer");
+        assert_eq!(locked.from_preset, None);
+
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 0);
+        let deployed = std::fs::read_to_string(ws.join(".claude/agents/reviewer.md")).unwrap();
+        assert!(deployed.contains("# Reviewer"), "{deployed}");
+    }
+
+    #[test]
+    fn preset_with_subagents_previews_and_locks_with_from_preset() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let agents_work = tmp.path().join("agents-work");
+        std::fs::create_dir_all(&agents_work).unwrap();
+        run_git(&agents_work, &["init", "-b", "main"]);
+        run_git(&agents_work, &["config", "user.email", "test@example.com"]);
+        run_git(&agents_work, &["config", "user.name", "Test"]);
+        write_subagent_file(
+            &agents_work.join("agents/reviewer.md"),
+            "Reviewer",
+            "Reviews changes",
+        );
+        run_git(&agents_work, &["add", "."]);
+        run_git(&agents_work, &["commit", "-m", "agents v1"]);
+        let agents_commit = run_git(&agents_work, &["rev-parse", "HEAD"]);
+        let agents_bare = tmp.path().join("agents.git");
+        let agents_work_arg = agents_work.to_string_lossy().replace('\\', "/");
+        let agents_bare_arg = agents_bare.to_string_lossy().replace('\\', "/");
+        run_git(
+            tmp.path(),
+            &["clone", "--bare", &agents_work_arg, &agents_bare_arg],
+        );
+
+        let preset_work = tmp.path().join("preset-work");
+        std::fs::create_dir_all(&preset_work).unwrap();
+        run_git(&preset_work, &["init", "-b", "main"]);
+        run_git(&preset_work, &["config", "user.email", "test@example.com"]);
+        run_git(&preset_work, &["config", "user.name", "Test"]);
+        std::fs::write(
+            preset_work.join("preset.toml"),
+            format!(
+                "schema_version = 1\nname = \"Team\"\n\n[subagents.reviewer]\nsource = \"{agents_bare_arg}\"\nsubpath = \"agents/reviewer.md\"\nref = \"main\"\nagents = \"all\"\n"
+            ),
+        )
+        .unwrap();
+        run_git(&preset_work, &["add", "preset.toml"]);
+        run_git(&preset_work, &["commit", "-m", "preset"]);
+        let preset_bare = tmp.path().join("preset.git");
+        let preset_work_arg = preset_work.to_string_lossy().replace('\\', "/");
+        let preset_bare_arg = preset_bare.to_string_lossy().replace('\\', "/");
+        run_git(
+            tmp.path(),
+            &["clone", "--bare", &preset_work_arg, &preset_bare_arg],
+        );
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let spec = PresetSpec {
+            source: preset_bare_arg,
+            ref_name: Some("main".into()),
+            path: "preset.toml".into(),
+        };
+        let plan = engine
+            .plan_preset_add(LedgerScope::Project, Some(&ws), "team", &spec, false)
+            .unwrap();
+        assert_eq!(plan.preview().artifact_count(), 1);
+        assert_eq!(plan.preview().subagents.len(), 1);
+        assert_eq!(plan.preview().subagents[0].subagent_id, "reviewer");
+        assert_eq!(
+            plan.preview().subagents[0].name.as_deref(),
+            Some("Reviewer")
+        );
+        assert_eq!(
+            plan.preview().subagents[0].subpath.as_deref(),
+            Some("agents/reviewer.md")
+        );
+
+        engine.apply_preset_add_plan(&plan).unwrap();
+        let lockfile = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        let locked = lockfile.find_subagent("reviewer").unwrap();
+        assert_eq!(locked.from_preset.as_deref(), Some("team"));
+        assert_eq!(
+            locked.resolved_commit.as_deref(),
+            Some(agents_commit.as_str())
+        );
+        assert_eq!(locked.display_name, "Reviewer");
+
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(report.skipped_conflicts, 0);
+        let deployed = std::fs::read_to_string(ws.join(".claude/agents/reviewer.md")).unwrap();
+        assert!(deployed.contains("# Reviewer"), "{deployed}");
+        let locked_after = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        assert_eq!(
+            locked_after
+                .find_subagent("reviewer")
+                .unwrap()
+                .from_preset
+                .as_deref(),
+            Some("team")
+        );
     }
 
     #[test]
