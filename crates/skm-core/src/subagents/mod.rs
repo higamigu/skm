@@ -326,10 +326,7 @@ fn yaml_scalar(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     let plain = !raw.is_empty()
         && raw.trim() == raw
-        && raw
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && raw.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && raw.chars().any(|c| c.is_ascii_alphabetic())
         && raw.parse::<f64>().is_err()
         && !matches!(
@@ -496,6 +493,8 @@ mod tests {
             "a: b",
             "Read, Write",
             "#ff0000",
+            "0x1F",
+            "0o17",
         ] {
             let quoted = yaml_scalar(unsafe_value);
             assert!(quoted.starts_with('"'), "{unsafe_value} -> {quoted}");
