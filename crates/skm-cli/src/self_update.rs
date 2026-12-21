@@ -85,7 +85,10 @@ fn http_status_error(
     status: reqwest::StatusCode,
     authenticated: bool,
 ) -> SkmError {
-    let hint = if status == reqwest::StatusCode::FORBIDDEN {
+    let hint = if matches!(
+        status,
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+    ) {
         if authenticated {
             " (check GITHUB_TOKEN/GH_TOKEN permissions or wait for the rate limit reset)"
         } else {
@@ -393,14 +396,24 @@ fn run_gh_attestation_verify(
     gh: &Path,
     archive: &Path,
     repo: &str,
-    token: Option<&str>,
+    source_ref: Option<&str>,
 ) -> Result<()> {
+    let signer_workflow = format!("{repo}/.github/workflows/release.yml");
     let mut cmd = Command::new(gh);
-    cmd.args(["attestation", "verify", "--repo", repo, "--"])
-        .arg(archive);
-    if let Some(token) = token {
-        cmd.env("GH_TOKEN", token);
+    cmd.args([
+        "attestation",
+        "verify",
+        "--repo",
+        repo,
+        "--signer-workflow",
+        &signer_workflow,
+        "--hostname",
+        "github.com",
+    ]);
+    if let Some(source_ref) = source_ref {
+        cmd.args(["--source-ref", source_ref]);
     }
+    cmd.arg("--").arg(archive);
     let output = cmd.output().map_err(|e| {
         SkmError::Other(anyhow::anyhow!(
             "failed to run `gh attestation verify`: {e}"
@@ -424,7 +437,7 @@ fn run_gh_attestation_verify(
 fn verify_release_artifact_attestation(
     archive: &Path,
     repo: &str,
-    token: Option<&str>,
+    source_ref: Option<&str>,
 ) -> Result<()> {
     let asset = archive
         .file_name()
@@ -445,7 +458,7 @@ fn verify_release_artifact_attestation(
             return Ok(());
         }
     };
-    run_gh_attestation_verify(&gh, archive, repo, token)?;
+    run_gh_attestation_verify(&gh, archive, repo, source_ref)?;
     println!("Verified GitHub artifact attestation for {asset}");
     Ok(())
 }
@@ -564,7 +577,11 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         eprintln!("Warning: SHA256SUMS not available; skipping checksum verification.");
     }
 
-    verify_release_artifact_attestation(&archive, &repo, token.as_deref())?;
+    verify_release_artifact_attestation(
+        &archive,
+        &repo,
+        Some(&format!("refs/tags/v{target_version}")),
+    )?;
 
     extract_archive(&archive, tmp.path())?;
     let binary_name = if cfg!(windows) { "skm.exe" } else { "skm" };
@@ -715,23 +732,30 @@ mod tests {
         assert!(err.contains("403"), "{err}");
         assert!(err.contains("unauthenticated"), "{err}");
         assert!(err.contains("GITHUB_TOKEN"), "{err}");
+        let rate_limit = http_status_error(
+            "failed to check latest release",
+            "https://api.github.com/repos/higamigu/skm/releases/latest",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            true,
+        )
+        .to_string();
+        assert!(rate_limit.contains("429"), "{rate_limit}");
+        assert!(rate_limit.contains("GITHUB_TOKEN"), "{rate_limit}");
     }
 
     #[cfg(unix)]
     #[test]
-    fn gh_attestation_verification_passes_archive_without_exposing_token_in_args() {
+    fn gh_attestation_verification_pins_repo_workflow_host_and_source_ref() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let args_out = tmp.path().join("args.txt");
-        let token_out = tmp.path().join("token.txt");
         let gh = tmp.path().join("gh");
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$GH_TOKEN\" > '{}'\nexit 0\n",
-                args_out.display(),
-                token_out.display()
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                args_out.display()
             ),
         )
         .unwrap();
@@ -739,20 +763,21 @@ mod tests {
         let archive = tmp.path().join("skm-1.2.3-x86_64-unknown-linux-gnu.tar.gz");
         std::fs::write(&archive, b"archive").unwrap();
 
-        run_gh_attestation_verify(&gh, &archive, "owner/repo", Some("secret-token")).unwrap();
+        run_gh_attestation_verify(&gh, &archive, "owner/repo", Some("refs/tags/v1.2.3")).unwrap();
 
         let args = std::fs::read_to_string(&args_out).unwrap();
         let args: Vec<&str> = args.lines().collect();
         assert_eq!(args[0], "attestation");
         assert_eq!(args[1], "verify");
-        assert!(args.contains(&"--repo") && args.contains(&"owner/repo"));
-        assert_eq!(args.last(), Some(&archive.to_string_lossy().as_ref()));
-        assert!(!args.iter().any(|arg| arg.contains("secret-token")));
-        assert_eq!(
-            std::fs::read_to_string(&token_out).unwrap(),
-            "secret-token",
-            "token must be passed via environment, not argv"
+        assert!(args.windows(2).any(|w| w == ["--repo", "owner/repo"]));
+        assert!(args.contains(&"--signer-workflow"));
+        assert!(args.contains(&"owner/repo/.github/workflows/release.yml"));
+        assert!(args.windows(2).any(|w| w == ["--hostname", "github.com"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--source-ref", "refs/tags/v1.2.3"])
         );
+        assert_eq!(args.last(), Some(&archive.to_string_lossy().as_ref()));
 
         std::fs::write(&gh, "#!/bin/sh\necho 'attestation not found' >&2\nexit 1\n").unwrap();
         let err = run_gh_attestation_verify(&gh, &archive, "owner/repo", None)
