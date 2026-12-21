@@ -140,6 +140,15 @@ fn package_manager_hint(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    raw.into_owned()
+}
+
 #[cfg(windows)]
 fn cleanup_stale_old_binary(current: &Path) {
     if let Some(name) = current.file_name().and_then(|n| n.to_str()) {
@@ -345,12 +354,17 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         return Ok(0);
     }
     let current_exe = std::env::current_exe()?;
-    cleanup_stale_old_binary(&current_exe);
     let resolved_exe = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
+    cleanup_stale_old_binary(&resolved_exe);
     if let Some(manager) = package_manager_hint(&resolved_exe) {
+        let resolved_note = if resolved_exe != current_exe {
+            format!(" (resolves to {})", display_path(&resolved_exe))
+        } else {
+            String::new()
+        };
         return Err(SkmError::InvalidArgument(format!(
-            "skm at {} appears to be managed by {manager}; update it with {manager} instead of `skm self-update`.",
-            current_exe.display()
+            "skm at {}{resolved_note} appears to be managed by {manager}; update it with {manager} instead of `skm self-update`.",
+            display_path(&current_exe)
         )));
     }
 
@@ -428,12 +442,12 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         };
         return Err(SkmError::Other(anyhow::anyhow!(
             "failed to replace {}: {err}{hint}",
-            resolved_exe.display()
+            display_path(&resolved_exe)
         )));
     }
     println!(
         "Updated skm {current} -> v{target_version} ({})",
-        resolved_exe.display()
+        display_path(&resolved_exe)
     );
     Ok(0)
 }
