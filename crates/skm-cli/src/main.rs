@@ -5797,8 +5797,10 @@ fn run_registry_command(paths: &AppPaths, action: RegistryCommands) -> Result<i3
             } else {
                 println!(
                     "Public community index: {}",
-                    if config.registries.enable_public {
+                    if skm_core::registry::public_index_effective(&config.registries) {
                         "enabled"
+                    } else if config.registries.enable_public {
+                        "disabled (no enabled community source)"
                     } else {
                         "disabled"
                     }
@@ -5835,6 +5837,16 @@ fn run_registry_command(paths: &AppPaths, action: RegistryCommands) -> Result<i3
             }
             let provider = provider.trim();
             validate_registry_provider(provider, id, Some(&config_path))?;
+            if ref_name.is_some()
+                && !matches!(
+                    provider.to_ascii_lowercase().as_str(),
+                    "static_git" | "git" | "git_catalog"
+                )
+            {
+                return Err(SkmError::InvalidArgument(
+                    "--ref is only supported for Git-backed registry providers (static_git)".into(),
+                ));
+            }
             let url = url.trim();
             if url.is_empty() {
                 return Err(SkmError::InvalidArgument(
@@ -5975,17 +5987,31 @@ fn run_preset_command(
             } else {
                 LedgerScope::Project
             };
-            let manifest_path = match scope {
-                LedgerScope::Global => paths.global_manifest_file(),
-                LedgerScope::Project => workspace_root.unwrap().join("skm.toml"),
+            let (base_manifest, local_manifest) = match scope {
+                LedgerScope::Global => (
+                    paths.global_manifest_file(),
+                    paths.global_local_manifest_file(),
+                ),
+                LedgerScope::Project => {
+                    let ws = workspace_root.unwrap();
+                    (ws.join("skm.toml"), ws.join("skm.local.toml"))
+                }
             };
-            if !remove_preset_from_manifest(&manifest_path, &id)? {
+            let removed_base = remove_preset_from_manifest(&base_manifest, &id)?;
+            let removed_local = remove_preset_from_manifest(&local_manifest, &id)?;
+            if !removed_base && !removed_local {
                 return Err(SkmError::InvalidArgument(format!(
-                    "unknown preset '{id}' in {}",
-                    manifest_path.display()
+                    "unknown preset '{id}' in {} or {}",
+                    base_manifest.display(),
+                    local_manifest.display()
                 )));
             }
-            println!("Removed preset '{id}' from {}", manifest_path.display());
+            if removed_base {
+                println!("Removed preset '{id}' from {}", base_manifest.display());
+            }
+            if removed_local {
+                println!("Removed preset '{id}' from {}", local_manifest.display());
+            }
             if !no_sync {
                 let engine = Engine::open(paths.clone())?;
                 let ws = if scope == LedgerScope::Project {
@@ -6035,22 +6061,46 @@ fn run_new_command(
             dest.display()
         )));
     }
+    let manifest_path = match scope {
+        LedgerScope::Global => paths.global_manifest_file(),
+        LedgerScope::Project => base_dir.join("skm.toml"),
+    };
+    let local_manifest_path = match scope {
+        LedgerScope::Global => paths.global_local_manifest_file(),
+        LedgerScope::Project => base_dir.join("skm.local.toml"),
+    };
+    for path in [&manifest_path, &local_manifest_path] {
+        if !path.is_file() {
+            continue;
+        }
+        let manifest = Manifest::load(path)?;
+        if manifest.skills.contains_key(skill_id) {
+            return Err(SkmError::InvalidArgument(format!(
+                "skill '{skill_id}' already exists in {}; use `skm fork {skill_id}` to customize an existing skill or choose another name",
+                path.display()
+            )));
+        }
+    }
+    if let Ok(engine) = Engine::open(paths.clone())
+        && let Ok(resolved) = engine.resolved_manifest_cached(scope, workspace_root)
+        && resolved.skills.contains_key(skill_id)
+    {
+        return Err(SkmError::InvalidArgument(format!(
+            "skill '{skill_id}' is already provided by a preset or existing manifest entry; choose another name"
+        )));
+    }
     std::fs::create_dir_all(&dest)?;
     let content = format!(
         "---\nname: {skill_id}\ndescription: Describe what this skill does and when to use it\n---\n\n# {skill_id}\n\nTODO: Add instructions for the agent.\n"
     );
     let skill_md = dest.join("SKILL.md");
     std::fs::write(&skill_md, content)?;
-    let manifest_path = match scope {
-        LedgerScope::Global => paths.global_manifest_file(),
-        LedgerScope::Project => base_dir.join("skm.toml"),
-    };
     let rel_path = if scope == LedgerScope::Project {
         format!("./skills/{skill_id}")
     } else {
         format!("./local-skills/{skill_id}")
     };
-    upsert_skill_in_manifest(
+    if let Err(err) = upsert_skill_in_manifest(
         &manifest_path,
         skill_id,
         &SkillSpec {
@@ -6058,7 +6108,10 @@ fn run_new_command(
             link_mode: Some(LocalLinkMode::Direct),
             ..Default::default()
         },
-    )?;
+    ) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(err);
+    }
     println!(
         "Created local skill '{skill_id}' at {}.\nEdit it with `skm edit {skill_id}` (or set $EDITOR and edit the file directly).",
         skill_md.display()

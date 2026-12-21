@@ -2345,6 +2345,16 @@ path = "preset.toml"
 "#,
     )
     .unwrap();
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[presets.team]
+source = "github:acme/presets-local"
+path = "preset.toml"
+"#,
+    )
+    .unwrap();
 
     let list = env.skm(ws.path(), &["preset", "list", "--json"]);
     assert!(
@@ -2365,6 +2375,11 @@ path = "preset.toml"
     );
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(!manifest.contains("[presets.team]"), "{manifest}");
+    let local_manifest = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
+    assert!(
+        !local_manifest.contains("[presets.team]"),
+        "{local_manifest}"
+    );
     let list_after = env.skm(ws.path(), &["preset", "list", "--json"]);
     let rows_after: serde_json::Value = serde_json::from_slice(&list_after.stdout).unwrap();
     assert_eq!(rows_after.as_array().unwrap().len(), 0);
@@ -2405,6 +2420,23 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
 
     let again = env.skm(ws.path(), &["new", "my-skill", "--no-sync"]);
     assert_eq!(again.status.code(), Some(3));
+
+    // An existing manifest skill ID is rejected even if no directory exists yet.
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[skills.remote-only]
+source = "github:acme/skills"
+subpath = "skills/remote-only"
+"#,
+    )
+    .unwrap();
+    let conflict = env.skm(ws.path(), &["new", "remote-only", "--no-sync"]);
+    assert_eq!(conflict.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(err.contains("already exists"), "{err}");
+    assert!(!ws.path().join("skills/remote-only").exists());
 }
 
 #[test]

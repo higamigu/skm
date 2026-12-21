@@ -833,9 +833,9 @@ fn render_matrix_grid(frame: &mut Frame, app: &App, area: Rect) {
         let hint = pick_fitting_str(
             chunks[0].width as usize,
             &[
-                "/ filter · + add skill · Space toggle · a all · d remove · m mode",
-                "/ filter · + add · Space toggle · a all · d remove",
-                "/ filter · + add · Space toggle",
+                "e open · / filter · + add skill · Space toggle · a all · d remove · m mode",
+                "e open · / filter · + add · Space toggle · a all · d remove",
+                "e open · / filter · + add · Space toggle",
             ],
         );
         Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray)))

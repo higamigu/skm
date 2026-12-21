@@ -722,12 +722,8 @@ impl App {
             doctor_fix_request: None,
             override_request: None,
         };
-        app.discover.public_index_enabled = config.registries.enable_public
-            && config.registries.sources.iter().any(|source| {
-                source.enabled
-                    && skm_core::registry::classify_provider_kind(source)
-                        == skm_core::registry::RegistryProviderKind::Community
-            });
+        app.discover.public_index_enabled =
+            skm_core::registry::public_index_effective(&config.registries);
         app.discover.team_catalogs = config
             .registries
             .sources
@@ -739,8 +735,14 @@ impl App {
             })
             .map(|source| source.id.clone())
             .collect();
+        app.refresh_discover_presets();
+        app.request_refresh();
+        app
+    }
+
+    fn refresh_discover_presets(&mut self) {
         let mut preset_ids = std::collections::BTreeSet::new();
-        if let Some(ws) = &app.workspace_root {
+        if let Some(ws) = &self.workspace_root {
             if let Ok(manifest) = skm_core::manifest::Manifest::load(&ws.join("skm.toml")) {
                 preset_ids.extend(manifest.presets.into_keys());
             }
@@ -748,13 +750,16 @@ impl App {
                 preset_ids.extend(manifest.presets.into_keys());
             }
         }
-        if let Ok(manifest) = skm_core::manifest::Manifest::load(&app.paths.global_manifest_file())
+        if let Ok(manifest) = skm_core::manifest::Manifest::load(&self.paths.global_manifest_file())
         {
             preset_ids.extend(manifest.presets.into_keys());
         }
-        app.discover.presets = preset_ids.into_iter().collect();
-        app.request_refresh();
-        app
+        if let Ok(manifest) =
+            skm_core::manifest::Manifest::load(&self.paths.global_local_manifest_file())
+        {
+            preset_ids.extend(manifest.presets.into_keys());
+        }
+        self.discover.presets = preset_ids.into_iter().collect();
     }
 
     pub fn take_commands(&mut self) -> Vec<Command> {
@@ -1252,6 +1257,7 @@ impl App {
         self.scope = payload.scope;
         self.status = Some(payload.status);
         self.all_agents = payload.all_agents;
+        self.refresh_discover_presets();
         let previously_selected = self.plan.ops.get(self.diff_modal.selected_op).cloned();
         self.plan = payload.plan;
         self.reconcile_diff_modal(previously_selected.as_ref());
@@ -1613,12 +1619,18 @@ impl App {
             Event::PublicIndexSet {
                 enabled, result, ..
             } => match result {
-                Ok(()) => {
-                    self.discover.public_index_enabled = enabled;
-                    self.toast_info(format!(
-                        "Public community index {}.",
-                        if enabled { "enabled" } else { "disabled" }
-                    ));
+                Ok(effective) => {
+                    self.discover.public_index_enabled = effective;
+                    if enabled && !effective {
+                        self.toast_error(
+                            "Public index enabled, but no community source is enabled — run `skm registry enable community`".to_string(),
+                        );
+                    } else {
+                        self.toast_info(format!(
+                            "Public community index {}.",
+                            if effective { "enabled" } else { "disabled" }
+                        ));
+                    }
                 }
                 Err(e) => self.toast_error(format!("Registry update failed: {e}")),
             },
