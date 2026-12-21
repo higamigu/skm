@@ -18,6 +18,7 @@
 | **v1 (Skills Core)** | Canonical skill store, Git/Registry/Local/Preset sources, auto-detection of installed agents, config-driven agent descriptors (6 built-in agents), cross-OS deployment (symlink / Windows junction / managed copy), ownership ledger, staged TUI dashboard, scriptable CLI parity. |
 | **Phase 1.5 (MCP Configs)** | Unified MCP server registry in manifests, `${ENV_VAR}` secret indirection, lossless format-preserving patching of agent JSON/JSONC/TOML configs. |
 | **Phase 2 (Hooks)** | Two-tier hook management: external tool recipe orchestration (e.g., `rtk`) plus declarative native command hooks for agents with compatible hook schemas. |
+| **Phase 3 (Subagent Management, v0.7.0)** | First-class `[subagents.<id>]` artifacts from Git, local paths, registries (`kind = "subagent"`), and presets; per-agent rendering to `claude_md`, `cursor_md`, `opencode_md`, `codex_toml`, and `agy_md`; single-file deploy, ledger status, Doctor checks, CLI/TUI workflows. |
 
 ### Non-Goals (v1)
 * Acting as a runtime proxy or wrapper around coding agents.
@@ -74,8 +75,9 @@ skm/
     │       ├── registry/       # RegistryProvider trait + Static & Community impls
     │       ├── discovery.rs    # SKILL.md parser & leaf directory projection
     │       ├── agents/         # AgentDescriptor loader & OS probing engine
+    │       ├── subagents/      # Subagent frontmatter parsing helpers/renderers + notices
     │       ├── engine/         # Planner, SyncPlan IR, Deployer, Conflict resolver
-    │       └── adapters/       # ArtifactAdapter trait (SkillAdapter; future MCP/Hooks)
+    │       └── adapters/       # ArtifactAdapter trait (skill, MCP, hooks, subagent adapters)
     ├── skm-tui/                # Ratatui application, state machine, async worker
     └── skm-cli/                # Clap binary entrypoint dispatching to TUI or subcommands
 ```
@@ -100,8 +102,9 @@ skm/
 | **Registry / Git Cache** | `~/.cache/skm/` | `~/Library/Caches/skm/` | `%LOCALAPPDATA%\skm\cache\` |
 
 Inside the canonical data directory:
-* `store/<skill-id>/<short-rev>/` — Immutable extracted/checked-out leaf directory containing `SKILL.md` and companion files (`scripts/`, `references/`, `assets/`).
-* `state.json` — Local ownership ledger (machine-local, never committed to Git).
+* `store/blobs/<blake3-16>/` — Immutable content-addressed blobs. Skills store an extracted leaf directory (`SKILL.md` plus companion files such as `scripts/`, `references/`, `assets/`); subagents store a one-file source blob (`source.md`) and rendered output blobs (`<id>.md` or `<id>.toml`). Ledger `store_path` values point at rendered blobs for subagents so garbage collection keeps them alive while referenced.
+* `state.json` — Local ownership ledger (machine-local, never committed to Git), including `artifact_kind = "subagent"` entries whose `target_path` is the single deployed file and whose `content_hash` is the hash of the rendered output.
+* Inside `<cache>/`: `subagent-renders/<cache-key>.json` caches render metadata per `(source hash, subagent ID, format, RENDERER_VERSION)` so unchanged renders reuse store blobs without re-rendering.
 
 ---
 
@@ -176,10 +179,23 @@ agents = ["claude", "opencode", "agy"]
 path = "../my-local-skills/scratch"
 agents = ["claude"]
 
+[subagents.marketing-growth-hacker]
+source = "msitarzewski/agency-agents"
+subpath = "marketing/marketing-growth-hacker.md"   # the file, not a folder
+ref = "main"
+agents = ["claude", "codex"]                        # same AgentSelection as skills
+enabled = true
+
+[subagents.my-reviewer]
+path = "../my-subagents/reviewer.md"                # local file
+link_mode = "direct"                                # direct | snapshot
+
 # --- Reserved sections parsed & preserved by v1, executed in Phase 1.5 / 2 ---
 [mcp]
 [hooks]
 ```
+
+`SubagentSpec` mirrors `SkillSpec` (`source`, `subpath`, `ref`, `path`, `link_mode`, `agents`, `enabled`, `registry`) with `subpath`/`path` pointing at a file. It merges across global, project, and `skm.local.toml` layers and preset `[subagents.<id>]` entries exactly like skills; preset collisions require an explicit override.
 
 ---
 
@@ -198,7 +214,20 @@ subpath = "skills/spec-driven-development"
 resolved_commit = "9f82c1e4a0b7d31e5f9c2a1b4d8e7f6a5c4b3a21"
 content_hash = "blake3:4a91f0c8e2d7..."
 skill_name = "spec-driven-development"
+
+[[subagents]]
+id = "marketing-growth-hacker"
+source_kind = "git"                  # git | local_snapshot
+source = "https://github.com/msitarzewski/agency-agents.git"
+subpath = "marketing/marketing-growth-hacker.md"
+ref = "main"
+resolved_commit = "a1b2c3d4e5f6..."
+content_hash = "blake3:9c8d7e6f5a4b..."  # hash of the source file bytes
+display_name = "Growth Hacker"
+# from_preset = "team-core"          # Present when expanded from a preset
 ```
+
+> **Compatibility / upgrade note:** the lockfile `schema_version` stays `1` because older skm versions do not check it. Older versions ignore `[subagents]`, but an older skm that rewrites `skm.lock` drops the `[[subagents]]` entries. Mixed-version teams should upgrade together.
 
 ---
 
@@ -245,10 +274,20 @@ Enables any team to host a private skill marketplace or onboarding bundle inside
       "source": "git@git.company.com:infra/deploy-skill.git",
       "subpath": ".",
       "default_ref": "v2.1.0"
+    },
+    {
+      "id": "growth-hacker",
+      "name": "Growth Hacker",
+      "kind": "subagent",               // "skill" (default) | "subagent"
+      "source": "git@git.company.com:marketing/agency-agents.git",
+      "subpath": "marketing/marketing-growth-hacker.md",
+      "default_ref": "main"
     }
   ]
 }
 ```
+
+For subagents, `subpath` names the Markdown file (validated against traversal); `kind` defaults to `"skill"` so existing catalogs keep working. The public community index does not currently advertise a subagent kind, so subagents are private/static-catalog only for now.
 
 ---
 
@@ -280,6 +319,12 @@ layout = "flat"                 # Leaf dir containing SKILL.md directly under ta
 shared_root = true              # Project path uses the cross-agent .agents/skills standard
 supports_symlinks = true
 
+[subagents]
+global_dir = "~/.gemini/config/agents"
+project_dir = ".agents/agents"
+format = "agy_md"               # claude_md | cursor_md | opencode_md | codex_toml | agy_md
+supports_symlinks = false       # Antigravity boundary rules deny symlink targets escaping config roots
+
 # Reserved boundaries for Phase 1.5 and Phase 2
 [mcp]
 global_file = "~/.gemini/config/mcp_config.json"
@@ -295,6 +340,8 @@ project_dir = ".agents/plugins"
 ```
 
 > **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_format`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `windsurf_mcp`, `copilot_mcp`, and `vscode_mcp` (with `${env:VAR}` interpolation for Cursor, Windsurf, and VS Code). Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
+>
+> `[subagents]` is optional and requires `global_dir`, `project_dir`, and `format` (plus `supports_symlinks`); an unknown `format` is a descriptor validation error, and omitting the section marks the agent unsupported for subagents (`unsupported_agent` notice / `—` in the TUI grid). Paths expand like `[skills]` directories, including `env_home` overrides (`CODEX_HOME`, `AGY_HOME`) and user descriptor overrides; custom agents can add subagent support with TOML only. Built-in formats: `claude` → `claude_md`, `cursor` → `cursor_md`, `opencode` → `opencode_md`, `codex` → `codex_toml`, `agy` → `agy_md` (managed copy because `supports_symlinks = false`); other built-ins omit `[subagents]`.
 
 ### Built-In v1 Agent Matrix
 
@@ -413,7 +460,7 @@ Running `skm` with no subcommands on an interactive TTY opens the dashboard.
   * Detected agents summary (`4 active · 1 dormant`)
   * Staged changes badge (`+2 ~1 -1 staged` or `Synced`)
 * **Navigation Tabs (1 line):**
-  * `1: Matrix` | `2: Discover` | `3: Agents` | `4: Doctor` *(future: `5: MCP` | `6: Hooks`)*
+  * `1: Matrix` | `2: Discover` | `3: Agents` | `4: Doctor` | `5: MCP` | `6: Hooks` | `7: Subagents` | `8: Recipes`
 * **Tab 1 — Library & Matrix (Default):**
   * **Left Pane (35%):** Filterable skill list (`/` to search), showing skill ID, source badge (`git`, `reg`, `preset`, `local`), update indicator (`↑`), and lock revision.
   * **Center Pane (45%):** Interactive Skills × Agents grid. Columns show `Active`, `Pinned`, and `[repo]` Project-Visible agents. Cell glyphs indicate state: `●` linked, `◐` copied, `◇` staged add, `×` staged remove, `⚠` conflict, `○` off.
@@ -522,6 +569,13 @@ Because coding agents use incompatible hook runtimes (JSON stdio hooks, TypeScri
 2. **Declarative Native Command Hooks:**
    * For simple custom lifecycle hooks (e.g., `pre_tool_use` shell checks), translates a minimal portable spec into target JSON/TOML entries for agents whose `[hooks].driver` declares compatibility (`claude`, `codex`, `cursor` legacy, `grok`, `agy`), while emitting a clear `UnsupportedDriver` notice for plugin-only runtimes (`opencode`, `pi`) rather than failing silently.
 
+### Phase 3: Subagent Management (v0.7.0)
+Subagents are managed alongside skills through a dedicated `SubagentAdapter` and pure renderers:
+* **Source and store:** each subagent is one Markdown file (`name`, `description`, non-empty body; optional `tools`, `model`, `color`). Discovery accepts `.md` candidates with valid frontmatter, skips README/skill-reference files, and slugifies the file stem as the ID. The source file is stored as `store/blobs/<hash>/source.md`; rendered output blobs hold one target file (`<id>.md` or `<id>.toml`) keyed by `(source hash, ID, format, RENDERER_VERSION)`.
+* **Renderers:** `claude_md` (lossless frontmatter subset), `cursor_md` (model allowlist, `readonly: true`), `opencode_md` (`mode: subagent`, color mapping, permission settings), `codex_toml` (`toml_edit`, `developer_instructions`), and `agy_md` (Antigravity tool mapping and managed-copy deploy). Lossy conversions emit notices (`restriction_dropped`, `model_dropped`, `color_dropped`, `tool_unmapped`, `reserved_builtin_name`); restrictions are never silently widened.
+* **Deployment and status:** single-file symlink/copy deployment (`deploy_file_target`), ledger entries with `artifact_kind = "subagent"`, `StatusReport.subagents` per-agent cells (`linked`, `copied`, `pending`, `conflict`, `unsupported`, `off`), and Doctor checks for broken links, copy drift, stale renders, lossy notices, invalid frontmatter, orphans, and shadowing.
+* **CLI and TUI:** `skm subagents list/add/remove`, subagents in `sync`, `update`, `status`, `agents`, and `doctor`; a `7: Subagents` TUI tab with the shared grid/preview/Diff modal and Discover source-kind picker; registry catalog `kind = "subagent"` entries and preset `[subagents]` expansion with `from_preset` lock entries.
+
 ---
 
 ## 9. Implementation Roadmap & Testing Strategy
@@ -531,6 +585,7 @@ Because coding agents use incompatible hook runtimes (JSON stdio hooks, TypeScri
 2. **M2 — Ratatui Dashboard:** Library & Matrix view, staged `SyncPlan` Diff/Apply modal, `SKILL.md` preview drawer, Agents & Doctor tabs, and async worker loop.
 3. **M3 — Registries, Presets & Polish:** `StaticCatalogProvider`, `CommunityIndexProvider`, team preset expansion, `.git/info/exclude` automation, shell completions, and cross-OS release binaries (Linux x86_64/arm64, macOS arm64/x86_64, Windows x86_64).
 4. **M4 — Phase 1.5 (MCP) & Phase 2 (Hooks):** Activate `ConfigPatcher`, MCP tab/sync, and Recipe + Native Hook adapters.
+5. **M5 — Phase 3 (Subagent Management, v0.7.0):** Subagent data model/discovery, renderers for Claude Code/Cursor/OpenCode/Codex CLI/Antigravity, single-file deploy and Doctor diagnostics, `skm subagents` CLI and TUI Subagents tab, registry `kind` and preset `[subagents]`, and docs. See `docs/DESIGN-subagent.md` for the detailed specification.
 
 ### Testing Strategy
 * **Unit Tests:** Manifest/lockfile round-trips, `SKILL.md` frontmatter edge cases, `SyncPlan` conflict matrix (unmanaged path, drifted copy, shared-root collision), and fenced `.git/info/exclude` edits.

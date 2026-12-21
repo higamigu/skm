@@ -114,13 +114,14 @@ skm/
 > **Path Override Note:** Honoring `SKM_CONFIG_DIR` / `SKM_DATA_DIR` / `SKM_CACHE_DIR` (and `XDG_CONFIG_HOME` on macOS when explicitly exported) supports dotfiles workflows and enables fully isolated hermetic integration tests.
 
 Inside the canonical data directory (`SKM_DATA_DIR`):
-* `store/blobs/<blake3-16>/` — Immutable, content-addressed extracted leaf directory containing `SKILL.md` and companion files (`scripts/`, `references/`, `assets/`). Content-addressing eliminates cross-project `<skill-id>` collisions, deduplicates identical skills across repos, and enables reference-counted garbage collection against `state.json`.
+* `store/blobs/<blake3-16>/` — Immutable, content-addressed blobs. Skills store an extracted leaf directory containing `SKILL.md` and companion files (`scripts/`, `references/`, `assets/`); subagents store a one-file source blob (`source.md`) and rendered output blobs (`<id>.md` or `<id>.toml`). Content-addressing eliminates cross-project `<skill-id>` collisions, deduplicates identical artifacts across repos, and enables reference-counted garbage collection against `state.json` (subagent ledger `store_path` points at the rendered blob).
 * `state.json` — Local ownership ledger (machine-local, never committed to Git).
 * `state.lock` — Advisory lockfile guarding concurrent `apply` / `gc` mutations.
 
 Inside the cache directory (`SKM_CACHE_DIR`):
 * `git/<url-blake3-16>/` — Shared bare/treeless Git object cache per normalized remote URL, avoiding repeated clones of multi-skill monorepos.
 * `registries/<provider-id>.json` — TTL-cached registry responses and static catalog snapshots.
+* `subagent-renders/<cache-key>.json` — Render metadata keyed by `(source hash, subagent ID, format, RENDERER_VERSION)`, so unchanged subagents reuse rendered blobs without re-rendering.
 
 ---
 
@@ -196,10 +197,23 @@ path = "./skills/repo-conventions"  # In-repo local skill (portable across teamm
 link_mode = "direct"                # direct (symlink/junction to path) | snapshot (copy to store)
 agents = "all"
 
+[subagents.marketing-growth-hacker]
+source = "msitarzewski/agency-agents"
+subpath = "marketing/marketing-growth-hacker.md"  # the subagent file, not a folder
+ref = "main"
+agents = ["claude", "codex"]
+
+[subagents.my-reviewer]
+path = "../my-subagents/reviewer.md"                # local file
+link_mode = "direct"                                # direct | snapshot
+agents = "all"
+
 # --- Reserved sections parsed & preserved by v1, executed in Phase 1.5 / 2 ---
 [mcp]
 [hooks]
 ```
+
+Subagents follow the same merge precedence as skills (presets → `skm.toml` → `skm.local.toml`) and support `enabled = false`; a preset collision requires an explicit `[subagents.<id>]` override.
 
 #### Local Dev Overrides (`skm.local.toml`)
 For personal, machine-local skills (such as `path = "../my-local-skills/scratch"` or temporary agent overrides) that must not break teammates, projects may optionally contain an untracked `skm.local.toml` (auto-added to `.git/info/exclude` in `local_exclude` mode). `skm` merges `skm.local.toml` on top of `skm.toml` at plan time without writing personal paths into the committed manifest or lockfile.
@@ -236,7 +250,20 @@ resolved_commit = "9f82c1e4a0b7d31e5f9c2a1b4d8e7f6a5c4b3a21"
 content_hash = "blake3:4a91f0c8e2d7b3a1..."
 skill_name = "spec-driven-development"
 # from_preset = "team-core"     # Present when expanded from a preset
+
+[[subagents]]
+id = "marketing-growth-hacker"
+source_kind = "git"
+source = "https://github.com/msitarzewski/agency-agents.git"
+subpath = "marketing/marketing-growth-hacker.md"
+ref = "main"
+resolved_commit = "a1b2c3d4e5f6..."
+content_hash = "blake3:9c8d7e6f5a4b..."  # hash of the source file bytes
+display_name = "Growth Hacker"
+# from_preset = "team-core"
 ```
+
+> **Upgrade note:** skm versions before v0.7.0 ignore `[subagents]` but drop `[[subagents]]` entries when they rewrite `skm.lock` (the schema version stays `1`); mixed-version teams should upgrade together.
 
 ---
 
@@ -321,6 +348,12 @@ shared_root_only = true                # True when agent has no separate private
 layout = "flat"                        # Leaf dir containing SKILL.md directly under target dir
 supports_symlinks = false              # Antigravity denies symlink targets escaping ~/.gemini/config/
 
+[subagents]
+global_dir = "~/.gemini/config/agents"
+project_dir = ".agents/agents"
+format = "agy_md"                      # claude_md | cursor_md | opencode_md | codex_toml | agy_md
+supports_symlinks = false              # Antigravity boundary rules deny symlinks escaping config roots
+
 # Reserved boundaries for Phase 1.5 and Phase 2
 [mcp]
 global_file = "~/.gemini/config/mcp_config.json"
@@ -338,6 +371,8 @@ project_plugins_dir = ".agents/plugins"
 ```
 
 > **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_format`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `windsurf_mcp`, `copilot_mcp`, and `vscode_mcp` (with `${env:VAR}` interpolation for Cursor, Windsurf, and VS Code). Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
+>
+> `[subagents]` is optional: omit it and the agent reports `unsupported_agent` for subagent syncs (TUI `—`). It requires `global_dir`, `project_dir`, `format` (`claude_md`, `cursor_md`, `opencode_md`, `codex_toml`, or `agy_md`), and boolean `supports_symlinks` (`false` forces managed copies). Paths expand like `[skills]`, including `env_home` (`CODEX_HOME`, `AGY_HOME`) and user descriptor overrides. Built-in subagent formats: `claude` (`claude_md`), `cursor` (`cursor_md`), `opencode` (`opencode_md`), `codex` (`codex_toml`), `agy` (`agy_md`); other built-ins omit the section. Full rendering, conversion notices, and deploy rules are in `docs/DESIGN-subagent.md`.
 
 ### Built-In v1 Agent Matrix
 
