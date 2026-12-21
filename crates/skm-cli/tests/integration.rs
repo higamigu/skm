@@ -8033,6 +8033,13 @@ agents = ["claude"]
 "#,
     )
     .unwrap();
+    let status = env.skm_with_env(ws.path(), &["status", "--json"], &[("PATH", &path_env)]);
+    assert!(status.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(
+        status_json["pending_ops"].as_u64().unwrap_or(0) >= 1,
+        "status should report pending re-tag: {status_json}"
+    );
     let dry = env.skm_with_env(ws.path(), &["sync", "--dry-run"], &[("PATH", &path_env)]);
     assert!(dry.status.success());
     let dry_out = format!(
@@ -8094,6 +8101,7 @@ schema_version = 1
 [hooks.rtk]
 kind = "recipe"
 recipe = "rtk"
+min_version = "1.0.0"
 agents = ["claude"]
 "#,
     )
@@ -8111,6 +8119,9 @@ agents = ["claude"]
     let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
     assert!(manifest.contains("[recipes.rtk]"), "{manifest}");
     assert!(!manifest.contains("[hooks.rtk]"), "{manifest}");
+    assert!(!manifest.contains("[hooks]"), "{manifest}");
+    assert!(manifest.contains("agents = [\"claude\"]"), "{manifest}");
+    assert!(manifest.contains("min_version = \"1.0.0\""), "{manifest}");
 
     let legacy = env.skm(ws.path(), &["hooks", "enable", "rtk", "--no-sync", "--yes"]);
     assert_eq!(legacy.status.code(), Some(3));

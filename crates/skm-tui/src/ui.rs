@@ -3784,6 +3784,9 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                         ..
                     } => {
                         let (verb, color) = match action {
+                            RecipeAction::Install if command.is_empty() => {
+                                ("re-tag", Color::Yellow)
+                            }
                             RecipeAction::Install => ("install", Color::Green),
                             RecipeAction::Uninstall => ("uninstall", Color::Red),
                         };
@@ -3792,10 +3795,14 @@ fn render_diff_modal(frame: &mut Frame, app: &App, area: Rect) {
                         } else {
                             format!(" [{}]", agent_ids.join(","))
                         };
+                        let detail = if command.is_empty() {
+                            "(ledger re-tag, no command run)".to_string()
+                        } else {
+                            command.join(" ")
+                        };
                         spans.push(Span::styled(
                             format!(
-                                "  > recipe   {verb} {hook_id} ({recipe_id}){agent_tag}: {}",
-                                command.join(" ")
+                                "  > recipe   {verb} {hook_id} ({recipe_id}){agent_tag}: {detail}"
                             ),
                             Style::default().fg(color),
                         ));

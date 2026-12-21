@@ -1702,20 +1702,78 @@ pub fn upsert_recipe_in_manifest(path: &Path, id: &str, spec: &RecipeSpec) -> Re
     atomic_write(path, doc.to_string().as_bytes())
 }
 
+/// Writes `[recipes.<id>]`, migrating a legacy `[hooks.<id>] kind = "recipe"` entry in
+/// `target_manifest` in place. If the legacy entry lives in `other_manifest`, refuses before
+/// writing so the two manifests cannot end up with conflicting sections.
+pub fn upsert_recipe_migrating_legacy_hook(
+    target_manifest: &Path,
+    other_manifest: &Path,
+    id: &str,
+    spec: &RecipeSpec,
+) -> Result<()> {
+    let target = Manifest::load(target_manifest)?;
+    let legacy_in_target = target
+        .hooks
+        .get(id)
+        .is_some_and(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)));
+    if !legacy_in_target && other_manifest.is_file() && other_manifest != target_manifest {
+        let other = Manifest::load(other_manifest)?;
+        if other
+            .hooks
+            .get(id)
+            .is_some_and(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)))
+        {
+            return Err(SkmError::InvalidArgument(format!(
+                "recipe '{id}' already exists as a legacy [hooks.{id}] kind = \"recipe\" entry in {}; remove that entry first (or run `skm recipes enable {id}` against that manifest to migrate it)",
+                other_manifest.display()
+            )));
+        }
+    }
+    if legacy_in_target {
+        replace_legacy_hook_with_recipe_in_manifest(target_manifest, id, spec)
+    } else {
+        upsert_recipe_in_manifest(target_manifest, id, spec)
+    }
+}
+
 /// Atomically moves a legacy `[hooks.<id>] kind = "recipe"` entry to `[recipes.<id>]` in the
-/// same manifest document (used when enabling a recipe whose legacy entry lives there).
+/// same manifest document, preserving legacy fields that the new spec does not override.
 pub fn replace_legacy_hook_with_recipe_in_manifest(
     path: &Path,
     id: &str,
     spec: &RecipeSpec,
 ) -> Result<()> {
+    let legacy = Manifest::load(path)
+        .ok()
+        .and_then(|manifest| manifest.hooks.get(id).cloned())
+        .filter(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)));
+    let merged = match legacy {
+        Some(hook) => RecipeSpec {
+            recipe: spec.recipe.clone().or(hook.recipe),
+            binary: spec.binary.clone().or(hook.binary),
+            min_version: spec.min_version.clone().or(hook.min_version),
+            install_cmd: spec.install_cmd.clone().or(hook.install_cmd),
+            uninstall_cmd: spec.uninstall_cmd.clone().or(hook.uninstall_cmd),
+            status_cmd: spec.status_cmd.clone().or(hook.status_cmd),
+            agents: spec.agents.clone().or(hook.agents),
+            enabled: spec.enabled,
+        },
+        None => spec.clone(),
+    };
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
-    if let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) {
+    let remove_hooks_table = if let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut)
+    {
         hooks.remove(id);
+        hooks.is_empty()
+    } else {
+        false
+    };
+    if remove_hooks_table {
+        doc.remove("hooks");
     }
     let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
-    write_recipe_entry_fields(entry, spec);
+    write_recipe_entry_fields(entry, &merged);
     atomic_write(path, doc.to_string().as_bytes())
 }
 
