@@ -244,6 +244,7 @@ pub struct DiscoverState {
     pub preview_last_move: Option<Instant>,
     pub public_index_enabled: bool,
     pub team_catalogs: Vec<String>,
+    pub presets: Vec<String>,
 }
 
 impl Default for DiscoverState {
@@ -273,6 +274,7 @@ impl Default for DiscoverState {
             preview_last_move: None,
             public_index_enabled: false,
             team_catalogs: Vec::new(),
+            presets: Vec::new(),
         }
     }
 }
@@ -737,6 +739,20 @@ impl App {
             })
             .map(|source| source.id.clone())
             .collect();
+        let mut preset_ids = std::collections::BTreeSet::new();
+        if let Some(ws) = &app.workspace_root {
+            if let Ok(manifest) = skm_core::manifest::Manifest::load(&ws.join("skm.toml")) {
+                preset_ids.extend(manifest.presets.into_keys());
+            }
+            if let Ok(manifest) = skm_core::manifest::Manifest::load(&ws.join("skm.local.toml")) {
+                preset_ids.extend(manifest.presets.into_keys());
+            }
+        }
+        if let Ok(manifest) = skm_core::manifest::Manifest::load(&app.paths.global_manifest_file())
+        {
+            preset_ids.extend(manifest.presets.into_keys());
+        }
+        app.discover.presets = preset_ids.into_iter().collect();
         app.request_refresh();
         app
     }
@@ -1045,6 +1061,16 @@ impl App {
         self.commands.push_back(Command::OpenAgentToml {
             request_id: id,
             agent_id,
+        });
+    }
+
+    fn request_open_skill(&mut self, skill_id: String) {
+        let id = self.next_id();
+        self.commands.push_back(Command::OpenSkillFile {
+            request_id: id,
+            scope: self.scope,
+            workspace_root: self.workspace_root.clone(),
+            skill_id,
         });
     }
 
@@ -1579,6 +1605,22 @@ impl App {
             Event::AgentTomlOpened { result, .. } => match result {
                 Ok(path) => self.toast_info(format!("Opened {}", path.display())),
                 Err(e) => self.toast_error(e),
+            },
+            Event::SkillFileOpened { result, .. } => match result {
+                Ok(path) => self.toast_info(format!("Opened {}", path.display())),
+                Err(e) => self.toast_error(e),
+            },
+            Event::PublicIndexSet {
+                enabled, result, ..
+            } => match result {
+                Ok(()) => {
+                    self.discover.public_index_enabled = enabled;
+                    self.toast_info(format!(
+                        "Public community index {}.",
+                        if enabled { "enabled" } else { "disabled" }
+                    ));
+                }
+                Err(e) => self.toast_error(format!("Registry update failed: {e}")),
             },
             Event::RegistrySearched {
                 request_id,
@@ -4361,6 +4403,11 @@ impl App {
             KeyCode::Char(' ') => self.toggle_focused_agent(),
             KeyCode::Char('a') => self.toggle_all_agents_focused(),
             KeyCode::Char('d') => self.stage_remove_focused_skill(),
+            KeyCode::Char('e') => {
+                if let Some(row) = self.selected_skill_row() {
+                    self.request_open_skill(row.skill_id);
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down => {
                 let len = self.filtered_skill_indices().len();
                 if len > 0 {
@@ -4459,6 +4506,13 @@ impl App {
                     self.discover.preview_request = None;
                     self.discover.preview_last_move = None;
                 }
+            }
+            KeyCode::Char('g') if ctrl && !alt => {
+                let id = self.next_id();
+                self.commands.push_back(Command::SetPublicIndex {
+                    request_id: id,
+                    enabled: !self.discover.public_index_enabled,
+                });
             }
             _ => {
                 let changed = match self.discover.focus {

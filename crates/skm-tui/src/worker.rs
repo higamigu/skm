@@ -270,9 +270,19 @@ pub enum Command {
         request_id: u64,
         agent_id: String,
     },
+    OpenSkillFile {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        skill_id: String,
+    },
     SearchRegistries {
         request_id: u64,
         query: String,
+    },
+    SetPublicIndex {
+        request_id: u64,
+        enabled: bool,
     },
     PreviewRegistrySkill {
         request_id: u64,
@@ -406,10 +416,19 @@ pub enum Event {
         request_id: u64,
         result: Result<PathBuf, String>,
     },
+    SkillFileOpened {
+        request_id: u64,
+        result: Result<PathBuf, String>,
+    },
     RegistrySearched {
         request_id: u64,
         query: String,
         result: Result<Vec<RegistrySearchHit>, String>,
+    },
+    PublicIndexSet {
+        request_id: u64,
+        enabled: bool,
+        result: Result<(), String>,
     },
     RegistrySkillPreviewed {
         request_id: u64,
@@ -537,6 +556,7 @@ fn is_concurrent_read_command(cmd: &Command) -> bool {
             | Command::PreviewUpdates { .. }
             | Command::PreviewRecipeAction { .. }
             | Command::OpenAgentToml { .. }
+            | Command::OpenSkillFile { .. }
     )
 }
 
@@ -916,6 +936,38 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             .await;
             vec![Event::AgentTomlOpened { request_id, result }]
         }
+        Command::OpenSkillFile {
+            request_id,
+            scope,
+            workspace_root,
+            skill_id,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths).map_err(|e| e.to_string())?;
+                let inspected = engine
+                    .inspect_skill(scope, workspace_root.as_deref(), &skill_id)
+                    .map_err(|e| e.to_string())?;
+                let dir = inspected.materialized_dir.ok_or_else(|| {
+                    format!(
+                        "skill '{skill_id}' is not materialized on disk yet — run `skm sync` first"
+                    )
+                })?;
+                let skill_md = dir.join("SKILL.md");
+                if !skill_md.is_file() {
+                    return Err(format!("SKILL.md not found at {}", skill_md.display()));
+                }
+                if let Err(e) = open_with_os(&skill_md) {
+                    return Err(format!(
+                        "SKILL.md available at {} (could not launch opener: {e})",
+                        skill_md.display()
+                    ));
+                }
+                Ok(skill_md)
+            })
+            .await;
+            vec![Event::SkillFileOpened { request_id, result }]
+        }
         Command::SearchRegistries { request_id, query } => {
             let paths = paths.clone();
             let query_copy = query.clone();
@@ -923,6 +975,23 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             vec![Event::RegistrySearched {
                 request_id,
                 query: query_copy,
+                result,
+            }]
+        }
+        Command::SetPublicIndex {
+            request_id,
+            enabled,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let mut config = GlobalConfig::load(&paths).map_err(|e| e.to_string())?;
+                config.registries.enable_public = enabled;
+                config.save(&paths).map_err(|e| e.to_string())
+            })
+            .await;
+            vec![Event::PublicIndexSet {
+                request_id,
+                enabled,
                 result,
             }]
         }
