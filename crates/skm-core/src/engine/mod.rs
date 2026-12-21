@@ -43,9 +43,9 @@ use crate::manifest::{
     LockedSkill, LockedSourceKind, Lockfile, Manifest, McpServerSpec, McpTransport, PresetManifest,
     PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec, init_manifest_file,
     merged_preset_specs, remove_hook_from_manifest, remove_mcp_from_manifest,
-    remove_recipe_from_manifest, resolve_manifest, resolve_manifest_including_disabled,
-    upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_recipe_in_manifest,
-    upsert_skill_in_manifest,
+    remove_recipe_from_manifest, replace_legacy_hook_with_recipe_in_manifest, resolve_manifest,
+    resolve_manifest_including_disabled, upsert_hook_in_manifest, upsert_mcp_in_manifest,
+    upsert_recipe_in_manifest, upsert_skill_in_manifest,
 };
 use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
@@ -2450,7 +2450,7 @@ impl Engine {
         let recipes = probe_recipes(&self.paths)?;
         let mut hook_rows = Vec::new();
         let mut recipe_rows = Vec::new();
-        let mut desired_hook_keys: HashSet<(ArtifactKind, PathBuf, String)> = HashSet::new();
+        let mut desired_hook_keys: HashSet<(PathBuf, String)> = HashSet::new();
         let mut status_entries: Vec<(String, ResolvedHookEntry, ArtifactKind, bool)> = Vec::new();
         for (hook_id, entry) in &resolved.hooks {
             status_entries.push((
@@ -2575,18 +2575,13 @@ impl Engine {
                                 })
                             {
                                 desired_hook_keys.insert((
-                                    *artifact_kind,
                                     target.clone(),
                                     recipe_agent_managed_key(hook_id, agent.id()),
                                 ));
                             }
                         }
                     } else {
-                        desired_hook_keys.insert((
-                            *artifact_kind,
-                            target.clone(),
-                            legacy_mkey.clone(),
-                        ));
+                        desired_hook_keys.insert((target.clone(), legacy_mkey.clone()));
                     }
 
                     for agent in &visible_agents {
@@ -2672,11 +2667,7 @@ impl Engine {
                         } else {
                             format!("hook:{hook_id}")
                         };
-                        desired_hook_keys.insert((
-                            *artifact_kind,
-                            target_file.clone(),
-                            mkey.clone(),
-                        ));
+                        desired_hook_keys.insert((target_file.clone(), mkey.clone()));
                         let led = ledger.find_by_target_and_key(&target_file, &mkey);
                         // What sync would write now; if it differs from what the ledger
                         // recorded, the hook was edited in skm.toml and is pending.
@@ -2771,7 +2762,7 @@ impl Engine {
         for kind in [ArtifactKind::Hook, ArtifactKind::Recipe] {
             for entry in ledger.entries_for_scope(scope, workspace_root, kind) {
                 if let Some(mkey) = &entry.managed_key
-                    && !desired_hook_keys.contains(&(kind, entry.target_path.clone(), mkey.clone()))
+                    && !desired_hook_keys.contains(&(entry.target_path.clone(), mkey.clone()))
                 {
                     pending_ops += 1;
                 }
@@ -3775,7 +3766,7 @@ impl Engine {
 
         let undo_note = match action {
             RecipeAction::Install => {
-                "Note: this external program edits agent config directly. Removing the hook later (or pressing `u` in TUI Instant mode) runs the recipe's uninstall command, which may not revert manual edits.".to_string()
+                "Note: this external program edits agent config directly. Removing the recipe later (or pressing `u` in TUI Instant mode) runs its uninstall command, which may not revert manual edits.".to_string()
             }
             RecipeAction::Uninstall => {
                 "Note: this runs the recipe's external uninstall command to remove its changes from agent config.".to_string()
@@ -4535,6 +4526,22 @@ impl Engine {
         let project_local_disabled_mcp = workspace_root
             .map(|ws| disabled_mcp_ids(&ws.join("skm.local.toml")))
             .unwrap_or_default();
+        let disabled_recipe_ids = |path: &Path| -> HashSet<String> {
+            Manifest::load(path)
+                .map(|m| {
+                    m.recipes
+                        .into_iter()
+                        .filter(|(_, spec)| spec.enabled == Some(false))
+                        .map(|(id, _)| id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let global_local_disabled_recipes =
+            disabled_recipe_ids(&self.paths.global_local_manifest_file());
+        let project_local_disabled_recipes = workspace_root
+            .map(|ws| disabled_recipe_ids(&ws.join("skm.local.toml")))
+            .unwrap_or_default();
         let mut manifests_to_check: Vec<(LedgerScope, Option<&Path>, PathBuf)> =
             vec![(LedgerScope::Global, None, self.paths.global_manifest_file())];
         if self.paths.global_local_manifest_file().is_file() {
@@ -4665,7 +4672,6 @@ impl Engine {
                                 workspace_root: ws_opt,
                                 manifest_path: &mpath,
                                 ledger: &ledger,
-                                artifact_kind: ArtifactKind::Hook,
                             },
                         );
                     }
@@ -4694,6 +4700,12 @@ impl Engine {
                 if spec.enabled == Some(false) {
                     continue;
                 }
+                if (sc == LedgerScope::Global && global_local_disabled_recipes.contains(recipe_id))
+                    || (sc == LedgerScope::Project
+                        && project_local_disabled_recipes.contains(recipe_id))
+                {
+                    continue;
+                }
                 let hook_spec = spec.to_hook_spec();
                 diagnose_recipe_entry(
                     &mut diagnostics,
@@ -4705,7 +4717,6 @@ impl Engine {
                         workspace_root: ws_opt,
                         manifest_path: &mpath,
                         ledger: &ledger,
-                        artifact_kind: ArtifactKind::Recipe,
                     },
                 );
             }
@@ -7105,6 +7116,28 @@ impl Engine {
             Some(HookKind::Recipe) => {
                 let recipes = probe_recipes(&self.paths)?;
                 let _ = resolve_recipe_for_hook(hook_id, spec, &recipes)?;
+                let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
+                for (path, label) in [
+                    (
+                        &base_path,
+                        if scope == LedgerScope::Project {
+                            "skm.toml"
+                        } else {
+                            "global skm.toml"
+                        },
+                    ),
+                    (&local_path, "local manifest"),
+                ] {
+                    if path.is_file() {
+                        let m = Manifest::load(path)?;
+                        if m.recipes.contains_key(hook_id) {
+                            return Err(SkmError::InvalidArgument(format!(
+                                "cannot add legacy [hooks.{hook_id}] kind = \"recipe\" because [recipes.{hook_id}] already exists in {label} ({}); use `skm recipes enable`/`skm recipes remove` instead",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
             }
             Some(HookKind::Command) => {
                 if spec.event.is_none() {
@@ -7196,13 +7229,35 @@ impl Engine {
         let recipes = probe_recipes(&self.paths)?;
         let _ = resolve_recipe_for_hook(recipe_id, &hook_spec, &recipes)?;
         let (base_path, local_path, _) = self.manifest_paths(scope, workspace_root)?;
-        let target_manifest = if local_override_file {
-            local_path
+        let (target_manifest, other_manifest) = if local_override_file {
+            (local_path, base_path)
         } else {
-            base_path
+            (base_path, local_path)
         };
         let _operation_lock = self.acquire_operation_lock(scope, workspace_root)?;
-        upsert_recipe_in_manifest(&target_manifest, recipe_id, spec)
+        let target = Manifest::load(&target_manifest)?;
+        let legacy_in_target = target
+            .hooks
+            .get(recipe_id)
+            .is_some_and(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)));
+        if !legacy_in_target && other_manifest.is_file() {
+            let other = Manifest::load(&other_manifest)?;
+            if other
+                .hooks
+                .get(recipe_id)
+                .is_some_and(|hook| matches!(hook.resolved_kind(), Some(HookKind::Recipe)))
+            {
+                return Err(SkmError::InvalidArgument(format!(
+                    "recipe '{recipe_id}' already exists as a legacy [hooks.{recipe_id}] kind = \"recipe\" entry in {}; remove that entry first (or run `skm recipes enable {recipe_id}` against that manifest to migrate it)",
+                    other_manifest.display()
+                )));
+            }
+        }
+        if legacy_in_target {
+            replace_legacy_hook_with_recipe_in_manifest(&target_manifest, recipe_id, spec)
+        } else {
+            upsert_recipe_in_manifest(&target_manifest, recipe_id, spec)
+        }
     }
 
     /// Removes `[recipes.<id>]` from the target manifest (falling back to a legacy
@@ -7707,7 +7762,6 @@ struct RecipeDiagnosticEnv<'a> {
     workspace_root: Option<&'a Path>,
     manifest_path: &'a Path,
     ledger: &'a OwnershipLedger,
-    artifact_kind: ArtifactKind,
 }
 
 fn diagnose_recipe_entry(
@@ -7722,7 +7776,6 @@ fn diagnose_recipe_entry(
         workspace_root,
         manifest_path,
         ledger,
-        artifact_kind,
     } = env;
 
     // Health checks run `binary --version` and `status_cmd`. Never run
@@ -7762,9 +7815,9 @@ fn diagnose_recipe_entry(
         // every matched agent even though its single install did not set up
         // each one, so it must not trigger per-agent checks.
         let per_agent = desc.uses_per_agent_commands();
-        let installed_agents: Vec<String> = ledger
-            .entries_for_scope(scope, workspace_root, artifact_kind)
+        let installed_agents: Vec<String> = [ArtifactKind::Hook, ArtifactKind::Recipe]
             .into_iter()
+            .flat_map(|kind| ledger.entries_for_scope(scope, workspace_root, kind))
             .filter(|e| e.strategy == DeployedStrategy::Recipe && e.artifact_id == *recipe_id)
             .flat_map(|e| {
                 e.agent_ids.iter().filter(move |aid| {
