@@ -1894,7 +1894,7 @@ fn run_sync_command(
                 None => {
                     println!(
                         "{}",
-                        ansi.dim("Note: not a Git repository; git_mode in skm.toml will apply if you run `git init` later.")
+                        ansi.dim("Note: not a Git repository. Once you run `git init`, commit skm.toml/skm.lock and your local skill sources — not deployed agent skill folders (skm writes a .git/info/exclude block on the next sync).")
                     );
                 }
                 Some(_) => {}
