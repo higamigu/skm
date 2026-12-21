@@ -577,6 +577,7 @@ Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `sk
 ## Development
 
 ```bash
+cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --locked --bin skm
@@ -594,7 +595,7 @@ recipes/        # embedded built-in external hook recipes (e.g. rtk.toml)
 docs/           # DESIGN.md and DESIGN-rev1.md architecture specifications
 ```
 
-CI runs the workspace test suite plus clippy with warnings denied ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Ubuntu and Windows run on every push and pull request. Because GitHub's macOS runners often have long queues, macOS runs on pushes to `main`, on manual runs (`gh workflow run ci.yml --ref <branch>`), and on pull requests labelled `ci:macos`.
+CI runs a `rustfmt` check, the workspace test suite, and clippy with warnings denied ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Ubuntu and Windows run on every push and pull request. Because GitHub's macOS runners often have long queues, macOS runs on pushes to `main`, on manual runs (`gh workflow run ci.yml --ref <branch>`), and on pull requests labelled `ci:macos`.
 
 ### Releasing
 
