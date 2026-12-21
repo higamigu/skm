@@ -705,6 +705,20 @@ agents = ["agy"]
 }
 
 #[tokio::test]
+async fn discover_tab_surfaces_installed_presets() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest(
+        "schema_version = 1\n[presets.team]\nsource = \"github:acme/presets\"\npath = \"preset.toml\"\n",
+    );
+    let mut app = env.new_app();
+
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.tab, Tab::Discover);
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("installed presets: team"), "{screen}");
+}
+
+#[tokio::test]
 async fn agents_tab_renders_catalog_and_worker_updates_overrides() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n");
