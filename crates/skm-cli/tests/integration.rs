@@ -8741,6 +8741,19 @@ ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "gro
     let exclude = std::fs::read_to_string(ws.path().join(".git/info/exclude")).unwrap_or_default();
     assert!(exclude.contains(".env.local"), "{exclude}");
 
+    let list = env.skm(ws.path(), &["mcp", "list", "--json"]);
+    assert!(list.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let clickup = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mcp_id"] == "clickup")
+        .unwrap();
+    for agent in ["claude", "codex", "opencode"] {
+        assert_eq!(clickup["cells"][agent], "synced", "{clickup}");
+    }
+
     let exec = env.skm(ws.path(), &["mcp", "exec", "clickup"]);
     assert!(
         exec.status.success(),
@@ -8750,6 +8763,51 @@ ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "gro
     assert_eq!(
         String::from_utf8_lossy(&exec.stdout).trim(),
         "super-secret-value"
+    );
+
+    // Health probe launcher resolves env_file for project scope.
+    let health_script = ws.path().join("env-mcp.sh");
+    std::fs::write(
+        &health_script,
+        "#!/bin/sh\nIFS= read -r line || exit 1\nif [ \"$CLICKUP_API_KEY\" = \"super-secret-value\" ]; then echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; else echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"missing env\"}}'; fi\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&health_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let health_add = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "health",
+            "--command",
+            "./env-mcp.sh",
+            "--env",
+            "CLICKUP_API_KEY=${CLICKUP_API_KEY}",
+            "--env-file",
+            ".env.local",
+            "--yes",
+        ],
+    );
+    assert!(
+        health_add.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&health_add.stdout),
+        String::from_utf8_lossy(&health_add.stderr)
+    );
+    let health_test = env.skm(ws.path(), &["mcp", "test", "--yes", "health"]);
+    assert!(
+        health_test.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&health_test.stdout),
+        String::from_utf8_lossy(&health_test.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&health_test.stdout).contains("ok"),
+        "{}",
+        String::from_utf8_lossy(&health_test.stdout)
     );
 
     // Untracked env file is recognized as providing the variable.

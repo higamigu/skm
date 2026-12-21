@@ -8,7 +8,7 @@ use crate::adapters::hooks::{
     untrusted_recipe_source,
 };
 use crate::adapters::mcp::{
-    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path_in,
+    McpAdapter, collect_mcp_env_refs, hash_json_value, mcp_command_on_path_in, mcp_render_spec,
     redact_mcp_command_line, redact_mcp_url, render_mcp_entry, validate_mcp_secrets,
     validate_mcp_spec, validate_mcp_url,
 };
@@ -2464,7 +2464,9 @@ impl Engine {
                         entry.spec.command.as_deref(),
                         entry.spec.args.as_deref(),
                     );
-                    if rendered.is_empty() {
+                    if let Some(env_file) = entry.spec.env_file.as_deref() {
+                        format!("skm mcp exec {mcp_id} (env_file: {env_file}; command: {rendered})")
+                    } else if rendered.is_empty() {
                         "-".to_string()
                     } else {
                         rendered
@@ -2502,9 +2504,10 @@ impl Engine {
                 }
                 desired_mcp_keys.insert((target_file.clone(), managed_key.clone()));
 
-                let desired_val = validate_mcp_spec(mcp_id, &entry.spec)
-                    .ok()
-                    .and_then(|_| render_mcp_entry(&entry.spec, adapter_name).ok());
+                let desired_val = validate_mcp_spec(mcp_id, &entry.spec).ok().and_then(|_| {
+                    render_mcp_entry(&mcp_render_spec(mcp_id, &entry.spec, scope), adapter_name)
+                        .ok()
+                });
                 if desired_val.is_none() {
                     // Sync skips this server for this agent (invalid spec or a value the
                     // agent's config format cannot express).
