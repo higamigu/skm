@@ -5971,6 +5971,18 @@ fn format_import_preview(preview: &ImportPreview, ansi: &Ansi) -> String {
             scope_desc(preview.scope, preview.workspace_root.as_deref())
         ))
     );
+    let local_only_count = preview.mcp.iter().filter(|m| m.local_only).count()
+        + preview.hooks.iter().filter(|h| h.local_only).count();
+    if local_only_count > 0 {
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            ansi.yellow("Warning:"),
+            ansi.yellow(&format!(
+                "{local_only_count} item(s) came from Claude local-only project config (~/.claude.json projects or .claude/settings.local.json). Importing will write them to the shared skm.toml and deploy them to shared agent config files (.mcp.json / .claude/settings.json)."
+            ))
+        );
+    }
     let _ = writeln!(out, "  Scanned existing agent sources:");
     if preview.scanned.is_empty() {
         let _ = writeln!(out, "    (none found)");
@@ -6012,9 +6024,14 @@ fn format_import_preview(preview: &ImportPreview, ansi: &Ansi) -> String {
                 sanitize_remote_text(&redact_mcp_url(server.spec.url.as_deref().unwrap_or("")))
             ),
         };
+        let local_flag = if server.local_only {
+            "; LOCAL-ONLY SOURCE — will be shared"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "    - {}  ({target}; agents: {}; from: {})",
+            "    - {}  ({target}; agents: {}; from: {}{local_flag})",
             sanitize_remote_text(&server.id),
             sanitize_remote_text(&server.agents.join(", ")),
             sanitize_remote_text(&server.sources.join(", "))
@@ -6029,9 +6046,14 @@ fn format_import_preview(preview: &ImportPreview, ansi: &Ansi) -> String {
             .as_deref()
             .map(|m| format!(" matcher={m}"))
             .unwrap_or_default();
+        let local_flag = if hook.local_only {
+            "; LOCAL-ONLY SOURCE — will be shared"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "    - {}  ({event}{matcher}: {}; agents: {}; from: {})",
+            "    - {}  ({event}{matcher}: {}; agents: {}; from: {}{local_flag})",
             sanitize_remote_text(&hook.id),
             sanitize_remote_text(hook.spec.command.as_deref().unwrap_or_default()),
             sanitize_remote_text(&hook.agents.join(", ")),

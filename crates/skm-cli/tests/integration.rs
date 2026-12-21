@@ -6174,6 +6174,27 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
     assert!(!out.contains("global-only"), "{out}");
     assert!(out.contains(".claude/settings.local.json"), "{out}");
     assert!(out.contains("local-check.sh"), "{out}");
+    assert!(out.contains("Warning:"), "{out}");
+    assert!(out.contains("LOCAL-ONLY SOURCE — will be shared"), "{out}");
+    let dry_json = env.skm(ws.path(), &["import", "--dry-run", "--json"]);
+    assert!(dry_json.status.success());
+    let dry_val: serde_json::Value = serde_json::from_slice(&dry_json.stdout).unwrap();
+    assert!(
+        dry_val["mcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "projdb" && m["local_only"] == true),
+        "{dry_val}"
+    );
+    assert!(
+        dry_val["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["local_only"] == true),
+        "{dry_val}"
+    );
 
     let applied = env.skm(ws.path(), &["import", "--yes"]);
     assert!(
@@ -6195,4 +6216,19 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         "{manifest}"
     );
     assert!(manifest.contains("./local-check.sh"), "{manifest}");
+
+    // Imported Claude local-scope entries sync cleanly and show no conflicts.
+    let status = env.skm(ws.path(), &["status"]);
+    assert!(
+        status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("projdb"), "{status_out}");
+    assert!(
+        status_out.contains("imported-pre-tool-use-"),
+        "{status_out}"
+    );
+    assert!(status_out.contains("0 conflict(s)"), "{status_out}");
 }

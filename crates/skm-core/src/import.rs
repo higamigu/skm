@@ -59,6 +59,10 @@ pub struct ImportedMcp {
     pub spec: McpServerSpec,
     pub agents: Vec<String>,
     pub sources: Vec<String>,
+    /// True when every source came from Claude's local-only project config
+    /// (e.g. `~/.claude.json` `projects.<path>.mcpServers`).
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +71,10 @@ pub struct ImportedHook {
     pub spec: HookSpec,
     pub agents: Vec<String>,
     pub sources: Vec<String>,
+    /// True when every source came from Claude's local-only project config
+    /// (e.g. `.claude/settings.local.json`).
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -660,6 +668,7 @@ fn scan_mcp(
         spec: McpServerSpec,
         agents: BTreeSet<String>,
         sources: BTreeSet<String>,
+        local_only: bool,
         conflict: bool,
     }
     let mut pending: BTreeMap<String, PendingMcp> = BTreeMap::new();
@@ -669,7 +678,7 @@ fn scan_mcp(
         };
         let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
         let adapter = agent.mcp_adapter_name().unwrap_or("standard_mcp");
-        let mut sources: Vec<(PathBuf, BTreeMap<String, JsonValue>)> = Vec::new();
+        let mut sources: Vec<(PathBuf, BTreeMap<String, JsonValue>, bool)> = Vec::new();
         if let Some(file) = agent.target_mcp_file(scope, workspace_root)
             && file.is_file()
         {
@@ -681,7 +690,7 @@ fn scan_mcp(
             if let Some(JsonValue::Object(root)) =
                 read_config_key(&file, format, &encode_key_path(&[root_key]))?
             {
-                sources.push((file, root.into_iter().collect()));
+                sources.push((file, root.into_iter().collect(), false));
             }
         }
         // Claude stores project-scoped MCP servers in ~/.claude.json under
@@ -697,9 +706,9 @@ fn scan_mcp(
                 kind: ImportKind::Mcp,
                 path: global_file.clone(),
             });
-            sources.push((global_file, entries));
+            sources.push((global_file, entries, true));
         }
-        for (file, root) in sources {
+        for (file, root, local_only) in sources {
             let source = display_path(scope, workspace_root, &file, home);
             for (id, value) in root {
                 if !validate_skill_id(&id).is_ok() {
@@ -767,6 +776,7 @@ fn scan_mcp(
                     Some(existing) => {
                         existing.agents.insert(agent.id().to_string());
                         existing.sources.insert(source.clone());
+                        existing.local_only &= local_only;
                         if existing.spec != spec {
                             existing.conflict = true;
                         }
@@ -778,6 +788,7 @@ fn scan_mcp(
                                 spec,
                                 agents: BTreeSet::from([agent.id().to_string()]),
                                 sources: BTreeSet::from([source.clone()]),
+                                local_only,
                                 conflict: false,
                             },
                         );
@@ -805,6 +816,7 @@ fn scan_mcp(
             spec: item.spec,
             agents,
             sources: item.sources.into_iter().collect(),
+            local_only: item.local_only,
         });
     }
     Ok(out)
@@ -1178,6 +1190,7 @@ struct PendingHook {
     agents: BTreeSet<String>,
     sources: BTreeSet<String>,
     preferred_id: Option<String>,
+    local_only: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1199,11 +1212,11 @@ fn scan_hooks(
         if !agent.supports_native_hooks() {
             continue;
         }
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<(PathBuf, bool)> = Vec::new();
         if let Some(file) = agent.target_hooks_file(scope, workspace_root)
             && file.is_file()
         {
-            files.push(file);
+            files.push((file, false));
         }
         // Claude project hooks can also live in .claude/settings.local.json.
         if scope == LedgerScope::Project
@@ -1211,11 +1224,11 @@ fn scan_hooks(
             && let Some(ws) = workspace_root
         {
             let local = ws.join(".claude/settings.local.json");
-            if local.is_file() && !files.iter().any(|f| f == &local) {
-                files.push(local);
+            if local.is_file() && !files.iter().any(|(f, _)| f == &local) {
+                files.push((local, true));
             }
         }
-        for file in files {
+        for (file, local_only) in files {
             scanned.push(ScannedImportSource {
                 agent_id: agent.id().to_string(),
                 kind: ImportKind::Hook,
@@ -1379,6 +1392,7 @@ fn scan_hooks(
                                 agent.id(),
                                 &source,
                                 None,
+                                local_only,
                             );
                         }
                     }
@@ -1472,6 +1486,7 @@ fn scan_hooks(
                                 agent.id(),
                                 &source,
                                 None,
+                                local_only,
                             );
                         }
                     }
@@ -1572,6 +1587,7 @@ fn scan_hooks(
                             agent.id(),
                             &source,
                             Some(id.clone()),
+                            local_only,
                         );
                     }
                 }
@@ -1627,6 +1643,7 @@ fn scan_hooks(
             },
             agents,
             sources: pending.sources.into_iter().collect(),
+            local_only: pending.local_only,
         });
     }
     Ok(out)
@@ -1639,12 +1656,14 @@ fn add_hook_pending(
     agent_id: &str,
     source: &str,
     preferred_id: Option<String>,
+    local_only: bool,
 ) {
     pending
         .entry(fingerprint)
         .and_modify(|p| {
             p.agents.insert(agent_id.to_string());
             p.sources.insert(source.to_string());
+            p.local_only &= local_only;
             if p.preferred_id.is_none() {
                 p.preferred_id = preferred_id.clone();
             }
@@ -1653,6 +1672,7 @@ fn add_hook_pending(
             agents: BTreeSet::from([agent_id.to_string()]),
             sources: BTreeSet::from([source.to_string()]),
             preferred_id,
+            local_only,
         });
 }
 
