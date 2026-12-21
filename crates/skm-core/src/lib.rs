@@ -14,3 +14,4 @@ pub mod recipes;
 pub mod registry;
 pub mod security;
 pub mod store;
+pub mod subagents;

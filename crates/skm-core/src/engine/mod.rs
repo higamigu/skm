@@ -54,7 +54,10 @@ use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
 };
 use crate::registry::sanitize_remote_text;
-use crate::store::{ContentStore, hash_directory, validate_leaf_tree_no_escape, validate_skill_id};
+use crate::store::{
+    ContentStore, hash_directory, hash_single_file_entry, validate_leaf_tree_no_escape,
+    validate_skill_id,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1721,13 +1724,7 @@ impl Engine {
     }
 
     fn single_subagent_blob_hash(bytes: &[u8]) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"source.md");
-        hasher.update(&[0u8]);
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-        hasher.update(&[0xffu8]);
-        format!("blake3:{}", hasher.finalize().to_hex())
+        hash_single_file_entry("source.md", bytes)
     }
 
     fn ingest_subagent_source_bytes(
