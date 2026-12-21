@@ -4922,6 +4922,42 @@ fn run_update_command(
     Ok(if has_conflicts { 2 } else { 0 })
 }
 
+/// True when the ledger already records consent for this exact recipe install command/binary.
+///
+/// Per-agent entries compare their per-agent content hash; legacy whole-recipe entries
+/// (`recipe:<hook>`) are accepted only while their legacy hash still matches the current
+/// command and they cover the agent being installed.
+fn recipe_install_is_recorded(
+    entries: &[&skm_core::ledger::LedgerEntry],
+    hook_id: &str,
+    managed_key: Option<&str>,
+    agent_ids: &[String],
+    content_hash: &str,
+    legacy_hash: &str,
+) -> bool {
+    let legacy_key = format!("recipe:{hook_id}");
+    entries.iter().any(|entry| {
+        if let Some(mk) = managed_key {
+            if entry.managed_key.as_deref() == Some(mk) {
+                return entry.content_hash == content_hash;
+            }
+            if mk != legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
+                let agent_covered = entry.agent_ids.is_empty()
+                    || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
+                return agent_covered && entry.content_hash == legacy_hash;
+            }
+            if entry.managed_key.is_none() && entry.content_hash == legacy_hash {
+                let agent_covered = entry.agent_ids.is_empty()
+                    || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
+                return agent_covered;
+            }
+            false
+        } else {
+            entry.content_hash == content_hash || entry.content_hash == legacy_hash
+        }
+    })
+}
+
 /// Previews newly configured recipe installs that sync would execute and requires
 /// confirmation before any external installer runs.
 fn confirm_new_recipe_installs(
@@ -4937,6 +4973,8 @@ fn confirm_new_recipe_installs(
     plan_opts.dry_run = true;
     let plan_report = engine.sync(scope, workspace_root, &plan_opts)?;
     let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
+    let (resolved, _, _) = engine.load_and_resolve_manifest(scope, workspace_root, false)?;
+    let probed_recipes = probe_recipes(&engine.paths)?;
     let mut previews = Vec::new();
     for op in &plan_report.plan.ops {
         let SyncOp::RunHookRecipe {
@@ -4954,7 +4992,6 @@ fn confirm_new_recipe_installs(
         else {
             continue;
         };
-        let legacy_key = format!("recipe:{hook_id}");
         let entries: Vec<_> = ledger
             .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
             .into_iter()
@@ -4962,23 +4999,34 @@ fn confirm_new_recipe_installs(
                 entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
             })
             .collect();
-        let recorded = entries.iter().any(|entry| {
-            if let Some(mk) = managed_key {
-                if entry.managed_key.as_deref() == Some(mk.as_str()) {
-                    return entry.content_hash == content_hash.as_str();
-                }
-                if mk != &legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
-                    // One-time legacy whole-recipe migration; re-confirming changed commands
-                    // after migration is tracked by issue #151.
-                    return entry.agent_ids.is_empty()
-                        || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
-                }
-                false
-            } else {
-                entry.content_hash == content_hash.as_str()
-            }
-        });
-        if recorded {
+        let legacy_hash = resolved
+            .hooks
+            .get(hook_id)
+            .and_then(|entry| {
+                skm_core::adapters::hooks::resolve_recipe_for_hook(
+                    hook_id,
+                    &entry.spec,
+                    &probed_recipes,
+                )
+                .ok()
+                .map(|(desc, _)| skm_core::adapters::hooks::recipe_content_hash(&desc, scope))
+            })
+            .unwrap_or_else(|| {
+                skm_core::adapters::mcp::hash_json_value(&serde_json::json!({
+                    "recipe_id": recipe_id,
+                    "binary": binary,
+                    "install_cmd": command,
+                    "scope": scope,
+                }))
+            });
+        if recipe_install_is_recorded(
+            &entries,
+            hook_id,
+            managed_key.as_deref(),
+            agent_ids,
+            content_hash,
+            &legacy_hash,
+        ) {
             continue;
         }
         let mut preview = skm_core::engine::RecipeActionPreview {
@@ -7285,5 +7333,85 @@ mod tests {
             evaluate_preset_consent(&risky, false, true),
             InstallConsentDecision::Proceed { show_preview: true }
         );
+    }
+
+    #[test]
+    fn recipe_install_is_recorded_checks_legacy_and_per_agent_hashes() {
+        let entry = |managed_key: Option<&str>, agents: &[&str], hash: &str| {
+            let value = serde_json::json!({
+                "scope": "project",
+                "artifact_kind": "hook",
+                "artifact_id": "mytool",
+                "agent_ids": agents,
+                "target_path": ".skm-recipe/mytool",
+                "managed_key": managed_key,
+                "strategy": "recipe",
+                "content_hash": hash,
+                "updated_at": "2026-01-01T00:00:00Z",
+            });
+            let entry: skm_core::ledger::LedgerEntry = serde_json::from_value(value).unwrap();
+            entry
+        };
+        let agents = vec!["claude".to_string()];
+
+        let per_agent_same = entry(Some("recipe:mytool:claude"), &["claude"], "per-agent");
+        assert!(recipe_install_is_recorded(
+            &[&per_agent_same],
+            "mytool",
+            Some("recipe:mytool:claude"),
+            &agents,
+            "per-agent",
+            "legacy"
+        ));
+        assert!(!recipe_install_is_recorded(
+            &[&per_agent_same],
+            "mytool",
+            Some("recipe:mytool:claude"),
+            &agents,
+            "per-agent-v2",
+            "legacy"
+        ));
+
+        let legacy_same = entry(Some("recipe:mytool"), &["claude"], "legacy");
+        assert!(recipe_install_is_recorded(
+            &[&legacy_same],
+            "mytool",
+            Some("recipe:mytool:claude"),
+            &agents,
+            "per-agent",
+            "legacy"
+        ));
+        assert!(
+            !recipe_install_is_recorded(
+                &[&legacy_same],
+                "mytool",
+                Some("recipe:mytool:claude"),
+                &agents,
+                "per-agent",
+                "legacy-changed"
+            ),
+            "changed legacy command must require re-confirmation"
+        );
+        assert!(
+            !recipe_install_is_recorded(
+                &[&legacy_same],
+                "mytool",
+                Some("recipe:mytool:claude"),
+                &["other".to_string()],
+                "per-agent",
+                "legacy"
+            ),
+            "legacy entry not covering this agent must require confirmation"
+        );
+
+        let legacy_no_key = entry(None, &["claude"], "legacy");
+        assert!(recipe_install_is_recorded(
+            &[&legacy_no_key],
+            "mytool",
+            Some("recipe:mytool:claude"),
+            &agents,
+            "per-agent",
+            "legacy"
+        ));
     }
 }
