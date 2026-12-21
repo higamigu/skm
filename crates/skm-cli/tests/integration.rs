@@ -8136,25 +8136,150 @@ agents = ["claude"]
             .status
             .success()
     );
-    let legacy_manifest = r#"
+    std::fs::write(
+        other_ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        other_ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let local_migration = env.skm(
+        other_ws.path(),
+        &["recipes", "enable", "rtk", "--local", "--no-sync", "--yes"],
+    );
+    assert!(
+        local_migration.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&local_migration.stdout),
+        String::from_utf8_lossy(&local_migration.stderr)
+    );
+    for path in ["skm.toml", "skm.local.toml"] {
+        let manifest = std::fs::read_to_string(other_ws.path().join(path)).unwrap();
+        assert!(manifest.contains("[recipes.rtk]"), "{path}: {manifest}");
+        assert!(!manifest.contains("[hooks.rtk]"), "{path}: {manifest}");
+        assert!(!manifest.contains("[hooks]"), "{path}: {manifest}");
+        assert!(
+            manifest.contains("agents = [\"claude\"]"),
+            "{path}: {manifest}"
+        );
+    }
+    let status = env.skm(other_ws.path(), &["status"]);
+    assert!(
+        status.status.success(),
+        "migrated manifests should resolve: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recipe_enable_migrates_local_hook_override_shapes() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let base_manifest = r#"
 schema_version = 1
 [hooks.rtk]
 kind = "recipe"
 recipe = "rtk"
 agents = ["claude"]
 "#;
-    std::fs::write(other_ws.path().join("skm.toml"), legacy_manifest).unwrap();
-    let conflict = env.skm(
-        other_ws.path(),
-        &["recipes", "enable", "rtk", "--local", "--no-sync", "--yes"],
-    );
-    assert_eq!(conflict.status.code(), Some(3));
-    let err = String::from_utf8_lossy(&conflict.stderr);
-    assert!(err.contains("legacy [hooks.rtk]"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(other_ws.path().join("skm.toml")).unwrap(),
-        legacy_manifest
-    );
-    let local = std::fs::read_to_string(other_ws.path().join("skm.local.toml")).unwrap_or_default();
-    assert!(!local.contains("[recipes.rtk]"), "{local}");
+    let shapes = [
+        (
+            "kind-recipe",
+            r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+agents = ["claude"]
+"#,
+            "agents = [\"claude\"]",
+        ),
+        (
+            "agents-only",
+            r#"
+schema_version = 1
+[hooks.rtk]
+agents = ["claude"]
+"#,
+            "agents = [\"claude\"]",
+        ),
+        (
+            "disabled",
+            r#"
+schema_version = 1
+[hooks.rtk]
+enabled = false
+"#,
+            "enabled = false",
+        ),
+    ];
+    for (label, local_manifest, expected) in shapes {
+        let ws = TempDir::new().unwrap();
+        init_git_workspace(ws.path());
+        assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+        std::fs::write(ws.path().join("skm.toml"), base_manifest).unwrap();
+        std::fs::write(ws.path().join("skm.local.toml"), local_manifest).unwrap();
+        let migrated = env.skm_with_env(
+            ws.path(),
+            &["recipes", "enable", "rtk", "--no-sync", "--yes"],
+            &[("PATH", &path_env)],
+        );
+        assert!(
+            migrated.status.success(),
+            "{label} stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&migrated.stdout),
+            String::from_utf8_lossy(&migrated.stderr)
+        );
+        for path in ["skm.toml", "skm.local.toml"] {
+            let manifest = std::fs::read_to_string(ws.path().join(path)).unwrap();
+            assert!(
+                manifest.contains("[recipes.rtk]"),
+                "{label} {path}: {manifest}"
+            );
+            assert!(
+                !manifest.contains("[hooks.rtk]"),
+                "{label} {path}: {manifest}"
+            );
+            assert!(!manifest.contains("[hooks]"), "{label} {path}: {manifest}");
+        }
+        let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
+        assert!(local.contains(expected), "{label}: {local}");
+        let list = env.skm_with_env(
+            ws.path(),
+            &["recipes", "list", "--json"],
+            &[("PATH", &path_env)],
+        );
+        assert!(
+            list.status.success(),
+            "{label} recipes list failed: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        if label == "disabled" {
+            let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 0, "{label}: {rows}");
+        }
+    }
 }
