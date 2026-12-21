@@ -1,0 +1,27 @@
+schema_version = 1
+id = "cline"
+name = "Cline"
+
+[detect]
+binaries = ["cline"]
+config_dirs = ["~/.cline"]
+env_home = "CLINE_DIR"
+
+[detect.app_paths]
+macos = []
+windows = []
+linux = []
+
+[skills]
+global_dir = "~/.cline/skills"
+project_dir = ".cline/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+[mcp]
+global_file = "~/.cline/data/settings/cline_mcp_settings.json"
+format = "json"
+root_key = "mcpServers"
+adapter = "standard_mcp"

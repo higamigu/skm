@@ -273,7 +273,7 @@ pub fn import_sync_resolutions(
             let Some(file) = agent.target_mcp_file(scope, workspace_root) else {
                 continue;
             };
-            let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
+            let root_key = agent.mcp_root_key_for_scope(scope).unwrap_or("mcpServers");
             let managed_key = encode_key_path(&[root_key, server.id.as_str()]);
             out.insert(
                 ConflictKey::entry(file, managed_key),
@@ -676,8 +676,10 @@ fn scan_mcp(
         let Some(format) = agent.mcp_format() else {
             continue;
         };
-        let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
-        let adapter = agent.mcp_adapter_name().unwrap_or("standard_mcp");
+        let root_key = agent.mcp_root_key_for_scope(scope).unwrap_or("mcpServers");
+        let adapter = agent
+            .mcp_adapter_name_for_scope(scope)
+            .unwrap_or("standard_mcp");
         let mut sources: Vec<(PathBuf, BTreeMap<String, JsonValue>, bool)> = Vec::new();
         if let Some(file) = agent.target_mcp_file(scope, workspace_root)
             && file.is_file()
@@ -2038,6 +2040,27 @@ mod tests {
             spec.headers.as_ref().unwrap().get("Authorization"),
             Some(&"Bearer ${TOKEN}".to_string())
         );
+
+        let zed = serde_json::json!({
+            "command": "npx",
+            "args": ["srv"],
+            "env": { "TOKEN": "${TOKEN}" }
+        });
+        assert!(parse_mcp_value("zed_mcp", &zed).is_ok());
+
+        let copilot = serde_json::json!({
+            "type": "local",
+            "command": "npx",
+            "args": ["srv"]
+        });
+        assert!(parse_mcp_value("copilot_mcp", &copilot).is_ok());
+
+        let vscode = serde_json::json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["srv"]
+        });
+        assert!(parse_mcp_value("vscode_mcp", &vscode).is_ok());
     }
     #[test]
     fn import_skips_hook_groups_that_would_duplicate_on_sync() {

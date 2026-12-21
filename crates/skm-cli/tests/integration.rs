@@ -156,7 +156,7 @@ fn end_to_end_git_add_sync_lock_offline_update_and_gc() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -314,7 +314,7 @@ fn conflict_safety_unmanaged_and_vendored_copy_drift() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -413,7 +413,7 @@ fn shared_root_deduplication_and_worktree_git_exclude() {
 schema_version = 1
 [agents.overrides]
 pinned = ["agy", "codex", "opencode"]
-ignored = ["claude", "cursor", "grok", "pi"]
+ignored = ["claude", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -486,7 +486,7 @@ fn presets_and_local_toml_overrides() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -580,7 +580,7 @@ fn registry_search_and_add_uses_static_catalog_references() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 
 [registries]
 enable_public = false
@@ -713,7 +713,7 @@ fn preset_add_locks_expands_local_override_and_tamper_check() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let repos = TempDir::new().unwrap();
@@ -884,7 +884,7 @@ fn preset_add_previews_expanded_skills_and_requires_yes_for_multiple_or_risky() 
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let repos = TempDir::new().unwrap();
@@ -971,7 +971,7 @@ fn preset_add_previews_and_gates_hooks_and_mcp_servers() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let repos = TempDir::new().unwrap();
@@ -1046,7 +1046,7 @@ fn preset_update_previews_and_gates_hooks_and_mcp_changes() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let repos = TempDir::new().unwrap();
@@ -1157,7 +1157,7 @@ fn preset_update_gates_locally_enabled_disabled_preset_entries() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let repos = TempDir::new().unwrap();
@@ -1271,7 +1271,7 @@ fn preset_update_check_and_update_picks_up_new_preset_revision() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let repos = TempDir::new().unwrap();
@@ -1430,7 +1430,7 @@ fn targeted_update_updates_only_requested_skill_and_rejects_unknown_id() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -1534,7 +1534,7 @@ fn mcp_and_hooks_cli_end_to_end_with_secret_hygiene_and_lossless_patching() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex", "opencode"]
-ignored = ["agy", "cursor", "grok", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -1686,7 +1686,7 @@ fn grok_build_syncs_skills_mcp_and_hooks_while_cursor_stays_legacy() {
 schema_version = 1
 [agents.overrides]
 pinned = ["grok"]
-ignored = ["agy", "claude", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "claude", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -1873,7 +1873,7 @@ fn relocated_config_homes_receive_global_skills_and_mcp() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "grok"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let claude_home = TempDir::new().unwrap();
@@ -1938,6 +1938,208 @@ TOKEN = "${{DEMO_TOKEN}}"
 }
 
 #[test]
+fn new_builtin_descriptors_sync_skills_and_mcp_to_their_standard_locations() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude-desktop", "cline", "copilot", "gemini", "roo", "windsurf", "zed"]
+ignored = ["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = "all"
+
+[mcp.demo]
+command = "npx"
+args = ["-y", "demo-mcp"]
+allow_missing_binary = true
+"#,
+    )
+    .unwrap();
+
+    let out = env.skm(ws.path(), &["sync"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for skill_dir in [
+        ".claude/skills/demo",
+        ".gemini/skills/demo",
+        ".windsurf/skills/demo",
+        ".github/skills/demo",
+        ".cline/skills/demo",
+        ".roo/skills/demo",
+        ".agents/skills/demo",
+    ] {
+        assert!(
+            ws.path().join(skill_dir).join("SKILL.md").is_file(),
+            "missing skill target {skill_dir}"
+        );
+    }
+
+    use skm_core::adapters::patcher::{ConfigFormat, read_config_key};
+    let json_root = |rel: &str, format: ConfigFormat, key: &str| -> serde_json::Value {
+        read_config_key(&ws.path().join(rel), format, key)
+            .unwrap()
+            .unwrap()
+    };
+    let gemini = json_root(".gemini/settings.json", ConfigFormat::Json, "mcpServers");
+    assert!(gemini["demo"].is_object(), "{gemini}");
+    let vscode = json_root(".vscode/mcp.json", ConfigFormat::Json, "servers");
+    assert!(vscode["demo"].is_object(), "{vscode}");
+    assert_eq!(vscode["demo"]["type"], "stdio");
+    let roo = json_root(".roo/mcp.json", ConfigFormat::Json, "mcpServers");
+    assert!(roo["demo"].is_object(), "{roo}");
+    let zed = json_root(".zed/settings.json", ConfigFormat::Jsonc, "context_servers");
+    assert!(zed["demo"].is_object(), "{zed}");
+    assert!(zed["demo"].get("type").is_none(), "{zed}");
+
+    // MCP targets that are global-only must not be invented in project scope.
+    assert!(!ws.path().join(".mcp.json").exists());
+    assert!(!ws.path().join(".windsurf/mcp_config.json").exists());
+    assert!(!ws.path().join(".cline/mcp.json").exists());
+
+    let agents = env.skm(ws.path(), &["agents", "--all", "--json"]);
+    assert!(agents.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&agents.stdout).unwrap();
+    let list = parsed.as_array().unwrap();
+    assert_eq!(list.len(), 14, "all built-in descriptors should be listed");
+    let find = |id: &str| list.iter().find(|a| a["descriptor"]["id"] == id).unwrap();
+    assert_eq!(find("claude")["descriptor"]["name"], "Claude Code");
+    assert_eq!(
+        find("claude-desktop")["descriptor"]["name"],
+        "Claude Desktop"
+    );
+    assert_eq!(find("copilot")["descriptor"]["name"], "VS Code / Copilot");
+    assert_eq!(find("gemini")["descriptor"]["name"], "Gemini CLI");
+    assert_eq!(find("windsurf")["descriptor"]["name"], "Windsurf");
+    assert_eq!(find("cline")["descriptor"]["name"], "Cline");
+    assert_eq!(find("roo")["descriptor"]["name"], "Roo Code");
+    assert_eq!(find("zed")["descriptor"]["name"], "Zed");
+}
+
+#[test]
+fn new_descriptor_env_homes_receive_global_skills_and_mcp() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["cline", "copilot", "gemini"]
+ignored = ["agy", "claude", "claude-desktop", "codex", "cursor", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let copilot_home = TempDir::new().unwrap();
+    let gemini_home = TempDir::new().unwrap();
+    let cline_home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    let skill_arg = toml_path(&skill_dir);
+    std::fs::write(
+        env.config_dir.join("skm.toml"),
+        format!(
+            r#"
+schema_version = 1
+[skills.demo]
+path = "{skill_arg}"
+link_mode = "snapshot"
+agents = "all"
+
+[mcp.demo]
+command = "npx"
+args = ["-y", "demo-mcp"]
+allow_missing_binary = true
+"#
+        ),
+    )
+    .unwrap();
+
+    let copilot_arg = toml_path(copilot_home.path());
+    let gemini_arg = toml_path(gemini_home.path());
+    let cline_arg = toml_path(cline_home.path());
+    let out = env.skm_with_env(
+        ws.path(),
+        &["sync", "--global"],
+        &[
+            ("COPILOT_HOME", &copilot_arg),
+            ("GEMINI_CLI_HOME", &gemini_arg),
+            ("CLINE_DIR", &cline_arg),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(copilot_home.path().join("skills/demo/SKILL.md").is_file());
+    assert!(
+        gemini_home
+            .path()
+            .join(".gemini/skills/demo/SKILL.md")
+            .is_file()
+    );
+    assert!(cline_home.path().join("skills/demo/SKILL.md").is_file());
+
+    let copilot_mcp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(copilot_home.path().join("mcp-config.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        copilot_mcp["mcpServers"]["demo"].is_object(),
+        "{copilot_mcp}"
+    );
+    assert_eq!(copilot_mcp["mcpServers"]["demo"]["type"], "local");
+    let gemini_mcp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemini_home.path().join(".gemini/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(gemini_mcp["mcpServers"]["demo"].is_object(), "{gemini_mcp}");
+    let cline_mcp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            cline_home
+                .path()
+                .join("data/settings/cline_mcp_settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cline_mcp["mcpServers"]["demo"].is_object(), "{cline_mcp}");
+
+    assert!(!env.home_dir.join(".copilot").exists());
+    assert!(!env.home_dir.join(".gemini").exists());
+    assert!(!env.home_dir.join(".cline").exists());
+}
+
+#[test]
 fn agy_global_deploys_managed_copy_while_other_agents_symlink() {
     let env = TestEnv::new();
     env.write_config(
@@ -1945,7 +2147,7 @@ fn agy_global_deploys_managed_copy_while_other_agents_symlink() {
 schema_version = 1
 [agents.overrides]
 pinned = ["agy", "claude"]
-ignored = ["codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -2007,7 +2209,7 @@ fn cli_ux_shortcuts_auto_adopt_init_multi_skill_and_mcp_hook_shorthands() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -2242,7 +2444,7 @@ fn init_writes_commented_manifest_notes_non_git_and_lists_agents() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     // Simulate TMPDIR living inside an enclosing Git checkout: GIT_CEILING_DIRECTORIES
@@ -2276,7 +2478,7 @@ ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
         r#"
 schema_version = 1
 [agents.overrides]
-ignored = ["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws2_parent = TempDir::new().unwrap();
@@ -2574,7 +2776,7 @@ fn friendly_errors_for_missing_local_path_bad_frontmatter_and_typo_ids() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -2640,7 +2842,7 @@ fn cross_scope_unknown_id_errors_hint_other_scope_for_skills_mcp_hooks_and_updat
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -2809,7 +3011,7 @@ fn add_and_status_warn_clearly_when_zero_agents_detected() {
         r#"
 schema_version = 1
 [agents.overrides]
-ignored = ["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -2870,7 +3072,7 @@ fn sync_with_agent_filter_excluding_active_agents_names_them() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -2903,7 +3105,7 @@ fn status_explains_legend_copies_undetected_columns_and_global_scope() {
 schema_version = 1
 [agents.overrides]
 pinned = ["agy", "claude"]
-ignored = ["cursor", "grok", "opencode", "pi"]
+ignored = ["claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let empty_bin = TempDir::new().unwrap();
@@ -3451,7 +3653,7 @@ fn generic_recipe_metadata_is_surfaced_in_recipes_and_hook_listings() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let recipes_dir = env.config_dir.join("recipes");
@@ -3541,7 +3743,7 @@ fn sync_installs_inline_recipe_with_yes_without_missing_recipe_lookup_failure() 
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -3577,7 +3779,7 @@ fn sync_prompts_before_running_newly_configured_recipe_install() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let fake_bin = TempDir::new().unwrap();
@@ -3633,7 +3835,7 @@ fn sync_reconfirms_when_recorded_recipe_install_command_or_binary_changes() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -3717,7 +3919,7 @@ fn sync_reconfirms_changed_legacy_and_per_agent_recipe_entries() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -3859,7 +4061,7 @@ fn rtk_recipe_runs_per_agent_install_uninstall_and_checks_status_output() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "opencode", "pi", "agy"]
-ignored = ["codex", "cursor", "grok"]
+ignored = ["claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -3997,7 +4199,7 @@ fn rtk_recipe_codex_install_omits_auto_patch_and_sets_status_message() {
 schema_version = 1
 [agents.overrides]
 pinned = ["codex"]
-ignored = ["agy", "claude", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let fake_bin = TempDir::new().unwrap();
@@ -4107,7 +4309,7 @@ fn recipe_hooks_list_marks_agents_outside_supported_agents_as_unsupported_driver
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "opencode", "pi"]
-ignored = ["agy", "codex", "cursor", "grok"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "roo", "windsurf", "zed"]
 "#,
     );
     let recipes_dir = env.config_dir.join("recipes");
@@ -4182,7 +4384,7 @@ fn rtk_doctor_passes_when_only_unmarked_agents_agy_and_pi_are_installed() {
 schema_version = 1
 [agents.overrides]
 pinned = ["agy", "pi"]
-ignored = ["claude", "codex", "cursor", "grok", "opencode"]
+ignored = ["claude", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -4232,7 +4434,7 @@ fn rtk_legacy_single_key_ledger_passes_doctor_and_migrates_without_uninstall() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "opencode"]
-ignored = ["agy", "codex", "cursor", "grok", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let fake_bin = TempDir::new().unwrap();
@@ -4438,7 +4640,7 @@ fn recipe_reports_tool_version_and_checks_status_per_scope() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let recipes_dir = env.config_dir.join("recipes");
@@ -4582,7 +4784,7 @@ fn cli_add_with_agent_and_enable_disable_toggle_targets() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "opencode"]
-ignored = ["agy", "codex", "cursor", "grok", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -4667,7 +4869,7 @@ fn cli_show_info_and_edit_inspect_skill_contents() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "opencode"]
-ignored = ["agy", "codex", "cursor", "grok", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -4899,7 +5101,7 @@ fn cli_add_flags_risky_skills_bulk_all_and_bare_public_registry_ids() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -5066,7 +5268,7 @@ ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [registries]
 enable_public = true
 [[registries.sources]]
@@ -5148,7 +5350,7 @@ fn cli_update_check_diff_and_risky_update_gate() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -5261,7 +5463,7 @@ fn init_preview_selective_skill_empty_and_explicit_from_existing() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
 
@@ -5381,7 +5583,7 @@ fn write_commands_warn_before_silently_writing_global_in_uninitialized_project()
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -5450,7 +5652,7 @@ fn mcp_add_validates_urls_and_missing_commands_with_override() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -5729,7 +5931,7 @@ fn mcp_test_reports_unhealthy_and_reachable_servers_with_exit_codes() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -5946,7 +6148,7 @@ fn mcp_status_invalidates_stale_cache_and_refresh_retests() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -6099,7 +6301,7 @@ fn add_rejects_local_skill_with_escaping_nested_symlink() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -6134,7 +6336,7 @@ fn add_prints_agent_specific_onboarding_next_steps() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -6204,7 +6406,7 @@ fn import_discovers_existing_global_skills_mcp_and_hooks_with_preview_and_apply(
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let skill_dir = env.home_dir.join(".claude/skills/old-skill");
@@ -6344,7 +6546,7 @@ fn status_and_show_surface_recorded_author_and_locked_commit_provenance() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();
@@ -6405,7 +6607,7 @@ fn project_import_scans_symlinked_skills_claude_project_mcp_and_settings_local_h
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
     );
     let ws = TempDir::new().unwrap();

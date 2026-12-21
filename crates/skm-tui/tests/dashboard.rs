@@ -59,7 +59,22 @@ impl TuiEnv {
     }
 
     fn all_ignored_except(pinned: &[&str]) -> Self {
-        let all = ["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"];
+        let all = [
+            "agy",
+            "claude",
+            "claude-desktop",
+            "cline",
+            "codex",
+            "copilot",
+            "cursor",
+            "gemini",
+            "grok",
+            "opencode",
+            "pi",
+            "roo",
+            "windsurf",
+            "zed",
+        ];
         let ignored: Vec<&str> = all
             .iter()
             .filter(|id| !pinned.contains(id))
@@ -1049,7 +1064,7 @@ async fn tui_auto_checks_updates_and_surfaces_status_without_blocking() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [tui]
 auto_check_updates = true
 "#,
@@ -1221,7 +1236,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 
 [registries]
 enable_public = false
@@ -1343,7 +1358,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 
 [registries]
 enable_public = false
@@ -1436,7 +1451,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [registries]
 enable_public = false
 [[registries.sources]]
@@ -1582,7 +1597,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [registries]
 enable_public = true
 [[registries.sources]]
@@ -1692,7 +1707,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [registries]
 enable_public = false
 [[registries.sources]]
@@ -2194,7 +2209,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 
 [registries]
 enable_public = false
@@ -2700,7 +2715,7 @@ async fn discover_click_maps_scrolled_rows_to_real_result_indices() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [tui]
 auto_check_updates = false
 preview_pane = false
@@ -3086,7 +3101,7 @@ async fn ascii_glyphs_monochrome_and_preview_labels_support_accessibility() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 [tui]
 auto_check_updates = false
 ascii_glyphs = true
@@ -3787,7 +3802,7 @@ async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncat
         "scope truncated at 80x24: {top_bar:?}"
     );
     assert!(
-        top_bar.contains("1 syncing · 6 not synced"),
+        top_bar.contains("1 syncing · 13 not synced"),
         "agent summary truncated mid-phrase at 80x24: {top_bar:?}"
     );
     assert!(
@@ -3900,6 +3915,27 @@ async fn narrow_agents_tab_keeps_builtin_names_and_statuses_whole() {
     assert!(
         agy_row.contains("Google Antigravity Pinned "),
         "built-in name and status should not be cut at 60 cols:\n{screen}"
+    );
+}
+
+#[tokio::test]
+async fn narrow_agents_tab_shows_long_builtin_id_and_desktop_name_whole() {
+    let env = TuiEnv::all_ignored_except(&["claude-desktop"]);
+    env.write_manifest("schema_version = 1\n");
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.tab, Tab::Agents);
+    let screen = render_text(&app, 60, 24);
+    let row = screen
+        .lines()
+        .find(|line| line.starts_with("│claude-desktop "))
+        .unwrap_or_else(|| panic!("claude-desktop row missing:\n{screen}"));
+    assert!(
+        row.contains("Claude Desktop") && row.contains("Pinned"),
+        "long built-in id/name should not be cut at 60 cols:\n{screen}"
     );
 }
 

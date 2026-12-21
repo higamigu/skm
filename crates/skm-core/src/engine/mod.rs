@@ -640,7 +640,18 @@ fn detect_uninitialized_project_dir_in(
         "pom.xml",
         "Gemfile",
     ];
-    const AGENT_MARKERS: &[&str] = &[".claude", ".cursor", ".codex", ".grok", ".agents"];
+    const AGENT_MARKERS: &[&str] = &[
+        ".claude",
+        ".cursor",
+        ".codex",
+        ".grok",
+        ".gemini",
+        ".windsurf",
+        ".cline",
+        ".roo",
+        ".zed",
+        ".agents",
+    ];
     if PROJECT_MARKERS
         .iter()
         .chain(AGENT_MARKERS.iter())
@@ -2305,8 +2316,10 @@ impl Engine {
                     continue;
                 };
                 let format = agent.mcp_format().unwrap_or(ConfigFormat::Json);
-                let root_key = agent.mcp_root_key().unwrap_or("mcpServers");
-                let adapter_name = agent.mcp_adapter_name().unwrap_or("standard_mcp");
+                let root_key = agent.mcp_root_key_for_scope(scope).unwrap_or("mcpServers");
+                let adapter_name = agent
+                    .mcp_adapter_name_for_scope(scope)
+                    .unwrap_or("standard_mcp");
                 let managed_key = encode_key_path(&[root_key, mcp_id]);
 
                 if !desired_for_agent {
@@ -4442,17 +4455,28 @@ impl Engine {
             let Some(mkey) = &entry.managed_key else {
                 continue;
             };
-            let format = match entry.target_path.extension().and_then(|e| e.to_str()) {
-                Some("toml") => ConfigFormat::Toml,
-                Some("jsonc") => ConfigFormat::Jsonc,
-                _ => {
-                    if entry.agent_ids.iter().any(|id| id == "opencode") {
-                        ConfigFormat::Jsonc
-                    } else {
-                        ConfigFormat::Json
+            let descriptor_format = entry.agent_ids.iter().find_map(|id| {
+                all_agents
+                    .iter()
+                    .find(|a| a.id() == id)
+                    .and_then(|a| match entry.artifact_kind {
+                        ArtifactKind::Mcp => a.mcp_format(),
+                        _ => None,
+                    })
+            });
+            let format = descriptor_format.unwrap_or_else(|| {
+                match entry.target_path.extension().and_then(|e| e.to_str()) {
+                    Some("toml") => ConfigFormat::Toml,
+                    Some("jsonc") => ConfigFormat::Jsonc,
+                    _ => {
+                        if entry.agent_ids.iter().any(|id| id == "opencode") {
+                            ConfigFormat::Jsonc
+                        } else {
+                            ConfigFormat::Json
+                        }
                     }
                 }
-            };
+            });
             if entry.artifact_kind == ArtifactKind::Mcp {
                 match read_config_key(&entry.target_path, format, mkey) {
                     Ok(None) => diagnostics.push(Diagnostic {
@@ -4630,6 +4654,21 @@ impl Engine {
         let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
         let mut invalid_skill_ids: BTreeSet<String> = BTreeSet::new();
         for agent in &agents {
+            // Descriptors that share a skills folder (e.g. Claude Code and Claude Desktop)
+            // must not attribute a discovered skill to an ignored duplicate when another
+            // non-ignored descriptor owns the same folder.
+            let shared_with_active = agent.state == AgentState::Ignored
+                && agents.iter().any(|other| {
+                    other.state != AgentState::Ignored
+                        && (other.descriptor.skills.project_dir
+                            == agent.descriptor.skills.project_dir
+                            || (other.descriptor.skills.shared_project_dir.is_some()
+                                && other.descriptor.skills.shared_project_dir
+                                    == agent.descriptor.skills.shared_project_dir))
+                });
+            if shared_with_active {
+                continue;
+            }
             let mut candidate_dirs =
                 vec![workspace_root.join(&agent.descriptor.skills.project_dir)];
             if let Some(shared) = &agent.descriptor.skills.shared_project_dir {
@@ -7776,7 +7815,7 @@ mod tests {
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"codex\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"codex\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         (tmp, paths)
@@ -8200,7 +8239,7 @@ agents = ["claude"]
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "grok", "opencode", "pi"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
 "#,
         )
         .unwrap();
@@ -9017,7 +9056,7 @@ agents = ["claude"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"grok\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let engine = Engine::open(paths.clone()).unwrap();
@@ -9117,7 +9156,7 @@ agents = "all"
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let engine = Engine::open(paths.clone()).unwrap();
@@ -10283,7 +10322,7 @@ agents = ["claude"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
 
@@ -11757,7 +11796,7 @@ skill_name = "demo"
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -11935,7 +11974,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"cursor\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"codex\", \"grok\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"cursor\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"claude-desktop\", \"cline\", \"codex\", \"copilot\", \"gemini\", \"grok\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -11962,7 +12001,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -12020,7 +12059,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12116,7 +12155,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12178,7 +12217,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"codex\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"codex\"]\nignored = [\"agy\", \"claude\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12214,7 +12253,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"pi\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"grok\", \"opencode\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"pi\"]\nignored = [\"agy\", \"claude\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12247,7 +12286,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[deploy]\ndefault_strategy = \"copy\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[deploy]\ndefault_strategy = \"copy\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12371,7 +12410,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12449,7 +12488,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12481,7 +12520,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");

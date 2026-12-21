@@ -55,11 +55,18 @@ skm/
 ├── agents/                     # Embedded built-in agent TOML descriptors
 │   ├── agy.toml
 │   ├── claude.toml
+│   ├── claude-desktop.toml
+│   ├── cline.toml
 │   ├── codex.toml
+│   ├── copilot.toml
 │   ├── cursor.toml
+│   ├── gemini.toml
 │   ├── grok.toml
 │   ├── opencode.toml
-│   └── pi.toml
+│   ├── pi.toml
+│   ├── roo.toml
+│   ├── windsurf.toml
+│   └── zed.toml
 └── crates/
     ├── skm-core/               # Pure domain logic, I/O traits, and engine
     │   └── src/
@@ -322,17 +329,26 @@ global_plugins_dir = "~/.gemini/config/plugins"
 project_plugins_dir = ".agents/plugins"
 ```
 
+> **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `copilot_mcp`, and `vscode_mcp`. Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
+
 ### Built-In v1 Agent Matrix
 
 | ID | Agent | Detect Probes (Summary) | Global Skills Dir | Private Project Dir | Shared Project Dir |
 |---|---|---|---|---|---|
-| `agy` | Google Antigravity | `agy` bin, `~/.gemini/config`, OS app | `~/.gemini/config/skills` | — (`shared_root_only = true`) | `.agents/skills` |
-| `claude` | Claude Code | `claude` bin, `~/.claude` | `~/.claude/skills` | `.claude/skills` | — |
-| `opencode` | OpenCode | `opencode` bin, `~/.config/opencode` | `~/.config/opencode/skills` | `.opencode/skills` | `.agents/skills` (optional) |
-| `cursor` | Cursor (legacy) | `cursor` bin, `~/.cursor`, OS app | `~/.cursor/skills` | `.cursor/skills` | — |
+| `agy` | Google Antigravity | `agy` bin, `$AGY_HOME` / `~/.gemini/config`, OS app | `~/.gemini/config/skills` | — (`shared_root_only = true`) | `.agents/skills` |
+| `claude` | Claude Code | `claude` bin, `$CLAUDE_CONFIG_DIR` / `~/.claude` | `~/.claude/skills` | `.claude/skills` | — |
+| `claude-desktop` | Claude Desktop | OS app/config dirs (`~/Library/Application Support/Claude`, `%APPDATA%\Claude`, `~/.config/Claude`) | `~/.claude/skills` | `.claude/skills` | — |
+| `cline` | Cline | `cline` bin, `$CLINE_DIR` / `~/.cline` | `~/.cline/skills` | `.cline/skills` | `.agents/skills` (optional) |
 | `codex` | Codex CLI | `codex` bin, `$CODEX_HOME` / `~/.codex` | `~/.codex/skills` | `.codex/skills` | `.agents/skills` (optional) |
+| `copilot` | VS Code / Copilot | `copilot` bin, `$COPILOT_HOME` / `~/.copilot`, VS Code app | `~/.copilot/skills` | `.github/skills` | `.agents/skills` (optional) |
+| `cursor` | Cursor (legacy) | `cursor` bin, `~/.cursor`, OS app | `~/.cursor/skills` | `.cursor/skills` | — |
+| `gemini` | Gemini CLI | `gemini` bin, `$GEMINI_CLI_HOME/.gemini` / `~/.gemini` | `~/.gemini/skills` | `.gemini/skills` | `.agents/skills` (optional) |
 | `grok` | Grok Build | `grok` bin, `$GROK_HOME` / `~/.grok` | `~/.grok/skills` | `.grok/skills` | `.agents/skills` (optional) |
+| `opencode` | OpenCode | `opencode` bin, `~/.config/opencode` | `~/.config/opencode/skills` | `.opencode/skills` | `.agents/skills` (optional) |
 | `pi` | Pi | `pi` bin, `~/.pi/agent` | `~/.pi/agent/skills` | `.pi/skills` | `.agents/skills` (optional) |
+| `roo` | Roo Code | `~/.roo`, VS Code global MCP storage | `~/.roo/skills` | `.roo/skills` | `.agents/skills` (optional) |
+| `windsurf` | Windsurf | `windsurf` bin, `~/.codeium/windsurf`, OS app | `~/.codeium/windsurf/skills` | `.windsurf/skills` | — |
+| `zed` | Zed | `zed`/`zeditor` bin, `~/.config/zed` / `%APPDATA%\Zed`, OS app | `~/.agents/skills` | — (`shared_root_only = true`) | `.agents/skills` |
 
 ### Auto-Detection Engine & State Machine
 
@@ -431,7 +447,7 @@ When `deploy.default_strategy = "auto"`:
 
 ### Shared-Root vs. Isolated Linking
 * **Isolated mode (default):** Agents with a private `project_dir` link into their private directory (`.claude/skills/<id>`, `.opencode/skills/<id>`, `.codex/skills/<id>`). Agents with `shared_root_only = true` (e.g., `agy`) always link into their `shared_project_dir` (`.agents/skills/<id>`).
-* **Shared-root mode (`link_mode = "shared_root"`):** All agents declaring a `shared_project_dir` share a single materialized target under `.agents/skills/<id>`, tracked with all active `agent_ids` in `state.json`. Non-shared agents (`claude`, `cursor`) link into their private paths.
+* **Shared-root mode (`link_mode = "shared_root"`):** All agents declaring a `shared_project_dir` share a single materialized target under `.agents/skills/<id>`, tracked with all active `agent_ids` in `state.json`. Non-shared agents (`claude`, `claude-desktop`, `cursor` legacy, `windsurf`) link into their private paths.
 * **Shared-root visibility & duplicate guard:**
   * Because agents that scan `.agents/skills` (e.g., `codex`, `opencode`, `pi`) automatically discover skills placed there for `agy`, the TUI matrix renders an explicit shared-root indicator (`⫘` / dimmed inherited glyph) when a skill is materialized in `.agents/skills`, preventing misleading "off" states.
   * `skm doctor` detects when the same skill exists in both `.agents/skills/<id>` and an agent's private directory (e.g., `.codex/skills/<id>`) and flags duplicate-discovery warnings.
@@ -571,7 +587,7 @@ Because coding agents use incompatible hook runtimes (JSON stdio hooks, TypeScri
    * Recipe TOML defines `binary`, `min_version`, `install_cmd` (e.g., `rtk init --global`), `status_cmd` (`rtk init --show`), and `uninstall_cmd`.
    * `skm` detects binary presence, runs health checks in `skm doctor`, surfaces toggle state in the Hooks tab, and invokes install/uninstall through the `SyncPlan` modal without duplicating `rtk`'s per-agent JSON/TS plumbing.
 2. **Declarative Native Command Hooks:**
-   * For simple custom lifecycle hooks (e.g., `pre_tool_use` shell checks), translates a minimal portable spec into target JSON/TOML entries for agents whose `[hooks].driver` declares compatibility (`claude`, `codex`, `cursor`, `agy`), while emitting a clear `UnsupportedDriver` notice for plugin-only runtimes (`opencode`, `pi`) rather than failing silently.
+   * For simple custom lifecycle hooks (e.g., `pre_tool_use` shell checks), translates a minimal portable spec into target JSON/TOML entries for agents whose `[hooks].driver` declares compatibility (`claude`, `codex`, `cursor` legacy, `grok`, `agy`), while emitting a clear `UnsupportedDriver` notice for plugin-only runtimes (`opencode`, `pi`) rather than failing silently.
 
 ---
 
