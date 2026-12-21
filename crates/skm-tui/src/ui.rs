@@ -28,6 +28,8 @@ pub enum HitAction {
     McpCell(usize, usize),
     HookRow(usize),
     HookCell(usize, usize),
+    RecipeRow(usize),
+    RecipeCell(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -280,6 +282,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         Tab::Doctor => render_doctor_tab(frame, app, chunks[2]),
         Tab::Mcp => render_mcp_tab(frame, app, chunks[2]),
         Tab::Hooks => render_hooks_tab(frame, app, chunks[2]),
+        Tab::Recipes => render_recipes_tab(frame, app, chunks[2]),
     }
     render_footer(frame, app, chunks[3]);
 
@@ -604,6 +607,7 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
                 Tab::Doctor => ("4", "Doctor", "Doc"),
                 Tab::Mcp => ("5", "MCP", "MCP"),
                 Tab::Hooks => ("6", "Hooks", "Hook"),
+                Tab::Recipes => ("7", "Recipes", "Rcp"),
             };
             let full = match tab {
                 Tab::Matrix if update_count > 0 => format!("{full_base} ↑{update_count}"),
@@ -620,14 +624,16 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
 
     let build_spans = |mode: u8| -> (Vec<Span<'static>>, usize, Vec<(usize, usize, Tab)>) {
-        let sep = if mode == 0 { "  " } else { " " };
+        let sep = if mode <= 1 { "  " } else { " " };
         let mut spans = Vec::new();
         let mut total_width = 0usize;
         let mut ranges = Vec::new();
         for (idx, (tab, num, full, short)) in tab_specs.iter().enumerate() {
             let text = match mode {
-                0 | 1 => format!(" {num}: {full} "),
-                2 => format!("{num}:{full}"),
+                0 => format!(" {num}: {full} "),
+                1 => format!("{num}: {full}"),
+                2 => format!("{num}: {full}"),
+                3 => format!("{num}:{full}"),
                 _ => format!("{num}:{short}"),
             };
             let active = app.tab == *tab;
@@ -656,7 +662,7 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
     let avail = area.width as usize;
     let mut chosen_spans = Vec::new();
     let mut chosen_ranges = Vec::new();
-    for mode in 0..=3 {
+    for mode in 0..=4 {
         let (spans, width, ranges) = build_spans(mode);
         chosen_spans = spans;
         chosen_ranges = ranges;
@@ -2556,23 +2562,60 @@ fn render_mcp_preview(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// Hooks tab (6: Hooks — 2-pane layout: Hooks x Agents | Details)
+// Hooks (6) and Recipes (7) tabs — 2-pane layout: Items x Agents | Details
 // ---------------------------------------------------------------------------
 
 fn render_hooks_tab(frame: &mut Frame, app: &App, area: Rect) {
+    render_hook_like_tab(frame, app, area, false);
+}
+
+fn render_recipes_tab(frame: &mut Frame, app: &App, area: Rect) {
+    render_hook_like_tab(frame, app, area, true);
+}
+
+fn render_hook_like_tab(frame: &mut Frame, app: &App, area: Rect, recipes_tab: bool) {
     let split = split_with_preview(area, app.preview_visible);
-    render_hooks_grid(frame, app, split.grid);
+    render_hook_like_grid(frame, app, split.grid, recipes_tab);
     if let Some(p_area) = split.preview {
-        render_hooks_preview(frame, app, p_area);
+        let (item, selected_agent) = if recipes_tab {
+            (app.selected_recipe_item(), app.selected_recipe_agent)
+        } else {
+            (app.selected_hook_item(), app.selected_hook_agent)
+        };
+        let title = if recipes_tab {
+            "Recipe Details (p)"
+        } else {
+            "Hook Details (p)"
+        };
+        render_hook_like_preview(frame, app, p_area, item, selected_agent, title);
     }
     if let Some(hint_area) = split.hidden_hint {
         render_preview_hidden_hint(frame, hint_area);
     }
 }
 
-fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
-    let items_data = app.hook_items();
-    let block = Block::bordered().title(format!(" Hooks & Recipes ({}) ", items_data.len()));
+fn render_hook_like_grid(frame: &mut Frame, app: &App, area: Rect, recipes_tab: bool) {
+    let items_data = if recipes_tab {
+        app.recipe_items()
+    } else {
+        app.hook_items()
+    };
+    let selected_row = if recipes_tab {
+        app.selected_recipe
+    } else {
+        app.selected_hook
+    };
+    let selected_agent_col = if recipes_tab {
+        app.selected_recipe_agent
+    } else {
+        app.selected_hook_agent
+    };
+    let title = if recipes_tab {
+        format!(" Recipes & Integrations ({}) ", items_data.len())
+    } else {
+        format!(" Hooks ({}) ", items_data.len())
+    };
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {
@@ -2580,11 +2623,13 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     if items_data.is_empty() {
+        let empty_text = if recipes_tab {
+            "No recipes or integrations configured.\nRun `skm recipes enable <id>` to add one."
+        } else {
+            "No native command hooks configured.\nPress + (or n) to add a native command hook here."
+        };
         frame.render_widget(
-            Paragraph::new(
-                "No hooks or recipes configured.\nPress + (or n) to add a native command hook here.",
-            )
-                .style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(empty_text).style(Style::default().fg(Color::DarkGray)),
             chunks[0],
         );
         return;
@@ -2595,10 +2640,14 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let mut header_cells = vec![ratatui::widgets::Cell::from("Hook / Recipe")];
+    let mut header_cells = vec![ratatui::widgets::Cell::from(if recipes_tab {
+        "Recipe / Integration"
+    } else {
+        "Hook"
+    })];
     let mut label_widths: Vec<u16> = Vec::new();
     for (col_idx, agent) in visible.iter().enumerate() {
-        let focus_mod = if col_idx == app.selected_hook_agent {
+        let focus_mod = if col_idx == selected_agent_col {
             Modifier::UNDERLINED
         } else {
             Modifier::empty()
@@ -2634,10 +2683,16 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                 ];
                 match row.kind {
                     HookKind::Recipe => {
-                        name_spans.push(Span::styled(
-                            "[recipe]",
-                            Style::default().fg(Color::Magenta),
-                        ));
+                        let kind = skm_core::recipes::recipe_kind_label(
+                            row.recipe_category.as_deref(),
+                            &row.recipe_provides,
+                        );
+                        let badge = if matches!(kind.as_str(), "hook" | "hook recipe") {
+                            "[recipe]".to_string()
+                        } else {
+                            format!("[{}]", skm_core::registry::sanitize_remote_text(&kind))
+                        };
+                        name_spans.push(Span::styled(badge, Style::default().fg(Color::Magenta)));
                         if !row.binary_found {
                             name_spans.push(Span::styled(" !bin", Style::default().fg(Color::Red)));
                         }
@@ -2677,7 +2732,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                         HookCellGlyph::UnsupportedDriver => Style::default().fg(Color::Yellow),
                         HookCellGlyph::Off => Style::default().fg(Color::DarkGray),
                     };
-                    if idx == app.selected_hook && col_idx == app.selected_hook_agent {
+                    if idx == selected_row && col_idx == selected_agent_col {
                         style = style.add_modifier(Modifier::REVERSED);
                     }
                     cells.push(ratatui::widgets::Cell::from(
@@ -2689,7 +2744,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                     ));
                 }
                 let mut r = Row::new(cells);
-                if idx == app.selected_hook {
+                if idx == selected_row {
                     r = r.style(Style::default().bg(Color::DarkGray));
                 }
                 r
@@ -2698,13 +2753,19 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                 recipe,
                 staged_uninstall,
             } => {
+                let kind = recipe.descriptor.kind_label();
+                let badge = if matches!(kind.as_str(), "hook" | "hook recipe") {
+                    "[recipe]".to_string()
+                } else {
+                    format!("[{}]", skm_core::registry::sanitize_remote_text(&kind))
+                };
                 let mut name_spans = vec![
                     Span::styled(
                         recipe.descriptor.id.clone(),
                         Style::default().fg(Color::Gray),
                     ),
                     Span::raw(" "),
-                    Span::styled("[recipe]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(badge, Style::default().fg(Color::DarkGray)),
                 ];
                 if *staged_uninstall {
                     name_spans.push(Span::styled(
@@ -2730,7 +2791,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                         (if app.ascii_glyphs { "-" } else { "○" }, Color::DarkGray)
                     };
                     let mut style = Style::default().fg(color);
-                    if idx == app.selected_hook && col_idx == app.selected_hook_agent {
+                    if idx == selected_row && col_idx == selected_agent_col {
                         style = style.add_modifier(Modifier::REVERSED);
                     }
                     cells.push(ratatui::widgets::Cell::from(
@@ -2738,7 +2799,7 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                     ));
                 }
                 let mut r = Row::new(cells);
-                if idx == app.selected_hook {
+                if idx == selected_row {
                     r = r.style(Style::default().bg(Color::DarkGray));
                 }
                 r
@@ -2767,7 +2828,11 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                     width: chunks[0].width,
                     height: 1,
                 },
-                HitAction::HookRow(idx),
+                if recipes_tab {
+                    HitAction::RecipeRow(idx)
+                } else {
+                    HitAction::HookRow(idx)
+                },
             );
             for (col_idx, (col_x, col_w)) in hook_cols.iter().enumerate() {
                 record_hit(
@@ -2778,7 +2843,11 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
                         width: *col_w,
                         height: 1,
                     },
-                    HitAction::HookCell(idx, col_idx),
+                    if recipes_tab {
+                        HitAction::RecipeCell(idx, col_idx)
+                    } else {
+                        HitAction::HookCell(idx, col_idx)
+                    },
                 );
             }
         }
@@ -2809,16 +2878,23 @@ fn render_hooks_grid(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
+fn render_hook_like_preview(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    item: Option<HookListItem>,
+    selected_agent: usize,
+    title: &'static str,
+) {
     use skm_core::registry::sanitize_remote_text;
-    let Some(item) = app.selected_hook_item() else {
+    let Some(item) = item else {
         render_scrollable_preview(
             frame,
             app,
             area,
-            "Hook Details (p)",
+            title,
             vec![Line::from(Span::styled(
-                "No hook or recipe selected.",
+                "No item selected.",
                 Style::default().fg(Color::DarkGray),
             ))],
         );
@@ -2937,7 +3013,7 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                     }),
                 ),
             ]));
-            if let Some(agent) = app.visible_agents().get(app.selected_hook_agent) {
+            if let Some(agent) = app.visible_agents().get(selected_agent) {
                 let base = row
                     .cells
                     .get(agent.id())
@@ -3045,7 +3121,7 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
                     if let Some(cmd) = &row.command {
                         lines.push(Line::from(format!("command: {cmd}")));
                     }
-                    if let Some(agent) = app.visible_agents().get(app.selected_hook_agent) {
+                    if let Some(agent) = app.visible_agents().get(selected_agent) {
                         lines.push(Line::from(Span::styled(
                             format!("── Agent: {} ──", agent.id()),
                             Style::default().fg(Color::DarkGray),
@@ -3069,7 +3145,7 @@ fn render_hooks_preview(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    render_scrollable_preview(frame, app, area, "Hook Details (p)", lines);
+    render_scrollable_preview(frame, app, area, title, lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -3110,7 +3186,7 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
                 "Enter add",
                 "Ctrl+p preview",
                 "Ctrl+u source",
-                "Tab/Alt+1-6 tabs",
+                "Tab/Alt+1-7 tabs",
             ],
             &["Esc back"],
         ),
@@ -3143,8 +3219,18 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
         Tab::Hooks => (
             &[
                 "+ add hook",
-                "Space toggle/enable",
+                "Space toggle",
                 "a all",
+                "d remove",
+                "u undo",
+                "s diff",
+                "m mode",
+            ],
+            &["? help", "q quit"],
+        ),
+        Tab::Recipes => (
+            &[
+                "Space enable/remove",
                 "d remove",
                 "u undo",
                 "s diff",
@@ -3314,7 +3400,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
         section("Global"),
         Line::from(
-            "  1-6 / Alt+1-6      Switch tabs (use Alt+1-6 or Tab while typing in Discover)",
+            "  1-7 / Alt+1-7      Switch tabs (use Alt+1-7 or Tab while typing in Discover)",
         ),
         Line::from("  Tab / Shift+Tab    Cycle tabs forward / backward"),
         Line::from("  g                  Toggle Global vs Project scope (or initialize project)"),
@@ -3365,15 +3451,18 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
             "  Doctor: j/k / f / i  Move diagnostics / repair safe / import existing agent configs",
         ),
         Line::from(""),
-        section("MCP (5) & Hooks (6)"),
+        section("MCP (5), Hooks (6) & Recipes (7)"),
         Line::from("  MCP: h/j/k/l       Navigate MCP servers and agent columns"),
         Line::from("  MCP: Space / a     Toggle server for focused agent / all MCP agents"),
         Line::from("  MCP: + / n         Open the Add MCP Server form"),
         Line::from("  MCP: d / Enter,p   Remove focused MCP server / toggle preview"),
-        Line::from("  Hooks: h/j/k/l     Navigate hooks/recipes and agent columns"),
-        Line::from("  Hooks: Space / a   Toggle hook for agent (or enable recipe) / all agents"),
+        Line::from("  Hooks: h/j/k/l     Navigate native command hooks and agent columns"),
+        Line::from("  Hooks: Space / a   Toggle hook for agent / all agents"),
         Line::from("  Hooks: + / n       Open the Add Native Command Hook form"),
-        Line::from("  Hooks: d / Enter,p Remove or uninstall hook / toggle preview"),
+        Line::from("  Hooks: d / Enter,p Remove hook / toggle preview"),
+        Line::from("  Recipes: h/j/k/l   Navigate recipes/integrations and agent columns"),
+        Line::from("  Recipes: Space / d Enable an available recipe or remove/uninstall it"),
+        Line::from("  Recipes: Enter,p   Toggle recipe preview"),
         Line::from(""),
         section("Diff & Apply / Conflicts"),
         Line::from("  j/k or arrows      Select planned operation or conflict"),
@@ -5587,7 +5676,14 @@ mod tests {
     #[test]
     fn footer_hints_fit_width_and_keep_help_indicator() {
         for width in [20, 35, 50, 68, 120] {
-            for tab in [Tab::Matrix, Tab::Agents, Tab::Doctor, Tab::Mcp, Tab::Hooks] {
+            for tab in [
+                Tab::Matrix,
+                Tab::Agents,
+                Tab::Doctor,
+                Tab::Mcp,
+                Tab::Hooks,
+                Tab::Recipes,
+            ] {
                 let hints = format_footer_hints(tab, false, width);
                 assert!(
                     display_width(&hints) <= width,

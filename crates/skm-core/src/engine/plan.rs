@@ -139,6 +139,10 @@ pub enum ConflictReason {
     },
 }
 
+fn default_hook_artifact_kind() -> ArtifactKind {
+    ArtifactKind::Hook
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecipeAction {
@@ -222,6 +226,8 @@ pub enum SyncOp {
         managed_entries: Vec<ManagedConfigRecord>,
     },
     RunHookRecipe {
+        #[serde(default = "default_hook_artifact_kind")]
+        artifact_kind: ArtifactKind,
         hook_id: String,
         recipe_id: String,
         action: RecipeAction,

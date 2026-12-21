@@ -351,6 +351,48 @@ impl HookSpec {
     }
 }
 
+/// First-class external recipe/integration entry stored under `[recipes.<id>]`.
+///
+/// Legacy entries using `[hooks.<id>] kind = "recipe"` remain supported through
+/// [`HookSpec`] and keep their historical `hook` ledger kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RecipeSpec {
+    #[serde(default)]
+    pub recipe: Option<String>,
+    #[serde(default)]
+    pub binary: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub install_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub uninstall_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub status_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub agents: Option<AgentSelection>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl RecipeSpec {
+    /// Lossless view used by the shared recipe resolver and planner.
+    pub fn to_hook_spec(&self) -> HookSpec {
+        HookSpec {
+            kind: Some(HookKind::Recipe),
+            recipe: self.recipe.clone(),
+            binary: self.binary.clone(),
+            min_version: self.min_version.clone(),
+            install_cmd: self.install_cmd.clone(),
+            uninstall_cmd: self.uninstall_cmd.clone(),
+            status_cmd: self.status_cmd.clone(),
+            agents: self.agents.clone(),
+            enabled: self.enabled,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default = "default_schema_version")]
@@ -365,6 +407,8 @@ pub struct Manifest {
     pub mcp: BTreeMap<String, McpServerSpec>,
     #[serde(default)]
     pub hooks: BTreeMap<String, HookSpec>,
+    #[serde(default)]
+    pub recipes: BTreeMap<String, RecipeSpec>,
 }
 
 impl Default for Manifest {
@@ -376,6 +420,7 @@ impl Default for Manifest {
             skills: BTreeMap::new(),
             mcp: BTreeMap::new(),
             hooks: BTreeMap::new(),
+            recipes: BTreeMap::new(),
         }
     }
 }
@@ -443,6 +488,16 @@ pub struct ResolvedHookEntry {
     pub command_origins: HookCommandOrigins,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedRecipeEntry {
+    pub id: String,
+    pub spec: RecipeSpec,
+    pub agents: AgentSelection,
+    pub is_local_override: bool,
+    /// Which manifest layer last set each command-bearing recipe field.
+    pub command_origins: HookCommandOrigins,
+}
+
 /// The manifest layer a resolved value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestLayer {
@@ -485,6 +540,27 @@ impl HookCommandOrigins {
         }
     }
 
+    fn from_recipe_spec(spec: &RecipeSpec, layer: ManifestLayer) -> Self {
+        let mut o = Self::default();
+        o.overlay_recipe_spec(spec, layer);
+        o
+    }
+
+    fn overlay_recipe_spec(&mut self, spec: &RecipeSpec, layer: ManifestLayer) {
+        if spec.binary.is_some() {
+            self.binary = Some(layer);
+        }
+        if spec.install_cmd.is_some() {
+            self.install_cmd = Some(layer);
+        }
+        if spec.uninstall_cmd.is_some() {
+            self.uninstall_cmd = Some(layer);
+        }
+        if spec.status_cmd.is_some() {
+            self.status_cmd = Some(layer);
+        }
+    }
+
     /// All layers that contributed an inline command-bearing field.
     pub fn layers(&self) -> impl Iterator<Item = ManifestLayer> {
         [
@@ -504,6 +580,7 @@ pub struct ResolvedManifest {
     pub skills: BTreeMap<String, ResolvedSkillEntry>,
     pub mcp: BTreeMap<String, ResolvedMcpEntry>,
     pub hooks: BTreeMap<String, ResolvedHookEntry>,
+    pub recipes: BTreeMap<String, ResolvedRecipeEntry>,
     pub presets: BTreeMap<String, PresetSpec>,
 }
 
@@ -655,11 +732,35 @@ fn resolve_manifest_with_disabled(
         merged_hooks.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
     }
 
+    // 7. Resolve first-class recipes/integrations (base -> local, filter enabled=false)
+    let mut merged_recipes: BTreeMap<String, ResolvedRecipeEntry> = BTreeMap::new();
+    for (recipe_id, spec) in &base.recipes {
+        apply_recipe_overlay(&mut merged_recipes, recipe_id, spec, false);
+    }
+    if let Some(local_m) = local {
+        for (recipe_id, spec) in &local_m.recipes {
+            apply_recipe_overlay(&mut merged_recipes, recipe_id, spec, true);
+        }
+    }
+    if !include_disabled {
+        merged_recipes.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+    }
+    for recipe_id in merged_recipes.keys() {
+        if let Some(hook) = merged_hooks.get(recipe_id)
+            && matches!(hook.spec.resolved_kind(), Some(HookKind::Recipe))
+        {
+            return Err(SkmError::InvalidArgument(format!(
+                "artifact ID '{recipe_id}' is defined as both [recipes.{recipe_id}] and legacy [hooks.{recipe_id}] kind = \"recipe\"; keep only one entry"
+            )));
+        }
+    }
+
     Ok(ResolvedManifest {
         project,
         skills: merged,
         mcp: merged_mcp,
         hooks: merged_hooks,
+        recipes: merged_recipes,
         presets: merged_preset_specs(base, local),
     })
 }
@@ -884,6 +985,61 @@ fn apply_hook_overlay(
                 from_preset: None,
                 is_local_override: is_local,
                 command_origins: HookCommandOrigins::from_spec(overlay, layer),
+            },
+        );
+    }
+}
+
+fn apply_recipe_overlay(
+    merged: &mut BTreeMap<String, ResolvedRecipeEntry>,
+    recipe_id: &str,
+    overlay: &RecipeSpec,
+    is_local: bool,
+) {
+    let layer = if is_local {
+        ManifestLayer::Local
+    } else {
+        ManifestLayer::Base
+    };
+    if let Some(existing) = merged.get_mut(recipe_id) {
+        if overlay.recipe.is_some() {
+            existing.spec.recipe = overlay.recipe.clone();
+        }
+        if overlay.binary.is_some() {
+            existing.spec.binary = overlay.binary.clone();
+        }
+        if overlay.min_version.is_some() {
+            existing.spec.min_version = overlay.min_version.clone();
+        }
+        if overlay.install_cmd.is_some() {
+            existing.spec.install_cmd = overlay.install_cmd.clone();
+        }
+        if overlay.uninstall_cmd.is_some() {
+            existing.spec.uninstall_cmd = overlay.uninstall_cmd.clone();
+        }
+        if overlay.status_cmd.is_some() {
+            existing.spec.status_cmd = overlay.status_cmd.clone();
+        }
+        if let Some(agents) = &overlay.agents {
+            existing.spec.agents = Some(agents.clone());
+            existing.agents = agents.clone();
+        }
+        if overlay.enabled.is_some() {
+            existing.spec.enabled = overlay.enabled;
+        }
+        if is_local {
+            existing.is_local_override = true;
+        }
+        existing.command_origins.overlay_recipe_spec(overlay, layer);
+    } else {
+        merged.insert(
+            recipe_id.to_string(),
+            ResolvedRecipeEntry {
+                id: recipe_id.to_string(),
+                agents: overlay.agents.clone().unwrap_or(AgentSelection::All),
+                spec: overlay.clone(),
+                is_local_override: is_local,
+                command_origins: HookCommandOrigins::from_recipe_spec(overlay, layer),
             },
         );
     }
@@ -1535,6 +1691,91 @@ pub fn set_hook_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Res
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
     let entry = ensure_section_entry_table(&mut doc, path, "hooks", id)?;
+    entry["enabled"] = toml_edit::value(enabled);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+/// Losslessly writes `[recipes.<id>]` into `skm.toml` or `skm.local.toml`.
+pub fn upsert_recipe_in_manifest(path: &Path, id: &str, spec: &RecipeSpec) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
+
+    if let Some(recipe) = &spec.recipe {
+        entry["recipe"] = toml_edit::value(recipe.as_str());
+    } else {
+        entry.remove("recipe");
+    }
+    if let Some(bin) = &spec.binary {
+        entry["binary"] = toml_edit::value(bin.as_str());
+    } else {
+        entry.remove("binary");
+    }
+    if let Some(mv) = &spec.min_version {
+        entry["min_version"] = toml_edit::value(mv.as_str());
+    } else {
+        entry.remove("min_version");
+    }
+    if let Some(cmd) = &spec.install_cmd {
+        entry["install_cmd"] = string_vec_to_item(cmd);
+    } else {
+        entry.remove("install_cmd");
+    }
+    if let Some(cmd) = &spec.uninstall_cmd {
+        entry["uninstall_cmd"] = string_vec_to_item(cmd);
+    } else {
+        entry.remove("uninstall_cmd");
+    }
+    if let Some(cmd) = &spec.status_cmd {
+        entry["status_cmd"] = string_vec_to_item(cmd);
+    } else {
+        entry.remove("status_cmd");
+    }
+    if let Some(agents) = &spec.agents {
+        entry["agents"] = agent_selection_to_item(agents);
+    } else {
+        entry.remove("agents");
+    }
+    if let Some(enabled) = spec.enabled {
+        entry["enabled"] = toml_edit::value(enabled);
+    } else {
+        entry.remove("enabled");
+    }
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn remove_recipe_from_manifest(path: &Path, id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = load_or_new_doc(path)?;
+    let removed = if let Some(recipes) = doc.get_mut("recipes").and_then(Item::as_table_mut) {
+        recipes.remove(id).is_some()
+    } else {
+        false
+    };
+    if removed {
+        atomic_write(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
+}
+
+pub fn set_recipe_agents_in_manifest(
+    path: &Path,
+    id: &str,
+    selection: &AgentSelection,
+) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
+    entry["agents"] = agent_selection_to_item(selection);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn set_recipe_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
     entry["enabled"] = toml_edit::value(enabled);
     atomic_write(path, doc.to_string().as_bytes())
 }

@@ -28,6 +28,9 @@ pub enum SkmError {
     #[error("unknown hook id: {0}")]
     UnknownHook(String),
 
+    #[error("unknown recipe id: {0}")]
+    UnknownRecipe(String),
+
     #[error("{}", format_secret_literal_error(.artifact_id, .field, .reason))]
     SecretLiteral {
         artifact_id: String,
@@ -96,6 +99,7 @@ impl SkmError {
             | SkmError::UnknownSkill(_)
             | SkmError::UnknownMcp(_)
             | SkmError::UnknownHook(_)
+            | SkmError::UnknownRecipe(_)
             | SkmError::UnsafePath { .. } => 3,
             _ => 1,
         }

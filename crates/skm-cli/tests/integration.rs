@@ -7683,3 +7683,281 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
     );
     assert!(status_out.contains("0 conflict(s)"), "{status_out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn first_class_recipes_use_recipes_section_ledger_kind_and_cli() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let available = env.skm_with_env(
+        ws.path(),
+        &["recipes", "available", "--json"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        available.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&available.stderr)
+    );
+    let available_rows: serde_json::Value = serde_json::from_slice(&available.stdout).unwrap();
+    assert!(
+        available_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["recipe_id"] == "rtk"),
+        "{available_rows}"
+    );
+
+    let enabled = env.skm_with_env(
+        ws.path(),
+        &["recipes", "enable", "rtk", "--no-sync", "--yes"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        enabled.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&enabled.stdout),
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[recipes.rtk]"), "{manifest}");
+    assert!(!manifest.contains("[hooks.rtk]"), "{manifest}");
+
+    let sync = env.skm_with_env(ws.path(), &["sync", "--yes"], &[("PATH", &path_env)]);
+    assert!(
+        sync.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    assert!(env.home_dir.join("rtk.log").exists());
+    let again = env.skm_with_env(ws.path(), &["sync"], &[("PATH", &path_env)]);
+    assert!(
+        again.status.success(),
+        "recorded first-class recipe should not re-prompt: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.data_dir.join("state.json")).unwrap())
+            .unwrap();
+    let entry = ledger["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["artifact_id"] == "rtk" && e["strategy"] == "recipe")
+        .expect("recipe ledger entry");
+    assert_eq!(entry["artifact_kind"], "recipe", "{entry}");
+
+    let list = env.skm(ws.path(), &["recipes", "list", "--json"]);
+    assert!(list.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook_id"] == "rtk")
+        .expect("configured recipe row");
+    assert_eq!(row["artifact_kind"], "recipe", "{row}");
+    assert_eq!(row["kind"], "recipe", "{row}");
+    assert_eq!(row["cells"]["claude"], "synced", "{row}");
+
+    let hooks = env.skm(ws.path(), &["hooks", "list", "--json"]);
+    assert!(hooks.status.success());
+    let hook_rows: serde_json::Value = serde_json::from_slice(&hooks.stdout).unwrap();
+    assert!(
+        !hook_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["hook_id"] == "rtk"),
+        "first-class recipes should not be listed as hooks: {hook_rows}"
+    );
+
+    let status = env.skm(ws.path(), &["status"]);
+    assert!(status.status.success());
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("RECIPE"), "{status_out}");
+    assert!(status_out.contains("rtk"), "{status_out}");
+
+    let removed = env.skm_with_env(
+        ws.path(),
+        &["recipes", "remove", "rtk", "--yes"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        removed.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&removed.stdout),
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(!manifest.contains("[recipes.rtk]"), "{manifest}");
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.data_dir.join("state.json")).unwrap())
+            .unwrap();
+    assert!(
+        !ledger["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["artifact_id"] == "rtk" && e["strategy"] == "recipe"),
+        "{ledger}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_first_class_recipe_commands_require_trust_in_shared_project_manifest() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let marker = env.home_dir.join("inline-recipe.log");
+    let marker_arg = toml_path(&marker);
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        format!(
+            r#"schema_version = 1
+[recipes.inline]
+binary = "sh"
+install_cmd = ["sh", "-c", "echo ran >> {marker_arg}"]
+uninstall_cmd = ["sh", "-c", "true"]
+agents = ["claude"]
+"#
+        ),
+    )
+    .unwrap();
+    let blocked = env.skm(ws.path(), &["sync"]);
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(!marker.exists(), "untrusted inline recipe must not run");
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(out.contains("--trust-recipes"), "{out}");
+    let trusted = env.skm(ws.path(), &["sync", "--trust-recipes", "--yes"]);
+    assert!(
+        trusted.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&trusted.stdout),
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("ran"));
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_hook_recipes_remain_supported_and_duplicate_recipe_ids_are_rejected() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[hooks.legacy]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let sync = env.skm_with_env(ws.path(), &["sync", "--yes"], &[("PATH", &path_env)]);
+    assert!(
+        sync.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let hooks = env.skm(ws.path(), &["hooks", "list", "--json"]);
+    assert!(hooks.status.success());
+    let hook_rows: serde_json::Value = serde_json::from_slice(&hooks.stdout).unwrap();
+    let legacy = hook_rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook_id"] == "legacy")
+        .expect("legacy hook recipe row");
+    assert_eq!(legacy["artifact_kind"], "hook", "{legacy}");
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.data_dir.join("state.json")).unwrap())
+            .unwrap();
+    let entry = ledger["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["artifact_id"] == "legacy" && e["strategy"] == "recipe")
+        .expect("legacy ledger entry");
+    assert_eq!(entry["artifact_kind"], "hook", "{entry}");
+
+    let recipes = env.skm(ws.path(), &["recipes", "list", "--json"]);
+    assert!(recipes.status.success());
+    let recipe_rows: serde_json::Value = serde_json::from_slice(&recipes.stdout).unwrap();
+    assert!(
+        recipe_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["hook_id"] == "legacy" && r["artifact_kind"] == "hook"),
+        "{recipe_rows}"
+    );
+
+    let dup_ws = TempDir::new().unwrap();
+    init_git_workspace(dup_ws.path());
+    assert!(
+        env.skm(dup_ws.path(), &["init", "--empty"])
+            .status
+            .success()
+    );
+    std::fs::write(
+        dup_ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[recipes.rtk]
+recipe = "rtk"
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+"#,
+    )
+    .unwrap();
+    let dup = env.skm(dup_ws.path(), &["status"]);
+    assert_eq!(dup.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&dup.stderr);
+    assert!(err.contains("defined as both [recipes.rtk]"), "{err}");
+}

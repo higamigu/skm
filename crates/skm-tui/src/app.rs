@@ -16,10 +16,11 @@ use skm_core::import::ImportPreview;
 use skm_core::ledger::{ArtifactKind, LedgerScope, StateLock};
 use skm_core::manifest::{
     AgentSelection, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
-    remove_hook_from_manifest, remove_mcp_from_manifest, remove_skill_from_manifest,
-    set_hook_agents_in_manifest, set_hook_enabled_in_manifest, set_mcp_agents_in_manifest,
-    set_mcp_enabled_in_manifest, set_skill_agents_in_manifest, set_skill_enabled_in_manifest,
-    upsert_hook_in_manifest, upsert_mcp_in_manifest,
+    RecipeSpec, remove_hook_from_manifest, remove_mcp_from_manifest, remove_recipe_from_manifest,
+    remove_skill_from_manifest, set_hook_agents_in_manifest, set_hook_enabled_in_manifest,
+    set_mcp_agents_in_manifest, set_mcp_enabled_in_manifest, set_recipe_enabled_in_manifest,
+    set_skill_agents_in_manifest, set_skill_enabled_in_manifest, upsert_hook_in_manifest,
+    upsert_mcp_in_manifest, upsert_recipe_in_manifest,
 };
 use skm_core::recipes::ResolvedRecipe;
 use std::cell::Cell;
@@ -36,16 +37,18 @@ pub enum Tab {
     Doctor,
     Mcp,
     Hooks,
+    Recipes,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Matrix,
         Tab::Discover,
         Tab::Agents,
         Tab::Doctor,
         Tab::Mcp,
         Tab::Hooks,
+        Tab::Recipes,
     ];
 }
 
@@ -160,6 +163,7 @@ pub struct PendingRecipeAction {
     pub dry_run_output: Option<String>,
     pub is_instant: bool,
     pub remove_via_disable: bool,
+    pub use_recipes_section: bool,
     pub scroll: u16,
     pub max_scroll: Cell<Option<u16>>,
     pub page_height: Cell<u16>,
@@ -557,6 +561,8 @@ pub struct App {
     pub selected_mcp_agent: usize,
     pub selected_hook: usize,
     pub selected_hook_agent: usize,
+    pub selected_recipe: usize,
+    pub selected_recipe_agent: usize,
     pub preview_visible: bool,
     pub preview_scroll: u16,
     pub(crate) preview_max_scroll: Cell<u16>,
@@ -682,6 +688,8 @@ impl App {
             selected_mcp_agent: 0,
             selected_hook: 0,
             selected_hook_agent: 0,
+            selected_recipe: 0,
+            selected_recipe_agent: 0,
             preview_visible: config.tui.preview_pane,
             preview_scroll: 0,
             preview_max_scroll: Cell::new(0),
@@ -1429,6 +1437,7 @@ impl App {
                 manifest_path,
                 hook_id,
                 remove_via_disable,
+                use_recipes_section,
                 result,
             } => {
                 if self
@@ -1457,6 +1466,7 @@ impl App {
                             dry_run_output: preview.dry_run_output,
                             is_instant: self.instant_apply,
                             remove_via_disable,
+                            use_recipes_section,
                             scroll: 0,
                             max_scroll: Cell::new(None),
                             page_height: Cell::new(10),
@@ -2383,11 +2393,77 @@ impl App {
 
     pub fn hook_items(&self) -> Vec<HookListItem> {
         let mut items = Vec::new();
-        let mut configured_recipe_ids: HashSet<String> = HashSet::new();
         let mut configured_ids: HashSet<String> = HashSet::new();
 
         if let Some(status) = &self.status {
             for row in &status.hook_rows {
+                if row.kind != HookKind::Command {
+                    continue;
+                }
+                configured_ids.insert(row.hook_id.clone());
+                let detail = self.hook_details.get(&row.hook_id);
+                items.push(HookListItem::Configured {
+                    row: Box::new(row.clone()),
+                    is_removed: false,
+                    agent_selection: detail.map(|d| d.agent_selection.clone()),
+                });
+            }
+
+            // Ghost rows for configured native hooks staged for removal
+            let mut ghost_native: BTreeSet<String> = BTreeSet::new();
+            for op in &self.plan.ops {
+                if let SyncOp::PatchConfig {
+                    artifact_kind: ArtifactKind::Hook,
+                    managed_entries,
+                    ..
+                } = op
+                {
+                    for rec in managed_entries {
+                        if rec.remove && !configured_ids.contains(&rec.artifact_id) {
+                            ghost_native.insert(rec.artifact_id.clone());
+                        }
+                    }
+                }
+            }
+            for gid in ghost_native {
+                items.push(HookListItem::Configured {
+                    row: Box::new(HookStatusRow {
+                        hook_id: gid,
+                        kind: HookKind::Command,
+                        artifact_kind: ArtifactKind::Hook,
+                        recipe_id: None,
+                        binary: None,
+                        binary_found: false,
+                        recipe_installed: false,
+                        event: None,
+                        matcher: None,
+                        command: Some("(staged removal)".into()),
+                        recipe_category: None,
+                        recipe_provides: Vec::new(),
+                        from_preset: None,
+                        is_local_override: false,
+                        cells: BTreeMap::new(),
+                    }),
+                    is_removed: true,
+                    agent_selection: None,
+                });
+            }
+        }
+        items
+    }
+
+    pub fn recipe_items(&self) -> Vec<HookListItem> {
+        let mut items = Vec::new();
+        let mut configured_recipe_ids: HashSet<String> = HashSet::new();
+        let mut configured_ids: HashSet<String> = HashSet::new();
+
+        if let Some(status) = &self.status {
+            for row in status.recipe_rows.iter().chain(
+                status
+                    .hook_rows
+                    .iter()
+                    .filter(|r| r.kind == HookKind::Recipe),
+            ) {
                 configured_ids.insert(row.hook_id.clone());
                 if let Some(rid) = &row.recipe_id {
                     configured_recipe_ids.insert(rid.clone());
@@ -2400,44 +2476,39 @@ impl App {
                 });
             }
 
-            // Ghost rows for configured native hooks staged for removal
-            let mut ghost_native: BTreeSet<String> = BTreeSet::new();
+            let mut ghost_recipes: BTreeSet<(String, String)> = BTreeSet::new();
             let mut uninstalling_recipes: HashSet<String> = HashSet::new();
             for op in &self.plan.ops {
-                match op {
-                    SyncOp::PatchConfig {
-                        artifact_kind: ArtifactKind::Hook,
-                        managed_entries,
-                        ..
-                    } => {
-                        for rec in managed_entries {
-                            if rec.remove && !configured_ids.contains(&rec.artifact_id) {
-                                ghost_native.insert(rec.artifact_id.clone());
-                            }
-                        }
+                if let SyncOp::RunHookRecipe {
+                    artifact_kind,
+                    hook_id,
+                    recipe_id,
+                    action: RecipeAction::Uninstall,
+                    ..
+                } = op
+                {
+                    uninstalling_recipes.insert(recipe_id.clone());
+                    if !configured_ids.contains(hook_id)
+                        && !configured_recipe_ids.contains(recipe_id)
+                    {
+                        ghost_recipes.insert((hook_id.clone(), recipe_id.clone()));
                     }
-                    SyncOp::RunHookRecipe {
-                        recipe_id,
-                        action: RecipeAction::Uninstall,
-                        ..
-                    } => {
-                        uninstalling_recipes.insert(recipe_id.clone());
-                    }
-                    _ => {}
+                    let _ = artifact_kind;
                 }
             }
-            for gid in ghost_native {
+            for (hid, rid) in ghost_recipes {
                 items.push(HookListItem::Configured {
                     row: Box::new(HookStatusRow {
-                        hook_id: gid,
-                        kind: HookKind::Command,
-                        recipe_id: None,
+                        hook_id: hid,
+                        kind: HookKind::Recipe,
+                        artifact_kind: ArtifactKind::Recipe,
+                        recipe_id: Some(rid),
                         binary: None,
                         binary_found: false,
                         recipe_installed: false,
                         event: None,
                         matcher: None,
-                        command: Some("(staged removal)".into()),
+                        command: None,
                         recipe_category: None,
                         recipe_provides: Vec::new(),
                         from_preset: None,
@@ -2466,6 +2537,10 @@ impl App {
 
     pub fn selected_hook_item(&self) -> Option<HookListItem> {
         self.hook_items().get(self.selected_hook).cloned()
+    }
+
+    pub fn selected_recipe_item(&self) -> Option<HookListItem> {
+        self.recipe_items().get(self.selected_recipe).cloned()
     }
 
     pub fn hook_cell_glyph(
@@ -2656,6 +2731,7 @@ impl App {
         if agent_len == 0 {
             self.selected_mcp_agent = 0;
             self.selected_hook_agent = 0;
+            self.selected_recipe_agent = 0;
         } else {
             if self.selected_mcp_agent >= agent_len {
                 self.selected_mcp_agent = agent_len - 1;
@@ -2663,12 +2739,21 @@ impl App {
             if self.selected_hook_agent >= agent_len {
                 self.selected_hook_agent = agent_len - 1;
             }
+            if self.selected_recipe_agent >= agent_len {
+                self.selected_recipe_agent = agent_len - 1;
+            }
         }
         let hook_len = self.hook_items().len();
         if hook_len == 0 {
             self.selected_hook = 0;
         } else if self.selected_hook >= hook_len {
             self.selected_hook = hook_len - 1;
+        }
+        let recipe_len = self.recipe_items().len();
+        if recipe_len == 0 {
+            self.selected_recipe = 0;
+        } else if self.selected_recipe >= recipe_len {
+            self.selected_recipe = recipe_len - 1;
         }
     }
 
@@ -2724,6 +2809,19 @@ impl App {
 
     fn hook_manifest_path(&self, hook_id: &str) -> Option<PathBuf> {
         self.manifest_path_for_entry(|m| m.hooks.contains_key(hook_id))
+    }
+
+    fn recipe_manifest_path(
+        &self,
+        recipe_id: &str,
+        artifact_kind: ArtifactKind,
+    ) -> Option<PathBuf> {
+        match artifact_kind {
+            ArtifactKind::Recipe => {
+                self.manifest_path_for_entry(|m| m.recipes.contains_key(recipe_id))
+            }
+            _ => self.hook_manifest_path(recipe_id),
+        }
     }
 
     fn manifest_lock(&self, path: &Path) -> skm_core::error::Result<StateLock> {
@@ -3016,19 +3114,21 @@ impl App {
             Tab::Agents => Tab::Doctor,
             Tab::Doctor => Tab::Mcp,
             Tab::Mcp => Tab::Hooks,
-            Tab::Hooks => Tab::Matrix,
+            Tab::Hooks => Tab::Recipes,
+            Tab::Recipes => Tab::Matrix,
         };
         self.set_tab(next);
     }
 
     pub fn cycle_tab_back(&mut self) {
         let prev = match self.tab {
-            Tab::Matrix => Tab::Hooks,
+            Tab::Matrix => Tab::Recipes,
             Tab::Discover => Tab::Matrix,
             Tab::Agents => Tab::Discover,
             Tab::Doctor => Tab::Agents,
             Tab::Mcp => Tab::Doctor,
             Tab::Hooks => Tab::Mcp,
+            Tab::Recipes => Tab::Hooks,
         };
         self.set_tab(prev);
     }
@@ -3052,6 +3152,8 @@ impl App {
         self.selected_mcp_agent = 0;
         self.selected_hook = 0;
         self.selected_hook_agent = 0;
+        self.selected_recipe = 0;
+        self.selected_recipe_agent = 0;
         self.details.clear();
         self.mcp_details.clear();
         self.hook_details.clear();
@@ -3285,6 +3387,17 @@ impl App {
                     self.reset_preview_scroll();
                 }
             }
+            Tab::Recipes => {
+                let len = self.recipe_items().len();
+                if len > 0 {
+                    if delta < 0 {
+                        self.selected_recipe = self.selected_recipe.saturating_sub(1);
+                    } else {
+                        self.selected_recipe = (self.selected_recipe + 1).min(len - 1);
+                    }
+                    self.reset_preview_scroll();
+                }
+            }
         }
     }
 
@@ -3372,6 +3485,21 @@ impl App {
                 } else if idx < self.hook_items().len() {
                     self.selected_hook = idx;
                     self.selected_hook_agent = col_idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::RecipeRow(idx) => {
+                if idx < self.recipe_items().len() {
+                    self.selected_recipe = idx;
+                    self.reset_preview_scroll();
+                }
+            }
+            crate::ui::HitAction::RecipeCell(idx, col_idx) => {
+                if self.selected_recipe == idx && self.selected_recipe_agent == col_idx {
+                    self.toggle_focused_recipe();
+                } else if idx < self.recipe_items().len() {
+                    self.selected_recipe = idx;
+                    self.selected_recipe_agent = col_idx;
                     self.reset_preview_scroll();
                 }
             }
@@ -3521,6 +3649,7 @@ impl App {
             Tab::Doctor => self.handle_doctor_key(key),
             Tab::Mcp => self.handle_mcp_key(key),
             Tab::Hooks => self.handle_hooks_key(key),
+            Tab::Recipes => self.handle_recipes_key(key),
             Tab::Discover => {}
         }
     }
@@ -3842,6 +3971,7 @@ impl App {
         recipe_id: String,
         action: skm_core::engine::plan::RecipeAction,
         remove_via_disable: bool,
+        use_recipes_section: bool,
     ) {
         let id = self.next_id();
         self.preview_recipe_request = Some(id);
@@ -3854,6 +3984,7 @@ impl App {
             recipe_id,
             action,
             remove_via_disable,
+            use_recipes_section,
         });
     }
 
@@ -3873,15 +4004,23 @@ impl App {
         self.push_undo_snapshot(&pending.manifest_path);
         match pending.action {
             RecipeAction::Install => {
-                let spec = HookSpec {
-                    kind: Some(HookKind::Recipe),
-                    recipe: Some(pending.recipe_id.clone()),
-                    agents: Some(AgentSelection::All),
-                    ..Default::default()
-                };
-                if let Err(e) =
+                let res = if pending.use_recipes_section {
+                    let spec = RecipeSpec {
+                        recipe: Some(pending.recipe_id.clone()),
+                        agents: Some(AgentSelection::All),
+                        ..Default::default()
+                    };
+                    upsert_recipe_in_manifest(&pending.manifest_path, &pending.hook_id, &spec)
+                } else {
+                    let spec = HookSpec {
+                        kind: Some(HookKind::Recipe),
+                        recipe: Some(pending.recipe_id.clone()),
+                        agents: Some(AgentSelection::All),
+                        ..Default::default()
+                    };
                     upsert_hook_in_manifest(&pending.manifest_path, &pending.hook_id, &spec)
-                {
+                };
+                if let Err(e) = res {
                     self.undo_stack.pop();
                     self.toast_error(format!(
                         "Failed to enable recipe '{}': {e}",
@@ -3890,16 +4029,27 @@ impl App {
                     return;
                 }
                 if self.instant_apply {
-                    self.toast_info(format!("Enabling hook recipe '{}'…", pending.hook_id));
+                    self.toast_info(format!("Enabling recipe '{}'…", pending.hook_id));
                 } else {
                     self.toast_info(format!(
-                        "Staged hook recipe '{}' (press s to apply)",
+                        "Staged recipe '{}' (press s to apply)",
                         pending.hook_id
                     ));
                 }
             }
             RecipeAction::Uninstall => {
-                let res = if pending.remove_via_disable {
+                let res = if pending.use_recipes_section {
+                    if pending.remove_via_disable {
+                        set_recipe_enabled_in_manifest(
+                            &pending.manifest_path,
+                            &pending.hook_id,
+                            false,
+                        )
+                    } else {
+                        remove_recipe_from_manifest(&pending.manifest_path, &pending.hook_id)
+                            .map(|_| ())
+                    }
+                } else if pending.remove_via_disable {
                     set_hook_enabled_in_manifest(&pending.manifest_path, &pending.hook_id, false)
                 } else {
                     remove_hook_from_manifest(&pending.manifest_path, &pending.hook_id).map(|_| ())
@@ -3910,7 +4060,7 @@ impl App {
                     return;
                 }
                 if self.instant_apply {
-                    self.toast_info(format!("Disabling hook recipe '{}'…", pending.hook_id));
+                    self.toast_info(format!("Disabling recipe '{}'…", pending.hook_id));
                 } else {
                     self.toast_info(format!(
                         "Staged uninstall for recipe '{}' (press s to apply)",
@@ -4910,6 +5060,140 @@ impl App {
         }
     }
 
+    fn handle_recipes_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('d') {
+            self.scroll_preview(10);
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('u') {
+            self.scroll_preview(-10);
+            return;
+        }
+        match key.code {
+            KeyCode::PageDown => self.scroll_preview(10),
+            KeyCode::PageUp => self.scroll_preview(-10),
+            KeyCode::Char('J') => self.scroll_preview(2),
+            KeyCode::Char('K') => self.scroll_preview(-2),
+            KeyCode::Char('p') => {
+                self.preview_visible = !self.preview_visible;
+                self.reset_preview_scroll();
+            }
+            KeyCode::Enter => {
+                self.preview_visible = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let len = self.recipe_items().len();
+                if len > 0 {
+                    self.selected_recipe = (self.selected_recipe + 1).min(len - 1);
+                    self.reset_preview_scroll();
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_recipe = self.selected_recipe.saturating_sub(1);
+                self.reset_preview_scroll();
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                let len = self.visible_agents().len();
+                if len > 0 {
+                    self.selected_recipe_agent = (self.selected_recipe_agent + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.selected_recipe_agent = self.selected_recipe_agent.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => self.toggle_focused_recipe(),
+            KeyCode::Char('d') => self.stage_remove_focused_recipe(),
+            _ => {}
+        }
+    }
+
+    fn toggle_focused_recipe(&mut self) {
+        let Some(item) = self.selected_recipe_item() else {
+            return;
+        };
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        match item {
+            HookListItem::AvailableRecipe { recipe, .. } => {
+                let id = recipe.descriptor.id.clone();
+                self.request_preview_recipe_action(
+                    path,
+                    id.clone(),
+                    id,
+                    skm_core::engine::plan::RecipeAction::Install,
+                    false,
+                    true,
+                );
+            }
+            HookListItem::Configured { is_removed, .. } => {
+                if is_removed {
+                    self.toast_error("Recipe is staged for removal; press u to undo");
+                    return;
+                }
+                self.stage_remove_focused_recipe();
+            }
+        }
+    }
+
+    fn stage_remove_focused_recipe(&mut self) {
+        let Some(HookListItem::Configured {
+            row, is_removed, ..
+        }) = self.selected_recipe_item()
+        else {
+            return;
+        };
+        if is_removed {
+            self.toast_info("Recipe is already staged for removal");
+            return;
+        }
+        let Some(path) = self.base_manifest_path() else {
+            self.toast_error("No manifest available for the current scope");
+            return;
+        };
+        let _lock = match self.manifest_lock(&path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.toast_error(format!("Failed to lock skm.toml: {e}"));
+                return;
+            }
+        };
+        let detail = self.hook_details.get(&row.hook_id).cloned();
+        let base_manifest = match Manifest::load(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.toast_error(format!("Failed to read manifest: {e}"));
+                return;
+            }
+        };
+        let from_preset = detail
+            .as_ref()
+            .and_then(|d| d.from_preset.as_ref())
+            .is_some();
+        let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
+        let use_recipes_section = row.artifact_kind == ArtifactKind::Recipe;
+        let in_base = if use_recipes_section {
+            base_manifest.recipes.contains_key(&row.hook_id)
+        } else {
+            base_manifest.hooks.contains_key(&row.hook_id)
+        };
+        let remove_via_disable = !(in_base && !from_preset && !local_override);
+        let recipe_id = row.recipe_id.clone().unwrap_or_else(|| row.hook_id.clone());
+        let path = self
+            .recipe_manifest_path(&row.hook_id, row.artifact_kind)
+            .unwrap_or(path);
+        self.request_preview_recipe_action(
+            path,
+            row.hook_id.clone(),
+            recipe_id,
+            skm_core::engine::plan::RecipeAction::Uninstall,
+            remove_via_disable,
+            use_recipes_section,
+        );
+    }
+
     fn toggle_focused_hook(&mut self) {
         let Some(item) = self.selected_hook_item() else {
             return;
@@ -4927,6 +5211,7 @@ impl App {
                     id,
                     skm_core::engine::plan::RecipeAction::Install,
                     false,
+                    true,
                 );
             }
             HookListItem::Configured {
@@ -5082,6 +5367,7 @@ impl App {
                 recipe_id,
                 skm_core::engine::plan::RecipeAction::Uninstall,
                 remove_via_disable,
+                false,
             );
             return;
         }
@@ -5394,6 +5680,7 @@ fn summarize_applied_ops(plan: &SyncPlan) -> Option<String> {
                     ArtifactKind::Skill => "skill config",
                     ArtifactKind::Mcp => "MCP config",
                     ArtifactKind::Hook => "hook config",
+                    ArtifactKind::Recipe => "recipe config",
                 };
                 let mut line = artifact_ids
                     .first()
@@ -5693,6 +5980,7 @@ pub fn tab_for_digit(c: char) -> Option<Tab> {
         '4' => Some(Tab::Doctor),
         '5' => Some(Tab::Mcp),
         '6' => Some(Tab::Hooks),
+        '7' => Some(Tab::Recipes),
         _ => None,
     }
 }
