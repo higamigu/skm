@@ -6,8 +6,6 @@ use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 const SKIPPED_SCAN_DIRS: &[&str] = &[".git", "node_modules", "target", ".hg", ".svn"];
-const SKIPPED_SUBAGENT_DIRS: &[&str] =
-    &[".git", "node_modules", "target", ".hg", ".svn", ".github"];
 const RESERVED_SUBAGENT_STEMS: &[&str] = &[
     "README",
     "CHANGELOG",
@@ -262,6 +260,10 @@ pub fn parse_subagent_md_str(raw: &str, source_path: &Path) -> Result<ParsedSuba
     Ok(ParsedSubagent { frontmatter, body })
 }
 
+fn is_skipped_subagent_dir(name: &str) -> bool {
+    SKIPPED_SCAN_DIRS.contains(&name) || name == ".github"
+}
+
 fn is_reserved_subagent_file_name(file_name: &str) -> bool {
     let upper = file_name.to_ascii_uppercase();
     if !upper.ends_with(".MD") {
@@ -358,7 +360,7 @@ pub fn discover_subagents_with_skipped(
     let walker = WalkDir::new(root).into_iter().filter_entry(|entry| {
         if entry.depth() > 0 && entry.file_type().is_dir() {
             let name = entry.file_name().to_string_lossy();
-            if SKIPPED_SUBAGENT_DIRS.contains(&name.as_ref()) {
+            if is_skipped_subagent_dir(&name) {
                 return false;
             }
             if entry.path().join("SKILL.md").is_file() {
@@ -388,10 +390,7 @@ pub fn discover_subagents_with_skipped(
             })
             .collect::<Vec<_>>()
             .join("/");
-        if rel
-            .split('/')
-            .any(|part| SKIPPED_SUBAGENT_DIRS.contains(&part))
-        {
+        if rel.split('/').any(is_skipped_subagent_dir) {
             continue;
         }
         if !subagent_path_in_subdirs(&rel, &normalized_subdirs) {
@@ -434,6 +433,18 @@ pub fn discover_subagents_git(
     commit: &str,
     subdirs: &[String],
 ) -> Result<Vec<DiscoveredSubagent>> {
+    let (found, _) = discover_subagents_git_with_skipped(git, canonical_url, commit, subdirs)?;
+    Ok(found)
+}
+
+/// Like [`discover_subagents_git`], also returning candidate files skipped due to an
+/// invalid ID or frontmatter/body (used by verbose CLI output).
+pub fn discover_subagents_git_with_skipped(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+    subdirs: &[String],
+) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
     let normalized_subdirs = normalize_subagent_subdirs(subdirs, None)?;
     crate::git::validate_git_ref(commit)?;
     let bare_dir = git.cache_repo_path(canonical_url);
@@ -479,16 +490,13 @@ pub fn discover_subagents_git(
         tree_entries.push((path.to_string(), oid.to_string()));
     }
     if skill_dirs.contains("") {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut subagent_paths = Vec::new();
     let mut blob_oids = Vec::new();
     for (path, oid) in tree_entries {
-        if path
-            .split('/')
-            .any(|part| SKIPPED_SUBAGENT_DIRS.contains(&part))
-        {
+        if path.split('/').any(is_skipped_subagent_dir) {
             continue;
         }
         let inside_skill = path.split('/').collect::<Vec<_>>()[..path.matches('/').count()]
@@ -515,7 +523,7 @@ pub fn discover_subagents_git(
         blob_oids.push(oid);
     }
     if subagent_paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     if git.is_promisor_repo(canonical_url) {
@@ -525,13 +533,28 @@ pub fn discover_subagents_git(
     }
     let contents = git.read_files_at_commit(canonical_url, commit, &subagent_paths)?;
     let mut found = Vec::with_capacity(contents.len());
+    let mut skipped = Vec::new();
     for (path, raw) in subagent_paths.iter().zip(contents) {
         let rel_path = Path::new(path);
         let id = subagent_id_from_path(rel_path);
-        crate::store::validate_skill_id(&id)?;
+        if let Err(err) = crate::store::validate_skill_id(&id) {
+            skipped.push(SkippedSubagent {
+                rel_path: path.clone(),
+                path: PathBuf::from(path),
+                reason: format!("invalid subagent id '{id}': {err}"),
+            });
+            continue;
+        }
         let parsed = match parse_subagent_md_str(&raw, rel_path) {
             Ok(parsed) => parsed,
-            Err(_) => continue,
+            Err(err) => {
+                skipped.push(SkippedSubagent {
+                    rel_path: path.clone(),
+                    path: PathBuf::from(path),
+                    reason: err.to_string(),
+                });
+                continue;
+            }
         };
         found.push(DiscoveredSubagent {
             id,
@@ -542,7 +565,8 @@ pub fn discover_subagents_git(
             parsed,
         });
     }
-    finalize_discovered_subagents(found)
+    skipped.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok((finalize_discovered_subagents(found)?, skipped))
 }
 
 /// Walks `root` looking for leaf directories containing valid `SKILL.md` files.
@@ -1079,7 +1103,10 @@ mod tests {
             "integrations/foo/CONTRIBUTING.md",
             &valid("Contributing", "skip"),
         );
-        write("strategy/playbook.md", "---\nname: No desc\n---\nBody\n");
+        write(
+            "strategy/playbook.md",
+            "# Strategy Playbook\nNo frontmatter.\n",
+        );
         write("docs/AGENTS.md", &valid("Agents", "skip"));
         write("docs/CLAUDE.md", &valid("Claude", "skip"));
         write("docs/LICENSE.md", &valid("License", "skip"));
