@@ -5805,6 +5805,7 @@ fn summarize_applied_ops(plan: &SyncPlan) -> Option<String> {
             } => {
                 let kind = match artifact_kind {
                     ArtifactKind::Skill => "skill config",
+                    ArtifactKind::Subagent => "subagent config",
                     ArtifactKind::Mcp => "MCP config",
                     ArtifactKind::Hook => "hook config",
                     ArtifactKind::Recipe => "recipe config",

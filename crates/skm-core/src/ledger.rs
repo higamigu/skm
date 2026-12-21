@@ -17,6 +17,7 @@ pub enum LedgerScope {
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Skill,
+    Subagent,
     Mcp,
     Hook,
     Recipe,
@@ -281,6 +282,14 @@ mod tests {
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].artifact_id, "s2");
         assert_eq!(loaded.entries.len(), 1);
+    }
+
+    #[test]
+    fn artifact_kind_subagent_serializes_as_subagent() {
+        let json = serde_json::to_string(&ArtifactKind::Subagent).unwrap();
+        assert_eq!(json, "\"subagent\"");
+        let back: ArtifactKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ArtifactKind::Subagent);
     }
 
     #[test]
