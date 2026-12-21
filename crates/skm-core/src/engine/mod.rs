@@ -81,6 +81,8 @@ pub struct SyncOptions {
     pub force_fetch: bool,
     /// Optional skill or preset ID (with optional `preset:` prefix) to selectively force-fetch during `skm update <id>`.
     pub update_filter: Option<String>,
+    /// Optional kind disambiguation for `update_filter` when an ID exists as both a skill and a subagent.
+    pub update_kind: Option<ArtifactKind>,
     /// In-memory ref override for one skill during preview/update (written to the manifest only
     /// after the update succeeds so Ctrl-C or refusal cannot leave a new ref behind).
     pub ref_override: Option<(String, String)>,
@@ -1143,6 +1145,14 @@ pub struct SourceSkillCandidate {
     pub rel_subpath: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSubagentCandidate {
+    pub id: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub rel_subpath: String,
+}
+
 pub struct Engine {
     pub paths: AppPaths,
     pub config: GlobalConfig,
@@ -1972,6 +1982,32 @@ impl Engine {
         dry_run: bool,
         on_progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<(HashMap<String, MaterializedSubagent>, bool, bool)> {
+        self.materialize_subagents_with_options_filtered(
+            scope,
+            workspace_root,
+            resolved,
+            lockfile,
+            local_lockfile,
+            force_fetch,
+            None,
+            dry_run,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_subagents_with_options_filtered(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        resolved: &ResolvedManifest,
+        lockfile: &mut Lockfile,
+        local_lockfile: &mut Lockfile,
+        force_fetch: bool,
+        update_filter: Option<&str>,
+        dry_run: bool,
+        on_progress: &mut dyn FnMut(SyncProgress),
+    ) -> Result<(HashMap<String, MaterializedSubagent>, bool, bool)> {
         struct PendingGitSubagent<'a> {
             id: String,
             entry: &'a crate::manifest::ResolvedSubagentEntry,
@@ -2141,7 +2177,7 @@ impl Engine {
                 subpath,
                 canonical_source,
                 existing_lock,
-                force_this: force_fetch,
+                force_this: force_fetch && update_filter.is_none_or(|filter| filter == subagent_id),
             });
         }
 
@@ -2369,20 +2405,75 @@ impl Engine {
             let preset_id = target_id.strip_prefix("preset:").unwrap_or(target_id);
             let known_skill = resolved.skills.contains_key(target_id);
             let known_preset = resolved.presets.contains_key(preset_id);
-            if !known_skill && !known_preset {
-                let mut candidates: Vec<&str> =
-                    resolved.skills.keys().map(String::as_str).collect();
-                candidates.extend(resolved.presets.keys().map(String::as_str));
-                return Err(self.unknown_artifact_error(
-                    ArtifactKind::Skill,
-                    target_id,
-                    scope,
-                    workspace_root,
-                    "skm update",
-                    &candidates,
-                ));
+            let known_subagent = resolved.subagents.contains_key(target_id);
+            match opts.update_kind {
+                Some(ArtifactKind::Subagent) => {
+                    if !known_subagent {
+                        let candidates: Vec<&str> =
+                            resolved.subagents.keys().map(String::as_str).collect();
+                        return Err(self.unknown_artifact_error(
+                            ArtifactKind::Subagent,
+                            target_id,
+                            scope,
+                            workspace_root,
+                            "skm update",
+                            &candidates,
+                        ));
+                    }
+                }
+                Some(ArtifactKind::Skill) => {
+                    if !known_skill && !known_preset {
+                        let mut candidates: Vec<&str> =
+                            resolved.skills.keys().map(String::as_str).collect();
+                        candidates.extend(resolved.presets.keys().map(String::as_str));
+                        return Err(self.unknown_artifact_error(
+                            ArtifactKind::Skill,
+                            target_id,
+                            scope,
+                            workspace_root,
+                            "skm update",
+                            &candidates,
+                        ));
+                    }
+                }
+                None => {
+                    if known_skill && known_subagent {
+                        return Err(SkmError::InvalidArgument(format!(
+                            "'{target_id}' is defined as both a skill and a subagent; re-run with --kind skill or --kind subagent"
+                        )));
+                    }
+                    if !known_subagent && !known_skill && !known_preset {
+                        let mut candidates: Vec<&str> =
+                            resolved.skills.keys().map(String::as_str).collect();
+                        candidates.extend(resolved.presets.keys().map(String::as_str));
+                        candidates.extend(resolved.subagents.keys().map(String::as_str));
+                        return Err(self.unknown_artifact_error(
+                            ArtifactKind::Skill,
+                            target_id,
+                            scope,
+                            workspace_root,
+                            "skm update",
+                            &candidates,
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Err(SkmError::InvalidArgument(
+                        "--kind only supports 'skill' or 'subagent'".into(),
+                    ));
+                }
             }
         }
+        let skill_update_filter = if matches!(opts.update_kind, Some(ArtifactKind::Subagent)) {
+            None
+        } else {
+            opts.update_filter.as_deref()
+        };
+        let subagent_update_filter = if matches!(opts.update_kind, Some(ArtifactKind::Skill)) {
+            None
+        } else {
+            opts.update_filter.as_deref()
+        };
         let local_lock_path = self.local_lockfile_path(scope, workspace_root)?;
         let mut local_lockfile = Lockfile::load(&local_lock_path)?;
         let (materialized, skill_lock_dirty, skill_local_lock_dirty) = self
@@ -2393,18 +2484,19 @@ impl Engine {
                 &mut lockfile,
                 &mut local_lockfile,
                 opts.force_fetch,
-                opts.update_filter.as_deref(),
+                skill_update_filter,
                 opts.dry_run,
                 &mut on_progress,
             )?;
         let (materialized_subagents, subagent_lock_dirty, subagent_local_lock_dirty) = self
-            .materialize_subagents_with_options(
+            .materialize_subagents_with_options_filtered(
                 scope,
                 workspace_root,
                 &resolved,
                 &mut lockfile,
                 &mut local_lockfile,
                 opts.force_fetch,
+                subagent_update_filter,
                 opts.dry_run,
                 &mut on_progress,
             )?;
@@ -7612,6 +7704,65 @@ impl Engine {
     ) -> Result<Vec<String>> {
         let plan = self.plan_add_subagents(scope, workspace_root, opts)?;
         self.apply_subagent_add_plan(&plan, opts.replace)
+    }
+
+    /// Lists subagent candidates from a local path or Git source without mutating anything.
+    pub fn discover_subagent_source(
+        &self,
+        base_dir: &Path,
+        source: &str,
+        ref_name: Option<&str>,
+        subdirs: &[String],
+    ) -> Result<Vec<SourceSubagentCandidate>> {
+        let candidate_local = resolve_local_path(base_dir, source);
+        let is_local_file = candidate_local.is_file();
+        let is_local_dir = candidate_local.is_dir() && !candidate_local.join("HEAD").is_file();
+        if !is_local_file && !is_local_dir && looks_like_local_path(source) {
+            validate_missing_local_path(source, &candidate_local)?;
+        }
+        let discovered: Vec<DiscoveredSubagent> = if is_local_file {
+            let parsed = parse_subagent_md(&candidate_local)?;
+            let id = slugify_skill_name(
+                candidate_local
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
+            );
+            validate_skill_id(&id)?;
+            vec![DiscoveredSubagent {
+                id,
+                display_name: parsed.frontmatter.name.clone(),
+                description: parsed.frontmatter.description.clone(),
+                rel_subpath: ".".to_string(),
+                file_path: candidate_local,
+                parsed,
+            }]
+        } else if is_local_dir {
+            discover_subagents_with_skipped(&candidate_local, subdirs)?.0
+        } else {
+            let parsed = crate::git::parse_source_shorthand(source);
+            let effective_source = parsed.source.as_str();
+            let effective_ref = ref_name.or(parsed.ref_name.as_deref());
+            let checkout = self
+                .git
+                .ensure_commit(effective_source, effective_ref, None, true)?;
+            let url_subpath = parsed
+                .subpath
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".");
+            self.discover_subagents_in_checkout(&checkout, url_subpath, subdirs)?
+                .0
+        };
+        Ok(discovered
+            .into_iter()
+            .map(|subagent| SourceSubagentCandidate {
+                id: subagent.id,
+                display_name: subagent.display_name,
+                description: Some(subagent.description),
+                rel_subpath: subagent.rel_subpath,
+            })
+            .collect())
     }
 
     /// Discovers subagent files inside a Git or local source and returns the manifest entries
