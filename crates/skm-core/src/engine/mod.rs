@@ -531,7 +531,8 @@ pub struct RecipeActionPreview {
     pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
-    /// Optional output from the recipe's `dry_run_cmd`, shown alongside static `touches`.
+    /// Optional output from an explicit post-consent dry run. Previews never execute a
+    /// recipe's `dry_run_cmd` before the user has confirmed the install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run_output: Option<String>,
     pub undo_note: String,
@@ -3715,56 +3716,10 @@ impl Engine {
             }
         }
 
-        let dry_run_output = if action == RecipeAction::Install {
-            let working_dir = if scope == LedgerScope::Project {
-                workspace_root
-            } else {
-                None
-            };
-            let mut commands: Vec<(Option<String>, Vec<String>)> = Vec::new();
-            if let Some(cmd) = desc.dry_run_cmd.clone().filter(|cmd| !cmd.is_empty()) {
-                commands.push((None, cmd));
-            } else if desc.uses_per_agent_commands() {
-                for agent_id in &supported_active {
-                    if let Some(cmd) = desc
-                        .agents
-                        .get(agent_id)
-                        .and_then(|cfg| cfg.dry_run_cmd.clone())
-                        .filter(|cmd| !cmd.is_empty())
-                    {
-                        commands.push((Some(agent_id.clone()), cmd));
-                    }
-                }
-            }
-            let mut outputs = Vec::new();
-            for (agent_id, cmd) in commands {
-                let text = match crate::recipes::run_recipe_command(&cmd, working_dir) {
-                    Ok(text) => text.trim().to_string(),
-                    Err(err) => format!("dry-run command failed: {err}"),
-                };
-                if text.is_empty() {
-                    continue;
-                }
-                if let Some(agent_id) = agent_id {
-                    outputs.push(format!("[{agent_id}]\n{text}"));
-                } else {
-                    outputs.push(text);
-                }
-            }
-            if outputs.is_empty() {
-                None
-            } else {
-                let mut joined = outputs.join("\n");
-                const MAX_DRY_RUN_OUTPUT_CHARS: usize = 16_384;
-                if joined.chars().count() > MAX_DRY_RUN_OUTPUT_CHARS {
-                    joined = joined.chars().take(MAX_DRY_RUN_OUTPUT_CHARS).collect();
-                    joined.push_str("\n… (dry-run output truncated)");
-                }
-                Some(joined)
-            }
-        } else {
-            None
-        };
+        // Security: previews are shown before the user consents to running the recipe.
+        // Never execute an untrusted `dry_run_cmd` here; show only static commands and
+        // declared `touches` until the install is confirmed.
+        let dry_run_output = None;
 
         let undo_note = match action {
             RecipeAction::Install => {
@@ -12402,23 +12357,27 @@ agents = ["claude"]
     }
 
     #[test]
-    fn recipe_preview_includes_configured_dry_run_output() {
+    fn recipe_preview_does_not_execute_configured_dry_run_before_confirmation() {
         let (tmp, paths) = test_env();
+        let marker = tmp.path().join("dry-run-ran");
         let recipes_dir = paths.user_recipes_dir();
         std::fs::create_dir_all(&recipes_dir).unwrap();
         std::fs::write(
             recipes_dir.join("drytool.toml"),
-            r#"
+            format!(
+                r#"
 schema_version = 1
 id = "drytool"
 name = "Dry Tool"
 binary = "sh"
 install_cmd = ["sh", "-c", "true"]
 uninstall_cmd = ["sh", "-c", "true"]
-dry_run_cmd = ["sh", "-c", "printf 'would touch ./dynamic-file\\n'"]
+dry_run_cmd = ["sh", "-c", "printf 'would touch ./dynamic-file\\n'; touch '{}'"]
 touches = ["./static-file"]
 supported_agents = ["claude"]
 "#,
+                marker.display()
+            ),
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -12433,8 +12392,15 @@ supported_agents = ["claude"]
             )
             .unwrap();
         assert!(preview.touches.contains(&"./static-file".to_string()));
-        let output = preview.dry_run_output.as_deref().unwrap_or_default();
-        assert!(output.contains("would touch ./dynamic-file"), "{output}");
+        assert!(
+            preview.dry_run_output.is_none(),
+            "dry_run_cmd must not run before confirmation: {:?}",
+            preview.dry_run_output
+        );
+        assert!(
+            !marker.exists(),
+            "dry_run_cmd side effect ran before confirmation"
+        );
     }
 
     #[test]
