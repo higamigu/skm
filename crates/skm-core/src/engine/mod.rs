@@ -32,8 +32,8 @@ use crate::engine::plan::{
 };
 use crate::error::{Result, SkillSourceConflict, SkmError};
 use crate::git::{
-    GitClient, fenced_exclude_needs_update, resolve_git_exclude_file, workspace_fence_key,
-    write_fenced_exclude_block,
+    GitClient, configured_github_hosts, fenced_exclude_needs_update, resolve_git_exclude_file,
+    workspace_fence_key, write_fenced_exclude_block,
 };
 use crate::ledger::{
     ArtifactKind, DeployedStrategy, LedgerEntry, LedgerScope, OwnershipLedger, StateLock,
@@ -1006,7 +1006,8 @@ impl Engine {
     pub fn open(paths: AppPaths) -> Result<Self> {
         let config = GlobalConfig::load(&paths)?;
         let store = ContentStore::new(paths.store_blobs_dir());
-        let git = GitClient::new(paths.git_cache_dir());
+        let git = GitClient::new(paths.git_cache_dir())
+            .with_github_hosts(configured_github_hosts(&config.updates.compare_urls));
         Ok(Self {
             paths,
             config,

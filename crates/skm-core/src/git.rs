@@ -3,7 +3,7 @@ use crate::error::{Result, SkmError};
 use crate::manifest::GitMode;
 use crate::store::validate_subpath;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -499,11 +499,185 @@ pub struct GitCheckoutResult {
 #[derive(Debug, Clone)]
 pub struct GitClient {
     pub cache_dir: PathBuf,
+    pub github_hosts: BTreeSet<String>,
+}
+
+/// Builds the set of hosts allowed to receive `GITHUB_TOKEN`/`GH_TOKEN` for Git HTTPS
+/// fetches: `github.com`/`www.github.com` plus hosts configured as `"github"` in
+/// `[updates.compare_urls]`.
+pub fn configured_github_hosts(compare_urls: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut hosts = BTreeSet::from(["github.com".to_string(), "www.github.com".to_string()]);
+    for (host, style) in compare_urls {
+        if !style.trim().eq_ignore_ascii_case("github") {
+            continue;
+        }
+        let trimmed = host.trim();
+        let without_scheme = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        let authority = without_scheme
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .rsplit('@')
+            .next()
+            .unwrap_or("");
+        let host_only = strip_port(authority).trim().to_ascii_lowercase();
+        if !host_only.is_empty() {
+            hosts.insert(host_only);
+        }
+    }
+    hosts
+}
+
+fn git_github_token_from_values(
+    primary: Option<String>,
+    fallback: Option<String>,
+) -> Option<String> {
+    let clean = |value: Option<String>| {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+    };
+    clean(primary).or_else(|| clean(fallback))
+}
+
+fn git_github_token() -> Option<String> {
+    git_github_token_from_values(
+        std::env::var("GITHUB_TOKEN").ok(),
+        std::env::var("GH_TOKEN").ok(),
+    )
+}
+
+fn https_github_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = strip_port(authority).trim().to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn url_has_embedded_credentials(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
+fn git_has_existing_https_auth(bare_dir: &Path, canonical_url: &str) -> bool {
+    if url_has_embedded_credentials(canonical_url) {
+        return true;
+    }
+    if std::env::var("GIT_ASKPASS")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return true;
+    }
+    let bare_str = bare_dir.to_string_lossy();
+    let has_credential_helper = run_git(
+        &[
+            "--git-dir",
+            bare_str.as_ref(),
+            "config",
+            "--get-regexp",
+            "^credential.*helper$",
+        ],
+        None,
+        &[],
+    )
+    .is_ok_and(|out| !out.trim().is_empty());
+    if has_credential_helper {
+        return true;
+    }
+    run_git(
+        &[
+            "--git-dir",
+            bare_str.as_ref(),
+            "config",
+            "--get-regexp",
+            "^http.*extraheader$",
+        ],
+        None,
+        &[],
+    )
+    .is_ok_and(|out| !out.trim().is_empty())
+}
+
+fn git_header_config_env(header: &str) -> Vec<(String, String)> {
+    let count = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    vec![
+        ("GIT_CONFIG_COUNT".to_string(), (count + 1).to_string()),
+        (
+            format!("GIT_CONFIG_KEY_{count}"),
+            "http.extraHeader".to_string(),
+        ),
+        (format!("GIT_CONFIG_VALUE_{count}"), header.to_string()),
+    ]
+}
+
+fn github_auth_env_for(
+    bare_dir: &Path,
+    canonical_url: &str,
+    github_hosts: &BTreeSet<String>,
+    token: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(host) = https_github_host(canonical_url) else {
+        return Vec::new();
+    };
+    if !github_hosts.contains(&host) {
+        return Vec::new();
+    }
+    let Some(token) = token
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && !token.chars().any(char::is_control))
+    else {
+        return Vec::new();
+    };
+    if git_has_existing_https_auth(bare_dir, canonical_url) {
+        return Vec::new();
+    }
+    git_header_config_env(&format!("Authorization: Bearer {token}"))
+}
+
+fn env_refs(envs: &[(String, String)]) -> Vec<(&str, &str)> {
+    envs.iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect()
 }
 
 impl GitClient {
     pub fn new(cache_dir: PathBuf) -> Self {
-        Self { cache_dir }
+        Self {
+            cache_dir,
+            github_hosts: BTreeSet::from(["github.com".to_string(), "www.github.com".to_string()]),
+        }
+    }
+
+    pub fn with_github_hosts(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+        self.github_hosts = hosts
+            .into_iter()
+            .map(|host| host.trim().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect();
+        self
+    }
+
+    fn github_auth_env(&self, bare_dir: &Path, canonical_url: &str) -> Vec<(String, String)> {
+        github_auth_env_for(
+            bare_dir,
+            canonical_url,
+            &self.github_hosts,
+            git_github_token().as_deref(),
+        )
     }
 
     /// Expands shorthands like `github:owner/repo` or `owner/repo` into canonical Git remote URLs.
@@ -595,15 +769,22 @@ impl GitClient {
         }
 
         // Fast-path: pinned commit already present locally and no forced refresh
+        if let Some(sha) = pinned_commit
+            && !force_fetch
+            && commit_exists(&bare_dir, sha)
+        {
+            return Ok(GitCheckoutResult {
+                canonical_url,
+                resolved_commit: sha.to_string(),
+            });
+        }
+
+        let auth_env = self.github_auth_env(&bare_dir, &canonical_url);
+        let auth_env_refs = env_refs(&auth_env);
+
         if let Some(sha) = pinned_commit {
-            if !force_fetch && commit_exists(&bare_dir, sha) {
-                return Ok(GitCheckoutResult {
-                    canonical_url,
-                    resolved_commit: sha.to_string(),
-                });
-            }
             // Try direct SHA fetch (shallow + blobless first, then plain)
-            if fetch_ref(&bare_dir, sha).is_ok() && commit_exists(&bare_dir, sha) {
+            if fetch_ref(&bare_dir, sha, &auth_env_refs).is_ok() && commit_exists(&bare_dir, sha) {
                 return Ok(GitCheckoutResult {
                     canonical_url,
                     resolved_commit: sha.to_string(),
@@ -611,7 +792,7 @@ impl GitClient {
             }
             // Fallback: fetch declared ref (or HEAD) in case remote disallows unadvertised SHA wants
             let fallback_ref = ref_name.unwrap_or("HEAD");
-            fetch_full_ref(&bare_dir, fallback_ref)?;
+            fetch_full_ref(&bare_dir, fallback_ref, &auth_env_refs)?;
             if commit_exists(&bare_dir, sha) {
                 return Ok(GitCheckoutResult {
                     canonical_url,
@@ -625,7 +806,7 @@ impl GitClient {
 
         // Unpinned: fetch requested ref (or HEAD)
         let target_ref = ref_name.unwrap_or("HEAD");
-        fetch_ref(&bare_dir, target_ref)?;
+        fetch_ref(&bare_dir, target_ref, &auth_env_refs)?;
         let resolved_commit = run_git(
             &[
                 "--git-dir",
@@ -805,7 +986,9 @@ impl GitClient {
             )));
         }
 
-        if fetch_oids_via_stdin(&bare_dir, &unique).is_ok() {
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let auth_env_refs = env_refs(&auth_env);
+        if fetch_oids_via_stdin(&bare_dir, &unique, &auth_env_refs).is_ok() {
             return Ok(());
         }
 
@@ -827,7 +1010,7 @@ impl GitClient {
             for oid in chunk {
                 args.push(oid);
             }
-            run_git(&args, None, &[])?;
+            run_git(&args, None, &auth_env_refs)?;
         }
         Ok(())
     }
@@ -1343,7 +1526,7 @@ fn tree_spec_for_subpath(commit: &str, subpath: Option<&str>) -> Result<String> 
     })
 }
 
-fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str]) -> Result<()> {
+fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str], extra_envs: &[(&str, &str)]) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -1365,12 +1548,17 @@ fn fetch_oids_via_stdin(bare_dir: &Path, oids: &[&str]) -> Result<()> {
         "origin",
     ];
     for chunk in oids.chunks(2000) {
-        let mut child = Command::new("git")
+        let mut child = Command::new("git");
+        child
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_envs {
+            child.env(k, v);
+        }
+        let mut child = child
             .spawn()
             .map_err(|e| map_git_spawn_error(e, None, "fetch --stdin"))?;
 
@@ -1417,7 +1605,7 @@ fn commit_exists(bare_dir: &Path, sha: &str) -> bool {
     .is_ok()
 }
 
-fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
+fn fetch_ref(bare_dir: &Path, ref_spec: &str, extra_envs: &[(&str, &str)]) -> Result<()> {
     validate_git_ref(ref_spec)?;
     // Try treeless shallow fetch first; fall back to standard shallow fetch if remote doesn't support partial clone
     let bare_str = bare_dir.to_string_lossy();
@@ -1437,7 +1625,7 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
             ref_spec,
         ],
         None,
-        &[],
+        extra_envs,
         true,
     );
     if fast.is_ok() {
@@ -1458,12 +1646,12 @@ fn fetch_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
             ref_spec,
         ],
         None,
-        &[],
+        extra_envs,
     )?;
     Ok(())
 }
 
-fn fetch_full_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
+fn fetch_full_ref(bare_dir: &Path, ref_spec: &str, extra_envs: &[(&str, &str)]) -> Result<()> {
     validate_git_ref(ref_spec)?;
     let bare_str = bare_dir.to_string_lossy();
     run_git(
@@ -1479,7 +1667,7 @@ fn fetch_full_ref(bare_dir: &Path, ref_spec: &str) -> Result<()> {
             ref_spec,
         ],
         None,
-        &[],
+        extra_envs,
     )?;
     Ok(())
 }
@@ -1672,7 +1860,8 @@ fn format_git_failure(args: &[&str], status: std::process::ExitStatus, stderr: &
              \x20 For private repositories, configure Git credentials first:\n\
              \x20   - GitHub CLI: run `gh auth login` then `gh auth setup-git`\n\
              \x20   - SSH: load your key (`ssh-add`) and use an SSH URL (`git@github.com:owner/repo.git`)\n\
-             \x20   - HTTPS: configure a Git credential helper (`git config --global credential.helper ...`)\n\
+             \x20   - HTTPS: use `gh auth setup-git` or configure a Git credential helper (`git config --global credential.helper ...`),\n\
+             \x20     or set `GITHUB_TOKEN`/`GH_TOKEN` for github.com HTTPS fetches (skm forwards it unless Git credentials are already configured)\n\
              \x20 Also check that the repository name or URL is spelled correctly."
         );
     }
@@ -2749,8 +2938,8 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         )
         .unwrap();
 
-        let err =
-            fetch_oids_via_stdin(&bare, &["0123456789abcdef0123456789abcdef01234567"]).unwrap_err();
+        let err = fetch_oids_via_stdin(&bare, &["0123456789abcdef0123456789abcdef01234567"], &[])
+            .unwrap_err();
         let msg = err.to_string();
         assert!(
             !msg.contains("ghp_secret_prefetch"),
@@ -2761,6 +2950,189 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
             "{msg}"
         );
         assert!(msg.contains("private repositories"), "{msg}");
+    }
+
+    #[test]
+    fn github_token_selection_prefers_primary_and_ignores_blank() {
+        assert_eq!(
+            git_github_token_from_values(Some("primary".into()), Some("fallback".into())),
+            Some("primary".to_string())
+        );
+        assert_eq!(
+            git_github_token_from_values(Some(" ".into()), Some("fallback".into())),
+            Some("fallback".to_string())
+        );
+        assert_eq!(
+            git_github_token_from_values(Some("bad\ntoken".into()), None),
+            None
+        );
+        assert_eq!(git_github_token_from_values(None, None), None);
+    }
+
+    #[test]
+    fn github_auth_env_scopes_token_to_github_https_hosts() {
+        let tmp = TempDir::new().unwrap();
+        let bare = tmp.path().join("bare.git");
+        run_git(
+            &["init", "--bare", "--quiet", "--", bare.to_str().unwrap()],
+            None,
+            &[],
+        )
+        .unwrap();
+        let hosts = configured_github_hosts(&BTreeMap::new());
+        let env = github_auth_env_for(
+            &bare,
+            "https://github.com/org/repo.git",
+            &hosts,
+            Some("secret-token"),
+        );
+        assert_eq!(env.len(), 3, "{env:?}");
+        assert!(!env.iter().any(|(key, _)| key.contains("secret-token")));
+        let refs = env_refs(&env);
+        let header = run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "--get-all",
+                "http.extraHeader",
+            ],
+            None,
+            &refs,
+        )
+        .unwrap();
+        assert_eq!(header.trim(), "Authorization: Bearer secret-token");
+
+        assert!(
+            github_auth_env_for(
+                &bare,
+                "https://gitlab.com/org/repo.git",
+                &hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
+        assert!(
+            github_auth_env_for(
+                &bare,
+                "git@github.com:org/repo.git",
+                &hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
+        assert!(
+            github_auth_env_for(&bare, "https://github.com/org/repo.git", &hosts, None).is_empty()
+        );
+
+        let mut compare_urls = BTreeMap::new();
+        compare_urls.insert("github.enterprise.test".to_string(), "github".to_string());
+        let ghe_hosts = configured_github_hosts(&compare_urls);
+        assert!(ghe_hosts.contains("github.enterprise.test"));
+        assert!(
+            !github_auth_env_for(
+                &bare,
+                "https://github.enterprise.test/org/repo.git",
+                &ghe_hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
+        assert!(
+            github_auth_env_for(
+                &bare,
+                "https://other.example.test/org/repo.git",
+                &ghe_hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn github_auth_env_skips_existing_git_credentials_and_headers() {
+        let tmp = TempDir::new().unwrap();
+        let hosts = configured_github_hosts(&BTreeMap::new());
+
+        let helper_bare = tmp.path().join("helper.git");
+        run_git(
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--",
+                helper_bare.to_str().unwrap(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                helper_bare.to_str().unwrap(),
+                "config",
+                "credential.helper",
+                "store",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            github_auth_env_for(
+                &helper_bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
+
+        let header_bare = tmp.path().join("header.git");
+        run_git(
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--",
+                header_bare.to_str().unwrap(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                header_bare.to_str().unwrap(),
+                "config",
+                "http.extraHeader",
+                "X-Existing: 1",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            github_auth_env_for(
+                &header_bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
+
+        assert!(
+            github_auth_env_for(
+                &header_bare,
+                "https://user:pass@github.com/org/repo.git",
+                &hosts,
+                Some("secret-token")
+            )
+            .is_empty()
+        );
     }
 
     #[test]

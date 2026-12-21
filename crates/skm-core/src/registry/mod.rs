@@ -2,12 +2,12 @@ use crate::config::{
     AppPaths, GlobalConfig, RegistriesConfig, RegistrySourceConfig, atomic_write, expand_path,
 };
 use crate::error::{Result, SkmError};
-use crate::git::GitClient;
+use crate::git::{GitClient, configured_github_hosts};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -572,7 +572,10 @@ async fn fetch_http_text(client: &reqwest::Client, url: &str) -> Result<String> 
 }
 
 fn materialize_git_catalog(paths: &AppPaths, source: &RegistrySourceConfig) -> Result<PathBuf> {
-    let git = GitClient::new(paths.git_cache_dir());
+    let github_hosts = GlobalConfig::load(paths)
+        .map(|config| configured_github_hosts(&config.updates.compare_urls))
+        .unwrap_or_default();
+    let git = GitClient::new(paths.git_cache_dir()).with_github_hosts(github_hosts);
     let checkout = git.ensure_commit(&source.url, source.ref_name.as_deref(), None, true)?;
     for file_name in ["catalog.json", "catalog.toml"] {
         if let Ok(raw) = git.show_file(
@@ -1490,6 +1493,7 @@ impl RegistryProvider for CommunityIndexProvider {
 pub struct RegistryManager {
     pub paths: AppPaths,
     pub registries: RegistriesConfig,
+    github_hosts: BTreeSet<String>,
     client: reqwest::Client,
 }
 
@@ -1555,6 +1559,7 @@ impl RegistryManager {
         Self {
             paths,
             registries: config.registries.clone(),
+            github_hosts: configured_github_hosts(&config.updates.compare_urls),
             client,
         }
     }
@@ -1703,11 +1708,12 @@ impl RegistryManager {
                 .unwrap_or_default()
             } else {
                 let git_cache_dir = self.paths.git_cache_dir();
+                let github_hosts = self.github_hosts.clone();
                 tokio::task::spawn_blocking(move || {
                     let _guard = STATIC_DESCRIPTION_GIT_LOCK
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let git = GitClient::new(git_cache_dir);
+                    let git = GitClient::new(git_cache_dir).with_github_hosts(github_hosts);
                     let Ok(checkout) = git.ensure_commit(&source, ref_name.as_deref(), None, false)
                     else {
                         return unresolved
