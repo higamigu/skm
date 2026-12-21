@@ -6118,6 +6118,7 @@ pub(crate) fn conflict_is_resolvable(reason: &ConflictReason) -> bool {
         reason,
         ConflictReason::UnmanagedExisting
             | ConflictReason::LocalEditsDetected
+            | ConflictReason::UnreadableManagedCopy
             | ConflictReason::BrokenLink
             | ConflictReason::UnmanagedConfigKey { .. }
             | ConflictReason::ConfigKeyDrift { .. }
@@ -6131,6 +6132,9 @@ pub(crate) fn conflict_reason_plain(reason: &ConflictReason) -> String {
         }
         ConflictReason::LocalEditsDetected => {
             "copied target has local edits since the last skm sync".to_string()
+        }
+        ConflictReason::UnreadableManagedCopy => {
+            "copied target could not be read or hashed (unreadable or replaced)".to_string()
         }
         ConflictReason::BrokenLink => "broken symlink at this target path".to_string(),
         ConflictReason::UnmanagedConfigKey { key } => {

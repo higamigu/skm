@@ -65,7 +65,7 @@ skm uninstall --dry-run   # preview managed deployments/configs that would be re
 skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
 ```
 
-`skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, `--force` to remove managed copies with local edits, or remove the binary manually afterwards if desired. `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
+`skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, `--force` to remove managed copies with local edits, or remove the binary manually afterwards if desired. When `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` are overridden via environment variables, uninstall only deletes those directories if they are empty or contain an `.skm-owned` marker or recognizable skm files; keep them with `--keep-files` or remove an unrecognized directory manually if intended. `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
 
 ### From source
 
@@ -337,6 +337,8 @@ Override OS defaults with environment variables:
 | `SKM_DATA_DIR` | Content-addressed store blobs, ownership ledger (`state.json`), `state.lock` |
 | `SKM_CACHE_DIR` | Shared Git cache and registry catalog/search caches |
 | `XDG_CONFIG_HOME` | Respected for config discovery on macOS when `SKM_CONFIG_DIR` is unset |
+
+Overridden `SKM_*_DIR` directories must be empty or carry an `.skm-owned` marker / known skm files before `skm uninstall` will recursively remove them; pass `--keep-files` to leave all skm directories in place.
 
 Layout summary:
 
