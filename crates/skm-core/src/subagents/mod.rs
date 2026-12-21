@@ -379,6 +379,7 @@ mod tests {
                 .join(format!("{name}.expected")),
         )
         .unwrap()
+        .replace("\r\n", "\n")
     }
 
     fn case_id(name: &str) -> &'static str {
