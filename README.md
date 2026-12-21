@@ -1,23 +1,48 @@
 # skm
 
-`skm` manages reusable **skills** and **subagents** (plus MCP servers and hooks) for AI coding agents — including Claude Code, Grok Build, Codex CLI, OpenCode, Google Antigravity, and Pi — from one interactive terminal dashboard or a few simple commands. Legacy Cursor installs are still supported.
+`skm` manages reusable **skills** and **subagents** — plus MCP (Model Context Protocol) servers and hooks — for AI coding agents including Claude Code, Grok Build, Codex CLI, OpenCode, Google Antigravity, and Pi, from one interactive terminal dashboard or a few simple commands. Legacy Cursor installs are still supported.
+
+## Contents
+
+- [In 60 seconds](#in-60-seconds)
+- [Features](#features)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [TUI dashboard](#tui-dashboard)
+- [Subagents](#subagents)
+- [MCP servers](#mcp-servers)
+- [Hooks & recipes](#hooks--recipes)
+- [Manifest & lockfile](#manifest--lockfile)
+- [Registries](#registries)
+- [Presets](#presets)
+- [Agent directories](#agent-directories)
+- [Agents & paths](#agents--paths)
+- [CLI reference](#cli-reference)
+- [Uninstall](#uninstall)
+- [Recovery, clones & machine migration](#recovery-clones--machine-migration)
+- [Troubleshooting](#troubleshooting)
+- [Glossary](#glossary)
+- [Development](#development)
+- [License](#license)
 
 ## In 60 seconds
 
 A **skill** is a small folder with a `SKILL.md` file that teaches your AI coding agent a repeatable workflow (code review checklists, framework guides, deployment runbooks, and more). Instead of manually copying folders into `~/.claude/skills` or `.cursor/skills` and losing track of updates across tools and machines, `skm` keeps one clean copy of each skill, syncs it to every agent you have installed, updates everything with one command, and never overwrites folders you created yourself without asking.
 
-`skm` only touches agents it detects on your machine (run `skm agents` anytime to see the list). By default, skills end up in each agent's standard folder — for example `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.grok/skills`, `~/.gemini/skills`, `~/.copilot/skills`, `~/.cline/skills`, `~/.roo/skills`, `~/.pi/agent/skills`, `~/.codeium/windsurf/skills`, and shared `~/.agents/skills` for Zed — or their project equivalents (`.claude/skills`, `.codex/skills`, `.opencode/skills`, `.grok/skills`, `.gemini/skills`, `.github/skills`, `.cline/skills`, `.roo/skills`, `.pi/skills`, `.windsurf/skills`, and `.agents/skills`). Claude Desktop uses Claude Code's skill folders and its own `claude_desktop_config.json` for MCP.
+`skm` only touches agents it detects on your machine (run `skm agents` anytime to see the list) and writes each artifact — skills, subagents, MCP config, and hooks — into that agent's native folders and config files. See [Agent directories](#agent-directories) for the full table of global and project paths for every supported agent.
 
 **Subagents** are single Markdown files with YAML frontmatter that define a specialized assistant for an agent to delegate work to. `skm subagents add msitarzewski/agency-agents --subdir marketing --all` (or a local file, registry entry, or preset) installs them once, converts each file into the native format of every supported agent, and keeps the deployed copies updated and tracked with a per-agent status matrix. See [Subagents](#subagents); in skm terminology a **subagent** is the artifact skm installs, while an **agent** is the coding tool skm deploys to.
+
+Beyond skills and subagents, `skm` also manages **MCP** (Model Context Protocol) server definitions, native agent **hooks** and external tool **recipes**, shareable **presets**, and searchable **registries** — all declared in the same manifest and synced by the same engine. See [MCP servers](#mcp-servers), [Hooks & recipes](#hooks--recipes), and the [Glossary](#glossary).
 
 ```bash
 # 1. Open the interactive dashboard to browse, toggle, and preview skills
 skm
 
-# 2. Add a skill (from GitHub, a local folder, or a registry)
+# 2. Add a skill to the current project (pass -g to install it globally for all projects)
 skm add addyosmani/agent-skills --skill spec-driven-development
 
-# 3. Undo: remove a skill and clean up every agent folder it was synced to
+# 3. Remove the skill and clean up every agent folder it was synced to
 skm remove spec-driven-development
 ```
 
@@ -25,19 +50,25 @@ Under the hood, `skm` uses a content-addressed store, declarative manifests (`sk
 
 ## Features
 
-* **One library, many agents:** built-in descriptors for `agy`, `claude` (Claude Code), `claude-desktop` (Claude Desktop), `cline`, `codex`, `copilot` (VS Code / Copilot), `cursor` (legacy), `gemini` (Gemini CLI), `grok` (Grok Build), `opencode`, `pi`, `roo` (Roo Code), `windsurf`, and `zed`; add custom agents with TOML — no Rust code required.
-* **Declarative & reproducible:** committed `skm.toml` + `skm.lock`; machine-local overrides in `skm.local.toml`; lossless `toml_edit` manifest edits that preserve comments and formatting across `[skills]`, `[subagents]`, `[mcp]`, and `[hooks]`.
-* **Unified MCP management:** declare `[mcp.<id>]` once with `${ENV_VAR}` secret indirection (validated against raw secret literals) and losslessly patch JSON, JSONC, and TOML agent configs while preserving user comments and manual entries. Generated entries in JSONC/TOML configs are delimited by `generated by skm - start` / `generated by skm - end` marker comments (strict JSON files remain unmarked).
-* **Two-tier Hooks:** orchestrate external tool recipes (e.g., built-in `rtk` + custom `<config>/recipes/*.toml`) and declarative native command hooks across compatible drivers (`claude`, `codex`, `cursor` legacy, `grok`, `agy`), with explicit `unsupported_driver` notices for plugin-only runtimes (`opencode`, `pi`) and agents without native command hooks.
-* **Subagent management:** first-class `[subagents.<id>]` artifacts for single Markdown subagent files from Git, local paths, registries (`kind = "subagent"`), and presets; convert one source file into Claude Code, Cursor, OpenCode, Codex CLI, and Google Antigravity native formats with restriction-loss notices (never silently widening tools), per-agent status/Doctor diagnostics, `skm subagents` CLI commands, and a TUI Subagents tab.
-* **Cross-platform deployment:** symlinks on POSIX, directory junctions on Windows, and managed-copy fallback (`vendored` mode); worktree- and submodule-safe `git rev-parse --git-path info/exclude`.
-* **Safe reconciliation:** content-addressed `blake3` store, ownership ledger (`state.json`) with file locking, unmanaged-path/key and drift conflict guards, per-conflict `Adopt` / `Replace` / `Skip` resolution.
+* **One library, many agents:** built-in descriptors for `agy` (Google Antigravity), `claude` (Claude Code), `claude-desktop` (Claude Desktop), `cline`, `codex` (Codex CLI), `copilot` (VS Code / Copilot), `cursor` (legacy), `gemini` (Gemini CLI), `grok` (Grok Build), `opencode`, `pi`, `roo` (Roo Code), `windsurf`, and `zed`. Add custom agents with a TOML descriptor — no Rust required ([Agents & paths](#agents--paths)).
+* **Declarative & reproducible:** commit `skm.toml` + `skm.lock`; keep personal overrides in `skm.local.toml`; manifest edits preserve comments and formatting across `[skills]`, `[subagents]`, `[mcp]`, and `[hooks]`.
+* **Unified MCP management:** declare an MCP server once with `${ENV_VAR}` secret indirection (raw secret literals are rejected) and patch JSON, JSONC, and TOML agent configs while preserving user comments and manual entries. Generated entries in JSONC/TOML configs use `generated by skm - start` / `generated by skm - end` markers (strict JSON files remain unmarked) ([MCP servers](#mcp-servers)).
+* **Hooks and recipes:** attach native command hooks to compatible agents (`claude`, `codex`, legacy `cursor`, `grok`, `agy`) and manage external tool integrations ("recipes" such as built-in `rtk` plus custom `<config>/recipes/*.toml`). Plugin-only runtimes (`opencode`, `pi`) and agents without native command hooks report clear unsupported notices ([Hooks & recipes](#hooks--recipes)).
+* **Subagent management:** install single Markdown subagent files from Git, local paths, registries, or presets, then convert each into Claude Code, Cursor, OpenCode, Codex CLI, or Google Antigravity native formats with restriction-loss notices (never silently widening tools) ([Subagents](#subagents)).
+* **Cross-platform deployment:** symlinks on POSIX, directory junctions on Windows, and managed-copy fallback (`vendored` projects or agents without symlink support); worktree- and submodule-safe Git excludes.
+* **Safe reconciliation:** content-addressed store, ownership ledger, unmanaged-path and drift conflict guards, and per-conflict Adopt / Replace / Skip resolution (Adopt and Replace overwrite existing content without an automatic backup) ([Recovery, clones & machine migration](#recovery-clones--machine-migration)).
 * **Flexible sources:** Git URLs and shorthands, local paths, team presets, and registry references (`registry:<provider>/<skill-id>` or bare `<skill-id>`).
-* **Registries:** private/static `catalog.json` or `catalog.toml` catalogs from local files, Git repos, or HTTPS URLs, plus a TTL-cached public community index gated by `enable_public`.
-* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, Doctor, MCP, Hooks, Subagents, and Recipes tabs, with non-blocking async I/O.
-* **CLI parity:** every operation is scriptable with `--json` output and stable exit codes.
+* **Registries:** private/static `catalog.json` or `catalog.toml` catalogs from local files, Git repos, or HTTPS URLs, plus a TTL-cached public community index gated by `enable_public` ([Registries](#registries)).
+* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, and Discover, Agents, Doctor, MCP, Hooks, Subagents, and Recipes tabs ([TUI dashboard](#tui-dashboard)).
+* **CLI parity:** every operation is scriptable with `--json` output and stable exit codes ([CLI reference](#cli-reference)).
 
 ## Installation
+
+### Requirements
+
+* Linux, macOS, or Windows (see the release assets for available architectures).
+* `git` on `PATH` for Git-backed skills, subagents, and presets.
+* An interactive terminal for the TUI; without a TTY, `skm` falls back to `skm status`.
 
 ### Linux & macOS
 
@@ -57,22 +88,23 @@ Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin` and adds that directory 
 
 ### Package managers
 
-Homebrew, Scoop, and Winget manifest templates live under [`packaging/`](packaging/README.md) and consume the release archives and `SHA256SUMS` published by the release workflow. They can be published to a tap/bucket/`winget-pkgs` once maintainer credentials for those registries are configured.
+Homebrew, Scoop, and Winget packages are **not published yet**. Manifest templates live under [`packaging/`](packaging/README.md) and consume the release archives and `SHA256SUMS` published by the release workflow; they can be submitted to a tap/bucket/`winget-pkgs` once maintainer credentials for those registries are configured. Until then, use the install script above or [build from source](#from-source).
 
-### Self-update & uninstall
+### Self-update
 
 ```bash
 skm self-update --check   # report current vs latest release
 skm self-update           # download, verify SHA256SUMS + build attestation (gh), and replace the current binary
-skm uninstall --dry-run   # preview managed deployments/configs that would be removed
-skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
 ```
 
-`skm self-update` honors `GITHUB_TOKEN` (falling back to `GH_TOKEN`) as a Bearer token for GitHub API and release asset requests to `api.github.com`/`github.com`; tokens are never sent to custom `SKM_API_URL`/`SKM_GITHUB_URL` hosts. On HTTP 403, set `GITHUB_TOKEN` or wait for the rate limit reset. After verifying `SHA256SUMS`, self-update verifies the downloaded archive's GitHub artifact attestation with `gh attestation verify` (pinned to the release workflow and tag; requires a recent `gh` with attestation verification flags) when the GitHub CLI is installed; a failed attestation check aborts the update, while a missing `gh` or a custom release host prints a clear warning. Releases published before attestations were added (and users with `gh` installed but not authenticated) fail closed; authenticate `gh` (`gh auth login`) or set `GITHUB_TOKEN` to update.
+* **Authentication and rates:** `skm self-update` honors `GITHUB_TOKEN` (falling back to `GH_TOKEN`) as a Bearer token for GitHub API and release asset requests to `api.github.com`/`github.com`; tokens are never sent to custom `SKM_API_URL`/`SKM_GITHUB_URL` hosts. On HTTP 403, set `GITHUB_TOKEN` or wait for the rate limit reset.
+* **Artifact attestation:** after verifying `SHA256SUMS`, self-update verifies the downloaded archive's GitHub artifact attestation with `gh attestation verify` (pinned to the release workflow and tag; requires a recent `gh` with attestation verification flags) when the GitHub CLI is installed. A failed attestation check aborts the update, while a missing `gh` or a custom release host prints a clear warning.
+* **Older releases and unauthenticated `gh`:** releases published before attestations were added (and users with `gh` installed but not authenticated) fail closed. Run `gh auth login` or set `GITHUB_TOKEN` to update.
+* **Package-manager binaries:** `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
 
 Git-backed skill/preset updates honor `GITHUB_TOKEN` (falling back to `GH_TOKEN`) for HTTPS remotes on `github.com` and any host configured as `github` in `[updates.compare_urls]`. The token is passed to Git through ephemeral environment config (`GIT_CONFIG_*` `http.extraHeader`), never embedded in remote URLs, command-line arguments, or the shared bare cache config. Existing Git credentials (credential helpers — including macOS/Windows system helpers such as osxkeychain and Git Credential Manager — `gh auth setup-git`, embedded URL credentials, SSH remotes, `GIT_ASKPASS`) are left untouched and disable token injection for that fetch; URL-scoped credential helpers for unrelated hosts do not disable GitHub token injection; an empty `credential.helper` reset counts as existing configuration too.
 
-`skm uninstall` clears managed skills and subagents, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, `--force` to remove managed copies with local edits, or remove the binary manually afterwards if desired. When `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` are overridden via environment variables, uninstall only deletes those directories if they are empty or look skm-owned (see [Configuration & storage paths](#configuration--storage-paths)); keep them with `--keep-files` or remove an unrecognized directory manually if intended. `skm self-update` refuses to overwrite package-manager-installed binaries (Homebrew, Scoop, Winget) and hints about permissions if the install directory is not writable.
+To remove `skm` and its deployments, see [Uninstall](#uninstall).
 
 ### From source
 
@@ -87,8 +119,9 @@ cargo build --release --locked --bin skm
 
 ```bash
 # bash
+mkdir -p ~/.local/share/bash-completion/completions
 skm completions bash > ~/.local/share/bash-completion/completions/skm
-# zsh
+# zsh (make sure ~/.zfunc is on your fpath)
 skm completions zsh > ~/.zfunc/_skm
 # fish
 skm completions fish > ~/.config/fish/completions/skm.fish
@@ -124,13 +157,57 @@ After a successful install, `skm add` prints agent-specific next steps with the 
 
 Run `skm` with no subcommand inside an interactive terminal to open the TUI. Outside a TTY it falls back to `skm status`.
 
+### Project vs. global scope
+
+* **Project scope** uses the nearest `skm.toml` in the current directory or an ancestor. Artifacts deploy into that repository's agent folders (for example `.claude/skills`). This is the default when a project manifest is found.
+* **Global scope** uses `<config>/skm.toml` and deploys into your home directory so entries apply to every project. Pass `-g`/`--global` to target it explicitly. In a directory without any `skm.toml`, commands that write warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` to skip that prompt. In the TUI, press `g` to toggle Global vs. Project scope.
+
+The two manifests are independent — a project manifest does not inherit global entries — but agents merge both at runtime. Use `--scope all` with `skm status` or `skm sync` to view or sync both. To skip project setup and install a skill globally:
+
+```bash
+skm add -g addyosmani/agent-skills --skill spec-driven-development
+```
+
+See [Scope semantics](#scope-semantics-global-vs-project) for details.
+
+### Create or customize a skill
+
+```bash
+skm new my-skill          # scaffold ./skills/my-skill/SKILL.md in the project scope
+skm new -g my-skill       # scaffold local-skills/my-skill in the global scope
+skm edit my-skill         # open SKILL.md in $VISUAL/$EDITOR
+skm fork some-remote-skill  # copy a remote skill into a local editable folder and switch the manifest to it
+```
+
+`skm new` writes valid frontmatter, registers the skill in the manifest, and syncs it. A minimal skill folder looks like this:
+
+```text
+my-skill/
+└── SKILL.md
+```
+
+```markdown
+---
+name: my-skill
+description: When and how the agent should use this skill.
+---
+
+# My Skill
+
+Instructions for the agent...
+```
+
+`SKILL.md` requires a non-empty `name`; a `description` is optional but recommended. Run `skm show <id>` to inspect a skill's metadata, files, and `SKILL.md`.
+
 ## TUI dashboard
 
 Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Hooks`, `7: Subagents`, `8: Recipes`.
 
+**Typical flow:** run `skm` in a directory with `skm.toml` for project scope (or press `g` to switch to Global). Use `j/k` to pick a skill and `h/l` to pick an agent column, `/` to filter, `Space` to toggle that agent, and `Enter` to preview `SKILL.md`. Edits apply immediately by default; if a conflict appears, resolve it with `a` (Adopt), `r` (Replace), or `s` (Skip). Press `?` for the built-in help overlay.
+
 The Matrix, MCP, Hooks, Subagents, and Recipes tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
 
-Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates. Git-sourced subagent updates are included in the same check and show `↑` on the Subagents tab and rows. Subagent-only updates apply on the second `U` press; mixed updates are listed in the skill review modal. Neither shows a content diff (#250).
+Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates. Git-sourced subagent updates are included in the same check and show `↑` on the Subagents tab and rows. Subagent-only updates apply on the second `U` press; mixed updates are listed in the skill review modal. Neither currently shows a content diff.
 
 Cell glyphs:
 
@@ -169,7 +246,7 @@ Common keys:
 | Preview scrolling | `PgUp`/`PgDn`, `J`/`K`, `Ctrl+d`/`Ctrl+u`, or mouse wheel; the title shows `[first-last/total]` when content overflows |
 | Mouse / trackpad | Click tabs to switch, rows/cells to focus (clicking the focused cell toggles it), and scroll with the wheel over lists, modals, and previews. Hold `Shift` while dragging for native terminal text selection, or set `tui.mouse = false` in `config.toml` to disable mouse capture entirely |
 
-Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Ctrl+R` re-scans without losing your choices, `Enter` applies, `Esc` cancels.
+Inside the **Diff & Apply** modal: `j/k` moves, `a` stamps Adopt, `r` stamps Replace, `s` stamps Skip, `Ctrl+R` re-scans without losing your choices, `Enter` applies, `Esc` cancels. Adopt and Replace overwrite existing content with no automatic backup — copy or commit local files first; Skip leaves existing files untouched.
 
 Other tab keys:
 
@@ -254,6 +331,51 @@ Static/private catalogs can advertise `"kind": "subagent"` on an entry (default 
 
 > **Upgrade note (v0.7.0):** older skm versions ignore `[subagents]`, but an older skm that rewrites `skm.lock` **drops the `[[subagents]]` entries**. Mixed-version teams should upgrade together; the lock `schema_version` intentionally stays `1` because older versions do not check it.
 
+## MCP servers
+
+**MCP (Model Context Protocol)** connects agents to external tool servers. Declare a server once with `skm mcp add`; `skm` writes it into each target agent's config (JSON, JSONC, or TOML) while preserving your comments and manual entries. In the TUI, use the **MCP** tab (`5`).
+
+```bash
+# stdio server (the command must be on PATH, or pass --allow-missing-binary)
+skm mcp add postgres -- npx -y @modelcontextprotocol/server-postgres
+
+# HTTP/SSE endpoint (transport inferred from the URL; override with --transport)
+skm mcp add docs https://mcp.example.com/mcp
+
+# Secret via environment indirection (raw secret literals are rejected)
+skm mcp add postgres -e DATABASE_URL='${TEAM_DB_URL}' -- npx -y @modelcontextprotocol/server-postgres
+
+# Project-local dotenv file for stdio servers
+skm mcp add postgres --env-file .env.local -- npx -y @modelcontextprotocol/server-postgres
+
+skm mcp list                # configured servers x agents
+skm mcp test postgres       # startup/connectivity probe
+skm mcp remove postgres
+```
+
+`skm mcp add` previews the resulting command or endpoint and affected agents before writing (pass `--yes` to skip the prompt non-interactively). See the MCP safety, secret hygiene, and project-local secret bullets under [Manifest & lockfile](#manifest--lockfile) for validation, testing, and secret-handling details.
+
+## Hooks & recipes
+
+`skm` handles two hook-related concepts:
+
+* **Native command hooks** — lifecycle commands written into compatible agents' configs (`claude`, `codex`, legacy `cursor`, `grok`, `agy`). Plugin-only runtimes (`opencode`, `pi`) report an `unsupported_driver` notice, and agents without native command hooks show `⊘` in the TUI. Use the **Hooks** tab (`6`) or the CLI.
+* **Recipes** — external tool integrations (such as built-in `rtk`) whose install/uninstall/status commands are driven by `skm` and tracked as recipe artifacts. Custom recipes live in `<config>/recipes/<id>.toml`; legacy `[hooks.<id>] kind = "recipe"` entries remain supported and manageable. Use the **Recipes** tab (`8`) or the CLI.
+
+```bash
+# Native command hook: run a script before Bash tool use
+skm hooks add lint-guard -e pre-tool-use -m Bash -- ./scripts/lint-guard.sh
+skm hooks list
+skm hooks remove lint-guard      # aliases: disable, rm
+
+# Recipes
+skm recipes available            # check binary/health status (--project checks this workspace)
+skm recipes enable rtk
+skm recipes remove rtk
+```
+
+CLI event names are `pre-tool-use`, `post-tool-use`, `user-prompt-submit`, `stop`, and `session-start` (the manifest spells them `pre_tool_use`, etc.). Inline recipe commands in a committed project `skm.toml` require `skm sync --trust-recipes`; team presets may only reference built-in or user recipes by ID; `skm.local.toml` and the global manifest are always trusted. See [Manifest & lockfile](#manifest--lockfile) for custom recipe files, legacy migration, and security details.
+
 ## Manifest & lockfile
 
 `skm.toml` (project-local or global in `<config>/skm.toml`):
@@ -315,9 +437,18 @@ agents = "all"
 * **`skm.lock`** pins preset commits, skill Git commits, and subagent sources plus `blake3` content hashes (`[[subagents]]` entries carry `source_kind`, `source`, `subpath`, `ref`, `resolved_commit`, `content_hash`, `display_name`, and optional `from_preset`). Sync verifies pinned content before deploying.
 * **Upgrading across versions:** older skm versions ignore `[subagents]` but drop `[[subagents]]` entries when they rewrite `skm.lock`; mixed-version teams should upgrade together.
 * **Preset precedence:** presets expand in lexical preset-ID order; collisions between presets require an explicit `[skills.<id>]` or `[subagents.<id>]` override; manifest and local overrides win over preset fields; `enabled = false` filters an entry out.
-* **MCP safety & verification:** `skm mcp add` validates http/https URL shapes (including `${VAR}` placeholders), rejects a stdio command that is not on `PATH` unless `--allow-missing-binary` is passed (persisted in the manifest for agents with a different environment), previews the command or redacted `scheme://host[:port]` endpoint and affected agents before writing (prompting in a TTY; `--yes` skips), and notes that config was written without runtime verification. Run `skm mcp test [id]` to probe stdio servers with an MCP `initialize` handshake and timeout (process tree killed on timeout) or remote endpoints with a timeout-bounded TCP reachability check (reported as `warn` because `skm` does not perform a full remote MCP handshake); stdio health checks prompt in a TTY and require `--yes` non-interactively. Results use plain-language `ok`/`warn`/`error` and a non-zero exit code when issues are found. `skm mcp list`/`skm status` label `synced` as configuration written, not a running-server check, and `skm doctor` reports missing commands and invalid URLs.
-* **Secret hygiene:** `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code, Antigravity, Grok Build, Copilot CLI, and the standard JSON/TOML agents, `${env:VAR}` for legacy Cursor, VS Code, and Windsurf, `{env:VAR}` for OpenCode). Codex does not interpolate values, so `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`; anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex. An invalid server is skipped on its own and never blocks the rest of the sync.
-* **Project-local MCP secrets:** set `env_file = ".env.local"` in `[mcp.<id>]` (or pass `--env-file .env.local` to `skm mcp add`) for stdio servers. Sync writes agent configs to launch `skm mcp exec <id>`, which loads that dotenv file at launch and sets the values only for the MCP server child process (on Windows the launcher stays as a parent wrapper process); sync adds the relative env-file path to the managed `.gitignore`/`.git/info/exclude` block when Git-mode excludes are available. Define every `${VAR}` the server needs in that file: the launcher runs as `skm`, so `skm` must be on the agent's `PATH` and project-scope launches must start inside the project workspace (global-scope env files resolve relative to the global config directory). `skm doctor` treats variables provided by the file as set and warns if the file is missing, invalid, tracked by Git, or unignored by Git. In `git_mode = "vendored"` or non-Git workspaces skm does not manage an exclude block, so add the env file to `.gitignore` manually. `env_file` is supported for stdio servers only; HTTP/SSE servers reject it with guidance. Guidance also suggests `direnv` (`.envrc`), secret-manager wrappers such as `op run`, and project-local wrapper scripts as alternatives to a global shell export.
+* **MCP safety & verification:**
+  * `skm mcp add` validates http/https URL shapes (including `${VAR}` placeholders) and rejects a stdio command that is not on `PATH` unless `--allow-missing-binary` is passed (persisted in the manifest for agents with a different environment). It previews the command or redacted `scheme://host[:port]` endpoint and affected agents before writing (prompting in a TTY; `--yes` skips) and notes that config was written without runtime verification.
+  * `skm mcp test [id]` probes stdio servers with an MCP `initialize` handshake and timeout (process tree killed on timeout), or remote endpoints with a timeout-bounded TCP reachability check (reported as `warn` because `skm` does not perform a full remote MCP handshake). Stdio health checks prompt in a TTY and require `--yes` non-interactively. Results use plain-language `ok`/`warn`/`error` and a non-zero exit code when issues are found.
+  * `skm mcp list` and `skm status` label `synced` as configuration written, not a running-server check. `skm doctor` reports missing commands and invalid URLs.
+* **Secret hygiene:**
+  * `[mcp.*]` rejects raw secret/token literals in `env`, `headers`, and `url` userinfo, forwarding `${ENV_VAR}` syntax per agent convention (`${VAR}` for Claude Code, Antigravity, Grok Build, Copilot CLI, and the standard JSON/TOML agents; `${env:VAR}` for legacy Cursor, VS Code, and Windsurf; `{env:VAR}` for OpenCode).
+  * Codex does not interpolate values: `env = { NAME = "${NAME}" }` becomes `env_vars = ["NAME"]`, a whole `"${VAR}"` header becomes `env_http_headers`, and `Authorization = "Bearer ${VAR}"` becomes `bearer_token_env_var`. Anything else (such as forwarding a variable under a different name) is reported as a per-server conflict for Codex.
+  * An invalid server is skipped on its own and never blocks the rest of the sync.
+* **Project-local MCP secrets:**
+  * Set `env_file = ".env.local"` in `[mcp.<id>]` (or pass `--env-file .env.local` to `skm mcp add`) for stdio servers. Sync writes agent configs to launch `skm mcp exec <id>`, which loads that dotenv file at launch and sets the values only for the MCP server child process (on Windows the launcher stays as a parent wrapper process). When Git-mode excludes are available, sync adds the relative env-file path to the managed `.gitignore`/`.git/info/exclude` block.
+  * Requirements: define every `${VAR}` the server needs in that file. The launcher runs as `skm`, so `skm` must be on the agent's `PATH`, and project-scope launches must start inside the project workspace (global-scope env files resolve relative to the global config directory). `skm doctor` treats variables provided by the file as set and warns if the file is missing, invalid, tracked by Git, or unignored by Git.
+  * `env_file` is supported for stdio servers only; HTTP/SSE servers reject it with guidance. In `git_mode = "vendored"` or non-Git workspaces skm does not manage an exclude block, so add the env file to `.gitignore` manually. Alternatives include `direnv` (`.envrc`), secret-manager wrappers such as `op run`, and project-local wrapper scripts instead of a global shell export.
 * **Recipe trust:** inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`, `status_cmd`) in `[recipes.*]` or legacy recipe hooks are run only from manifests you wrote. In a team preset they are always refused (presets may only reference built-in or user recipes by ID). In a committed project `skm.toml` they require `skm sync --trust-recipes`. `skm.local.toml` and the global manifest are always trusted.
 * **Custom recipes** live in `<config>/recipes/<id>.toml` (same fields as the built-in [`recipes/rtk.toml`](recipes/rtk.toml)). `binary` and `min_version` describe what must be on `PATH`. For a tool run through a runtime, that is the runtime, and two optional fields read the tool's own version for `skm recipes available`. Status checks can differ per scope, like install and uninstall commands:
 
@@ -419,6 +550,34 @@ In the TUI Discover tab, enter `preset:<git-url>` in the direct source input to 
 
 Preset commits and `preset.toml` content hashes are locked in `skm.lock`; `skm update --check` reports upstream preset updates as `preset:<preset-id>`, and `skm update` re-locks and applies them. A `preset.toml` may also contain `[subagents.<id>]` entries, merged like preset skills and locked in `[[subagents]]` with `from_preset`.
 
+## Agent directories
+
+Default global and project locations for every built-in agent descriptor. **Global** paths live in your home directory and apply to every project; **Project** paths are relative to the workspace root containing `skm.toml`. A `—` means the agent does not support that artifact type.
+
+| Agent (`id`) | Skills (global<br>/ project) | Subagents (global<br>/ project) | MCP (global<br>/ project) | Hooks (global<br>/ project) |
+|---|---|---|---|---|
+| **Google Antigravity** (`agy`) | Global: `~/.gemini/config/skills`<br>Project: `.agents/skills` | Global: `~/.gemini/config/agents`<br>Project: `.agents/agents` | Global: `~/.gemini/config/mcp_config.json`<br>Project: `.agents/mcp_config.json` | Global: `~/.gemini/config/hooks.json`<br>Project: `.agents/hooks.json` |
+| **Claude Code** (`claude`) | Global: `~/.claude/skills`<br>Project: `.claude/skills` | Global: `~/.claude/agents`<br>Project: `.claude/agents` | Global: `~/.claude.json`<br>Project: `.mcp.json` | Global: `~/.claude/settings.json`<br>Project: `.claude/settings.json` |
+| **Claude Desktop** (`claude-desktop`) | Global: `~/.claude/skills`<br>Project: `.claude/skills` | — | Global: macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows `%APPDATA%\Claude\claude_desktop_config.json`, Linux `~/.config/Claude/claude_desktop_config.json`<br>Project: — | — |
+| **Cline** (`cline`) | Global: `~/.cline/skills`<br>Project: `.cline/skills` | — | Global: `~/.cline/data/settings/cline_mcp_settings.json`<br>Project: — | — |
+| **Codex CLI** (`codex`) | Global: `~/.codex/skills`<br>Project: `.codex/skills` | Global: `~/.codex/agents`<br>Project: `.codex/agents` | Global: `~/.codex/config.toml`<br>Project: `.codex/config.toml` | Global: `~/.codex/config.toml`<br>Project: `.codex/config.toml` |
+| **VS Code / Copilot** (`copilot`) | Global: `~/.copilot/skills`<br>Project: `.github/skills` | — | Global: `~/.copilot/mcp-config.json`<br>Project: `.vscode/mcp.json` | — |
+| **Cursor (legacy)** (`cursor`) | Global: `~/.cursor/skills`<br>Project: `.cursor/skills` | Global: `~/.cursor/agents`<br>Project: `.cursor/agents` | Global: `~/.cursor/mcp.json`<br>Project: `.cursor/mcp.json` | Global: `~/.cursor/hooks.json`<br>Project: `.cursor/hooks.json` |
+| **Gemini CLI** (`gemini`) | Global: `~/.gemini/skills`<br>Project: `.gemini/skills` | — | Global: `~/.gemini/settings.json`<br>Project: `.gemini/settings.json` | — |
+| **Grok Build** (`grok`) | Global: `~/.grok/skills`<br>Project: `.grok/skills` | — | Global: `~/.grok/config.toml`<br>Project: `.grok/config.toml` | Global: `~/.grok/hooks/skm.json`<br>Project: `.grok/hooks/skm.json` |
+| **OpenCode** (`opencode`) | Global: `~/.config/opencode/skills`<br>Project: `.opencode/skills` | Global: `~/.config/opencode/agents`<br>Project: `.opencode/agents` | Global: `~/.config/opencode/opencode.json`<br>Project: `opencode.json` | — (plugin-only; dirs: `~/.config/opencode/plugins`<br>/ `.opencode/plugins`) |
+| **Pi** (`pi`) | Global: `~/.pi/agent/skills`<br>Project: `.pi/skills` | — | Global: `~/.pi/agent/mcp.json`<br>Project: `.pi/mcp.json` | — (plugin-only; dirs: `~/.pi/agent/extensions`<br>/ `.pi/extensions`) |
+| **Roo Code** (`roo`) | Global: `~/.roo/skills`<br>Project: `.roo/skills` | — | Global: macOS `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json`, Windows `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\mcp_settings.json`, Linux `~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json`<br>Project: `.roo/mcp.json` | — |
+| **Windsurf** (`windsurf`) | Global: `~/.codeium/windsurf/skills`<br>Project: `.windsurf/skills` | — | Global: `~/.codeium/windsurf/mcp_config.json`<br>Project: — | — |
+| **Zed** (`zed`) | Global: `~/.agents/skills`<br>Project: `.agents/skills` | — | Global: `~/.config/zed/settings.json` (macOS/Linux), `%APPDATA%\Zed\settings.json` (Windows)<br>Project: `.zed/settings.json` | — |
+
+Notes:
+
+* **Shared skills folder:** in addition to their own project skills folder, `cline`, `codex`, `copilot`, `gemini`, `grok`, `opencode`, `pi`, and `roo` also inherit skills deployed to `.agents/skills`; `agy` and `zed` use `.agents/skills` as their project skills folder (Zed also shares `~/.agents/skills` globally).
+* **Managed copies:** `agy` does not support symlinks, so skills and subagents are deployed as managed copies; all other agents use symlinks where supported (directory junctions on Windows).
+* **Config-home overrides:** setting an agent's config-home environment variable relocates its global paths (`CLAUDE_CONFIG_DIR` for Claude Code, `CODEX_HOME` for Codex CLI, `GROK_HOME` for Grok Build, `AGY_HOME` for Antigravity, `COPILOT_HOME` for Copilot, `GEMINI_CLI_HOME` for Gemini CLI, and `CLINE_DIR` for Cline). Claude Desktop keeps using its own platform config folder and the fixed `~/.claude/skills` folder regardless of `CLAUDE_CONFIG_DIR`.
+* **Plugin-only hooks:** `opencode` and `pi` do not receive native command hooks; `skm` reports an `unsupported_driver` notice instead. Their plugin directories are listed for reference.
+
 ## Agents & paths
 
 Built-in agent descriptors live in [`agents/`](agents/) and are embedded into the binary. Override a built-in or define a custom agent by dropping `<config>/agents/<id>.toml` (see [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md) for the descriptor schema).
@@ -433,7 +592,7 @@ format = "claude_md"
 supports_symlinks = true
 ```
 
-Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Built-in descriptors honor agent config-home overrides where the agent supports them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `AGY_HOME`, `COPILOT_HOME`, `GEMINI_CLI_HOME`, `CLINE_DIR`). Setting `CLAUDE_CONFIG_DIR` moves Claude Code's skills, subagents, MCP, and hooks targets to that folder; existing ledger entries under `~/.claude` are left in place and should be re-synced or removed before switching. Claude Desktop keeps using its own platform config folder and fixed `~/.claude/skills` folder regardless of `CLAUDE_CONFIG_DIR`. For agents that are not installed or were detected only via `PATH`, `skm agents` prints the plain-language locations it checked (including when no agents are detected). Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
+Detection is zero-subprocess by default: `PATH` binary probes, OS app paths, config dirs, and project directories. Global path overrides and per-artifact defaults are listed under [Agent directories](#agent-directories); when `CLAUDE_CONFIG_DIR` is set, existing ledger entries under `~/.claude` are left in place and should be re-synced or removed before switching. For agents that are not installed or were detected only via `PATH`, `skm agents` prints the plain-language locations it checked (including when no agents are detected). Statuses shown in CLI and TUI: **Installed** (syncing automatically), **Pinned (always sync)**, **Config found** (app not detected), **Project folder only** (not syncing), **Not installed**, and **Ignored (excluded)**.
 
 Deployment fallback when `deploy.default_strategy = "auto"`:
 
@@ -442,6 +601,14 @@ Deployment fallback when `deploy.default_strategy = "auto"`:
 3. managed copy (hashed with `blake3`; forced for `vendored` projects or agents without symlink support)
 
 ### Configuration & storage paths
+
+The placeholders `<config>`, `<data>`, and `<cache>` used throughout this README resolve to these OS defaults:
+
+| OS | Config (`SKM_CONFIG_DIR`) | Data (`SKM_DATA_DIR`) | Cache (`SKM_CACHE_DIR`) |
+|---|---|---|---|
+| **Linux** | `~/.config/skm` | `~/.local/share/skm` | `~/.cache/skm` |
+| **macOS** | `~/Library/Application Support/skm` (or `$XDG_CONFIG_HOME/skm` if set) | `~/Library/Application Support/skm` | `~/Library/Caches/skm` |
+| **Windows** | `%APPDATA%\skm\config` | `%LOCALAPPDATA%\skm\data` | `%LOCALAPPDATA%\skm\cache` |
 
 Override OS defaults with environment variables:
 
@@ -485,10 +652,15 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm` | Launch TUI (falls back to `status` when not a TTY) |
 | `skm init` | Initialize project `skm.toml`: previews discovered skills and prompts before adopting/syncing; `--dry-run`, `--yes`, `--skill <id>` (repeatable), `--empty`, `--from-existing [adopt\|import]`, `--git-mode`, `--no-sync` |
 | `skm import` | Preview and import existing unmanaged agent skills, MCP servers, and native command hooks into the current project (or `-g`/`--global`) and adopt only the imported targets on sync; `--dry-run`, `--yes`, `--skill <id>`, `--mcp <id>`, `--hook <id>` (repeatable; any filter limits unspecified kinds), `--no-sync`, `--json` |
-| `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `-g`/`--global`, `-l`/`--local`, `--no-sync`, `--replace` (overwrite a skill ID already defined from a different source; prompts instead in a TTY) |
+| `skm add <source>` (`install`, `i`) | Add skill(s) or preset from `owner/repo[@ref]`, GitHub/GitLab URL, Git URL, local path, or registry; prompts interactively on multi-skill repos in a TTY; flags include `-s`/`--skill` (repeatable), `-a`/`--all`, `--ref`, `--preset`, `--preset-path <path>`, `-g`/`--global`, `-l`/`--local`, `--agent <id>` (repeatable), `--no-sync`, `--replace` (overwrite a skill ID already defined from a different source; prompts instead in a TTY), `-y`/`--yes` (confirm risky/bulk/public installs non-interactively) |
+| `skm enable <id>` / `skm disable <id>` | Enable or disable a skill for all or selected agents; `--agent <id>` (repeatable), `-a`/`--all`, `-g`/`--global`, `-l`/`--local`, `--no-sync` |
 | `skm remove <id>` (`rm`) | Unlink managed targets and remove from manifest; `-g`/`--global`, `-l`/`--local`, `--purge-store`, `-f`/`--force` |
-| `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `--json` |
-| `skm update [id]` (`up`) | Fetch upstream changes, update lockfile, re-sync; `--check`, `--diff` (skill/preset content preview), `--kind skill\|subagent` (disambiguate a shared ID), `-n`/`--dry-run`, `--ref <ref>` (switch one skill to another Git ref before updating), `--scope`, `-g`/`--global`, `--json` |
+| `skm show <id>` (`info`) | Inspect a skill's metadata, source/provenance, supporting files, and `SKILL.md` contents; `-g`/`--global`, `--no-content`, `--json` |
+| `skm open <id>` | Open a skill's folder in the system file manager; `-g`/`--global` |
+| `skm edit <id>` | Open a skill's `SKILL.md` in `$VISUAL` or `$EDITOR`; `-g`/`--global`, `--force` (allow editing a cached copy) |
+| `skm fork <id>` | Copy a remote skill into a local editable folder (`./skills/<id>`, or `--to <dir>`), switch its manifest entry to that path, and sync; `-g`/`--global`, `--local`, `--no-sync` |
+| `skm sync` | Reconcile disk state against manifest + lockfile; `--scope`, `-g`/`--global`, `-n`/`--dry-run`, `--agent`, `-a`/`--all`, `--adopt`, `-f`/`--force`, `--trust-recipes`, `-y`/`--yes`, `--json` |
+| `skm update [id]` (`up`) | Fetch upstream changes, update lockfile, re-sync; `--check`, `--diff` (skill/preset content preview), `--kind skill\|subagent` (disambiguate a shared ID), `-n`/`--dry-run`, `--ref <ref>` (switch one skill to another Git ref before updating), `--scope`, `-g`/`--global`, `-y`/`--yes`, `--json` |
 | `skm pin <id>` / `skm unpin <id>` | Pin a skill so `skm update` skips it at its locked revision, or unpin it to track upstream again; `-g`/`--global` |
 | `skm status` (`ls`, `list`) | Show desired vs. actual matrix and pending/conflict counts; `--scope`, `-g`/`--global`, `--all` (include undetected project-visible agents), `--json` |
 | `skm search [query]` (`find`) | Search enabled registries, or browse enabled static catalogs without a keyword (up to `--limit` per catalog; public community index needs a 2+ character keyword); `--list`, `--tag <tag>` (static catalogs), `--limit`, `--json` |
@@ -496,13 +668,13 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
 | `skm self-update` | Update the `skm` binary from GitHub Releases (verifies `SHA256SUMS` when available and checks GitHub artifact attestations with `gh attestation verify`); `--check`, `--version <v>` |
-| `skm uninstall` | Unlink all skm-managed deployments/config entries and remove skm config/data/cache files; `--dry-run`, `--yes`, `--keep-files` |
+| `skm uninstall` | Unlink all skm-managed deployments/config entries and remove skm config/data/cache files; `--dry-run`, `--yes`, `--keep-files`, `--force` |
 | `skm new <name>` | Scaffold a local skill (`./skills/<name>/SKILL.md` or global `local-skills/<name>`) with valid frontmatter, register it in the manifest, and sync unless `--no-sync`; `-g`/`--global` |
 | `skm registry <list\|add\|remove\|enable\|disable\|public>` | Manage registry sources in `config.toml` without hand-editing; `skm registry public on\|off` toggles the public community index |
 | `skm preset <list\|remove>` | List installed preset bundles (`--scope`, `-g`, `--json`) or remove a preset bundle and unlink its skills (`--no-sync` to skip syncing) |
-| `skm mcp <list\|add\|test\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`, `--env-file <path>` for stdio servers); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--yes`, `--json`) |
-| `skm recipes <list\|available\|enable\|remove>` | Manage external recipes/integrations in `[recipes.<id>]` (e.g. `skm recipes enable rtk`, `skm recipes remove rtk`); `list` shows configured recipes, `available` checks recipe binary/health status (`--project` checks the current workspace, `--json` for JSON) |
-| `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`) and legacy `[hooks.<id>] kind = "recipe"` entries (`skm hooks enable rtk`, `skm hooks recipes` remains an alias for `skm recipes available`) |
+| `skm mcp <list\|add\|test\|remove\|exec>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`, `--env-file <path>` for stdio servers, `--transport`, `--command`/`--arg`, `--url`, `-e`/`--env`, `-H`/`--header`, `--agent`); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--refresh`, `--yes`, `--json`); `exec <id>` is the internal launcher used by generated configs for `env_file` stdio servers |
+| `skm recipes <list\|available\|enable\|remove>` | Manage external recipes/integrations in `[recipes.<id>]` (e.g. `skm recipes enable rtk`, `skm recipes remove rtk`; aliases `ls`, `rm`/`disable`); `list` shows configured recipes, `available` checks recipe binary/health status (`--project` checks the current workspace, `--json` for JSON) |
+| `skm hooks <list\|recipes\|enable\|add\|remove>` | Manage declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`; `remove` aliases: `disable`, `rm`) and legacy `[hooks.<id>] kind = "recipe"` entries (`skm hooks enable rtk`, `skm hooks recipes` remains an alias for `skm recipes available`) |
 | `skm subagents <list\|add\|remove>` | Manage subagents deployed to supported agents (`skm subagents add <source>` with `--subagent`, `--subdir`, `--all`, `--as`, `--ref`, `-g`/`-l`, `--no-sync`, `--replace`, `--json`; aliases `ls`/`rm`); `list` shows the Subagents × Agents matrix (`--scope`, `-g`/`--global`, `--project`, `--json`); `remove <id>` unlinks managed targets (`-g`/`-l`, `--force`) |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
@@ -518,7 +690,16 @@ Exit codes:
 
 ## Uninstall
 
-### 1. Remove one skill or subagent
+### Uninstall everything
+
+```bash
+skm uninstall --dry-run   # preview managed deployments/config entries that would be removed
+skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
+```
+
+`skm uninstall` clears managed skills and subagents, MCP/hook config entries, and recipe hooks first. Pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, or `--force` to remove managed copies with local edits. When `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` are overridden via environment variables, uninstall only deletes those directories if they are empty or look skm-owned (see [Configuration & storage paths](#configuration--storage-paths)); keep them with `--keep-files` or remove an unrecognized directory manually if intended. Remove the binary separately as described below.
+
+### Remove one skill or subagent
 
 ```bash
 skm remove <skill-id>             # in a project
@@ -529,9 +710,9 @@ skm subagents remove -g <subagent-id> # global subagent
 
 This removes the entry from `skm.toml` and unlinks it from every agent directory/file `skm` deployed it to.
 
-### 2. Unlink everything `skm` deployed
+### Unlink deployments but keep skm config
 
-To undo every link and managed copy `skm` created without touching skills you installed manually, clear the `[skills]`, `[subagents]`, `[mcp]`, `[hooks]`, and `[presets]` sections in your `skm.toml` (and `skm.local.toml`, if used), leaving `schema_version = 1`, and run:
+To remove every link and managed copy `skm` created without touching skills you installed manually (while keeping your manifests), clear the `[skills]`, `[subagents]`, `[mcp]`, `[hooks]`, `[recipes]`, and `[presets]` sections in your `skm.toml` (and `skm.local.toml`, if used), leaving `schema_version = 1`, and run:
 
 ```bash
 skm sync        # unlink project-scope deployments
@@ -540,39 +721,45 @@ skm sync -g     # unlink global-scope deployments
 
 `skm` only removes paths and config entries tracked in its ownership ledger (`state.json`).
 
-### 3. Remove the `skm` binary
+### Remove the `skm` binary
 
 * **Linux & macOS** (`install.sh` default): `rm -f ~/.local/bin/skm`. If you set `SKM_INSTALL_DIR` when installing, remove `$SKM_INSTALL_DIR/skm` instead; if you didn't but have `XDG_BIN_HOME` set, the installer used `$XDG_BIN_HOME/skm`.
 * **Windows** (`install.ps1` default): `Remove-Item "$env:LOCALAPPDATA\Programs\skm\bin\skm.exe"` (and delete `%LOCALAPPDATA%\Programs\skm` if empty).
 
-### 4. Remove `skm` config, data, and cache directories
+### Remove `skm` config, data, and cache directories manually
 
-Unless overridden via `SKM_CONFIG_DIR`, `SKM_DATA_DIR`, or `SKM_CACHE_DIR`, `skm` stores its own files in:
-
-| OS | Config (`SKM_CONFIG_DIR`) | Data (`SKM_DATA_DIR`) | Cache (`SKM_CACHE_DIR`) |
-|---|---|---|---|
-| **Linux** | `~/.config/skm` | `~/.local/share/skm` | `~/.cache/skm` |
-| **macOS** | `~/Library/Application Support/skm` (or `$XDG_CONFIG_HOME/skm` if set) | `~/Library/Application Support/skm` | `~/Library/Caches/skm` |
-| **Windows** | `%APPDATA%\skm\config` | `%LOCALAPPDATA%\skm\data` | `%LOCALAPPDATA%\skm\cache` |
-
-Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `skm.local.toml` files in your repositories) to remove `skm` completely.
+Delete the directories listed in [Configuration & storage paths](#configuration--storage-paths) (or your overridden `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR`), plus any project-local `skm.toml`, `skm.lock`, and `skm.local.toml` files in your repositories, to remove `skm` completely.
 
 ## Recovery, clones & machine migration
 
 * **Ledger backup:** every rewrite of `state.json` keeps the previous copy as `state.json.bak` in `SKM_DATA_DIR`. If `state.json` is missing or corrupt, `skm doctor` reports it and `skm doctor --fix` restores the backup when available; otherwise run `skm sync --adopt` to re-register deployments that are still on disk.
 * **Fresh clone workflow:** commit `skm.toml`, `skm.lock`, and your local skill source folders (not deployed agent folders such as `.claude/skills`). After cloning, run `skm sync` to deploy everything; on the machine that deployed them, `skm doctor` warns if deployment folders were accidentally committed (`git rm --cached -r <path>`).
 * **Moving machines:** copy `SKM_CONFIG_DIR` (config, global manifest, lockfile, custom agents/recipes), `SKM_DATA_DIR` (store blobs and `state.json`), and optionally `SKM_CACHE_DIR` to the same locations on the new machine, then run `skm doctor` and `skm sync`. Project repositories only need `skm.toml` + `skm.lock`; run `skm sync` after cloning.
-* **Conflicts:** `skm sync --adopt` keeps the files already on disk and records them as skm-managed; `skm sync --force` overwrites them with skm's version. Prefer `--adopt` for deployments copied from another machine, and `--force` when restoring drifted managed copies.
+* **Conflicts:** `skm sync --adopt` takes ownership of existing unmanaged paths and registers them as skm-managed, writing skm's manifest version over conflicting content; `skm sync --force` also overwrites drifted managed copies and allows removals despite local edits. Both overwrite existing content with no automatic backup — commit or copy local edits first. Prefer `--adopt` for deployments copied from another machine or after a lost ledger, and `--force` when restoring drifted managed copies. In the TUI Diff modal, Adopt and Replace overwrite while Skip leaves existing files untouched.
+
+## Troubleshooting
+
+| Symptom | What to try |
+|---|---|
+| My agent doesn't see a skill or subagent | Start a new agent session; verify deployment with `skm show <id>` and `skm doctor`. Check that the agent was detected and see its expected folders in `skm agents` (`--all` includes undetected agents). |
+| `skm sync` reports conflicts or exits with code `2` | Preview with `skm sync --dry-run`; resolve in the TUI Diff & Resolve modal (`a` Adopt, `r` Replace, `s` Skip), or re-run with `--adopt`/`--force` after backing up local content. Adopt and Replace overwrite without automatic backup. |
+| Changes to a skill don't show up, or `skm doctor` reports copy drift | Managed copies (`◐`) are reconciled by `skm sync`; `skm` symlinks (`●`) stay live. To customize a remote skill, use `skm fork <id>` instead of editing a deployed copy; run `skm doctor --fix` for safe repairs. |
+| MCP server fails or isn't visible in an agent | Run `skm mcp test [id]`, confirm every `${VAR}` is set (or defined in `env_file`), and check the stdio command is on the agent's `PATH`. For `env_file`, `skm` must be on `PATH` and project launches must start inside the workspace. |
+| GitHub rate limit, auth errors, or private repo fetch failures | Set `GITHUB_TOKEN` (or `GH_TOKEN`), or run `gh auth login`; wait for the reset after an HTTP 403. Use `-v`/`--verbose` to stream raw Git transfer output. |
+| Permission denied installing or self-updating | Install to a writable location (`SKM_INSTALL_DIR` on Linux/macOS), add it to `PATH`, and remember `skm self-update` refuses package-manager-owned binaries and checks directory writability. |
+| `state.json` missing or corrupt after moving/copying | `skm doctor --fix` restores `state.json.bak` when available; otherwise back up local files and run `skm sync --adopt` to re-register existing deployments. See [Recovery, clones & machine migration](#recovery-clones--machine-migration). |
 
 ## Glossary
 
-* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`). The manifests are independent — project scope does not inherit global entries — but agents merge global + project config at runtime, with project entries shadowing global ones on collisions. Use `--scope all` to view or sync both scopes. In a project folder without `skm.toml`, write commands warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` explicitly to skip the prompt/warning.
+* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository (or nearest ancestor) and syncs into that repository's agent folders (such as `.claude/skills`). The manifests are independent — project scope does not inherit global entries — but agents merge global + project config at runtime, with project entries shadowing global ones on collisions. Use `--scope all` to view or sync both scopes. In a project folder without `skm.toml`, write commands warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` explicitly to skip the prompt/warning.
 * **Agent vs. Subagent:** An **agent** is any detected coding tool skm deploys to (for example Claude Code, Codex CLI, OpenCode, Cursor, Antigravity, Pi, or a custom TOML descriptor in `agents/*.toml`; managed with `skm agents` and the Agents tab). A **subagent** is a single Markdown file containing a specialized assistant prompt that an agent can delegate work to; skm installs and converts subagents per agent (`[subagents.<id>]`, `skm subagents ...`, the Subagents tab).
+* **MCP server:** A server speaking the **Model Context Protocol** that gives agents access to external tools or data. Declared under `[mcp.<id>]` and managed with `skm mcp ...` or the MCP tab.
+* **Hook / Recipe:** A **hook** (native command hook) is a command `skm` writes into a compatible agent's config for a lifecycle event. A **recipe** is an external tool integration (such as built-in `rtk`) whose install/uninstall/status commands are orchestrated by `skm`; custom recipes live in `<config>/recipes/<id>.toml`.
 * **Preset:** A shareable bundle (`preset.toml` in a Git repo) declaring a curated set of skills, subagents, MCP servers, or hooks so a team can install and update the same setup together.
 * **Registry:** A searchable catalog of skills and subagents (such as the public community index on `skills.sh` or a private `catalog.json` / `catalog.toml`, whose entries may set `kind = "subagent"`) so you can search and install by name instead of full Git URLs.
 * **Linked / Copy / Shared (`●` / `◐` / `⫘`):** How a skill is placed into an agent's directory. **Linked** (`●`) creates a symlink (or Windows directory junction) to `skm`'s central store. **Copy** (`◐`) writes a managed copy of the files (used in `vendored` projects or when symlinks aren't supported). **Shared** (`⫘`) means an agent automatically sees a skill placed in a shared project folder (like `.agents/skills`) by another agent.
 * **Drift:** A managed copy or config entry was edited or removed outside of `skm`, so the files on disk no longer match your manifest and lockfile.
-* **Adopt:** Bring an existing unmanaged skill directory or config entry under `skm` management — either during `skm init` (recording your existing project skills in `skm.toml`) or when resolving a sync conflict (taking ownership by syncing `skm`'s definition so future syncs keep it up to date, whereas **Skip** leaves existing files untouched and **Replace** overwrites them).
+* **Adopt / Replace / Skip:** Conflict-resolution choices. **Adopt** takes over an existing unmanaged path or config entry and records it under `skm` management; **Replace** overwrites a drifted managed copy with `skm`'s version. In a sync conflict both Adopt and Replace write `skm`'s version over existing content with no automatic backup, while **Skip** leaves existing files untouched and keeps the conflict unresolved. During `skm init`, adopting discovered skills instead records your existing project skills in `skm.toml` in place.
 
 ## Development
 
