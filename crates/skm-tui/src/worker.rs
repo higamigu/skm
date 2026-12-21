@@ -210,7 +210,7 @@ pub enum Command {
         scope: LedgerScope,
         workspace_root: Option<PathBuf>,
         resolutions: BTreeMap<ConflictKey, ConflictResolution>,
-        approved_recipe_hooks: BTreeSet<String>,
+        approved_recipe_installs: BTreeSet<(String, String)>,
     },
     CheckUpdates {
         request_id: u64,
@@ -575,6 +575,19 @@ where
     }
 }
 
+fn sync_error_hint(message: String, manifest_saved: bool) -> String {
+    if !message.contains("unconfirmed recipe install") {
+        return message;
+    }
+    if manifest_saved {
+        format!(
+            "{message}. The manifest change was saved, but sync was not run; run `skm sync --yes` when ready."
+        )
+    } else {
+        format!("{message}. Run `skm sync --yes` after reviewing pending recipe installs.")
+    }
+}
+
 /// Writes `plan`, then syncs and refreshes. A skill ID conflict (only possible when
 /// `replace` is false) comes back with the plan so the UI can offer to replace.
 fn apply_add_plan_and_sync(
@@ -597,7 +610,7 @@ fn apply_add_plan_and_sync(
     };
     let report = engine
         .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sync_error_hint(e.to_string(), true))?;
     let refresh = build_refresh(paths, scope, workspace_root).map_err(|e| e.to_string())?;
     Ok(AddOutcome {
         added,
@@ -625,19 +638,19 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             scope,
             workspace_root,
             resolutions,
-            approved_recipe_hooks,
+            approved_recipe_installs,
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
                 let opts = SyncOptions {
                     conflict_resolutions: resolutions,
-                    approved_recipe_hooks,
+                    approved_recipe_installs,
                     ..Default::default()
                 };
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &opts)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| sync_error_hint(e.to_string(), false))?;
                 let refresh =
                     build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(ApplyOutcome { report, refresh })
@@ -728,7 +741,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 };
                 let report = engine
                     .sync(scope, workspace_root.as_deref(), &opts)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| sync_error_hint(e.to_string(), false))?;
                 let refresh =
                     build_refresh(&paths, scope, workspace_root).map_err(|e| e.to_string())?;
                 Ok(ApplyOutcome { report, refresh })
@@ -773,7 +786,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                                 ..Default::default()
                             },
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| sync_error_hint(e.to_string(), true))?;
                 }
                 let refresh = build_refresh(&paths, LedgerScope::Project, Some(dir.clone()))
                     .map_err(|e| e.to_string())?;
@@ -845,7 +858,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                             },
                         ) {
                             Ok(sync_report) => skipped_conflicts = sync_report.skipped_conflicts,
-                            Err(err) => sync_error = Some(err.to_string()),
+                            Err(err) => sync_error = Some(sync_error_hint(err.to_string(), true)),
                         },
                         Err(err) => sync_error = Some(err.to_string()),
                     }
@@ -1241,7 +1254,7 @@ fn apply_preset_add_and_sync(
         .map_err(|e| e.to_string())?;
     let report = engine
         .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sync_error_hint(e.to_string(), true))?;
     let refresh = build_refresh(paths, scope, workspace_root).map_err(|e| e.to_string())?;
     Ok(PresetAddOutcome {
         preset_id,

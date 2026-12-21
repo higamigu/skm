@@ -4517,3 +4517,101 @@ agents = ["claude"]
         local
     );
 }
+
+#[tokio::test]
+async fn apply_plan_refuses_unconfirmed_recipe_install_and_accepts_explicit_approval() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+    let marker = env.ws.join("pending-recipe.log");
+    let recipes_dir = env.paths.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("pendingtool.toml"),
+        format!(
+            r#"schema_version = 1
+id = "pendingtool"
+name = "Pending Tool"
+binary = "sh"
+install_cmd = ["sh", "-c", "echo installed >> '{}'"]
+uninstall_cmd = ["sh", "-c", "true"]
+supported_agents = ["claude"]
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        env.ws.join("skm.local.toml"),
+        r#"schema_version = 1
+[hooks.pendingtool]
+kind = "recipe"
+recipe = "pendingtool"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+
+    let mut worker = Worker::spawn(env.paths.clone());
+    worker
+        .send(Command::ApplyPlan {
+            request_id: 1,
+            scope: LedgerScope::Project,
+            workspace_root: Some(env.ws.clone()),
+            resolutions: BTreeMap::new(),
+            approved_recipe_installs: BTreeSet::new(),
+        })
+        .await;
+    let event = tokio::time::timeout(Duration::from_secs(15), worker.recv())
+        .await
+        .expect("timed out waiting for plan result")
+        .expect("worker closed");
+    match event {
+        Event::PlanApplied {
+            request_id: 1,
+            result,
+        } => {
+            let err = result
+                .expect_err("unconfirmed recipe install must fail")
+                .to_string();
+            assert!(err.contains("confirmation required"), "{err}");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert!(
+        !marker.exists(),
+        "unconfirmed recipe install command must not run"
+    );
+
+    worker
+        .send(Command::ApplyPlan {
+            request_id: 2,
+            scope: LedgerScope::Project,
+            workspace_root: Some(env.ws.clone()),
+            resolutions: BTreeMap::new(),
+            approved_recipe_installs: BTreeSet::from([(
+                "pendingtool".to_string(),
+                "pendingtool".to_string(),
+            )]),
+        })
+        .await;
+    let event = tokio::time::timeout(Duration::from_secs(15), worker.recv())
+        .await
+        .expect("timed out waiting for plan result")
+        .expect("worker closed");
+    match event {
+        Event::PlanApplied {
+            request_id: 2,
+            result,
+        } => {
+            let outcome = result.expect("explicit approval should allow recipe install");
+            assert!(outcome.report.applied_ops >= 1);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert!(
+        marker.exists(),
+        "approved recipe install command should run"
+    );
+}
