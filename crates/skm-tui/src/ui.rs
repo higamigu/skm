@@ -1434,11 +1434,20 @@ fn render_discover_tab(frame: &mut Frame, app: &App, area: Rect) {
                 skm_core::registry::sanitize_remote_text(&app.discover.team_catalogs.join(", "))
             )
         };
+        let presets_line = if app.discover.presets.is_empty() {
+            "installed presets: none (add with `skm add --preset <url>`)".to_string()
+        } else {
+            format!(
+                "installed presets: {} (manage with `skm preset list/remove`)",
+                skm_core::registry::sanitize_remote_text(&app.discover.presets.join(", "))
+            )
+        };
         let empty = format!(
             "Starter searches (examples, run against enabled sources): pdf · code-review · frontend-design · testing\n\
              Featured public repo example (direct Git source): anthropics/skills\n\
              Enabled sources: {community_line}; {team_line}\n\
-             Or paste a source: https://github.com/owner/repo · ./local-skill · preset:<url>\n\
+             {presets_line}\n\
+             Ctrl+g toggles the public index. Or paste a source: https://github.com/owner/repo · ./local-skill · preset:<url>\n\
              Type a keyword and press Enter, or Esc (when empty) to return to Matrix."
         );
         frame.render_widget(
