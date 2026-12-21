@@ -4378,7 +4378,7 @@ agents = ["claude"]
 }
 
 #[tokio::test]
-async fn tui_recipe_install_migrates_disabled_legacy_hook_and_hides_available_entry() {
+async fn tui_recipe_install_migrates_disabled_legacy_hook_from_available_list() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest(
         r#"
@@ -4396,36 +4396,15 @@ agents = ["claude"]
 
     press(&mut app, KeyCode::Char('7'));
     assert_eq!(app.tab, Tab::Recipes);
-    assert!(
-        !app.recipe_items()
-            .iter()
-            .any(|item| matches!(item, skm_tui::app::HookListItem::AvailableRecipe { recipe, .. } if recipe.descriptor.id == "rtk")),
-        "disabled legacy recipe should not be offered as available"
-    );
-
-    // Simulate a pending install that still reaches the confirm path (e.g. stale UI state):
-    // it must migrate the legacy entry instead of writing a conflicting [recipes.rtk].
-    app.pending_recipe_action = Some(skm_tui::app::PendingRecipeAction {
-        scope: LedgerScope::Project,
-        manifest_path: env.ws.join("skm.toml"),
-        hook_id: "rtk".into(),
-        recipe_id: "rtk".into(),
-        display_name: "RTK".into(),
-        binary: "rtk".into(),
-        action: skm_core::engine::plan::RecipeAction::Install,
-        steps: Vec::new(),
-        touches: Vec::new(),
-        category: Some("hook".into()),
-        provides: vec!["hooks".into()],
-        dry_run_output: None,
-        is_instant: false,
-        remove_via_disable: false,
-        use_recipes_section: true,
-        scroll: 0,
-        max_scroll: std::cell::Cell::new(None),
-        page_height: std::cell::Cell::new(10),
-    });
-    app.modal = Some(ModalState::RecipeConfirm);
+    let idx = app
+        .recipe_items()
+        .iter()
+        .position(|item| item.id() == "rtk")
+        .expect("disabled base-manifest legacy recipe should remain available");
+    app.selected_recipe = idx;
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
     press(&mut app, KeyCode::Char('y'));
     pump(&mut app, &mut worker).await;
 
@@ -4440,4 +4419,35 @@ agents = ["claude"]
         app.plan_error
     );
     assert!(app.status.is_some());
+}
+
+#[tokio::test]
+async fn tui_hides_disabled_local_recipe_override_from_available_list() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest(
+        r#"
+schema_version = 1
+[recipes.rtk]
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    );
+    std::fs::write(
+        env.ws.join("skm.local.toml"),
+        r#"
+schema_version = 1
+[recipes.rtk]
+enabled = false
+"#,
+    )
+    .unwrap();
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('7'));
+    assert!(
+        !app.recipe_items().iter().any(|item| item.id() == "rtk"),
+        "locally disabled recipe should not be offered as available"
+    );
 }
