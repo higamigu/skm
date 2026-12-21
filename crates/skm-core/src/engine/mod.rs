@@ -13673,4 +13673,73 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         let disabled = build_preset_mcp_preview("remote", &http, false);
         assert!(disabled.risks.is_empty());
     }
+    #[test]
+    fn sync_prune_keeps_unhashable_managed_copy_as_drifted() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&ws.join("src-skill"), "safe-skill", "# Canonical");
+        std::fs::write(
+            ws.join("skm.toml"),
+            r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.safe-skill]
+path = "./src-skill"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/skills/safe-skill");
+        std::fs::remove_dir_all(&target).unwrap();
+        // Replacing the managed copy with a regular file makes hashing fail.
+        std::fs::write(&target, "not a directory").unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+
+        let dry = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            dry.plan.ops.iter().any(|op| matches!(
+                op,
+                SyncOp::SkipConflict {
+                    reason: ConflictReason::LocalEditsDetected,
+                    ..
+                }
+            )),
+            "hash-failing managed copy must be treated as drifted: {:?}",
+            dry.plan.ops
+        );
+        assert!(
+            !dry.plan
+                .ops
+                .iter()
+                .any(|op| matches!(op, SyncOp::Remove { .. })),
+            "hash-failing managed copy must not be pruned: {:?}",
+            dry.plan.ops
+        );
+
+        let applied = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert_eq!(applied.skipped_conflicts, 1);
+        assert!(target.is_file(), "hash-failing managed copy must be kept");
+    }
 }
