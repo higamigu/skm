@@ -4141,17 +4141,30 @@ impl App {
         let Some(form) = self.mcp_add.clone() else {
             return;
         };
+        let Some(path) = self.base_manifest_path() else {
+            if let Some(form) = self.mcp_add.as_mut() {
+                form.error = Some("No manifest available for the current scope".into());
+            }
+            return;
+        };
+        let _lock = match self.manifest_lock(&path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                if let Some(form) = self.mcp_add.as_mut() {
+                    form.error = Some(format!("Failed to lock skm.toml: {e}"));
+                }
+                return;
+            }
+        };
         let parsed = (|| -> Result<(String, McpServerSpec), String> {
             let id = form.id.trim().to_string();
             let exists = self
                 .status
                 .as_ref()
-                .map(|status| status.mcp_rows.iter().any(|row| row.mcp_id == id))
-                .unwrap_or_else(|| {
-                    self.base_manifest_path()
-                        .and_then(|path| Manifest::load(&path).ok())
-                        .is_some_and(|manifest| manifest.mcp.contains_key(&id))
-                });
+                .is_some_and(|status| status.mcp_rows.iter().any(|row| row.mcp_id == id))
+                || Manifest::load(&path)
+                    .map(|manifest| manifest.mcp.contains_key(&id))
+                    .unwrap_or(false);
             if exists {
                 return Err(format!(
                     "MCP server '{id}' already exists; choose a different ID or remove it first"
@@ -4213,21 +4226,6 @@ impl App {
         })();
         match parsed {
             Ok((id, spec)) => {
-                let Some(path) = self.base_manifest_path() else {
-                    if let Some(form) = self.mcp_add.as_mut() {
-                        form.error = Some("No manifest available for the current scope".into());
-                    }
-                    return;
-                };
-                let _lock = match self.manifest_lock(&path) {
-                    Ok(lock) => lock,
-                    Err(e) => {
-                        if let Some(form) = self.mcp_add.as_mut() {
-                            form.error = Some(format!("Failed to lock skm.toml: {e}"));
-                        }
-                        return;
-                    }
-                };
                 self.push_undo_snapshot(&path);
                 if let Err(e) = upsert_mcp_in_manifest(&path, &id, &spec) {
                     self.undo_stack.pop();
@@ -4259,18 +4257,31 @@ impl App {
         let Some(form) = self.hook_add.clone() else {
             return;
         };
+        let Some(path) = self.base_manifest_path() else {
+            if let Some(form) = self.hook_add.as_mut() {
+                form.error = Some("No manifest available for the current scope".into());
+            }
+            return;
+        };
+        let _lock = match self.manifest_lock(&path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                if let Some(form) = self.hook_add.as_mut() {
+                    form.error = Some(format!("Failed to lock skm.toml: {e}"));
+                }
+                return;
+            }
+        };
         let parsed = (|| -> Result<(String, HookSpec), String> {
             let id = form.id.trim().to_string();
             skm_core::store::validate_skill_id(&id).map_err(|e| e.to_string())?;
             let exists = self
                 .status
                 .as_ref()
-                .map(|status| status.hook_rows.iter().any(|row| row.hook_id == id))
-                .unwrap_or_else(|| {
-                    self.base_manifest_path()
-                        .and_then(|path| Manifest::load(&path).ok())
-                        .is_some_and(|manifest| manifest.hooks.contains_key(&id))
-                });
+                .is_some_and(|status| status.hook_rows.iter().any(|row| row.hook_id == id))
+                || Manifest::load(&path)
+                    .map(|manifest| manifest.hooks.contains_key(&id))
+                    .unwrap_or(false);
             if exists {
                 return Err(format!(
                     "hook '{id}' already exists; choose a different ID or remove it first"
@@ -4300,21 +4311,6 @@ impl App {
         })();
         match parsed {
             Ok((id, spec)) => {
-                let Some(path) = self.base_manifest_path() else {
-                    if let Some(form) = self.hook_add.as_mut() {
-                        form.error = Some("No manifest available for the current scope".into());
-                    }
-                    return;
-                };
-                let _lock = match self.manifest_lock(&path) {
-                    Ok(lock) => lock,
-                    Err(e) => {
-                        if let Some(form) = self.hook_add.as_mut() {
-                            form.error = Some(format!("Failed to lock skm.toml: {e}"));
-                        }
-                        return;
-                    }
-                };
                 self.push_undo_snapshot(&path);
                 if let Err(e) = upsert_hook_in_manifest(&path, &id, &spec) {
                     self.undo_stack.pop();
@@ -4656,16 +4652,20 @@ impl App {
         if next == current {
             return;
         }
-        let Some(path) = self.mcp_manifest_path(&row.mcp_id) else {
+        let Some(base_path) = self.base_manifest_path() else {
             self.toast_error("No manifest available for the current scope");
             return;
         };
-        let _lock = match self.manifest_lock(&path) {
+        let _lock = match self.manifest_lock(&base_path) {
             Ok(lock) => lock,
             Err(e) => {
                 self.toast_error(format!("Failed to lock skm.toml: {e}"));
                 return;
             }
+        };
+        let Some(path) = self.mcp_manifest_path(&row.mcp_id) else {
+            self.toast_error("No manifest available for the current scope");
+            return;
         };
         self.push_undo_snapshot(&path);
         if let Err(e) = set_mcp_agents_in_manifest(&path, &row.mcp_id, &next) {
@@ -4702,16 +4702,20 @@ impl App {
         if next == current {
             return;
         }
-        let Some(path) = self.mcp_manifest_path(&row.mcp_id) else {
+        let Some(base_path) = self.base_manifest_path() else {
             self.toast_error("No manifest available for the current scope");
             return;
         };
-        let _lock = match self.manifest_lock(&path) {
+        let _lock = match self.manifest_lock(&base_path) {
             Ok(lock) => lock,
             Err(e) => {
                 self.toast_error(format!("Failed to lock skm.toml: {e}"));
                 return;
             }
+        };
+        let Some(path) = self.mcp_manifest_path(&row.mcp_id) else {
+            self.toast_error("No manifest available for the current scope");
+            return;
         };
         self.push_undo_snapshot(&path);
         if let Err(e) = set_mcp_agents_in_manifest(&path, &row.mcp_id, &next) {
@@ -4882,7 +4886,6 @@ impl App {
                 if next == current {
                     return;
                 }
-                let path = self.hook_manifest_path(&row.hook_id).unwrap_or(path);
                 let _lock = match self.manifest_lock(&path) {
                     Ok(lock) => lock,
                     Err(e) => {
@@ -4890,6 +4893,7 @@ impl App {
                         return;
                     }
                 };
+                let path = self.hook_manifest_path(&row.hook_id).unwrap_or(path);
                 self.push_undo_snapshot(&path);
                 if let Err(e) = set_hook_agents_in_manifest(&path, &row.hook_id, &next) {
                     self.undo_stack.pop();
@@ -4928,16 +4932,20 @@ impl App {
         if next == current {
             return;
         }
-        let Some(path) = self.hook_manifest_path(&row.hook_id) else {
+        let Some(base_path) = self.base_manifest_path() else {
             self.toast_error("No manifest available for the current scope");
             return;
         };
-        let _lock = match self.manifest_lock(&path) {
+        let _lock = match self.manifest_lock(&base_path) {
             Ok(lock) => lock,
             Err(e) => {
                 self.toast_error(format!("Failed to lock skm.toml: {e}"));
                 return;
             }
+        };
+        let Some(path) = self.hook_manifest_path(&row.hook_id) else {
+            self.toast_error("No manifest available for the current scope");
+            return;
         };
         self.push_undo_snapshot(&path);
         if let Err(e) = set_hook_agents_in_manifest(&path, &row.hook_id, &next) {

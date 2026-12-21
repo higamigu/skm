@@ -4542,7 +4542,7 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                 items.push((
                     format!("mcp:{}", server.id),
                     format!(
-                        "mcp {} — {endpoint} (agents: {}){local_flag}",
+                        "mcp {}{local_flag} — {endpoint} (agents: {})",
                         sanitize_remote_text(&server.id),
                         sanitize_remote_text(&server.agents.join(", "))
                     ),
@@ -4557,7 +4557,7 @@ fn render_import_preview_modal(frame: &mut Frame, app: &App, area: Rect) {
                 items.push((
                     format!("hook:{}", hook.id),
                     format!(
-                        "hook {} — [{}] command: {} (agents: {}){local_flag}",
+                        "hook {}{local_flag} — [{}] command: {} (agents: {})",
                         sanitize_remote_text(&hook.id),
                         hook.spec.event.map(|e| e.as_str()).unwrap_or("?"),
                         sanitize_remote_text(hook.spec.command.as_deref().unwrap_or("")),

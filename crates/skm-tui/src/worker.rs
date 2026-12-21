@@ -1199,6 +1199,7 @@ pub fn build_refresh(
     let all_agents = status.agents.clone();
     let (_, _, lock_path) = engine.manifest_paths(scope, workspace_root.as_deref())?;
     let lockfile = Lockfile::load(&lock_path)?;
+    let local_lockfile = engine.load_local_lockfile(scope, workspace_root.as_deref())?;
 
     let mut plan = SyncPlan::default();
     let mut plan_error = None;
@@ -1264,7 +1265,11 @@ pub fn build_refresh(
                 }
             }
             for (id, entry) in &resolved.skills {
-                let locked = lockfile.find_skill(id);
+                let locked = if entry.is_local_origin {
+                    local_lockfile.find_skill(id)
+                } else {
+                    lockfile.find_skill(id)
+                };
                 let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
                 let content_hash = locked.map(|l| l.content_hash.clone());
                 let store_path = locked

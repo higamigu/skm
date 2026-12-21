@@ -414,6 +414,9 @@ pub struct ResolvedSkillEntry {
     /// True when this skill's source/revision originates from `skm.local.toml` (so its
     /// reviewed commit/hash is tracked in the local lockfile instead of the shared lockfile).
     pub is_local_origin: bool,
+    /// True when the skill is also declared in the shared base manifest or a shared preset, so
+    /// shared lockfile entries must be preserved even while a local origin override is active.
+    pub has_shared_origin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -565,6 +568,7 @@ fn resolve_manifest_with_disabled(
                     from_preset: Some(preset_id.clone()),
                     is_local_override: false,
                     is_local_origin: false,
+                    has_shared_origin: base.presets.contains_key(preset_id),
                 },
             );
         }
@@ -704,7 +708,8 @@ fn apply_skill_overlay(
     let overlay_has_origin = overlay.source.is_some()
         || overlay.subpath.is_some()
         || overlay.ref_name.is_some()
-        || overlay.path.is_some();
+        || overlay.path.is_some()
+        || overlay.link_mode.is_some();
     if let Some(existing) = merged.get_mut(skill_id) {
         if overlay.source.is_some() {
             existing.spec.source = overlay.source.clone();
@@ -734,6 +739,9 @@ fn apply_skill_overlay(
         if overlay_has_origin {
             existing.is_local_origin = is_local;
         }
+        if !is_local {
+            existing.has_shared_origin = true;
+        }
         if is_local {
             existing.is_local_override = true;
         }
@@ -747,6 +755,7 @@ fn apply_skill_overlay(
                 from_preset: None,
                 is_local_override: is_local,
                 is_local_origin: is_local,
+                has_shared_origin: !is_local,
             },
         );
     }
