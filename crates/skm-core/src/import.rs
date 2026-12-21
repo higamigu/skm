@@ -673,7 +673,7 @@ fn scan_mcp(
     }
     let mut pending: BTreeMap<String, PendingMcp> = BTreeMap::new();
     for agent in agents {
-        let Some(format) = agent.mcp_format() else {
+        let Some(format) = agent.mcp_format_for_scope(scope) else {
             continue;
         };
         let root_key = agent.mcp_root_key_for_scope(scope).unwrap_or("mcpServers");
@@ -1123,7 +1123,7 @@ fn is_env_var_name(name: &str) -> bool {
 
 fn normalize_env_refs(input: &str, adapter: &str) -> String {
     let (prefix, suffix) = match adapter {
-        "cursor_mcp" => ("${env:", "}"),
+        "cursor_mcp" | "vscode_mcp" | "windsurf_mcp" => ("${env:", "}"),
         "opencode_mcp" => ("{env:", "}"),
         _ => return input.to_string(),
     };
@@ -2058,9 +2058,25 @@ mod tests {
         let vscode = serde_json::json!({
             "type": "stdio",
             "command": "npx",
-            "args": ["srv"]
+            "args": ["srv"],
+            "env": { "TOKEN": "${env:TOKEN}" }
         });
-        assert!(parse_mcp_value("vscode_mcp", &vscode).is_ok());
+        let spec = parse_mcp_value("vscode_mcp", &vscode).unwrap();
+        assert_eq!(
+            spec.env.as_ref().unwrap().get("TOKEN"),
+            Some(&"${TOKEN}".to_string())
+        );
+
+        let windsurf = serde_json::json!({
+            "command": "npx",
+            "args": ["srv"],
+            "env": { "TOKEN": "${env:TOKEN}" }
+        });
+        let spec = parse_mcp_value("windsurf_mcp", &windsurf).unwrap();
+        assert_eq!(
+            spec.env.as_ref().unwrap().get("TOKEN"),
+            Some(&"${TOKEN}".to_string())
+        );
     }
     #[test]
     fn import_skips_hook_groups_that_would_duplicate_on_sync() {

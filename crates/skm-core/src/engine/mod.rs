@@ -2315,7 +2315,9 @@ impl Engine {
                     cells.insert(agent.id().to_string(), McpCellStatus::Unsupported);
                     continue;
                 };
-                let format = agent.mcp_format().unwrap_or(ConfigFormat::Json);
+                let format = agent
+                    .mcp_format_for_scope(scope)
+                    .unwrap_or(ConfigFormat::Json);
                 let root_key = agent.mcp_root_key_for_scope(scope).unwrap_or("mcpServers");
                 let adapter_name = agent
                     .mcp_adapter_name_for_scope(scope)
@@ -4460,7 +4462,7 @@ impl Engine {
                     .iter()
                     .find(|a| a.id() == id)
                     .and_then(|a| match entry.artifact_kind {
-                        ArtifactKind::Mcp => a.mcp_format(),
+                        ArtifactKind::Mcp => a.mcp_format_for_scope(entry.scope),
                         _ => None,
                     })
             });
@@ -4653,26 +4655,25 @@ impl Engine {
             .collect();
         let mut discovered_by_id: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
         let mut invalid_skill_ids: BTreeSet<String> = BTreeSet::new();
-        for agent in &agents {
-            // Descriptors that share a skills folder (e.g. Claude Code and Claude Desktop)
-            // must not attribute a discovered skill to an ignored duplicate when another
-            // non-ignored descriptor owns the same folder.
-            let shared_with_active = agent.state == AgentState::Ignored
-                && agents.iter().any(|other| {
-                    other.state != AgentState::Ignored
-                        && (other.descriptor.skills.project_dir
-                            == agent.descriptor.skills.project_dir
-                            || (other.descriptor.skills.shared_project_dir.is_some()
-                                && other.descriptor.skills.shared_project_dir
-                                    == agent.descriptor.skills.shared_project_dir))
-                });
-            if shared_with_active {
-                continue;
+        // Descriptors that share a skills folder (e.g. Claude Code and Claude Desktop)
+        // must not attribute a discovered skill to an ignored duplicate when another
+        // non-ignored descriptor owns the same folder. Filter per folder so an ignored
+        // agent's own private project_dir (e.g. `.codex/skills`) is still scanned.
+        let mut active_candidate_dirs: HashSet<PathBuf> = HashSet::new();
+        for agent in agents.iter().filter(|a| a.state != AgentState::Ignored) {
+            active_candidate_dirs.insert(workspace_root.join(&agent.descriptor.skills.project_dir));
+            if let Some(shared) = &agent.descriptor.skills.shared_project_dir {
+                active_candidate_dirs.insert(workspace_root.join(shared));
             }
+        }
+        for agent in &agents {
             let mut candidate_dirs =
                 vec![workspace_root.join(&agent.descriptor.skills.project_dir)];
             if let Some(shared) = &agent.descriptor.skills.shared_project_dir {
                 candidate_dirs.push(workspace_root.join(shared));
+            }
+            if agent.state == AgentState::Ignored {
+                candidate_dirs.retain(|dir| !active_candidate_dirs.contains(dir));
             }
             for dir in candidate_dirs {
                 if !dir.is_dir() {
@@ -12444,6 +12445,31 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         assert_eq!(skill.skill_id, "alpha");
         assert_eq!(skill.rel_path, "./.claude/skills/alpha");
         assert_eq!(skill.found_in_agents, vec!["claude"]);
+    }
+
+    #[test]
+    fn init_preview_still_scans_ignored_agents_private_skills_folder() {
+        let (tmp, paths) = test_env();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"codex\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("proj");
+        write_skill(&ws.join(".codex/skills/foo"), "foo", "# Foo");
+        let engine = Engine::open(paths).unwrap();
+        let preview = engine.preview_init_project(&ws).unwrap();
+        assert_eq!(
+            preview.discovered_skills.len(),
+            1,
+            "ignored agent's own folder should still be discovered: {:?}",
+            preview.discovered_skills
+        );
+        let skill = &preview.discovered_skills[0];
+        assert_eq!(skill.skill_id, "foo");
+        assert_eq!(skill.rel_path, "./.codex/skills/foo");
+        assert_eq!(skill.found_in_agents, vec!["codex"]);
     }
 
     #[test]

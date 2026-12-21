@@ -1777,7 +1777,9 @@ fn mcp_support_text(
         LedgerScope::Project if mcp.project_file.is_some() => {
             "supported (no project root found)".to_string()
         }
-        LedgerScope::Project if mcp.global_file.is_some() => "global scope only".to_string(),
+        LedgerScope::Project if mcp.effective_global_file().is_some() => {
+            "global scope only".to_string()
+        }
         LedgerScope::Global if mcp.project_file.is_some() => "project scope only".to_string(),
         _ => "not supported".to_string(),
     }

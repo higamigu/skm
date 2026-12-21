@@ -1799,11 +1799,12 @@ fn agents_report_relocated_config_homes_and_checked_locations() {
             .find(|a| a["descriptor"]["id"] == id)
             .unwrap()
     };
+    let norm_path = |v: &serde_json::Value| v.as_str().unwrap().replace('\\', "/");
     let claude = find("claude");
     assert_eq!(claude["state"], "config_only");
     assert_eq!(
-        claude["resolved_global_skills_dir"],
-        claude_home.path().join("skills").to_string_lossy().as_ref()
+        norm_path(&claude["resolved_global_skills_dir"]),
+        toml_path(&claude_home.path().join("skills"))
     );
     assert!(
         claude["matched_probe"]
@@ -1823,8 +1824,8 @@ fn agents_report_relocated_config_homes_and_checked_locations() {
     let grok = find("grok");
     assert_eq!(grok["state"], "config_only");
     assert_eq!(
-        grok["resolved_global_skills_dir"],
-        grok_home.path().join("skills").to_string_lossy().as_ref()
+        norm_path(&grok["resolved_global_skills_dir"]),
+        toml_path(&grok_home.path().join("skills"))
     );
 
     // Plain-language output for agents that are not installed lists the checked locations.
@@ -1836,6 +1837,35 @@ fn agents_report_relocated_config_homes_and_checked_locations() {
     assert!(stdout.contains("binary `agy` on PATH"), "{stdout}");
     assert!(stdout.contains("config folder"), "{stdout}");
     assert!(!stdout.contains("shared_project_dir:"), "{stdout}");
+
+    // Even without `--all`, the zero-agents case explains where skm looked.
+    // Ignore any agent this host detects via app paths so the table is genuinely empty.
+    let probe = env.skm_with_env(
+        ws.path(),
+        &["agents", "--all", "--json"],
+        &[("PATH", &empty_path)],
+    );
+    let probe_json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let ignored: Vec<String> = probe_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["state"] != "not_found")
+        .map(|a| format!("\"{}\"", a["descriptor"]["id"].as_str().unwrap()))
+        .collect();
+    env.write_config(&format!(
+        "schema_version = 1\n[agents.overrides]\nignored = [{}]\n",
+        ignored.join(", ")
+    ));
+    let empty_human = env.skm_with_env(ws.path(), &["agents"], &[("PATH", &empty_path)]);
+    assert!(empty_human.status.success());
+    let empty_stdout = String::from_utf8_lossy(&empty_human.stdout);
+    assert!(
+        empty_stdout.contains("No agents detected."),
+        "{empty_stdout}"
+    );
+    assert!(empty_stdout.contains("Where skm looked:"), "{empty_stdout}");
+    assert!(empty_stdout.contains("(Not installed):"), "{empty_stdout}");
 }
 
 #[cfg(unix)]
@@ -1957,6 +1987,12 @@ ignored = ["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"]
         "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
     )
     .unwrap();
+    std::fs::create_dir_all(ws.path().join(".vscode")).unwrap();
+    std::fs::write(
+        ws.path().join(".vscode/mcp.json"),
+        "{\n  // Keep my VS Code comment\n  \"servers\": {}\n}\n",
+    )
+    .unwrap();
     std::fs::write(
         ws.path().join("skm.toml"),
         r#"
@@ -1972,6 +2008,9 @@ agents = "all"
 command = "npx"
 args = ["-y", "demo-mcp"]
 allow_missing_binary = true
+
+[mcp.demo.env]
+TOKEN = "${DEMO_TOKEN}"
 "#,
     )
     .unwrap();
@@ -2006,9 +2045,16 @@ allow_missing_binary = true
     };
     let gemini = json_root(".gemini/settings.json", ConfigFormat::Json, "mcpServers");
     assert!(gemini["demo"].is_object(), "{gemini}");
-    let vscode = json_root(".vscode/mcp.json", ConfigFormat::Json, "servers");
+    assert_eq!(gemini["demo"]["env"]["TOKEN"], "${DEMO_TOKEN}");
+    let vscode_raw = std::fs::read_to_string(ws.path().join(".vscode/mcp.json")).unwrap();
+    assert!(
+        vscode_raw.contains("// Keep my VS Code comment"),
+        "{vscode_raw}"
+    );
+    let vscode = json_root(".vscode/mcp.json", ConfigFormat::Jsonc, "servers");
     assert!(vscode["demo"].is_object(), "{vscode}");
     assert_eq!(vscode["demo"]["type"], "stdio");
+    assert_eq!(vscode["demo"]["env"]["TOKEN"], "${env:DEMO_TOKEN}");
     let roo = json_root(".roo/mcp.json", ConfigFormat::Json, "mcpServers");
     assert!(roo["demo"].is_object(), "{roo}");
     let zed = json_root(".zed/settings.json", ConfigFormat::Jsonc, "context_servers");
@@ -2037,6 +2083,16 @@ allow_missing_binary = true
     assert_eq!(find("cline")["descriptor"]["name"], "Cline");
     assert_eq!(find("roo")["descriptor"]["name"], "Roo Code");
     assert_eq!(find("zed")["descriptor"]["name"], "Zed");
+
+    let human = env.skm(ws.path(), &["agents", "--all"]);
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human_stdout
+            .lines()
+            .any(|line| line.starts_with("claude-desktop ") && line.contains("Claude Desktop")),
+        "long agent IDs must keep table columns aligned:\n{human_stdout}"
+    );
 }
 
 #[test]

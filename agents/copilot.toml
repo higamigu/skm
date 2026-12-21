@@ -26,6 +26,7 @@ supports_symlinks = true
 global_file = "~/.copilot/mcp-config.json"
 project_file = ".vscode/mcp.json"
 format = "json"
+project_format = "jsonc"
 root_key = "mcpServers"
 project_root_key = "servers"
 adapter = "copilot_mcp"

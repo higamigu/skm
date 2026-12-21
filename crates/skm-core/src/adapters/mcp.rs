@@ -114,12 +114,12 @@ fn is_valid_env_var_name(name: &str) -> bool {
 /// without ever writing resolved plaintext secrets into config files.
 ///
 /// - `standard_mcp` (Claude Code, Antigravity): `${VAR}` is expanded natively, left unchanged.
-/// - `cursor_mcp`: Cursor interpolates `${env:VAR}`.
+/// - `cursor_mcp` / `vscode_mcp` / `windsurf_mcp`: `${env:VAR}` interpolation.
 /// - `opencode_mcp`: OpenCode interpolates `{env:VAR}`.
 pub fn format_env_refs_for_adapter(input: &str, adapter: &str) -> String {
     let (open, close) = match adapter {
         "opencode_mcp" => ("{env:", "}"),
-        "cursor_mcp" => ("${env:", "}"),
+        "cursor_mcp" | "vscode_mcp" | "windsurf_mcp" => ("${env:", "}"),
         _ => return input.to_string(),
     };
     let mut out = String::with_capacity(input.len());
@@ -712,7 +712,10 @@ pub fn render_mcp_entry(spec: &McpServerSpec, adapter: &str) -> Result<JsonValue
         "codex_toml_mcp" => render_codex_entry(spec, transport, &mut obj)?,
         // Grok Build `config.toml` and Zed `settings.json`: standard field names, no `type`.
         // Grok expands `${VAR}` itself; Zed receives the same `${VAR}` references.
-        "grok_toml_mcp" | "zed_mcp" => render_plain_entry(spec, transport, &mut obj, adapter),
+        // Windsurf `mcp_config.json` uses `${env:VAR}` interpolation.
+        "grok_toml_mcp" | "zed_mcp" | "windsurf_mcp" => {
+            render_plain_entry(spec, transport, &mut obj, adapter)
+        }
         "copilot_mcp" => render_typed_entry(spec, transport, &mut obj, adapter, "local"),
         "vscode_mcp" => render_typed_entry(spec, transport, &mut obj, adapter, "stdio"),
         // Default: `standard_mcp` (Claude Code, Antigravity, custom JSON agents) and
@@ -1122,7 +1125,9 @@ impl ArtifactAdapter for McpAdapter {
                     }
                     continue;
                 };
-                let format = agent.mcp_format().unwrap_or(ConfigFormat::Json);
+                let format = agent
+                    .mcp_format_for_scope(ctx.scope)
+                    .unwrap_or(ConfigFormat::Json);
                 let root_key = agent
                     .mcp_root_key_for_scope(ctx.scope)
                     .unwrap_or("mcpServers");
@@ -1431,7 +1436,7 @@ fn infer_format_for_entry(
 ) -> ConfigFormat {
     for aid in &entry.agent_ids {
         if let Some(agent) = agents.iter().find(|a| a.id() == aid)
-            && let Some(fmt) = agent.mcp_format()
+            && let Some(fmt) = agent.mcp_format_for_scope(entry.scope)
         {
             return fmt;
         }
@@ -1685,6 +1690,11 @@ mod tests {
         // Claude Code / Antigravity expand `${VAR}` natively
         let rendered = render_mcp_entry(&spec, "standard_mcp").unwrap();
         assert_eq!(rendered["env"]["DATABASE_URL"], "${TEAM_DB_URL}");
+        // VS Code and Windsurf use the `${env:VAR}` syntax.
+        let rendered = render_mcp_entry(&spec, "vscode_mcp").unwrap();
+        assert_eq!(rendered["env"]["DATABASE_URL"], "${env:TEAM_DB_URL}");
+        let rendered = render_mcp_entry(&spec, "windsurf_mcp").unwrap();
+        assert_eq!(rendered["env"]["DATABASE_URL"], "${env:TEAM_DB_URL}");
     }
 
     #[test]
