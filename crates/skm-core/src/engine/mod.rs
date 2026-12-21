@@ -640,7 +640,7 @@ fn detect_uninitialized_project_dir_in(
         "pom.xml",
         "Gemfile",
     ];
-    const AGENT_MARKERS: &[&str] = &[".claude", ".cursor", ".codex", ".agents"];
+    const AGENT_MARKERS: &[&str] = &[".claude", ".cursor", ".codex", ".grok", ".agents"];
     if PROJECT_MARKERS
         .iter()
         .chain(AGENT_MARKERS.iter())
@@ -7776,7 +7776,7 @@ mod tests {
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"codex\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\nignored = [\"agy\", \"codex\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         (tmp, paths)
@@ -8200,7 +8200,7 @@ agents = ["claude"]
 schema_version = 1
 [agents.overrides]
 pinned = ["claude", "codex"]
-ignored = ["agy", "cursor", "opencode", "pi"]
+ignored = ["agy", "cursor", "grok", "opencode", "pi"]
 "#,
         )
         .unwrap();
@@ -9017,7 +9017,7 @@ agents = ["claude"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"grok\", \"pi\"]\n",
         )
         .unwrap();
         let engine = Engine::open(paths.clone()).unwrap();
@@ -9117,7 +9117,7 @@ agents = "all"
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"agy\", \"codex\"]\nignored = [\"claude\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let engine = Engine::open(paths.clone()).unwrap();
@@ -10283,7 +10283,7 @@ agents = ["claude"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
 
@@ -11757,7 +11757,7 @@ skill_name = "demo"
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -11935,7 +11935,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"cursor\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"codex\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"cursor\", \"opencode\"]\nignored = [\"agy\", \"claude\", \"codex\", \"grok\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -11962,7 +11962,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("ws");
@@ -12020,7 +12020,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12116,7 +12116,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12178,7 +12178,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"codex\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"codex\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12214,7 +12214,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"pi\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"opencode\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"pi\"]\nignored = [\"agy\", \"claude\", \"cursor\", \"grok\", \"opencode\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12247,7 +12247,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[deploy]\ndefault_strategy = \"copy\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[deploy]\ndefault_strategy = \"copy\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12371,7 +12371,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12449,7 +12449,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[deploy]\nlink_mode = \"shared_root\"\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");
@@ -12481,7 +12481,7 @@ global_uninstall_cmd = ["sh", "-c", "true"]
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::write(
             paths.config_file(),
-            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"opencode\", \"pi\"]\n",
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\nignored = [\"agy\", \"cursor\", \"grok\", \"opencode\", \"pi\"]\n",
         )
         .unwrap();
         let ws = tmp.path().join("proj");

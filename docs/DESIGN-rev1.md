@@ -57,6 +57,7 @@ skm/
 │   ├── claude.toml
 │   ├── codex.toml
 │   ├── cursor.toml
+│   ├── grok.toml
 │   ├── opencode.toml
 │   └── pi.toml
 └── crates/
@@ -328,8 +329,9 @@ project_plugins_dir = ".agents/plugins"
 | `agy` | Google Antigravity | `agy` bin, `~/.gemini/config`, OS app | `~/.gemini/config/skills` | — (`shared_root_only = true`) | `.agents/skills` |
 | `claude` | Claude Code | `claude` bin, `~/.claude` | `~/.claude/skills` | `.claude/skills` | — |
 | `opencode` | OpenCode | `opencode` bin, `~/.config/opencode` | `~/.config/opencode/skills` | `.opencode/skills` | `.agents/skills` (optional) |
-| `cursor` | Cursor | `cursor` bin, `~/.cursor`, OS app | `~/.cursor/skills` | `.cursor/skills` | — |
+| `cursor` | Cursor (legacy) | `cursor` bin, `~/.cursor`, OS app | `~/.cursor/skills` | `.cursor/skills` | — |
 | `codex` | Codex CLI | `codex` bin, `$CODEX_HOME` / `~/.codex` | `~/.codex/skills` | `.codex/skills` | `.agents/skills` (optional) |
+| `grok` | Grok Build | `grok` bin, `$GROK_HOME` / `~/.grok` | `~/.grok/skills` | `.grok/skills` | `.agents/skills` (optional) |
 | `pi` | Pi | `pi` bin, `~/.pi/agent` | `~/.pi/agent/skills` | `.pi/skills` | `.agents/skills` (optional) |
 
 ### Auto-Detection Engine & State Machine

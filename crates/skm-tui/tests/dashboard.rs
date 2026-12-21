@@ -59,7 +59,7 @@ impl TuiEnv {
     }
 
     fn all_ignored_except(pinned: &[&str]) -> Self {
-        let all = ["agy", "claude", "codex", "cursor", "opencode", "pi"];
+        let all = ["agy", "claude", "codex", "cursor", "grok", "opencode", "pi"];
         let ignored: Vec<&str> = all
             .iter()
             .filter(|id| !pinned.contains(id))
@@ -1049,7 +1049,7 @@ async fn tui_auto_checks_updates_and_surfaces_status_without_blocking() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 [tui]
 auto_check_updates = true
 "#,
@@ -1221,7 +1221,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 
 [registries]
 enable_public = false
@@ -1343,7 +1343,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 
 [registries]
 enable_public = false
@@ -1436,7 +1436,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 [registries]
 enable_public = false
 [[registries.sources]]
@@ -1582,7 +1582,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 [registries]
 enable_public = true
 [[registries.sources]]
@@ -1692,7 +1692,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 [registries]
 enable_public = false
 [[registries.sources]]
@@ -2194,7 +2194,7 @@ schema_version = 1
 auto_check_updates = false
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 
 [registries]
 enable_public = false
@@ -2700,7 +2700,7 @@ async fn discover_click_maps_scrolled_rows_to_real_result_indices() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 [tui]
 auto_check_updates = false
 preview_pane = false
@@ -3086,7 +3086,7 @@ async fn ascii_glyphs_monochrome_and_preview_labels_support_accessibility() {
 schema_version = 1
 [agents.overrides]
 pinned = ["claude"]
-ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+ignored = ["agy", "codex", "cursor", "grok", "opencode", "pi"]
 [tui]
 auto_check_updates = false
 ascii_glyphs = true
@@ -3787,7 +3787,7 @@ async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncat
         "scope truncated at 80x24: {top_bar:?}"
     );
     assert!(
-        top_bar.contains("1 syncing · 5 not synced"),
+        top_bar.contains("1 syncing · 6 not synced"),
         "agent summary truncated mid-phrase at 80x24: {top_bar:?}"
     );
     assert!(

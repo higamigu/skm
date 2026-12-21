@@ -2018,6 +2018,26 @@ mod tests {
         let headers = spec.headers.as_ref().unwrap();
         assert_eq!(headers.get("X-Team"), Some(&"core".to_string()));
         assert_eq!(headers.get("Authorization"), Some(&"${TOKEN}".to_string()));
+
+        let grok = serde_json::json!({
+            "command": "npx",
+            "args": ["srv"],
+            "env": { "TOKEN": "${TOKEN}" }
+        });
+        let spec = parse_mcp_value("grok_toml_mcp", &grok).unwrap();
+        assert_eq!(
+            spec.env.as_ref().unwrap().get("TOKEN"),
+            Some(&"${TOKEN}".to_string())
+        );
+        let grok_remote = serde_json::json!({
+            "url": "https://example.com/mcp",
+            "headers": { "Authorization": "Bearer ${TOKEN}" }
+        });
+        let spec = parse_mcp_value("grok_toml_mcp", &grok_remote).unwrap();
+        assert_eq!(
+            spec.headers.as_ref().unwrap().get("Authorization"),
+            Some(&"Bearer ${TOKEN}".to_string())
+        );
     }
     #[test]
     fn import_skips_hook_groups_that_would_duplicate_on_sync() {

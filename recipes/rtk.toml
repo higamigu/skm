@@ -38,6 +38,7 @@ project_touches = ["./.codex/hooks.json", "./AGENTS.md", "./RTK.md"]
 hook_status_message = "RTK"
 hook_command_prefix = "hook codex"
 
+# Legacy: Cursor was renamed to Grok Build; rtk has no Grok Build agent flag yet.
 [agents.cursor]
 global_only = true
 global_install_cmd = ["rtk", "init", "--global", "--agent", "cursor", "--auto-patch"]
