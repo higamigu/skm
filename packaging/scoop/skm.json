@@ -1,0 +1,33 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Agent-agnostic skills manager for AI coding agents",
+  "homepage": "https://github.com/higamigu/skm",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/higamigu/skm/releases/download/v{{VERSION}}/skm-{{VERSION}}-x86_64-pc-windows-msvc.zip",
+      "hash": "{{SHA256_X86_64_PC_WINDOWS_MSVC}}",
+      "extract_dir": "",
+      "bin": "skm.exe"
+    },
+    "arm64": {
+      "url": "https://github.com/higamigu/skm/releases/download/v{{VERSION}}/skm-{{VERSION}}-aarch64-pc-windows-msvc.zip",
+      "hash": "{{SHA256_AARCH64_PC_WINDOWS_MSVC}}",
+      "extract_dir": "",
+      "bin": "skm.exe"
+    }
+  },
+  "checkver": {
+    "github": "https://github.com/higamigu/skm"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/higamigu/skm/releases/download/v$version/skm-$version-x86_64-pc-windows-msvc.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/higamigu/skm/releases/download/v$version/skm-$version-aarch64-pc-windows-msvc.zip"
+      }
+    }
+  }
+}
