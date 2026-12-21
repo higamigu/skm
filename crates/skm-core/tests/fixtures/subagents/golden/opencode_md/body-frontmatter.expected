@@ -1,0 +1,8 @@
+---
+description: Body contains delimiter lines.
+mode: subagent
+---
+---
+key: value
+---
+# Frontmatter Body

@@ -288,6 +288,17 @@ fn collect_tree_entries(
     Ok(())
 }
 
+/// Deterministic digest for a directory holding a single file entry, matching [`hash_directory`].
+pub fn hash_single_file_entry(file_name: &str, bytes: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(file_name.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+    hasher.update(&[0xffu8]);
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
 /// Deterministic cross-OS `blake3` digest over a skill directory.
 /// Sorts relative paths lexicographically using `/` separators and ignores OS junk files.
 pub fn hash_directory(root: &Path) -> Result<String> {

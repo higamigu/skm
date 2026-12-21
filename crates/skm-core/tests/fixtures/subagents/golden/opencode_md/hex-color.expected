@@ -1,0 +1,7 @@
+---
+description: Tests hex color.
+mode: subagent
+color: "#ff6b6b"
+---
+# Hex Color
+Body.
