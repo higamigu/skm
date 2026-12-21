@@ -340,7 +340,7 @@ pub struct StatusReport {
     pub conflicts: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
     Error,
@@ -392,6 +392,16 @@ impl Diagnostic {
             "corrupt_ledger" => "Ownership ledger could not be read",
             "tracked_deployment" => "Deployed skill folder is tracked by Git",
             "store_blob_drift" => "Shared skill store copy was edited",
+            "subagent_broken_link" => "Missing or broken subagent link",
+            "subagent_copy_drift" => "Managed subagent copy was edited",
+            "subagent_stale_render" => "Subagent needs re-rendering",
+            "subagent_restriction_dropped" => "Subagent tool restriction could not be expressed",
+            "subagent_model_dropped" => "Subagent model was dropped by target format",
+            "subagent_color_dropped" => "Subagent color was dropped by target format",
+            "subagent_tool_unmapped" => "Subagent tool has no target equivalent",
+            "subagent_invalid_source" => "Invalid subagent source",
+            "subagent_orphan_ledger" => "Subagent ledger entry has no manifest entry",
+            "subagent_shadowed" => "Unmanaged subagent file shadows a managed ID",
             _ => &self.code,
         }
     }
@@ -487,6 +497,30 @@ impl Diagnostic {
             "store_blob_drift" => Some(
                 "Run `skm fork <id>` now, before any `skm sync`, to keep these edits; the next sync in any linked project restores the store copy.",
             ),
+            "subagent_broken_link" => {
+                Some("Run `skm doctor --fix` or `skm sync` to recreate the subagent file.")
+            }
+            "subagent_copy_drift" => Some(
+                "Run `skm sync --force` (or `skm doctor --fix`) to restore skm's rendered subagent, or edit the source subagent instead.",
+            ),
+            "subagent_stale_render" => {
+                Some("Run `skm sync` or `skm doctor --fix` to re-render and redeploy it.")
+            }
+            "subagent_restriction_dropped"
+            | "subagent_model_dropped"
+            | "subagent_color_dropped"
+            | "subagent_tool_unmapped" => Some(
+                "Informational — the target agent cannot express this source field; adjust the source or accept the conversion.",
+            ),
+            "subagent_invalid_source" => Some(
+                "Fix the subagent's YAML frontmatter/body (name, description, non-empty body) and run `skm sync`.",
+            ),
+            "subagent_orphan_ledger" => Some(
+                "Run `skm doctor --fix` to remove the stale ledger entry (or restore the manifest entry and sync).",
+            ),
+            "subagent_shadowed" => Some(
+                "An unmanaged file uses the same ID; run `skm sync --adopt` to take ownership or rename/remove the unmanaged file.",
+            ),
             _ => None,
         }
     }
@@ -514,7 +548,14 @@ impl DoctorReport {
             !d.fixed
                 && (matches!(
                     d.code.as_str(),
-                    "stale_workspace" | "broken_target" | "copy_drift" | "corrupt_ledger"
+                    "stale_workspace"
+                        | "broken_target"
+                        | "copy_drift"
+                        | "corrupt_ledger"
+                        | "subagent_broken_link"
+                        | "subagent_copy_drift"
+                        | "subagent_stale_render"
+                        | "subagent_orphan_ledger"
                 ) || (d.code == "missing_ledger" && d.message.contains("backup exists")))
         })
     }
@@ -5889,6 +5930,393 @@ impl Engine {
                         _ => {}
                     }
                 }
+            }
+        }
+
+        // 7. Subagent diagnostics (broken links, copy drift, stale renders, lossy notices,
+        // invalid sources, orphan ledger entries, and shadowing unmanaged files).
+        let supports_symlinks_by_subagent: HashMap<String, bool> = load_descriptors(&self.paths)?
+            .into_iter()
+            .filter_map(|(desc, _)| {
+                desc.subagents
+                    .as_ref()
+                    .map(|cfg| (desc.id.clone(), cfg.supports_symlinks))
+            })
+            .collect();
+        let mut subagent_scopes: Vec<(LedgerScope, Option<PathBuf>)> =
+            vec![(LedgerScope::Global, None)];
+        if let Some(ws) = workspace_root {
+            subagent_scopes.push((LedgerScope::Project, Some(ws.to_path_buf())));
+        }
+        let render_version_marker = RENDERER_VERSION.to_string();
+        for (sc, ws_owned) in &subagent_scopes {
+            let ws = ws_owned.as_deref();
+            let Ok((_base_path, _local_path, lock_path)) = self.manifest_paths(*sc, ws) else {
+                continue;
+            };
+            let base_dir = match sc {
+                LedgerScope::Project => ws
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.paths.config_dir.clone()),
+                LedgerScope::Global => self.paths.config_dir.clone(),
+            };
+            let Ok(resolved) = self.resolved_manifest_cached(*sc, ws) else {
+                continue;
+            };
+            let lockfile = Lockfile::load(&lock_path).unwrap_or_default();
+            let local_lockfile = self.load_local_lockfile(*sc, ws).unwrap_or_default();
+            let mut parsed_by_id: BTreeMap<String, (PathBuf, crate::discovery::ParsedSubagent)> =
+                BTreeMap::new();
+
+            for (subagent_id, entry) in &resolved.subagents {
+                let source_path = if let Some(local_raw) = &entry.spec.path {
+                    Some(resolve_local_path(&base_dir, local_raw))
+                } else {
+                    let locked = if entry.is_local_origin {
+                        local_lockfile.find_subagent(subagent_id)
+                    } else {
+                        lockfile.find_subagent(subagent_id)
+                    };
+                    locked.map(|l| {
+                        self.store
+                            .blob_path_for_hash(&l.content_hash)
+                            .join("source.md")
+                    })
+                };
+                let Some(source_path) = source_path else {
+                    continue;
+                };
+                if !source_path.is_file() {
+                    if entry.spec.path.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: "subagent_invalid_source".into(),
+                            message: format!(
+                                "subagent '{subagent_id}' source file is missing: {}",
+                                source_path.display()
+                            ),
+                            path: Some(source_path),
+                            fixed: false,
+                        });
+                    }
+                    continue;
+                }
+                let raw = match std::fs::read_to_string(&source_path) {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: "subagent_invalid_source".into(),
+                            message: format!(
+                                "could not read subagent '{subagent_id}' source {}: {err}",
+                                source_path.display()
+                            ),
+                            path: Some(source_path),
+                            fixed: false,
+                        });
+                        continue;
+                    }
+                };
+                let parsed = match parse_subagent_md_str(&raw, &source_path) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: "subagent_invalid_source".into(),
+                            message: format!("invalid subagent source for '{subagent_id}': {err}"),
+                            path: Some(source_path),
+                            fixed: false,
+                        });
+                        continue;
+                    }
+                };
+                for agent in all_agents.iter().filter(|agent| {
+                    agent.state.included_in_sync() && entry.agents.matches(agent.id())
+                }) {
+                    let Some(cfg) = agent.descriptor.subagents.as_ref() else {
+                        continue;
+                    };
+                    if !crate::subagents::is_format_implemented(cfg.format) {
+                        continue;
+                    }
+                    if let Ok(rendered) = render(&parsed, subagent_id, cfg.format) {
+                        for notice in rendered.notices {
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: format!("subagent_{}", notice.code),
+                                message: format!(
+                                    "subagent '{subagent_id}' for '{}': {}",
+                                    agent.id(),
+                                    notice.message
+                                ),
+                                path: Some(source_path.clone()),
+                                fixed: false,
+                            });
+                        }
+                    }
+                }
+                parsed_by_id.insert(subagent_id.clone(), (source_path, parsed));
+            }
+
+            // Unmanaged files shadowing a managed ID in an agent's subagent directory.
+            for (subagent_id, entry) in &resolved.subagents {
+                for agent in all_agents.iter().filter(|agent| {
+                    agent.state.included_in_sync() && entry.agents.matches(agent.id())
+                }) {
+                    let Some(cfg) = agent.descriptor.subagents.as_ref() else {
+                        continue;
+                    };
+                    if !crate::subagents::is_format_implemented(cfg.format) {
+                        continue;
+                    }
+                    let Some(dir) = agent.target_subagents_dir(*sc, ws) else {
+                        continue;
+                    };
+                    let target = dir.join(format!(
+                        "{subagent_id}.{}",
+                        crate::subagents::format_extension(cfg.format)
+                    ));
+                    if std::fs::symlink_metadata(&target).is_ok()
+                        && ledger.find_by_target(&target).is_none()
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Info,
+                            code: "subagent_shadowed".into(),
+                            message: format!(
+                                "unmanaged file {} uses managed subagent ID '{subagent_id}' (run `skm sync --adopt` to take ownership)",
+                                target.display()
+                            ),
+                            path: Some(target),
+                            fixed: false,
+                        });
+                    }
+                }
+            }
+
+            let matching_entries: Vec<LedgerEntry> = ledger
+                .entries_for_scope(*sc, ws, ArtifactKind::Subagent)
+                .into_iter()
+                .cloned()
+                .collect();
+            let mut orphan_targets: Vec<PathBuf> = Vec::new();
+            for original in matching_entries {
+                let expected_ws = ws_owned.clone();
+                if !resolved.subagents.contains_key(&original.artifact_id) {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "subagent_orphan_ledger".into(),
+                        message: format!(
+                            "ledger tracks subagent '{}' which is no longer in the manifest",
+                            original.artifact_id
+                        ),
+                        path: Some(original.target_path.clone()),
+                        fixed: fix,
+                    });
+                    if fix {
+                        orphan_targets.push(original.target_path.clone());
+                    }
+                    continue;
+                }
+                let target = original.target_path.clone();
+                let file_name = target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let target_missing =
+                    std::fs::symlink_metadata(&target).is_err() || is_broken_link(&target);
+                if target_missing {
+                    let mut fixed = false;
+                    if fix
+                        && let Some(blob) = &original.store_path
+                        && blob.join(&file_name).is_file()
+                    {
+                        let supports_symlinks = original.agent_ids.iter().all(|agent_id| {
+                            supports_symlinks_by_subagent
+                                .get(agent_id)
+                                .copied()
+                                .unwrap_or(true)
+                        });
+                        let strat = match original.strategy {
+                            DeployedStrategy::Symlink => DeployStrategy::Symlink,
+                            DeployedStrategy::Junction => DeployStrategy::Auto,
+                            DeployedStrategy::Copy => DeployStrategy::Copy,
+                            DeployedStrategy::ConfigPatch | DeployedStrategy::Recipe => {
+                                DeployStrategy::Auto
+                            }
+                        };
+                        let force_copy = original.strategy == DeployedStrategy::Copy;
+                        if let Ok(deployed) = deploy_file_target(
+                            &blob.join(&file_name),
+                            &target,
+                            strat,
+                            supports_symlinks,
+                            force_copy,
+                        ) {
+                            if let Some(slot) = ledger.entries.iter_mut().find(|entry| {
+                                entry.scope == *sc
+                                    && entry.workspace_root == expected_ws
+                                    && entry.target_path == target
+                            }) {
+                                slot.strategy = deployed;
+                                slot.updated_at = Utc::now();
+                                ledger_dirty = true;
+                            }
+                            fixed = true;
+                        }
+                    }
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "subagent_broken_link".into(),
+                        message: format!(
+                            "managed subagent target for '{}' is missing or broken",
+                            original.artifact_id
+                        ),
+                        path: Some(target),
+                        fixed,
+                    });
+                    continue;
+                }
+
+                if original.strategy == DeployedStrategy::Copy {
+                    let actual = std::fs::read(&target)
+                        .ok()
+                        .map(|bytes| hash_single_file_entry(&file_name, &bytes));
+                    if actual.as_deref() != Some(original.content_hash.as_str()) {
+                        let mut fixed = false;
+                        if fix
+                            && let Some(blob) = &original.store_path
+                            && blob.join(&file_name).is_file()
+                            && deploy_file_target(
+                                &blob.join(&file_name),
+                                &target,
+                                DeployStrategy::Copy,
+                                true,
+                                true,
+                            )
+                            .is_ok()
+                        {
+                            if let Some(slot) = ledger.entries.iter_mut().find(|entry| {
+                                entry.scope == *sc
+                                    && entry.workspace_root == expected_ws
+                                    && entry.target_path == target
+                            }) {
+                                slot.strategy = DeployedStrategy::Copy;
+                                slot.updated_at = Utc::now();
+                                ledger_dirty = true;
+                            }
+                            fixed = true;
+                        }
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "subagent_copy_drift".into(),
+                            message: format!(
+                                "managed subagent copy for '{}' has local modifications",
+                                original.artifact_id
+                            ),
+                            path: Some(target.clone()),
+                            fixed,
+                        });
+                    }
+                }
+
+                if original.managed_value_json.as_deref() != Some(render_version_marker.as_str()) {
+                    let mut fixed = false;
+                    if fix
+                        && let Some((_source_path, parsed)) =
+                            parsed_by_id.get(&original.artifact_id)
+                    {
+                        let format = original.agent_ids.first().and_then(|agent_id| {
+                            all_agents
+                                .iter()
+                                .find(|agent| agent.id() == agent_id)
+                                .and_then(|agent| {
+                                    agent.descriptor.subagents.as_ref().map(|cfg| cfg.format)
+                                })
+                        });
+                        if let Some(format) = format
+                            && crate::subagents::is_format_implemented(format)
+                            && let Ok(rendered) = render(parsed, &original.artifact_id, format)
+                            && let Some(file) = rendered.files.into_iter().next()
+                        {
+                            let content_hash =
+                                hash_single_file_entry(&file.file_name, file.contents.as_bytes());
+                            let blob_path = self.store.blob_path_for_hash(&content_hash);
+                            let ingest_ok = if blob_path.exists() {
+                                self.store
+                                    .verify_blob(&blob_path, &content_hash)
+                                    .unwrap_or(false)
+                            } else {
+                                tempfile::TempDir::new()
+                                    .ok()
+                                    .and_then(|tmp| {
+                                        std::fs::write(
+                                            tmp.path().join(&file.file_name),
+                                            file.contents.as_bytes(),
+                                        )
+                                        .ok()?;
+                                        self.store.ingest_directory(tmp.path()).ok()
+                                    })
+                                    .is_some_and(|blob| blob.blob_path == blob_path)
+                            };
+                            if ingest_ok {
+                                let supports_symlinks = original.agent_ids.iter().all(|agent_id| {
+                                    supports_symlinks_by_subagent
+                                        .get(agent_id)
+                                        .copied()
+                                        .unwrap_or(true)
+                                });
+                                let force_copy = original.strategy == DeployedStrategy::Copy;
+                                let strat = if force_copy {
+                                    DeployStrategy::Copy
+                                } else {
+                                    DeployStrategy::Auto
+                                };
+                                if let Ok(deployed) = deploy_file_target(
+                                    &blob_path.join(&file.file_name),
+                                    &target,
+                                    strat,
+                                    supports_symlinks,
+                                    force_copy,
+                                ) {
+                                    if let Some(slot) = ledger.entries.iter_mut().find(|entry| {
+                                        entry.scope == *sc
+                                            && entry.workspace_root == expected_ws
+                                            && entry.target_path == target
+                                    }) {
+                                        slot.store_path = Some(blob_path);
+                                        slot.content_hash = content_hash;
+                                        slot.managed_value_json =
+                                            Some(render_version_marker.clone());
+                                        slot.strategy = deployed;
+                                        slot.updated_at = Utc::now();
+                                        ledger_dirty = true;
+                                    }
+                                    fixed = true;
+                                }
+                            }
+                        }
+                    }
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        code: "subagent_stale_render".into(),
+                        message: format!(
+                            "subagent '{}' was rendered with an older renderer version; run `skm sync`",
+                            original.artifact_id
+                        ),
+                        path: Some(target),
+                        fixed,
+                    });
+                }
+            }
+            if fix && !orphan_targets.is_empty() {
+                ledger.entries.retain(|entry| {
+                    !(entry.artifact_kind == ArtifactKind::Subagent
+                        && entry.scope == *sc
+                        && entry.workspace_root == *ws_owned
+                        && orphan_targets.contains(&entry.target_path))
+                });
+                ledger_dirty = true;
             }
         }
 
@@ -17201,6 +17629,258 @@ link_mode = "snapshot"
             .find(|row| row.subagent_id == "reviewer")
             .unwrap();
         assert_eq!(row.cells.get("claude"), Some(&SubagentCellStatus::Copied));
+    }
+
+    #[test]
+    fn doctor_subagent_broken_link_and_copy_drift_are_fixable() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], true);
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/agents/reviewer.md");
+        std::fs::remove_file(&target).unwrap();
+
+        let before = engine.doctor(Some(&ws), false).unwrap();
+        assert!(before.diagnostics.iter().any(|d| {
+            d.code == "subagent_broken_link" && d.severity == DiagnosticSeverity::Error && !d.fixed
+        }));
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_broken_link" && d.fixed)
+        );
+        assert!(target.is_file());
+        assert!(
+            !engine
+                .doctor(Some(&ws), false)
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_broken_link")
+        );
+
+        std::fs::write(&target, "edited copy").unwrap();
+        let before = engine.doctor(Some(&ws), false).unwrap();
+        assert!(before.diagnostics.iter().any(|d| {
+            d.code == "subagent_copy_drift" && d.severity == DiagnosticSeverity::Warning && !d.fixed
+        }));
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_copy_drift" && d.fixed)
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Reviewer")
+        );
+        assert!(
+            !engine
+                .doctor(Some(&ws), false)
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_copy_drift")
+        );
+    }
+
+    #[test]
+    fn doctor_subagent_stale_render_is_fixable() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], true);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/agents/reviewer.md");
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        ledger
+            .entries
+            .iter_mut()
+            .find(|entry| entry.target_path == target)
+            .unwrap()
+            .managed_value_json = Some("0".into());
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        let before = engine.doctor(Some(&ws), false).unwrap();
+        assert!(before.diagnostics.iter().any(|d| {
+            d.code == "subagent_stale_render" && d.severity == DiagnosticSeverity::Info && !d.fixed
+        }));
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_stale_render" && d.fixed)
+        );
+        assert_eq!(
+            OwnershipLedger::load(&paths.ledger_file())
+                .unwrap()
+                .find_by_target(&target)
+                .unwrap()
+                .managed_value_json
+                .as_deref(),
+            Some(RENDERER_VERSION.to_string().as_str())
+        );
+        assert!(
+            !engine
+                .doctor(Some(&ws), false)
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_stale_render")
+        );
+    }
+
+    #[test]
+    fn doctor_subagent_invalid_source_is_unfixable() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join("personas")).unwrap();
+        std::fs::write(
+            ws.join("personas/bad.md"),
+            "---\nname: Bad\ndescription: Bad\n---\n \n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.bad]\npath = \"./personas/bad.md\"\n",
+        )
+        .unwrap();
+        let report = engine.doctor(Some(&ws), false).unwrap();
+        let diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_invalid_source")
+            .expect("invalid source diagnostic");
+        assert_eq!(diag.severity, DiagnosticSeverity::Error);
+        assert!(!diag.fixed);
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_invalid_source" && !d.fixed)
+        );
+    }
+
+    #[test]
+    fn doctor_subagent_lossy_render_notices_are_warnings() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["cursor"], false);
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("personas")).unwrap();
+        std::fs::write(
+            ws.join("personas/implementer.md"),
+            "---\nname: Implementer\ndescription: Implements\ntools: Read, Write\n---\n# Implementer\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.implementer]\npath = \"./personas/implementer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let report = engine.doctor(Some(&ws), false).unwrap();
+        assert!(report.has_issues());
+        let diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_restriction_dropped")
+            .expect("restriction dropped warning");
+        assert_eq!(diag.severity, DiagnosticSeverity::Warning);
+        assert!(!diag.fixed);
+        assert!(!report.has_fixable_issues());
+    }
+
+    #[test]
+    fn doctor_subagent_orphan_ledger_is_fixable_and_shadowing_is_info() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let report = engine.doctor(Some(&ws), false).unwrap();
+        let orphan = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_orphan_ledger")
+            .expect("orphan diagnostic");
+        assert_eq!(orphan.severity, DiagnosticSeverity::Warning);
+        assert!(!orphan.fixed);
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_orphan_ledger" && d.fixed)
+        );
+        assert!(
+            OwnershipLedger::load(&paths.ledger_file())
+                .unwrap()
+                .entries_for_scope(LedgerScope::Project, Some(&ws), ArtifactKind::Subagent)
+                .is_empty()
+        );
+
+        // Shadowing: an unmanaged file at a managed ID target with no ledger entry.
+        let tmp2 = TempDir::new().unwrap();
+        let (paths2, _) = setup_subagent_env(tmp2.path(), &["claude"], false);
+        let engine2 = Engine::open(paths2).unwrap();
+        let ws2 = tmp2.path().join("ws");
+        std::fs::create_dir_all(ws2.join(".claude/agents")).unwrap();
+        write_subagent_file(&ws2.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(ws2.join(".claude/agents/reviewer.md"), "unmanaged").unwrap();
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        let report = engine2.doctor(Some(&ws2), false).unwrap();
+        let shadowed = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_shadowed")
+            .expect("shadowed diagnostic");
+        assert_eq!(shadowed.severity, DiagnosticSeverity::Info);
+        assert!(!shadowed.fixed);
     }
 
     #[test]
