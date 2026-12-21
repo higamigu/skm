@@ -3891,7 +3891,10 @@ impl Engine {
                 .unwrap_or(false)
         });
         let mut ledger = if !ledger_path.exists() {
-            let backup = OwnershipLedger::load(&backup_path).ok();
+            let backup = backup_path
+                .is_file()
+                .then(|| OwnershipLedger::load(&backup_path).ok())
+                .flatten();
             let backup_loaded = backup.is_some();
             let mut fixed = false;
             let restored = if fix {
@@ -3938,7 +3941,10 @@ impl Engine {
             match OwnershipLedger::load(&ledger_path) {
                 Ok(ledger) => ledger,
                 Err(err) => {
-                    let backup = OwnershipLedger::load(&backup_path).ok();
+                    let backup = backup_path
+                        .is_file()
+                        .then(|| OwnershipLedger::load(&backup_path).ok())
+                        .flatten();
                     let backup_loaded = backup.is_some();
                     let mut fixed = false;
                     let restored = if fix {
