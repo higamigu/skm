@@ -2500,5 +2500,63 @@ args = ["srv.py"]
         patcher.apply_patch(&regular, &diff).unwrap();
         let mode = std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "regular file permissions must be preserved");
+
+        // Dangling symlinks keep pointing at their (now created) target.
+        let dangling_target = tmp.path().join("dangling-target.json");
+        let dangling_link = tmp.path().join("dangling-link.json");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+        let diff = patcher
+            .plan_patch(
+                &dangling_link,
+                &[PatchOp::SetKey {
+                    key: "created".into(),
+                    value_json: json!(true).to_string(),
+                }],
+            )
+            .unwrap();
+        patcher.apply_patch(&dangling_link, &diff).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must stay a symlink"
+        );
+        let parsed: JsonValue =
+            serde_json::from_str(&std::fs::read_to_string(&dangling_target).unwrap()).unwrap();
+        assert_eq!(parsed["created"], true);
+
+        // TOML config rewrites preserve symlinks and permissions too.
+        let toml_target = tmp.path().join("real.toml");
+        let toml_link = tmp.path().join("linked.toml");
+        std::fs::write(&toml_target, "model = \"o3\"\n").unwrap();
+        std::fs::set_permissions(&toml_target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&toml_target, &toml_link).unwrap();
+        let toml_patcher = TomlConfigPatcher;
+        let diff = toml_patcher
+            .plan_patch(
+                &toml_link,
+                &[PatchOp::SetKey {
+                    key: "model".into(),
+                    value_json: json!("o4").to_string(),
+                }],
+            )
+            .unwrap();
+        toml_patcher.apply_patch(&toml_link, &diff).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&toml_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "TOML symlink must stay a symlink"
+        );
+        let raw = std::fs::read_to_string(&toml_target).unwrap();
+        assert!(raw.contains("model = \"o4\""), "{raw}");
+        let mode = std::fs::metadata(&toml_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "TOML target permissions must be preserved");
     }
 }

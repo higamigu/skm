@@ -353,6 +353,10 @@ fn default_schema_version() -> u32 {
 
 /// Atomically writes bytes to `path` via a unique temp file in the same parent directory.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with_mode(path, bytes, None)
+}
+
+fn atomic_write_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -369,19 +373,42 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
     }
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     tmp.persist(path).map_err(|e| SkmError::Io(e.error))?;
     Ok(())
+}
+
+fn resolve_symlink_target(path: &Path) -> PathBuf {
+    let is_symlink = std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_symlink {
+        return path.to_path_buf();
+    }
+    if let Ok(target) = std::fs::canonicalize(path) {
+        return target;
+    }
+    match std::fs::read_link(path) {
+        Ok(target) if target.is_absolute() => target,
+        Ok(target) => path
+            .parent()
+            .map(|parent| parent.join(&target))
+            .unwrap_or(target),
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 /// Writes `bytes` atomically, following symlinks to their target and preserving existing Unix
 /// file permissions so config rewrites never replace a symlink or reset its mode.
 pub fn atomic_write_preserving_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
-    let write_target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
-    };
+    let write_target = resolve_symlink_target(path);
     #[cfg(unix)]
     let existing_mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -389,13 +416,9 @@ pub fn atomic_write_preserving_metadata(path: &Path, bytes: &[u8]) -> Result<()>
             .ok()
             .map(|m| m.permissions().mode())
     };
-    atomic_write(&write_target, bytes)?;
-    #[cfg(unix)]
-    if let Some(mode) = existing_mode {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&write_target, std::fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
+    #[cfg(not(unix))]
+    let existing_mode: Option<u32> = None;
+    atomic_write_with_mode(&write_target, bytes, existing_mode)
 }
 
 /// Expands `~`, `$VAR`, `${VAR}`, and `%VAR%` consistently across OSes.
