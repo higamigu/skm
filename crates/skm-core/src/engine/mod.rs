@@ -955,7 +955,7 @@ impl Engine {
         StateLock::acquire(&self.operation_lock_path(scope, workspace_root))
     }
 
-    fn acquire_operation_lock_for_manifest(&self, target_manifest: &Path) -> Result<StateLock> {
+    pub fn acquire_operation_lock_for_manifest(&self, target_manifest: &Path) -> Result<StateLock> {
         if target_manifest == self.paths.global_manifest_file()
             || target_manifest == self.paths.global_local_manifest_file()
         {
