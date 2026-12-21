@@ -42,7 +42,7 @@ Under the hood, `skm` uses a content-addressed store, declarative manifests (`sk
 curl -fsSL https://raw.githubusercontent.com/higamigu/skm/main/install.sh | bash
 ```
 
-Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.5.0`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and prints a `PATH` hint if needed.
+Installs the latest GitHub Release binary to `~/.local/bin`. Configure with environment variables such as `SKM_INSTALL_DIR=/usr/local/bin`, `SKM_VERSION=0.5.0`, or `SKM_REPO=owner/repo`. The script verifies `SHA256SUMS` when available and detects your shell profile (`~/.zshrc`, `~/.bashrc`, `~/.bash_profile`, fish `config.fish`, or `~/.profile`) to print the exact `PATH` line. Set `SKM_MODIFY_PATH=1` to append it automatically.
 
 ### Windows
 
@@ -50,7 +50,22 @@ Installs the latest GitHub Release binary to `~/.local/bin`. Configure with envi
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/higamigu/skm/main/install.ps1 | iex"
 ```
 
-Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin`. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
+Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin` and adds that directory to your user `PATH` (set `SKM_NO_PATH_PROMPT=1` to skip the automatic `PATH` update). Supports both x86_64 and ARM64 Windows. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
+
+### Package managers
+
+Homebrew, Scoop, and Winget manifest templates live under [`packaging/`](packaging/README.md) and consume the release archives and `SHA256SUMS` published by the release workflow. They can be published to a tap/bucket/`winget-pkgs` once maintainer credentials for those registries are configured.
+
+### Self-update & uninstall
+
+```bash
+skm self-update --check   # report current vs latest release
+skm self-update           # download, verify SHA256SUMS, and replace the current binary
+skm uninstall --dry-run   # preview managed deployments/configs that would be removed
+skm uninstall --yes       # unlink managed targets and remove skm config/data/cache
+```
+
+`skm uninstall` clears managed skills, MCP/hook config entries, and recipe hooks first; pass `--keep-files` to keep `SKM_CONFIG_DIR`/`SKM_DATA_DIR`/`SKM_CACHE_DIR` after unlinking, or remove the binary manually afterwards if desired.
 
 ### From source
 
@@ -362,6 +377,8 @@ Compare links in `skm update --check` / `skm update` support GitHub Enterprise a
 | `skm agents` | List agents, detection status, and paths, and manage overrides; `--all`, `-v`/`--verbose` (show matched probes), `--pin`, `--ignore`, `--reset`, `--json` |
 | `skm doctor` | Audit links, copy drift, frontmatter, shadowing, stale workspaces, lock gaps, and Git availability; `--fix`, `--json` |
 | `skm gc` | Prune dead workspaces from `state.json` and unreferenced store blobs; `--dry-run`, `--json` |
+| `skm self-update` | Update the `skm` binary from GitHub Releases (verifies `SHA256SUMS` when available); `--check`, `--version <v>` |
+| `skm uninstall` | Unlink all skm-managed deployments/config entries and remove skm config/data/cache files; `--dry-run`, `--yes`, `--keep-files` |
 | `skm mcp <list\|add\|test\|remove>` | Manage unified MCP servers (`skm mcp add <id> -- <cmd> [args...]`, `skm mcp add <id> https://...`, aliases `ls`/`rm`); `add` validates URLs/commands and previews affected agents (`--yes`, `--allow-missing-binary`, `--no-sync`); `test [id]` probes startup/connectivity (`--scope`, `-g`, `--timeout`, `--yes`, `--json`) |
 | `skm hooks <list\|recipes\|enable\|add\|disable>` | Manage external hook recipes (e.g. `skm hooks enable rtk`) and declarative native command hooks (`skm hooks add <id> -e <event> -- <cmd>`); `skm hooks recipes` checks global status, `--project` checks the current workspace |
 | `skm completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
