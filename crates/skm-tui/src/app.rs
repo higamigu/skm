@@ -4099,8 +4099,6 @@ impl App {
         }
         match pending.action {
             RecipeAction::Install => {
-                self.confirmed_recipe_installs
-                    .insert((pending.hook_id.clone(), pending.recipe_id.clone()));
                 let mut migrated_paths = Vec::new();
                 let res = if pending.use_recipes_section {
                     let spec = RecipeSpec {
@@ -4139,6 +4137,8 @@ impl App {
                     ));
                     return;
                 }
+                self.confirmed_recipe_installs
+                    .insert((pending.hook_id.clone(), pending.recipe_id.clone()));
                 let migration_note = if migrated_paths.is_empty() {
                     String::new()
                 } else {
@@ -6351,6 +6351,42 @@ mod tests {
         assert_eq!(pasted["TOKEN"], "a");
         assert_eq!(pasted["OTHER"], "b");
         assert_eq!(pasted["C"], "d");
+    }
+
+    #[test]
+    fn failed_recipe_manifest_write_does_not_keep_install_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(&tmp);
+        let manifest_path = tmp.path().join("skm.toml");
+        std::fs::write(&manifest_path, "schema_version = [invalid").unwrap();
+        app.pending_recipe_action = Some(PendingRecipeAction {
+            scope: LedgerScope::Project,
+            manifest_path,
+            hook_id: "pending-tool".into(),
+            recipe_id: "pending-tool".into(),
+            display_name: "Pending Tool".into(),
+            binary: "pending-tool".into(),
+            action: skm_core::engine::plan::RecipeAction::Install,
+            steps: Vec::new(),
+            touches: Vec::new(),
+            category: None,
+            provides: Vec::new(),
+            dry_run_output: None,
+            is_instant: false,
+            remove_via_disable: false,
+            use_recipes_section: false,
+            scroll: 0,
+            max_scroll: Cell::new(None),
+            page_height: Cell::new(10),
+        });
+        app.modal = Some(ModalState::RecipeConfirm);
+
+        app.confirm_pending_recipe_action();
+
+        assert!(
+            app.confirmed_recipe_installs.is_empty(),
+            "failed manifest write must not leave recipe install approval behind"
+        );
     }
 
     #[test]
