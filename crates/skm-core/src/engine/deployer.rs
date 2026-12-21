@@ -166,6 +166,8 @@ fn replace_file_with_symlink(source_file: &Path, target_path: &Path) -> Result<(
     }
     #[cfg(windows)]
     {
+        // Windows needs the target removed before symlink_file; Auto/Symlink fall back to an
+        // atomic managed copy if symlink creation fails (e.g. Developer Mode is off).
         remove_existing_path_safely(target_path)?;
         std::os::windows::fs::symlink_file(source_file, target_path)?;
         Ok(())
