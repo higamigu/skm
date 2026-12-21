@@ -1,0 +1,7 @@
+---
+name: unmapped-tool
+description: Uses an unknown tool.
+readonly: true
+---
+# Unmapped Tool
+Body.

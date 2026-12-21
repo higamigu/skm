@@ -33,6 +33,9 @@ pub struct MaterializedSubagent {
     pub store_blob_path: Option<PathBuf>,
     pub content_hash: String,
     pub is_local_direct: bool,
+    /// Raw source Markdown text, carried so dry-run planning can render even when the
+    /// content-addressed source blob has not been written yet.
+    pub raw_source: String,
 }
 
 /// A rendered subagent file stored as a single-file content-addressed blob.

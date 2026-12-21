@@ -5,7 +5,19 @@ use crate::store::validate_skill_id;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever any renderer output changes, so the next sync re-renders and re-deploys.
+/// Subagent ledger entries store this version in `LedgerEntry.managed_value_json`; Doctor's
+/// stale-render check and the SubagentAdapter both compare against that marker.
 pub const RENDERER_VERSION: u32 = 1;
+
+/// Formats with a renderer implemented in the current release. Formats not yet implemented
+/// (for example Codex/Antigravity before their renderers land) are reported as
+/// `unsupported_format` notices instead of failing a whole sync.
+pub fn is_format_implemented(format: SubagentFormat) -> bool {
+    matches!(
+        format,
+        SubagentFormat::ClaudeMd | SubagentFormat::CursorMd | SubagentFormat::OpencodeMd
+    )
+}
 
 pub const NOTICE_RESTRICTION_DROPPED: &str = "restriction_dropped";
 pub const NOTICE_MODEL_DROPPED: &str = "model_dropped";
@@ -259,9 +271,14 @@ fn map_opencode_actions(tools: &[String]) -> (Vec<&'static str>, Vec<String>) {
     (allowed, unmapped)
 }
 
+/// Cursor accepts `inherit`, `fast`, or a concrete model ID (optionally with `[k=v,...]`
+/// options). Source files commonly use Claude aliases like `sonnet`/`opus`; those are not
+/// Cursor model IDs and are dropped with a notice. Concrete IDs are recognized heuristically
+/// by containing a hyphen (for example `composer-2.5` or `claude-opus-5[effort=high]`).
 pub fn cursor_accepts_model(model: &str) -> bool {
     let model = model.trim();
     model == "inherit"
+        || model == "fast"
         || (model.contains('-')
             && model.chars().all(|c| {
                 c.is_ascii_alphanumeric()
@@ -309,16 +326,18 @@ fn yaml_scalar(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     let plain = !raw.is_empty()
         && raw.trim() == raw
+        && raw
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && raw.chars().any(|c| c.is_ascii_alphabetic())
+        && raw.parse::<f64>().is_err()
         && !matches!(
             lower.as_str(),
             "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
         )
         && raw.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(
-                    c,
-                    ' ' | '-' | '_' | '.' | '/' | ',' | '+' | '(' | ')' | '[' | ']'
-                )
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/' | '+' | '(' | ')')
         });
     if plain {
         raw.to_string()
@@ -375,6 +394,8 @@ mod tests {
             "unknown-color" => "unknown-color",
             "model" => "model-persona",
             "body-frontmatter" => "frontmatter-body",
+            "special-description" => "special-description",
+            "unmapped-tool" => "unmapped-tool",
             other => panic!("unknown fixture {other}"),
         }
     }
@@ -412,6 +433,8 @@ mod tests {
                 ("unknown-color", &[]),
                 ("model", &[]),
                 ("body-frontmatter", &[]),
+                ("special-description", &[]),
+                ("unmapped-tool", &[]),
             ],
         );
     }
@@ -429,6 +452,8 @@ mod tests {
                 ("unknown-color", &[]),
                 ("model", &["model_dropped"]),
                 ("body-frontmatter", &[]),
+                ("special-description", &[]),
+                ("unmapped-tool", &[]),
             ],
         );
     }
@@ -446,15 +471,43 @@ mod tests {
                 ("unknown-color", &["color_dropped"]),
                 ("model", &["model_dropped"]),
                 ("body-frontmatter", &[]),
+                ("special-description", &[]),
+                ("unmapped-tool", &["tool_unmapped"]),
             ],
         );
     }
 
     #[test]
-    fn render_rejects_invalid_id_and_unknown_format() {
+    fn render_rejects_invalid_id() {
         let parsed = fixture("unrestricted");
         assert!(render(&parsed, "../evil", SubagentFormat::ClaudeMd).is_err());
-        assert_eq!(RENDERER_VERSION, 1);
+        assert!(!is_format_implemented(SubagentFormat::CodexToml));
+        assert!(is_format_implemented(SubagentFormat::ClaudeMd));
+    }
+
+    #[test]
+    fn yaml_scalar_quotes_unsafe_values_and_model_checks_cover_cursor_forms() {
+        for unsafe_value in [
+            "[Beta] reviews code",
+            "- item",
+            "2024",
+            "1.0",
+            "true",
+            "a: b",
+            "Read, Write",
+            "#ff0000",
+        ] {
+            let quoted = yaml_scalar(unsafe_value);
+            assert!(quoted.starts_with('"'), "{unsafe_value} -> {quoted}");
+        }
+        assert_eq!(
+            yaml_scalar("Data-driven strategist."),
+            "Data-driven strategist."
+        );
+        assert!(cursor_accepts_model("inherit"));
+        assert!(cursor_accepts_model("fast"));
+        assert!(cursor_accepts_model("claude-opus-5[effort=high]"));
+        assert!(!cursor_accepts_model("sonnet"));
     }
 
     #[test]
