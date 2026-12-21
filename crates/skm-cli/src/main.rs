@@ -2736,21 +2736,6 @@ fn run_sync_command(
                         }
                         per_scope_specs.push((*sc, specs));
                     }
-                    if refresh {
-                        let mut cleared = 0usize;
-                        for (sc, specs) in &per_scope_specs {
-                            let ws = if *sc == LedgerScope::Project {
-                                workspace_root.as_deref()
-                            } else {
-                                None
-                            };
-                            cleared +=
-                                clear_stale_mcp_health_entries(&engine.paths, *sc, ws, specs)?;
-                        }
-                        if cleared > 0 && !json {
-                            eprintln!("Cleared {cleared} stale cached MCP test result(s).");
-                        }
-                    }
                     if let Some(wanted) = &id
                         && targets.is_empty()
                     {
@@ -2811,6 +2796,21 @@ fn run_sync_command(
                                 "refusing to execute MCP command(s) ({}) without confirmation; pass `--yes` to run `skm mcp test` non-interactively",
                                 stdio_ids.join(", ")
                             )));
+                        }
+                    }
+                    if refresh {
+                        let mut cleared = 0usize;
+                        for (sc, specs) in &per_scope_specs {
+                            let ws = if *sc == LedgerScope::Project {
+                                workspace_root.as_deref()
+                            } else {
+                                None
+                            };
+                            cleared +=
+                                clear_stale_mcp_health_entries(&engine.paths, *sc, ws, specs)?;
+                        }
+                        if cleared > 0 && !json {
+                            eprintln!("Cleared {cleared} stale cached MCP test result(s).");
                         }
                     }
                     if targets.is_empty() {
@@ -3601,10 +3601,18 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: b
                 );
             }
             None if row.last_test_stale => {
-                print!(
-                    "  last test: stale (MCP config changed) — run `skm mcp test {}`",
-                    row.mcp_id
-                );
+                let test_hint = if report.scope == LedgerScope::Global {
+                    format!(
+                        "skm mcp test -g {}",
+                        skm_core::registry::sanitize_remote_text(&row.mcp_id)
+                    )
+                } else {
+                    format!(
+                        "skm mcp test {}",
+                        skm_core::registry::sanitize_remote_text(&row.mcp_id)
+                    )
+                };
+                print!("  last test: stale (MCP config changed) — run `{test_hint}`");
             }
             None => print!("  last test: not run (config only)"),
         }
@@ -4972,12 +4980,16 @@ fn recipe_install_is_recorded(
             }
             if mk != legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
                 let agent_covered = entry.agent_ids.is_empty()
-                    || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
+                    || agent_ids
+                        .iter()
+                        .all(|a| entry.agent_ids.iter().any(|covered| covered == a));
                 return agent_covered && entry.content_hash == legacy_hash;
             }
             if entry.managed_key.is_none() && entry.content_hash == legacy_hash {
                 let agent_covered = entry.agent_ids.is_empty()
-                    || entry.agent_ids.iter().any(|a| agent_ids.contains(a));
+                    || agent_ids
+                        .iter()
+                        .all(|a| entry.agent_ids.iter().any(|covered| covered == a));
                 return agent_covered;
             }
             false
@@ -5002,8 +5014,6 @@ fn confirm_new_recipe_installs(
     plan_opts.dry_run = true;
     let plan_report = engine.sync(scope, workspace_root, &plan_opts)?;
     let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
-    let (resolved, _, _) = engine.load_and_resolve_manifest(scope, workspace_root, false)?;
-    let probed_recipes = probe_recipes(&engine.paths)?;
     let mut previews = Vec::new();
     for op in &plan_report.plan.ops {
         let SyncOp::RunHookRecipe {
@@ -5028,26 +5038,12 @@ fn confirm_new_recipe_installs(
                 entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
             })
             .collect();
-        let legacy_hash = resolved
-            .hooks
-            .get(hook_id)
-            .and_then(|entry| {
-                skm_core::adapters::hooks::resolve_recipe_for_hook(
-                    hook_id,
-                    &entry.spec,
-                    &probed_recipes,
-                )
-                .ok()
-                .map(|(desc, _)| skm_core::adapters::hooks::recipe_content_hash(&desc, scope))
-            })
-            .unwrap_or_else(|| {
-                skm_core::adapters::mcp::hash_json_value(&serde_json::json!({
-                    "recipe_id": recipe_id,
-                    "binary": binary,
-                    "install_cmd": command,
-                    "scope": scope,
-                }))
-            });
+        let legacy_hash = skm_core::adapters::mcp::hash_json_value(&serde_json::json!({
+            "recipe_id": recipe_id,
+            "binary": binary,
+            "install_cmd": command,
+            "scope": scope,
+        }));
         if recipe_install_is_recorded(
             &entries,
             hook_id,

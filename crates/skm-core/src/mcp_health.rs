@@ -233,11 +233,12 @@ pub fn find_stale_cached_mcp_health<'a>(
 ) -> Option<&'a CachedMcpHealth> {
     let ws = normalized_workspace(workspace_root);
     let expected_hash = mcp_spec_hash(spec);
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
     cache.entries.iter().find(|entry| {
         entry.scope == scope
             && entry.workspace_root == ws
             && entry.report.mcp_id == mcp_id
-            && entry.spec_hash != expected_hash
+            && (entry.spec_hash != expected_hash || entry.report.transport != transport)
     })
 }
 
@@ -1233,6 +1234,112 @@ mod tests {
         assert_eq!(removed, 1);
         let cache = load_mcp_health_cache(&paths).unwrap();
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn mcp_health_cache_treats_legacy_entries_without_spec_hash_as_stale() {
+        use crate::ledger::LedgerScope;
+        use crate::manifest::{McpServerSpec, McpTransport};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "entries": [{
+                "scope": "project",
+                "workspace_root": std::fs::canonicalize(tmp.path()).unwrap(),
+                "report": {
+                    "mcp_id": "web",
+                    "transport": "http",
+                    "status": "healthy",
+                    "summary": "old result"
+                },
+                "tested_at": "2026-01-01T00:00:00Z"
+            }]
+        });
+        std::fs::write(
+            mcp_health_cache_file(&paths),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://example.test/mcp".into()),
+            ..Default::default()
+        };
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        assert!(
+            find_cached_mcp_health(&cache, LedgerScope::Project, Some(tmp.path()), &spec, "web")
+                .is_none()
+        );
+        assert!(
+            find_stale_cached_mcp_health(
+                &cache,
+                LedgerScope::Project,
+                Some(tmp.path()),
+                &spec,
+                "web"
+            )
+            .is_some()
+        );
+        let specs = BTreeMap::from([("web".to_string(), spec)]);
+        assert_eq!(
+            clear_stale_mcp_health_entries(&paths, LedgerScope::Project, Some(tmp.path()), &specs)
+                .unwrap(),
+            1
+        );
+        assert!(load_mcp_health_cache(&paths).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn mcp_health_cache_serializes_concurrent_writers() {
+        use crate::ledger::LedgerScope;
+        use crate::manifest::{McpServerSpec, McpTransport};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let handles: Vec<_> = (0..8)
+            .map(|idx| {
+                let paths = paths.clone();
+                let ws = tmp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let id = format!("srv-{idx}");
+                    let spec = McpServerSpec {
+                        transport: Some(McpTransport::Http),
+                        url: Some(format!("https://example.test/{id}")),
+                        ..Default::default()
+                    };
+                    let report = McpHealthReport {
+                        mcp_id: id,
+                        transport: McpTransport::Http,
+                        status: McpHealthStatus::Healthy,
+                        summary: "ok".into(),
+                    };
+                    record_mcp_health_result(
+                        &paths,
+                        LedgerScope::Project,
+                        Some(&ws),
+                        &spec,
+                        &report,
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        assert_eq!(cache.entries.len(), 8);
     }
 
     #[cfg(unix)]
