@@ -632,6 +632,34 @@ fn git_has_existing_https_auth(
     .is_ok_and(|out| !out.trim().is_empty())
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn git_authorization_header(token: &str) -> String {
+    let encoded = base64_encode(format!("x-access-token:{token}").as_bytes());
+    format!("Authorization: Basic {encoded}")
+}
+
 fn git_header_config_env(header: &str) -> Vec<(String, String)> {
     let count = match std::env::var("GIT_CONFIG_COUNT") {
         Ok(raw) => match raw.trim().parse::<usize>() {
@@ -673,7 +701,7 @@ fn github_auth_env_for_with(
     if git_has_existing_https_auth(bare_dir, canonical_url, github_hosts, askpass, extra_envs) {
         return Vec::new();
     }
-    git_header_config_env(&format!("Authorization: Bearer {token}"))
+    git_header_config_env(&git_authorization_header(token))
 }
 
 fn github_auth_env_for(
@@ -962,9 +990,9 @@ impl GitClient {
         }
         std::fs::create_dir_all(dest_dir)?;
 
-        // Batch-prefetch any missing promisor blobs up front so `checkout-index` does not
-        // spawn one lazy `git fetch` per file.
-        let _ = self.prefetch_trees(canonical_url, commit, &[subpath]);
+        // Batch-prefetch any missing promisor blobs up front with authenticated fetch env
+        // so `checkout-index` does not spawn unauthenticated lazy `git fetch` per file.
+        self.prefetch_trees(canonical_url, commit, &[subpath])?;
 
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
@@ -974,7 +1002,9 @@ impl GitClient {
         let seq = TMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_index = bare_dir.join(format!("skm-index-{pid}-{nanos}-{seq}"));
         let idx_str = tmp_index.to_string_lossy().into_owned();
-        let envs = [("GIT_INDEX_FILE", idx_str.as_str())];
+        let mut envs: Vec<(String, String)> = vec![("GIT_INDEX_FILE".to_string(), idx_str)];
+        envs.extend(self.github_auth_env(&bare_dir, canonical_url));
+        let env_refs = env_refs(&envs);
 
         let res = (|| -> Result<()> {
             run_git(
@@ -985,7 +1015,7 @@ impl GitClient {
                     &tree_spec,
                 ],
                 None,
-                &envs,
+                &env_refs,
             )?;
             run_git(
                 &[
@@ -1000,7 +1030,7 @@ impl GitClient {
                     "-f",
                 ],
                 None,
-                &envs,
+                &env_refs,
             )?;
             Ok(())
         })();
@@ -1088,14 +1118,19 @@ impl GitClient {
 
         use std::io::Write;
         use std::process::Stdio;
-        let mut child = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
             .arg("--git-dir")
             .arg(&bare_dir)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in &auth_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| map_git_spawn_error(e, None, "cat-file --batch"))?;
 
@@ -1187,14 +1222,19 @@ impl GitClient {
 
         use std::io::Write;
         use std::process::Stdio;
-        let mut child = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
             .arg("--git-dir")
             .arg(&bare_dir)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in &auth_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| map_git_spawn_error(e, None, "cat-file --batch"))?;
 
@@ -1446,8 +1486,9 @@ impl GitClient {
                 "cache repo missing for {canonical_url}"
             )));
         }
-        let output = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", "core.quotePath=false"])
             .arg("--git-dir")
             .arg(&bare_dir)
@@ -1461,7 +1502,11 @@ impl GitClient {
                 new_commit,
                 "--",
                 &rel_slash,
-            ])
+            ]);
+        for (key, value) in &auth_env {
+            cmd.env(key, value);
+        }
+        let output = cmd
             .output()
             .map_err(|e| map_git_spawn_error(e, None, "diff --no-color -U3"))?;
         if !output.status.success() {
@@ -1529,6 +1574,8 @@ impl GitClient {
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let auth_env_refs = env_refs(&auth_env);
         run_git(
             &[
                 "--git-dir",
@@ -1537,7 +1584,7 @@ impl GitClient {
                 &format!("{commit}:{rel_slash}"),
             ],
             None,
-            &[],
+            &auth_env_refs,
         )
     }
 }
@@ -3059,7 +3106,10 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
             &refs,
         )
         .unwrap();
-        assert_eq!(header.trim(), "Authorization: Bearer secret-token");
+        assert_eq!(
+            header.trim(),
+            "Authorization: Basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0LXRva2Vu"
+        );
 
         assert!(
             github_auth_env_for_with(
@@ -3318,6 +3368,180 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
                 &isolation,
             )
             .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_file_carries_github_auth_env_for_lazy_promisor_fetches() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let git_stdin = |args: &[&str], input: &[u8]| -> String {
+            let mut child = Command::new("git")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let cache_root = tmp.path().join("cache");
+        let github_url = "https://github.com/org/repo.git";
+        let bare = GitClient::new(cache_root.clone()).cache_repo_path(github_url);
+        run_git(
+            &["init", "--bare", "--quiet", "--", bare.to_str().unwrap()],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "user.name",
+                "Test",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "user.email",
+                "test@example.com",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let blob_hex = git_stdin(&["hash-object", "--stdin"], b"hello\n");
+        let mut tree_bytes = b"100644 hello.txt\0".to_vec();
+        for i in (0..blob_hex.len()).step_by(2) {
+            tree_bytes.push(u8::from_str_radix(&blob_hex[i..i + 2], 16).unwrap());
+        }
+        let tree = git_stdin(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "hash-object",
+                "-w",
+                "-t",
+                "tree",
+                "--stdin",
+            ],
+            &tree_bytes,
+        );
+        let commit = run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "commit-tree",
+                &tree,
+                "-m",
+                "init",
+            ],
+            None,
+            &[],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let dump = tmp.path().join("envdump");
+        let dumper = tmp.path().join("dumper.sh");
+        std::fs::write(
+            &dumper,
+            format!("#!/bin/sh\nenv > '{}'\nexit 1\n", dump.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&dumper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "protocol.ext.allow",
+                "always",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "remote.origin.promisor",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "remote.origin.partialclonefilter",
+                "blob:none",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "remote.origin.url",
+                &format!("ext::{}", dumper.display()),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let previous_token = std::env::var("GITHUB_TOKEN").ok();
+        // SAFETY: test-only env mutation; restored before returning.
+        unsafe {
+            std::env::set_var("GITHUB_TOKEN", "secret-lazy-token");
+        }
+        let result = GitClient::new(cache_root).show_file(github_url, &commit, "hello.txt");
+        unsafe {
+            match previous_token {
+                Some(value) => std::env::set_var("GITHUB_TOKEN", value),
+                None => std::env::remove_var("GITHUB_TOKEN"),
+            }
+        }
+
+        assert!(
+            result.is_err(),
+            "missing blob lazy fetch should fail via dumper"
+        );
+        let dumped = std::fs::read_to_string(&dump).unwrap();
+        assert!(
+            dumped.contains("GIT_CONFIG_VALUE_0=Authorization: Basic "),
+            "lazy promisor fetch did not receive auth env:\n{dumped}"
         );
     }
 
