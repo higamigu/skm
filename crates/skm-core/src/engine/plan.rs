@@ -1,6 +1,6 @@
 use crate::adapters::patcher::ConfigFormat;
 use crate::adapters::{ArtifactAdapter, FileDiff, PatchOp};
-use crate::agents::ResolvedAgent;
+use crate::agents::{ResolvedAgent, SubagentFormat};
 use crate::config::{DeployStrategy, LinkMode};
 use crate::engine::deployer::{is_broken_link, is_link_target, link_points_to};
 use crate::error::Result;
@@ -8,6 +8,7 @@ use crate::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger
 use crate::manifest::{GitMode, ResolvedManifest};
 use crate::recipes::ResolvedRecipe;
 use crate::store::{hash_directory, validate_skill_id};
+use crate::subagents::RenderNotice;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,17 @@ pub struct MaterializedSubagent {
     pub is_local_direct: bool,
 }
 
+/// A rendered subagent file stored as a single-file content-addressed blob.
+#[derive(Debug, Clone)]
+pub struct MaterializedSubagentRender {
+    pub format: SubagentFormat,
+    pub file_name: String,
+    pub source_file: PathBuf,
+    pub store_blob_path: PathBuf,
+    pub content_hash: String,
+    pub notices: Vec<RenderNotice>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanContext {
     pub scope: LedgerScope,
@@ -42,6 +54,8 @@ pub struct PlanContext {
     pub deploy_strategy: DeployStrategy,
     pub git_mode: GitMode,
     pub materialized: HashMap<String, MaterializedSkill>,
+    pub materialized_subagents: HashMap<String, MaterializedSubagent>,
+    pub rendered_subagents: HashMap<String, BTreeMap<SubagentFormat, MaterializedSubagentRender>>,
     pub recipes: Vec<ResolvedRecipe>,
     pub agent_filter: Option<Vec<String>>,
     pub adopt: bool,
