@@ -6720,6 +6720,48 @@ impl Engine {
         Ok(plan.skill_ids().map(str::to_string).collect())
     }
 
+    fn discover_subagents_in_checkout(
+        &self,
+        checkout: &crate::git::GitCheckoutResult,
+        url_subpath: Option<&str>,
+        subdirs: &[String],
+    ) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
+        if let Some(url_subpath) = url_subpath {
+            let (mut found, skipped) = discover_subagents_git_with_skipped(
+                &self.git,
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                &[url_subpath.to_string()],
+            )?;
+            let extra_filters = crate::discovery::normalize_subagent_subdirs(subdirs, None)?;
+            if !extra_filters.is_empty() {
+                crate::discovery::validate_subagent_git_subdirs(
+                    &self.git,
+                    &checkout.canonical_url,
+                    &checkout.resolved_commit,
+                    &extra_filters,
+                )?;
+                found.retain(|d| {
+                    extra_filters.iter().any(|dir| {
+                        dir.is_empty()
+                            || d.rel_subpath == *dir
+                            || d.rel_subpath
+                                .strip_prefix(dir)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                });
+            }
+            Ok((found, skipped))
+        } else {
+            discover_subagents_git_with_skipped(
+                &self.git,
+                &checkout.canonical_url,
+                &checkout.resolved_commit,
+                subdirs,
+            )
+        }
+    }
+
     /// Discovers subagent files inside a Git or local source and applies the resulting plan.
     pub fn add_subagent_source(
         &self,
@@ -6812,52 +6854,8 @@ impl Engine {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != ".");
-            let (discovered, git_skipped) = if let Some(url_subpath) = url_subpath {
-                let (mut found, skipped) = discover_subagents_git_with_skipped(
-                    &self.git,
-                    &checkout.canonical_url,
-                    &checkout.resolved_commit,
-                    &[url_subpath.to_string()],
-                )?;
-                if !opts.subdirs.is_empty() {
-                    let extra_filters = opts
-                        .subdirs
-                        .iter()
-                        .map(|raw| {
-                            let clean = crate::store::validate_subpath(raw)?;
-                            Ok::<String, SkmError>(
-                                clean
-                                    .components()
-                                    .filter_map(|c| match c {
-                                        std::path::Component::Normal(s) => {
-                                            Some(s.to_string_lossy().into_owned())
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("/"),
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    found.retain(|d| {
-                        extra_filters.iter().any(|dir| {
-                            dir.is_empty()
-                                || d.rel_subpath == *dir
-                                || d.rel_subpath
-                                    .strip_prefix(dir)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                    });
-                }
-                (found, skipped)
-            } else {
-                discover_subagents_git_with_skipped(
-                    &self.git,
-                    &checkout.canonical_url,
-                    &checkout.resolved_commit,
-                    opts.subdirs,
-                )?
-            };
+            let (discovered, git_skipped) =
+                self.discover_subagents_in_checkout(&checkout, url_subpath, opts.subdirs)?;
             skipped = git_skipped;
             if discovered.is_empty() {
                 let detail = url_subpath
@@ -15452,6 +15450,120 @@ link_mode = "snapshot"
         assert!(err.contains("marketing/foo.md"), "{err}");
         assert!(err.contains("sales/foo.md"), "{err}");
         assert!(err.contains("--subdir"), "{err}");
+
+        // URL subpath scopes discovery before duplicate detection, so sales/foo.md does not
+        // block a plan limited to marketing/.
+        let (scoped, _) = engine
+            .discover_subagents_in_checkout(&checkout, Some("marketing"), &[])
+            .unwrap();
+        assert_eq!(
+            scoped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["foo"]
+        );
+        assert_eq!(scoped[0].rel_subpath, "marketing/foo.md");
+        let err = engine
+            .discover_subagents_in_checkout(&checkout, Some("marketing"), &["missing".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--subdir 'missing'"), "{err}");
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn subagent_hash_matches_store_and_integrity_check_happens_before_ingest() {
+        let bytes = b"---\nname: Hash Test\ndescription: Hash\n---\n# Hash\nBody\n";
+        let expected_hash = Engine::single_subagent_blob_hash(bytes);
+        let tmp_dir = TempDir::new().unwrap();
+        std::fs::write(tmp_dir.path().join("source.md"), bytes).unwrap();
+        assert_eq!(expected_hash, hash_directory(tmp_dir.path()).unwrap());
+
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let work = tmp.path().join("hash-work");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&work)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        write_subagent_file(&work.join("personas/hash.md"), "Hash Test", "Hash");
+        git(&["add", "."]);
+        git(&["commit", "-m", "fixture"]);
+        let bare = tmp.path().join("hash-bare.git");
+        let work_arg = work.to_string_lossy().replace('\\', "/");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let out = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(["clone", "--bare", &work_arg, &bare_arg])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let ws = tmp.path().join("hash-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[subagents.hash-test]\nsource = \"{bare_arg}\"\nsubpath = \"personas/hash.md\"\nref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        let (resolved, mut lockfile, _) = engine
+            .load_and_resolve_manifest(LedgerScope::Project, Some(&ws), false)
+            .unwrap();
+        let (materialized, _, _) = engine
+            .materialize_subagents_with_options(
+                LedgerScope::Project,
+                Some(&ws),
+                &resolved,
+                &mut lockfile,
+                &mut Lockfile::default(),
+                false,
+                false,
+                &mut |_| {},
+            )
+            .unwrap();
+        let actual_blob = materialized["hash-test"].store_blob_path.clone().unwrap();
+        assert!(actual_blob.join("source.md").is_file());
+        std::fs::remove_dir_all(&actual_blob).unwrap();
+
+        let mut bad_lock = lockfile.clone();
+        bad_lock
+            .subagents
+            .iter_mut()
+            .find(|entry| entry.id == "hash-test")
+            .unwrap()
+            .content_hash = "blake3:deadbeef".into();
+        let err = engine
+            .materialize_subagents_with_options(
+                LedgerScope::Project,
+                Some(&ws),
+                &resolved,
+                &mut bad_lock,
+                &mut Lockfile::default(),
+                false,
+                false,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, SkmError::IntegrityMismatch { .. }), "{err}");
+        assert!(
+            !actual_blob.exists(),
+            "mismatching source must not be ingested into the store"
+        );
+        assert!(!engine.store.blob_path_for_hash("blake3:deadbeef").exists());
     }
 
     #[test]
