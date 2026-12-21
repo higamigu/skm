@@ -2,7 +2,7 @@ use crate::config::{LinkMode, atomic_write};
 use crate::error::{Result, SkmError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1708,13 +1708,14 @@ pub fn upsert_recipe_in_manifest(path: &Path, id: &str, spec: &RecipeSpec) -> Re
 
 /// Writes `[recipes.<id>]`, migrating legacy `[hooks.<id>]` recipe entries in both the target
 /// manifest and (when present) its sibling manifest (base/local override). Refuses before
-/// writing if either manifest declares `[hooks.<id>]` as a native command hook.
+/// writing if either manifest declares `[hooks.<id>]` as a native command hook or an override
+/// with no recipe evidence. Returns the paths whose legacy hook entry was migrated.
 pub fn upsert_recipe_migrating_legacy_hook(
     target_manifest: &Path,
     other_manifest: &Path,
     id: &str,
     spec: &RecipeSpec,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let target = Manifest::load(target_manifest)?;
     let target_hook = target.hooks.get(id).cloned();
     if target_hook
@@ -1744,16 +1745,64 @@ pub fn upsert_recipe_migrating_legacy_hook(
         )));
     }
 
+    let has_recipe_evidence = target_hook.as_ref().is_some_and(hook_is_explicit_recipe)
+        || other_hook.as_ref().is_some_and(hook_is_explicit_recipe)
+        || target.recipes.contains_key(id)
+        || other
+            .as_ref()
+            .is_some_and(|manifest| manifest.recipes.contains_key(id));
+    for (path, hook) in [
+        (target_manifest, target_hook.as_ref()),
+        (other_manifest, other_hook.as_ref()),
+    ] {
+        if let Some(hook) = hook
+            && hook_is_recipe_override(hook)
+            && !has_recipe_evidence
+        {
+            return Err(SkmError::InvalidArgument(format!(
+                "cannot migrate [hooks.{id}] in {} because it has no recipe fields and may override a preset hook; remove it or convert it to [recipes.{id}] manually",
+                path.display()
+            )));
+        }
+    }
+
+    let target_remove_hook = target_hook.is_some();
+    let target_doc = build_recipe_doc(target_manifest, &target, id, spec, target_remove_hook)?;
+    let other_doc = match (&other, &other_hook) {
+        (Some(manifest), Some(hook)) => {
+            let other_spec = hook_spec_to_recipe_spec(hook);
+            Some(build_recipe_doc(
+                other_manifest,
+                manifest,
+                id,
+                &other_spec,
+                true,
+            )?)
+        }
+        _ => None,
+    };
+    let mut writes = vec![PendingManifestWrite {
+        path: target_manifest.to_path_buf(),
+        original: std::fs::read(target_manifest).ok(),
+        contents: target_doc.to_string().into_bytes(),
+    }];
+    if let Some(doc) = other_doc {
+        writes.push(PendingManifestWrite {
+            path: other_manifest.to_path_buf(),
+            original: std::fs::read(other_manifest).ok(),
+            contents: doc.to_string().into_bytes(),
+        });
+    }
+    write_manifest_batch(writes)?;
+
+    let mut migrated = Vec::new();
     if target_hook.is_some() {
-        replace_legacy_hook_with_recipe_in_manifest(target_manifest, id, spec)?;
-    } else {
-        upsert_recipe_in_manifest(target_manifest, id, spec)?;
+        migrated.push(target_manifest.to_path_buf());
     }
-    if let Some(hook) = other_hook {
-        let other_spec = hook_spec_to_recipe_spec(&hook);
-        replace_legacy_hook_with_recipe_in_manifest(other_manifest, id, &other_spec)?;
+    if other_hook.is_some() {
+        migrated.push(other_manifest.to_path_buf());
     }
-    Ok(())
+    Ok(migrated)
 }
 
 /// Atomically moves a legacy `[hooks.<id>]` recipe/override entry to `[recipes.<id>]` in the
@@ -1763,33 +1812,85 @@ pub fn replace_legacy_hook_with_recipe_in_manifest(
     id: &str,
     spec: &RecipeSpec,
 ) -> Result<()> {
-    let existing_recipe = Manifest::load(path)
-        .ok()
-        .and_then(|manifest| manifest.recipes.get(id).cloned());
-    let legacy = Manifest::load(path)
-        .ok()
-        .and_then(|manifest| manifest.hooks.get(id).cloned())
+    let manifest = Manifest::load(path)?;
+    let doc = build_recipe_doc(path, &manifest, id, spec, true)?;
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+fn build_recipe_doc(
+    path: &Path,
+    manifest: &Manifest,
+    id: &str,
+    spec: &RecipeSpec,
+    remove_legacy_hook: bool,
+) -> Result<DocumentMut> {
+    let existing_recipe = manifest.recipes.get(id).cloned();
+    let legacy = manifest
+        .hooks
+        .get(id)
         .filter(|hook| !matches!(hook.resolved_kind(), Some(HookKind::Command)));
-    let existing = legacy
-        .as_ref()
-        .map(hook_spec_to_recipe_spec)
-        .or(existing_recipe);
+    let existing = if remove_legacy_hook {
+        legacy.map(hook_spec_to_recipe_spec).or(existing_recipe)
+    } else {
+        existing_recipe
+    };
     let merged = merge_recipe_specs(existing.as_ref(), spec);
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
-    let remove_hooks_table = if let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut)
-    {
-        hooks.remove(id);
-        hooks.is_empty()
-    } else {
-        false
-    };
-    if remove_hooks_table {
-        doc.remove("hooks");
+    if remove_legacy_hook {
+        let remove_hooks_table =
+            if let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) {
+                hooks.remove(id);
+                hooks.is_empty()
+            } else {
+                false
+            };
+        if remove_hooks_table {
+            doc.remove("hooks");
+        }
     }
     let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
     write_recipe_entry_fields(entry, &merged);
-    atomic_write(path, doc.to_string().as_bytes())
+    Ok(doc)
+}
+
+struct PendingManifestWrite {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    contents: Vec<u8>,
+}
+
+fn write_manifest_batch(writes: Vec<PendingManifestWrite>) -> Result<()> {
+    let mut written: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for write in writes {
+        if let Err(err) = atomic_write(&write.path, &write.contents) {
+            for (path, original) in written.into_iter().rev() {
+                match original {
+                    Some(bytes) => {
+                        let _ = atomic_write(&path, &bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            return Err(err);
+        }
+        written.push((write.path, write.original));
+    }
+    Ok(())
+}
+
+fn hook_is_explicit_recipe(hook: &HookSpec) -> bool {
+    matches!(hook.resolved_kind(), Some(HookKind::Recipe))
+}
+
+fn hook_is_recipe_override(hook: &HookSpec) -> bool {
+    hook.kind.is_none()
+        && hook.event.is_none()
+        && hook.command.is_none()
+        && hook.matcher.is_none()
+        && hook.timeout_secs.is_none()
 }
 
 fn hook_spec_to_recipe_spec(hook: &HookSpec) -> RecipeSpec {
