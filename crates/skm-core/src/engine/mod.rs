@@ -3091,26 +3091,31 @@ impl Engine {
                     .ok()
                     .and_then(|raw| toml::from_str::<PresetManifest>(&raw).ok())
             });
+            let preset_file = if spec.path.trim().is_empty() {
+                "preset.toml"
+            } else {
+                spec.path.as_str()
+            };
             let mut preset_load_error: Option<String> = None;
-            let new_preset =
-                match self
-                    .git
-                    .show_file(&latest.canonical_url, &latest.resolved_commit, &spec.path)
-                {
-                    Ok(raw) => match toml::from_str::<PresetManifest>(&raw) {
-                        Ok(parsed) => Some(parsed),
-                        Err(err) => {
-                            preset_load_error =
-                                Some(format!("could not parse updated preset.toml: {err}"));
-                            None
-                        }
-                    },
+            let new_preset = match self.git.show_file(
+                &latest.canonical_url,
+                &latest.resolved_commit,
+                preset_file,
+            ) {
+                Ok(raw) => match toml::from_str::<PresetManifest>(&raw) {
+                    Ok(parsed) => Some(parsed),
                     Err(err) => {
                         preset_load_error =
-                            Some(format!("could not read updated preset.toml: {err}"));
+                            Some(format!("could not parse updated {preset_file}: {err}"));
                         None
                     }
-                };
+                },
+                Err(err) => {
+                    preset_load_error =
+                        Some(format!("could not read updated {preset_file}: {err}"));
+                    None
+                }
+            };
 
             let mut preset_hooks: Vec<PresetHookPreview> = Vec::new();
             let mut preset_mcp: Vec<PresetMcpPreview> = Vec::new();
@@ -3134,13 +3139,20 @@ impl Engine {
                     if unchanged {
                         continue;
                     }
-                    preset_hooks.push(build_preset_hook_preview(
-                        scope,
-                        hook_id,
-                        hook_spec,
-                        &probed_recipes,
-                        true,
-                    ));
+                    let mut preview =
+                        build_preset_hook_preview(scope, hook_id, hook_spec, &probed_recipes, true);
+                    preview.agents = effective_agent_selection(
+                        local_manifest
+                            .as_ref()
+                            .and_then(|m| m.hooks.get(hook_id))
+                            .and_then(|s| s.agents.clone()),
+                        base_manifest
+                            .hooks
+                            .get(hook_id)
+                            .and_then(|s| s.agents.clone()),
+                        hook_spec.agents.clone(),
+                    );
+                    preset_hooks.push(preview);
                 }
                 for (mcp_id, mcp_spec) in &new_p.mcp {
                     let enabled = preset_artifact_enabled(
@@ -3161,7 +3173,16 @@ impl Engine {
                     if unchanged {
                         continue;
                     }
-                    preset_mcp.push(build_preset_mcp_preview(mcp_id, mcp_spec, true));
+                    let mut preview = build_preset_mcp_preview(mcp_id, mcp_spec, true);
+                    preview.agents = effective_agent_selection(
+                        local_manifest
+                            .as_ref()
+                            .and_then(|m| m.mcp.get(mcp_id))
+                            .and_then(|s| s.agents.clone()),
+                        base_manifest.mcp.get(mcp_id).and_then(|s| s.agents.clone()),
+                        mcp_spec.agents.clone(),
+                    );
+                    preset_mcp.push(preview);
                 }
             }
 
@@ -3192,19 +3213,23 @@ impl Engine {
                 let sel = resolved
                     .skills
                     .get(sid)
-                    .map(|entry| entry.spec.agents.clone())
-                    .or_else(|| {
-                        new_preset
-                            .as_ref()
-                            .and_then(|p| p.skills.get(sid))
-                            .map(|spec| spec.agents.clone())
-                    })
-                    .unwrap_or(Some(AgentSelection::All));
-                if let Some(sel) = sel {
-                    for a in &active_agents {
-                        if sel.matches(a) {
-                            affected_set.insert(a.clone());
-                        }
+                    .map(|entry| entry.agents.clone())
+                    .unwrap_or_else(|| {
+                        effective_agent_selection(
+                            local_manifest
+                                .as_ref()
+                                .and_then(|m| m.skills.get(sid))
+                                .and_then(|s| s.agents.clone()),
+                            base_manifest.skills.get(sid).and_then(|s| s.agents.clone()),
+                            new_preset
+                                .as_ref()
+                                .and_then(|p| p.skills.get(sid))
+                                .and_then(|spec| spec.agents.clone()),
+                        )
+                    });
+                for a in &active_agents {
+                    if sel.matches(a) {
+                        affected_set.insert(a.clone());
                     }
                 }
             }
@@ -3228,7 +3253,7 @@ impl Engine {
             let mut preset_risks_truncated = 0usize;
             if let Some(err) = preset_load_error {
                 preset_risks.push(uninspected(
-                    "preset.toml",
+                    preset_file,
                     format!(
                         "could not inspect updated preset: {}",
                         crate::registry::sanitize_remote_text(
@@ -5741,7 +5766,20 @@ impl Engine {
                     base_manifest.hooks.get(id).and_then(|s| s.enabled),
                     hook.enabled,
                 );
-                enabled.then(|| build_preset_hook_preview(scope, id, hook, &probed_recipes, true))
+                if !enabled {
+                    return None;
+                }
+                let agents = effective_agent_selection(
+                    local_manifest
+                        .as_ref()
+                        .and_then(|m| m.hooks.get(id))
+                        .and_then(|s| s.agents.clone()),
+                    base_manifest.hooks.get(id).and_then(|s| s.agents.clone()),
+                    hook.agents.clone(),
+                );
+                let mut preview = build_preset_hook_preview(scope, id, hook, &probed_recipes, true);
+                preview.agents = agents;
+                Some(preview)
             })
             .collect();
         let mcp: Vec<PresetMcpPreview> = preset
@@ -5756,7 +5794,20 @@ impl Engine {
                     base_manifest.mcp.get(id).and_then(|s| s.enabled),
                     server.enabled,
                 );
-                enabled.then(|| build_preset_mcp_preview(id, server, true))
+                if !enabled {
+                    return None;
+                }
+                let agents = effective_agent_selection(
+                    local_manifest
+                        .as_ref()
+                        .and_then(|m| m.mcp.get(id))
+                        .and_then(|s| s.agents.clone()),
+                    base_manifest.mcp.get(id).and_then(|s| s.agents.clone()),
+                    server.agents.clone(),
+                );
+                let mut preview = build_preset_mcp_preview(id, server, true);
+                preview.agents = agents;
+                Some(preview)
             })
             .collect();
 
@@ -7319,6 +7370,17 @@ fn preset_artifact_enabled(
         .or(base_enabled)
         .or(preset_enabled)
         .unwrap_or(true)
+}
+
+fn effective_agent_selection(
+    local_agents: Option<AgentSelection>,
+    base_agents: Option<AgentSelection>,
+    preset_agents: Option<AgentSelection>,
+) -> AgentSelection {
+    local_agents
+        .or(base_agents)
+        .or(preset_agents)
+        .unwrap_or(AgentSelection::All)
 }
 
 fn build_preset_hook_preview(
