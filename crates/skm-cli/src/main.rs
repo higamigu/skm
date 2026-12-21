@@ -15,8 +15,9 @@ use skm_core::engine::plan::{RecipeAction, SyncOp};
 use skm_core::engine::{
     AddSourceOptions, AddSubagentOptions, CellStatus, DiagnosticSeverity, DiscoveredInitSkill,
     Engine, HookCellStatus, InitProjectPreview, McpCellStatus, PresetAddPreview, PresetHookPreview,
-    PresetMcpPreview, SkillAgentUpdate, SkillInspection, SourceSubagentCandidate,
-    SubagentCellStatus, SyncOptions, SyncProgress, detect_uninitialized_project_dir,
+    PresetMcpPreview, PresetSubagentPreview, SkillAgentUpdate, SkillInspection,
+    SourceSubagentCandidate, SubagentCellStatus, SyncOptions, SyncProgress,
+    detect_uninitialized_project_dir,
 };
 use skm_core::error::{Result, SkmError};
 use skm_core::import::{
@@ -294,7 +295,7 @@ fn format_search_table(
     use skm_core::registry::{format_install_count, sanitize_remote_text};
     use std::fmt::Write;
 
-    let rows: Vec<(String, String, String, String, String)> = hits
+    let rows: Vec<(String, String, String, String, String, String)> = hits
         .iter()
         .map(|hit| {
             let e = &hit.entry;
@@ -303,6 +304,7 @@ fn format_search_table(
                 .display_author()
                 .map(|a| sanitize_remote_text(&a))
                 .unwrap_or_else(|| "-".to_string());
+            let kind = e.kind.as_str().to_string();
             let id = sanitize_remote_text(&e.id);
             let installs = e
                 .installs
@@ -326,27 +328,39 @@ fn format_search_table(
                 None if !marker.is_empty() => marker.trim_end().to_string(),
                 None => "-".to_string(),
             };
-            (provider, author, id, installs, desc)
+            (provider, author, kind, id, installs, desc)
         })
         .collect();
 
     let mut w_provider = display_width("PROVIDER");
     let mut w_author = display_width("AUTHOR");
+    let mut w_kind = display_width("KIND");
     let mut w_id = display_width("SKILL ID");
     let mut w_installs = display_width("INSTALLS");
-    for (p, a, id, inst, _) in &rows {
+    for (p, a, kind, id, inst, _) in &rows {
         w_provider = w_provider.max(display_width(p));
         w_author = w_author.max(display_width(a));
+        w_kind = w_kind.max(display_width(kind));
         w_id = w_id.max(display_width(id));
         w_installs = w_installs.max(display_width(inst));
     }
 
     // Never truncate columns when output is piped (`term_width == None`).
     let mut show_author = true;
+    let mut show_kind = true;
     let gap = 2usize;
+    let fixed_with = |show_author: bool, show_kind: bool, w_author: usize, w_id: usize| {
+        let cols = 3 + usize::from(show_author) + usize::from(show_kind);
+        w_provider
+            + if show_author { w_author } else { 0 }
+            + if show_kind { w_kind } else { 0 }
+            + w_id
+            + w_installs
+            + gap * cols
+    };
     let max_desc = if let Some(tw) = term_width {
         let min_desc = 18usize;
-        let needed_with_author = w_provider + w_author + w_id + w_installs + gap * 4 + min_desc;
+        let needed_with_author = fixed_with(true, true, w_author, w_id) + min_desc;
         if needed_with_author > tw {
             // Shrink AUTHOR first (community IDs already begin with `<owner>/`).
             let over = needed_with_author - tw;
@@ -358,16 +372,16 @@ fn format_search_table(
                 show_author = false;
             }
         }
-        let gaps = if show_author { gap * 4 } else { gap * 3 };
-        let author_part = if show_author { w_author } else { 0 };
-        let fixed_before_desc = w_provider + author_part + w_id + w_installs + gaps;
-        if fixed_before_desc + 6 > tw {
+        if fixed_with(show_author, true, w_author, w_id) + 6 > tw {
+            // Narrow terminals drop the KIND column before truncating IDs.
+            show_kind = false;
+        }
+        if fixed_with(show_author, show_kind, w_author, w_id) + 6 > tw {
             // Last resort on very narrow terminals: middle-truncate SKILL ID so leaves stay distinct.
-            let over = (fixed_before_desc + 6) - tw;
+            let over = (fixed_with(show_author, show_kind, w_author, w_id) + 6) - tw;
             w_id = w_id.saturating_sub(over).max(16.min(w_id));
         }
-        let fixed_final = w_provider + author_part + w_id + w_installs + gaps;
-        Some(tw.saturating_sub(fixed_final))
+        Some(tw.saturating_sub(fixed_with(show_author, show_kind, w_author, w_id)))
     } else {
         None
     };
@@ -382,26 +396,18 @@ fn format_search_table(
     } else {
         String::new()
     };
+    let mut header_cols = vec![pad_to_width("PROVIDER", w_provider, false)];
     if show_author {
-        let _ = writeln!(
-            out,
-            "{}  {}  {}  {}{header_desc}",
-            pad_to_width("PROVIDER", w_provider, false),
-            pad_to_width("AUTHOR", w_author, false),
-            pad_to_width("SKILL ID", w_id, false),
-            pad_to_width("INSTALLS", w_installs, true),
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "{}  {}  {}{header_desc}",
-            pad_to_width("PROVIDER", w_provider, false),
-            pad_to_width("SKILL ID", w_id, false),
-            pad_to_width("INSTALLS", w_installs, true),
-        );
+        header_cols.push(pad_to_width("AUTHOR", w_author, false));
     }
+    if show_kind {
+        header_cols.push(pad_to_width("KIND", w_kind, false));
+    }
+    header_cols.push(pad_to_width("SKILL ID", w_id, false));
+    header_cols.push(pad_to_width("INSTALLS", w_installs, true));
+    let _ = writeln!(out, "{}{header_desc}", header_cols.join("  "));
 
-    for (p, a, id, inst, desc) in &rows {
+    for (p, a, kind, id, inst, desc) in &rows {
         let p_cell = pad_to_width(&truncate_ellipsis(p, w_provider), w_provider, false);
         let id_str = if term_width.is_some() {
             truncate_id_middle(id, w_id)
@@ -418,15 +424,20 @@ fn format_search_table(
         } else {
             String::new()
         };
+        let mut cells = vec![p_cell];
         if show_author {
-            let a_cell = pad_to_width(&truncate_ellipsis(a, w_author), w_author, false);
-            let _ = writeln!(
-                out,
-                "{p_cell}  {a_cell}  {id_cell}  {inst_cell}{desc_suffix}"
-            );
-        } else {
-            let _ = writeln!(out, "{p_cell}  {id_cell}  {inst_cell}{desc_suffix}");
+            cells.push(pad_to_width(
+                &truncate_ellipsis(a, w_author),
+                w_author,
+                false,
+            ));
         }
+        if show_kind {
+            cells.push(pad_to_width(kind, w_kind, false));
+        }
+        cells.push(id_cell);
+        cells.push(inst_cell);
+        let _ = writeln!(out, "{}{desc_suffix}", cells.join("  "));
     }
     out
 }
@@ -1546,7 +1557,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Commands::SelfUpdate { check, version }) => {
             self_update::run_self_update(check, version).await
         }
-        Some(cmd) => run_sync_command(cmd, paths, cwd, workspace_root, verbose),
+        Some(cmd) => Box::pin(run_sync_command(cmd, paths, cwd, workspace_root, verbose)).await,
     }
 }
 
@@ -1722,16 +1733,30 @@ async fn run_add_command(
         let display_source = shorten_source(&source);
         progress.update(&format!("Resolving {display_source}..."));
         let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
-        match manager.resolve_source_detailed(&source).await? {
+        match manager
+            .resolve_source_detailed_for(
+                &source,
+                Some(skm_core::registry::RegistryEntryKind::Skill),
+            )
+            .await?
+        {
             Some(RegistryResolveOutcome::Ambiguous { query, matches }) => {
                 progress.clear();
                 let mut msg = format!(
-                    "Multiple public registry skills match '{query}':\n{}\nRe-run with a specific ID, e.g.:",
+                    "Multiple registry entries match '{query}':\n{}\nRe-run with a specific ID, e.g.:",
                     format_search_table(&matches, detect_terminal_width())
                 );
-                if let Some(first) = matches.first() {
+                if let Some(first) = matches
+                    .iter()
+                    .find(|hit| hit.entry.kind == skm_core::registry::RegistryEntryKind::Skill)
+                    .or_else(|| matches.first())
+                {
+                    let verb = match first.entry.kind {
+                        skm_core::registry::RegistryEntryKind::Skill => "skm add",
+                        skm_core::registry::RegistryEntryKind::Subagent => "skm subagents add",
+                    };
                     msg.push_str(&format!(
-                        "\n  skm add registry:{}/{}",
+                        "\n  {verb} registry:{}/{}",
                         first.provider_id, first.entry.id
                     ));
                 }
@@ -1953,7 +1978,7 @@ async fn run_add_command(
     Ok(if skipped_conflicts > 0 { 2 } else { 0 })
 }
 
-fn run_sync_command(
+async fn run_sync_command(
     command: Commands,
     paths: AppPaths,
     cwd: std::path::PathBuf,
@@ -3564,43 +3589,127 @@ fn run_sync_command(
                         LedgerScope::Global => engine.paths.config_dir.clone(),
                     };
                     let mut filters = subagents;
-                    if filters.is_empty() && !all && interactive {
-                        let candidates = engine.discover_subagent_source(
-                            &base_dir,
-                            &source,
-                            ref_name.as_deref(),
-                            &subdirs,
-                        )?;
-                        if candidates.is_empty() {
-                            return Err(SkmError::InvalidArgument(format!(
-                                "no subagent files found in {source}"
-                            )));
-                        }
-                        if candidates.len() > 1 {
-                            match prompt_select_subagents(&source, &candidates)? {
-                                Some(selected) => {
-                                    filters = selected.into_iter().map(|c| c.id).collect();
-                                }
-                                None => {
-                                    println!("Cancelled.");
-                                    return Ok(0);
-                                }
-                            }
-                        }
-                    }
                     let mut progress = ProgressLine::stderr(!json);
                     progress.update(&format!("Resolving {}...", shorten_source(&source)));
-                    let opts = AddSubagentOptions {
-                        source: &source,
-                        subagent_filters: &filters,
-                        subdirs: &subdirs,
-                        all,
-                        rename_as: rename_as.as_deref(),
-                        ref_name: ref_name.as_deref(),
-                        local_override_file: local,
-                        replace,
+                    let manager = RegistryManager::new(engine.paths.clone(), &engine.config);
+                    let has_enabled_registry = manager
+                        .registries
+                        .sources
+                        .iter()
+                        .any(|registry_source| manager.source_enabled(registry_source));
+                    let looks_explicit_registry = source.trim().starts_with("registry:");
+                    let registry_outcome = if looks_explicit_registry || has_enabled_registry {
+                        manager
+                            .resolve_source_detailed_for(
+                                &source,
+                                Some(skm_core::registry::RegistryEntryKind::Subagent),
+                            )
+                            .await?
+                    } else {
+                        None
                     };
-                    let plan = engine.plan_add_subagents(scope, ws, &opts)?;
+                    let registry_plan = match registry_outcome {
+                        Some(RegistryResolveOutcome::Ambiguous { query, matches }) => {
+                            progress.clear();
+                            let mut msg = format!(
+                                "Multiple registry entries match '{query}':\n{}\nRe-run with a specific ID, e.g.:",
+                                format_search_table(&matches, detect_terminal_width())
+                            );
+                            if let Some(first) = matches
+                                .iter()
+                                .find(|hit| {
+                                    hit.entry.kind
+                                        == skm_core::registry::RegistryEntryKind::Subagent
+                                })
+                                .or_else(|| matches.first())
+                            {
+                                let verb = match first.entry.kind {
+                                    skm_core::registry::RegistryEntryKind::Skill => "skm add",
+                                    skm_core::registry::RegistryEntryKind::Subagent => {
+                                        "skm subagents add"
+                                    }
+                                };
+                                msg.push_str(&format!(
+                                    "\n  {verb} registry:{}/{}",
+                                    first.provider_id, first.entry.id
+                                ));
+                            }
+                            return Err(SkmError::SelectionRequired(msg));
+                        }
+                        Some(RegistryResolveOutcome::Single(mut resolved)) => {
+                            if let Some(requested) = filters.first()
+                                && !requested.eq_ignore_ascii_case(&resolved.entry.id)
+                                && !resolved
+                                    .entry
+                                    .id
+                                    .rsplit('/')
+                                    .next()
+                                    .is_some_and(|leaf| requested.eq_ignore_ascii_case(leaf))
+                            {
+                                progress.clear();
+                                return Err(SkmError::UnknownSkill(requested.to_string()));
+                            }
+                            if let Some(override_ref) = &ref_name {
+                                resolved.entry.default_ref = Some(override_ref.clone());
+                            }
+                            progress.update(&format!(
+                                "Fetching {}...",
+                                shorten_source(&resolved.entry.source)
+                            ));
+                            Some(engine.plan_add_registry_subagent(
+                                scope,
+                                ws,
+                                &resolved.provider_id,
+                                &resolved.entry,
+                                local,
+                                rename_as.as_deref(),
+                            )?)
+                        }
+                        None => None,
+                    };
+                    let plan = if let Some(plan) = registry_plan {
+                        plan
+                    } else {
+                        if filters.is_empty() && !all && interactive {
+                            let candidates = engine.discover_subagent_source(
+                                &base_dir,
+                                &source,
+                                ref_name.as_deref(),
+                                &subdirs,
+                            )?;
+                            if candidates.is_empty() {
+                                progress.clear();
+                                return Err(SkmError::InvalidArgument(format!(
+                                    "no subagent files found in {source}"
+                                )));
+                            }
+                            if candidates.len() > 1 {
+                                progress.clear();
+                                match prompt_select_subagents(&source, &candidates)? {
+                                    Some(selected) => {
+                                        filters = selected.into_iter().map(|c| c.id).collect();
+                                    }
+                                    None => {
+                                        println!("Cancelled.");
+                                        return Ok(0);
+                                    }
+                                }
+                                progress
+                                    .update(&format!("Resolving {}...", shorten_source(&source)));
+                            }
+                        }
+                        let opts = AddSubagentOptions {
+                            source: &source,
+                            subagent_filters: &filters,
+                            subdirs: &subdirs,
+                            all,
+                            rename_as: rename_as.as_deref(),
+                            ref_name: ref_name.as_deref(),
+                            local_override_file: local,
+                            replace,
+                        };
+                        engine.plan_add_subagents(scope, ws, &opts)?
+                    };
                     progress.clear();
                     let skipped_json: Vec<serde_json::Value> = plan
                         .skipped()
@@ -5488,6 +5597,45 @@ fn format_preset_mcp_entry(m: &PresetMcpPreview, ansi: &Ansi, indent: &str) -> S
     out
 }
 
+fn format_preset_subagent_entry(s: &PresetSubagentPreview, ansi: &Ansi, indent: &str) -> String {
+    use skm_core::registry::sanitize_remote_text;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let label = s
+        .name
+        .as_deref()
+        .map(sanitize_remote_text)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&s.subagent_id))
+        .map(|name| {
+            format!(
+                "{} ({})",
+                ansi.bold(&sanitize_remote_text(&s.subagent_id)),
+                name
+            )
+        })
+        .unwrap_or_else(|| ansi.bold(&sanitize_remote_text(&s.subagent_id)));
+    let _ = writeln!(out, "{indent}{label}");
+    let detail = format!("{indent}  ");
+    if let Some(desc) = s
+        .description
+        .as_deref()
+        .map(sanitize_remote_text)
+        .filter(|d| !d.is_empty())
+    {
+        let _ = writeln!(out, "{detail}{desc}");
+    }
+    let mut src_parts = vec![format!("source: {}", sanitize_remote_text(&s.source))];
+    if let Some(subpath) = &s.subpath {
+        src_parts.push(format!("subpath: {}", sanitize_remote_text(subpath)));
+    }
+    if let Some(r) = &s.ref_name {
+        src_parts.push(format!("ref: {}", sanitize_remote_text(r)));
+    }
+    let _ = writeln!(out, "{detail}{}", src_parts.join("  "));
+    out
+}
+
 fn format_preset_add_preview(preview: &PresetAddPreview, scope_label: &str, ansi: &Ansi) -> String {
     use skm_core::registry::sanitize_remote_text;
     use std::fmt::Write;
@@ -5522,7 +5670,7 @@ fn format_preset_add_preview(preview: &PresetAddPreview, scope_label: &str, ansi
         let _ = writeln!(
             out,
             "\n  {}",
-            ansi.dim("(no enabled skills, hooks, or MCP servers)")
+            ansi.dim("(no enabled skills, subagents, hooks, or MCP servers)")
         );
     }
 
@@ -5532,6 +5680,17 @@ fn format_preset_add_preview(preview: &PresetAddPreview, scope_label: &str, ansi
             "\n{}",
             format_install_previews(&preview.skills, scope_label, ansi)
         );
+    }
+    if !preview.subagents.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n  {} ({}):",
+            ansi.bold("Subagents"),
+            preview.subagents.len()
+        );
+        for subagent in &preview.subagents {
+            out.push_str(&format_preset_subagent_entry(subagent, ansi, "    "));
+        }
     }
     if !preview.hooks.is_empty() {
         let _ = writeln!(out, "\n  {} ({}):", ansi.bold("Hooks"), preview.hooks.len());
@@ -9206,6 +9365,7 @@ mod tests {
             RegistrySearchHit {
                 provider_id: "community".into(),
                 entry: RegistryEntry {
+                    kind: Default::default(),
                     id: "anthropics/skills/pdf".into(),
                     name: "pdf".into(),
                     author: Some("anthropics".into()),
@@ -9222,6 +9382,7 @@ mod tests {
             RegistrySearchHit {
                 provider_id: "community".into(),
                 entry: RegistryEntry {
+                    kind: Default::default(),
                     id: "very-long-org-name/very-long-repository-name-here/extremely-long-skill-name".into(),
                     name: "extremely-long-skill-name".into(),
                     author: None,
@@ -9277,6 +9438,7 @@ mod tests {
             .map(|leaf| RegistrySearchHit {
                 provider_id: "community".into(),
                 entry: RegistryEntry {
+                    kind: Default::default(),
                     id: format!("anthropics/skills/{leaf}"),
                     name: leaf.into(),
                     author: Some("anthropics".into()),
@@ -9903,6 +10065,7 @@ mod tests {
                 resolved_commit: "abc".into(),
                 content_hash: "blake3:00".into(),
                 skills,
+                subagents: Vec::new(),
                 hooks,
                 mcp: Vec::new(),
             };
