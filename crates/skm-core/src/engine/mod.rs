@@ -179,6 +179,9 @@ pub struct McpStatusRow {
     pub last_test: Option<crate::mcp_health::McpHealthReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_tested_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// True when a cached result exists but the MCP spec changed since it was tested.
+    #[serde(default)]
+    pub last_test_stale: bool,
     pub cells: BTreeMap<String, McpCellStatus>,
 }
 
@@ -2264,9 +2267,18 @@ impl Engine {
                 &mcp_health_cache,
                 scope,
                 workspace_root,
-                transport,
+                &entry.spec,
                 mcp_id,
             );
+            let last_test_stale = cached.is_none()
+                && crate::mcp_health::find_stale_cached_mcp_health(
+                    &mcp_health_cache,
+                    scope,
+                    workspace_root,
+                    &entry.spec,
+                    mcp_id,
+                )
+                .is_some();
             mcp_rows.push(McpStatusRow {
                 mcp_id: mcp_id.clone(),
                 transport,
@@ -2276,6 +2288,7 @@ impl Engine {
                 is_local_override: entry.is_local_override,
                 last_test: cached.map(|cached| cached.report.clone()),
                 last_tested_at: cached.map(|cached| cached.tested_at),
+                last_test_stale,
                 cells,
             });
         }
@@ -10019,10 +10032,16 @@ agents = ["claude"]
             status: crate::mcp_health::McpHealthStatus::Healthy,
             summary: "Endpoint responded to MCP initialize.".into(),
         };
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://example.com/mcp".into()),
+            ..Default::default()
+        };
         crate::mcp_health::record_mcp_health_result(
             &engine.paths,
             LedgerScope::Project,
             Some(&ws),
+            &spec,
             &report,
         )
         .unwrap();
@@ -10034,8 +10053,26 @@ agents = ["claude"]
             .unwrap();
         assert_eq!(row.last_test.as_ref(), Some(&report));
         assert!(row.last_tested_at.is_some());
+        assert!(!row.last_test_stale);
         let json = serde_json::to_value(row).unwrap();
         assert_eq!(json["last_test"]["status"], "healthy");
+
+        // Editing the URL invalidates the cached result and surfaces a stale hint.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[mcp.web]\ntransport = \"http\"\nurl = \"https://changed.example.com/mcp\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        let row = status
+            .mcp_rows
+            .iter()
+            .find(|row| row.mcp_id == "web")
+            .unwrap();
+        assert!(row.last_test.is_none());
+        assert!(row.last_test_stale);
+        let json = serde_json::to_value(row).unwrap();
+        assert_eq!(json["last_test_stale"], true);
     }
 
     #[test]

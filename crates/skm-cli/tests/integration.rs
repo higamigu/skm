@@ -5670,6 +5670,110 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
 }
 
 #[test]
+fn mcp_status_invalidates_stale_cache_and_refresh_retests() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "codex", "cursor", "opencode", "pi"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let _accept_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let local = env.skm(ws.path(), &["mcp", "add", "--no-sync", "localhttp", &url]);
+    assert!(
+        local.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&local.stderr)
+    );
+    let tested = env.skm(ws.path(), &["mcp", "test", "localhttp", "--yes", "--json"]);
+    assert!(
+        tested.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&tested.stderr)
+    );
+
+    // Edit the URL by hand: the cached result must no longer be shown as current.
+    let manifest_path = ws.path().join("skm.toml");
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    let changed = manifest.replace(&url, "http://127.0.0.1:1/changed");
+    assert_ne!(changed, manifest);
+    std::fs::write(&manifest_path, changed).unwrap();
+
+    let stale_json = env.skm(ws.path(), &["status", "--json"]);
+    assert!(stale_json.status.success());
+    let stale_val: serde_json::Value = serde_json::from_slice(&stale_json.stdout).unwrap();
+    let report = stale_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&stale_val);
+    let row = report["mcp_rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mcp_id"] == "localhttp")
+        .unwrap();
+    assert!(
+        row.get("last_test").is_none() || row["last_test"].is_null(),
+        "stale cached test must not be surfaced as current: {row}"
+    );
+    assert_eq!(row["last_test_stale"], true, "{row}");
+
+    let stale_human = env.skm(ws.path(), &["status"]);
+    let stale_out = String::from_utf8_lossy(&stale_human.stdout);
+    assert!(stale_out.contains("stale"), "{stale_out}");
+    assert!(stale_out.contains("skm mcp test localhttp"), "{stale_out}");
+
+    // `--refresh` replaces stale cached health with a fresh probe result.
+    let refreshed = env.skm(
+        ws.path(),
+        &["mcp", "test", "localhttp", "--refresh", "--yes", "--json"],
+    );
+    assert_eq!(refreshed.status.code(), Some(2));
+    let refreshed_json: serde_json::Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert_eq!(refreshed_json[0]["status"], "unhealthy", "{refreshed_json}");
+
+    let after = env.skm(ws.path(), &["status", "--json"]);
+    let after_val: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    let after_report = after_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&after_val);
+    let row = after_report["mcp_rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mcp_id"] == "localhttp")
+        .unwrap();
+    assert_eq!(row["last_test"]["status"], "unhealthy", "{row}");
+    assert!(
+        row.get("last_test_stale").is_none() || row["last_test_stale"] == false,
+        "{row}"
+    );
+}
+
+#[test]
 fn add_prints_agent_specific_onboarding_next_steps() {
     let env = TestEnv::new();
     env.write_config(

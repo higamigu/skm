@@ -1,14 +1,16 @@
 use crate::adapters::mcp::{
-    collect_mcp_env_refs, expand_env_refs, extract_env_var_refs, redact_mcp_url, validate_mcp_spec,
+    collect_mcp_env_refs, expand_env_refs, extract_env_var_refs, hash_json_value, redact_mcp_url,
+    validate_mcp_spec,
 };
 use crate::config::{AppPaths, atomic_write};
 use crate::error::Result;
-use crate::ledger::LedgerScope;
+use crate::ledger::{LedgerScope, StateLock};
 use crate::manifest::{McpServerSpec, McpTransport};
 use crate::registry::sanitize_remote_text;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -59,8 +61,24 @@ pub struct CachedMcpHealth {
     pub scope: LedgerScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<PathBuf>,
+    /// Hash of the MCP spec that was tested; entries whose current spec hash differs are stale.
+    #[serde(default)]
+    pub spec_hash: String,
     pub report: McpHealthReport,
     pub tested_at: DateTime<Utc>,
+}
+
+/// Stable hash of the behavior-affecting fields of an MCP server spec.
+pub fn mcp_spec_hash(spec: &McpServerSpec) -> String {
+    let value = serde_json::json!({
+        "transport": spec.transport.unwrap_or(McpTransport::Stdio),
+        "command": spec.command,
+        "args": spec.args,
+        "url": spec.url,
+        "headers": spec.headers,
+        "env": spec.env,
+    });
+    hash_json_value(&value)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -77,6 +95,10 @@ fn default_cache_schema_version() -> u32 {
 
 pub fn mcp_health_cache_file(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("mcp_health.json")
+}
+
+fn mcp_health_cache_lock_file(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("locks").join("mcp_health.lock")
 }
 
 fn normalized_workspace(workspace_root: Option<&Path>) -> Option<PathBuf> {
@@ -112,8 +134,10 @@ pub fn record_mcp_health_result(
     paths: &AppPaths,
     scope: LedgerScope,
     workspace_root: Option<&Path>,
+    spec: &McpServerSpec,
     report: &McpHealthReport,
 ) -> Result<()> {
+    let _lock = StateLock::acquire(&mcp_health_cache_lock_file(paths))?;
     let mut cache = load_mcp_health_cache(paths).unwrap_or_default();
     let ws = normalized_workspace(workspace_root);
     cache.entries.retain(|entry| {
@@ -124,6 +148,7 @@ pub fn record_mcp_health_result(
     cache.entries.push(CachedMcpHealth {
         scope,
         workspace_root: ws,
+        spec_hash: mcp_spec_hash(spec),
         report: report.clone(),
         tested_at: Utc::now(),
     });
@@ -136,6 +161,7 @@ pub fn clear_cached_mcp_health(
     workspace_root: Option<&Path>,
     mcp_id: &str,
 ) -> Result<()> {
+    let _lock = StateLock::acquire(&mcp_health_cache_lock_file(paths))?;
     let mut cache = load_mcp_health_cache(paths).unwrap_or_default();
     let ws = normalized_workspace(workspace_root);
     let before = cache.entries.len();
@@ -148,19 +174,70 @@ pub fn clear_cached_mcp_health(
     Ok(())
 }
 
+/// Removes cached test results for `scope` whose server was removed or whose spec changed.
+pub fn clear_stale_mcp_health_entries(
+    paths: &AppPaths,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    specs: &BTreeMap<String, McpServerSpec>,
+) -> Result<usize> {
+    let _lock = StateLock::acquire(&mcp_health_cache_lock_file(paths))?;
+    let mut cache = load_mcp_health_cache(paths).unwrap_or_default();
+    let ws = normalized_workspace(workspace_root);
+    let before = cache.entries.len();
+    cache.entries.retain(|entry| {
+        if entry.scope != scope || entry.workspace_root != ws {
+            return true;
+        }
+        match specs.get(&entry.report.mcp_id) {
+            Some(spec) => {
+                entry.spec_hash == mcp_spec_hash(spec)
+                    && entry.report.transport == spec.transport.unwrap_or(McpTransport::Stdio)
+            }
+            None => false,
+        }
+    });
+    let removed = before.saturating_sub(cache.entries.len());
+    if removed > 0 {
+        save_mcp_health_cache(paths, &cache)?;
+    }
+    Ok(removed)
+}
+
 pub fn find_cached_mcp_health<'a>(
     cache: &'a McpHealthCache,
     scope: LedgerScope,
     workspace_root: Option<&Path>,
-    transport: McpTransport,
+    spec: &McpServerSpec,
     mcp_id: &str,
 ) -> Option<&'a CachedMcpHealth> {
     let ws = normalized_workspace(workspace_root);
+    let transport = spec.transport.unwrap_or(McpTransport::Stdio);
+    let expected_hash = mcp_spec_hash(spec);
     cache.entries.iter().find(|entry| {
         entry.scope == scope
             && entry.workspace_root == ws
             && entry.report.mcp_id == mcp_id
             && entry.report.transport == transport
+            && entry.spec_hash == expected_hash
+    })
+}
+
+/// Returns a cached entry for the same server whose spec hash no longer matches the current spec.
+pub fn find_stale_cached_mcp_health<'a>(
+    cache: &'a McpHealthCache,
+    scope: LedgerScope,
+    workspace_root: Option<&Path>,
+    spec: &McpServerSpec,
+    mcp_id: &str,
+) -> Option<&'a CachedMcpHealth> {
+    let ws = normalized_workspace(workspace_root);
+    let expected_hash = mcp_spec_hash(spec);
+    cache.entries.iter().find(|entry| {
+        entry.scope == scope
+            && entry.workspace_root == ws
+            && entry.report.mcp_id == mcp_id
+            && entry.spec_hash != expected_hash
     })
 }
 
@@ -1025,7 +1102,14 @@ mod tests {
             "{}",
             health.summary
         );
-        record_mcp_health_result(&paths, LedgerScope::Project, Some(tmp.path()), &health).unwrap();
+        record_mcp_health_result(
+            &paths,
+            LedgerScope::Project,
+            Some(tmp.path()),
+            &spec,
+            &health,
+        )
+        .unwrap();
         let cache_raw = std::fs::read_to_string(mcp_health_cache_file(&paths)).unwrap();
         assert!(!cache_raw.contains("SUPERSECRET123"), "{cache_raw}");
         unsafe {
@@ -1036,7 +1120,7 @@ mod tests {
     #[test]
     fn mcp_health_cache_records_looks_up_and_clears_results() {
         use crate::ledger::LedgerScope;
-        use crate::manifest::McpTransport;
+        use crate::manifest::{McpServerSpec, McpTransport};
 
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths {
@@ -1044,28 +1128,109 @@ mod tests {
             data_dir: tmp.path().join("data"),
             cache_dir: tmp.path().join("cache"),
         };
+        let spec = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://example.test/mcp".into()),
+            ..Default::default()
+        };
         let report = McpHealthReport {
             mcp_id: "web".into(),
             transport: McpTransport::Http,
             status: McpHealthStatus::Warning,
             summary: "responded, but missing env".into(),
         };
-        record_mcp_health_result(&paths, LedgerScope::Project, Some(tmp.path()), &report).unwrap();
-        let cache = load_mcp_health_cache(&paths).unwrap();
-        let found = find_cached_mcp_health(
-            &cache,
+        record_mcp_health_result(
+            &paths,
             LedgerScope::Project,
             Some(tmp.path()),
-            McpTransport::Http,
-            "web",
+            &spec,
+            &report,
         )
-        .expect("cached result");
+        .unwrap();
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        let found =
+            find_cached_mcp_health(&cache, LedgerScope::Project, Some(tmp.path()), &spec, "web")
+                .expect("cached result");
         assert_eq!(found.report, report);
-        assert!(
-            find_cached_mcp_health(&cache, LedgerScope::Global, None, McpTransport::Http, "web")
-                .is_none()
-        );
+        assert!(find_cached_mcp_health(&cache, LedgerScope::Global, None, &spec, "web").is_none());
         clear_cached_mcp_health(&paths, LedgerScope::Project, Some(tmp.path()), "web").unwrap();
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn mcp_health_cache_invalidates_stale_spec_and_clears_stale_entries() {
+        use crate::ledger::LedgerScope;
+        use crate::manifest::{McpServerSpec, McpTransport};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let spec_a = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://example.test/a".into()),
+            ..Default::default()
+        };
+        let spec_b = McpServerSpec {
+            transport: Some(McpTransport::Http),
+            url: Some("https://example.test/b".into()),
+            ..Default::default()
+        };
+        let report = McpHealthReport {
+            mcp_id: "web".into(),
+            transport: McpTransport::Http,
+            status: McpHealthStatus::Healthy,
+            summary: "ok".into(),
+        };
+        record_mcp_health_result(
+            &paths,
+            LedgerScope::Project,
+            Some(tmp.path()),
+            &spec_a,
+            &report,
+        )
+        .unwrap();
+        let cache = load_mcp_health_cache(&paths).unwrap();
+        assert!(
+            find_cached_mcp_health(
+                &cache,
+                LedgerScope::Project,
+                Some(tmp.path()),
+                &spec_a,
+                "web"
+            )
+            .is_some()
+        );
+        assert!(
+            find_cached_mcp_health(
+                &cache,
+                LedgerScope::Project,
+                Some(tmp.path()),
+                &spec_b,
+                "web"
+            )
+            .is_none(),
+            "changed spec must not reuse the old cached result"
+        );
+        assert!(
+            find_stale_cached_mcp_health(
+                &cache,
+                LedgerScope::Project,
+                Some(tmp.path()),
+                &spec_b,
+                "web"
+            )
+            .is_some()
+        );
+
+        let specs = BTreeMap::from([("web".to_string(), spec_b)]);
+        let removed =
+            clear_stale_mcp_health_entries(&paths, LedgerScope::Project, Some(tmp.path()), &specs)
+                .unwrap();
+        assert_eq!(removed, 1);
         let cache = load_mcp_health_cache(&paths).unwrap();
         assert!(cache.entries.is_empty());
     }

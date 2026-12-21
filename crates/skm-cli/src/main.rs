@@ -22,7 +22,10 @@ use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, Manifest, McpServerSpec, McpTransport,
     PresetSpec, derive_preset_id,
 };
-use skm_core::mcp_health::{McpHealthReport, check_mcp_server_health_in, record_mcp_health_result};
+use skm_core::mcp_health::{
+    McpHealthReport, check_mcp_server_health_in, clear_stale_mcp_health_entries,
+    record_mcp_health_result,
+};
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::{RegistryManager, RegistryResolveOutcome, sanitize_terminal_multiline};
 use skm_core::security::{RiskSeverity, SkillInstallPreview};
@@ -642,6 +645,9 @@ enum McpCommands {
         /// Timeout in seconds for process startup / DNS / TCP connection
         #[arg(long, default_value_t = 5)]
         timeout: u64,
+        /// Re-test and clear stale cached health results for the target scope(s)
+        #[arg(long)]
+        refresh: bool,
         /// Run stdio MCP commands without prompting
         #[arg(short = 'y', long)]
         yes: bool,
@@ -2697,6 +2703,7 @@ fn run_sync_command(
                     scope,
                     global,
                     timeout,
+                    refresh,
                     yes,
                     json,
                 } => {
@@ -2709,6 +2716,8 @@ fn run_sync_command(
                     let timeout = Duration::from_secs(timeout.max(1));
                     let mut targets: Vec<(LedgerScope, String, McpServerSpec)> = Vec::new();
                     let mut available: Vec<String> = Vec::new();
+                    let mut per_scope_specs: Vec<(LedgerScope, BTreeMap<String, McpServerSpec>)> =
+                        Vec::new();
                     for sc in &scopes {
                         let ws = if *sc == LedgerScope::Project {
                             workspace_root.as_deref()
@@ -2716,14 +2725,30 @@ fn run_sync_command(
                             None
                         };
                         let specs = engine.resolved_mcp_specs(*sc, ws)?;
-                        for (mcp_id, spec) in specs {
+                        for (mcp_id, spec) in &specs {
                             available.push(mcp_id.clone());
                             if let Some(wanted) = &id
-                                && &mcp_id != wanted
+                                && mcp_id != wanted
                             {
                                 continue;
                             }
-                            targets.push((*sc, mcp_id, spec));
+                            targets.push((*sc, mcp_id.clone(), spec.clone()));
+                        }
+                        per_scope_specs.push((*sc, specs));
+                    }
+                    if refresh {
+                        let mut cleared = 0usize;
+                        for (sc, specs) in &per_scope_specs {
+                            let ws = if *sc == LedgerScope::Project {
+                                workspace_root.as_deref()
+                            } else {
+                                None
+                            };
+                            cleared +=
+                                clear_stale_mcp_health_entries(&engine.paths, *sc, ws, specs)?;
+                        }
+                        if cleared > 0 && !json {
+                            eprintln!("Cleared {cleared} stale cached MCP test result(s).");
                         }
                     }
                     if let Some(wanted) = &id
@@ -2796,7 +2821,7 @@ fn run_sync_command(
                         }
                         return Ok(0);
                     }
-                    let mut results: Vec<(LedgerScope, McpHealthReport)> = targets
+                    let mut results: Vec<(LedgerScope, McpServerSpec, McpHealthReport)> = targets
                         .into_iter()
                         .map(|(sc, mcp_id, spec)| {
                             let base = if sc == LedgerScope::Project {
@@ -2804,24 +2829,22 @@ fn run_sync_command(
                             } else {
                                 None
                             };
-                            (
-                                sc,
-                                check_mcp_server_health_in(&mcp_id, &spec, timeout, base),
-                            )
+                            let report = check_mcp_server_health_in(&mcp_id, &spec, timeout, base);
+                            (sc, spec, report)
                         })
                         .collect();
-                    for (sc, report) in &results {
+                    for (sc, spec, report) in &results {
                         let base = if *sc == LedgerScope::Project {
                             workspace_root.as_deref()
                         } else {
                             None
                         };
-                        record_mcp_health_result(&engine.paths, *sc, base, report)?;
+                        record_mcp_health_result(&engine.paths, *sc, base, spec, report)?;
                     }
                     if json {
                         let items: Vec<serde_json::Value> = results
                             .iter()
-                            .map(|(sc, report)| {
+                            .map(|(sc, _spec, report)| {
                                 serde_json::json!({
                                     "scope": match sc {
                                         LedgerScope::Global => "global",
@@ -2841,11 +2864,11 @@ fn run_sync_command(
                         );
                     } else {
                         results.sort_by(|a, b| {
-                            (a.0 == LedgerScope::Project, &a.1.mcp_id)
-                                .cmp(&(b.0 == LedgerScope::Project, &b.1.mcp_id))
+                            (a.0 == LedgerScope::Project, &a.2.mcp_id)
+                                .cmp(&(b.0 == LedgerScope::Project, &b.2.mcp_id))
                         });
                         println!("{:<24} {:<8} {:<8} DETAIL", "MCP SERVER", "STATUS", "SCOPE");
-                        for (sc, report) in &results {
+                        for (sc, _spec, report) in &results {
                             let scope_name = match sc {
                                 LedgerScope::Global => "global",
                                 LedgerScope::Project => "project",
@@ -2859,7 +2882,7 @@ fn run_sync_command(
                             );
                         }
                     }
-                    Ok(if results.iter().any(|(_, r)| !r.is_healthy()) {
+                    Ok(if results.iter().any(|(_, _, r)| !r.is_healthy()) {
                         2
                     } else {
                         0
@@ -3577,12 +3600,18 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: b
                     skm_core::registry::sanitize_remote_text(summary)
                 );
             }
+            None if row.last_test_stale => {
+                print!(
+                    "  last test: stale (MCP config changed) — run `skm mcp test {}`",
+                    row.mcp_id
+                );
+            }
             None => print!("  last test: not run (config only)"),
         }
         println!();
     }
     println!(
-        "  Note: \"synced\" means the MCP config was written to the agent; it does not verify the server starts or is reachable. \"last test\" is the cached result of the last `skm mcp test` run; run `skm mcp test` to refresh."
+        "  Note: \"synced\" means the MCP config was written to the agent; it does not verify the server starts or is reachable. \"last test\" is the cached result of the last `skm mcp test` run; stale results from an older config are hidden until you re-test."
     );
 }
 
