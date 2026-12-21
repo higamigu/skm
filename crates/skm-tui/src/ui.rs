@@ -4693,6 +4693,12 @@ fn render_install_confirm_modal(frame: &mut Frame, app: &App, area: Rect) {
             src_txt,
             Style::default().fg(Color::Gray),
         )));
+        if preset.artifact_count() == 0 {
+            lines.push(Line::from(Span::styled(
+                "  (no enabled skills, hooks, or MCP servers)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
         lines.push(Line::from(""));
     }
 
@@ -4973,13 +4979,12 @@ fn push_preset_mcp_preview_lines(lines: &mut Vec<Line<'static>>, server: &Preset
         ),
         Style::default().add_modifier(Modifier::BOLD),
     )));
-    let cmdline = skm_core::adapters::mcp::redact_mcp_command_line(
-        server.command.as_deref(),
-        Some(server.args.as_slice()),
-    );
-    if !cmdline.is_empty() {
+    if !server.command_line.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("    Command: {}", sanitize_remote_text(&cmdline)),
+            format!(
+                "    Command: {}",
+                sanitize_remote_text(&server.command_line)
+            ),
             Style::default().fg(Color::Gray),
         )));
     }
