@@ -287,6 +287,17 @@ def test_explicit_version_does_not_fall_back() -> None:
     assert installed is None, installed
 
 
+def test_prints_shell_specific_path_guidance() -> None:
+    latest = valid_release("v0.2.0")
+    result, installed = run_install(
+        Fixture([latest], "v0.2.0"), extra_env={"SHELL": "/bin/zsh"}
+    )
+    assert result.returncode == 0, detailed(result)
+    assert ".zshrc" in result.stdout, result.stdout
+    assert "export PATH=" in result.stdout, result.stdout
+    assert installed == "skm 0.2.0", installed
+
+
 def main() -> int:
     tests = [
         test_falls_back_when_latest_asset_missing,
@@ -294,6 +305,7 @@ def main() -> int:
         test_uses_latest_when_asset_and_checksum_valid,
         test_accepts_release_without_checksum_file,
         test_explicit_version_does_not_fall_back,
+        test_prints_shell_specific_path_guidance,
     ]
     failures = 0
     for test in tests:

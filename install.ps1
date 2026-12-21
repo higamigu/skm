@@ -7,8 +7,10 @@ $InstallDir = if ($env:SKM_INSTALL_DIR) {
   Join-Path $env:LOCALAPPDATA "Programs\skm\bin"
 }
 
-if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
-  throw "Windows release binaries are currently built for x86_64 only."
+$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
+  "aarch64"
+} else {
+  "x86_64"
 }
 
 if ($env:SKM_VERSION) {
@@ -20,7 +22,7 @@ if ($env:SKM_VERSION) {
   $Version = $Tag.TrimStart("v")
 }
 
-$Asset = "skm-$Version-x86_64-pc-windows-msvc.zip"
+$Asset = "skm-$Version-$Arch-pc-windows-msvc.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("skm-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $Tmp | Out-Null
@@ -68,7 +70,14 @@ try {
 
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not (($UserPath -split ';') -contains $InstallDir)) {
-    Write-Host "Add $InstallDir to your PATH to run 'skm' directly."
+    if ($env:SKM_NO_PATH_PROMPT -or $env:SKM_MODIFY_PATH -eq "0") {
+      Write-Host "Add $InstallDir to your PATH to run 'skm' directly (re-run without SKM_NO_PATH_PROMPT to update it automatically)."
+    } else {
+      $NewUserPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
+      [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+      $env:Path = "$env:Path;$InstallDir"
+      Write-Host "Added $InstallDir to your user PATH. Open a new terminal to use 'skm' directly."
+    }
   }
   & $Dest --version
 } finally {
