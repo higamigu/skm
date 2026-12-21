@@ -31,7 +31,7 @@ Under the hood, `skm` uses a content-addressed store, declarative manifests (`sk
 * **Safe reconciliation:** content-addressed `blake3` store, ownership ledger (`state.json`) with file locking, unmanaged-path/key and drift conflict guards, per-conflict `Adopt` / `Replace` / `Skip` resolution.
 * **Flexible sources:** Git URLs and shorthands, local paths, team presets, and registry references (`registry:<provider>/<skill-id>` or bare `<skill-id>`).
 * **Registries:** private/static `catalog.json` or `catalog.toml` catalogs from local files, Git repos, or HTTPS URLs, plus a TTL-cached public community index gated by `enable_public`.
-* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, Doctor, MCP, Hooks, and Recipes tabs, with non-blocking async I/O.
+* **TUI dashboard:** Library & Matrix view, staged SyncPlan Diff/Apply modal, `SKILL.md` preview drawer, Discover, Agents, Doctor, MCP, Hooks, Subagents, and Recipes tabs, with non-blocking async I/O.
 * **CLI parity:** every operation is scriptable with `--json` output and stable exit codes.
 
 ## Installation
@@ -123,9 +123,9 @@ Run `skm` with no subcommand inside an interactive terminal to open the TUI. Out
 
 ## TUI dashboard
 
-Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Hooks`.
+Top tabs: `1: Matrix`, `2: Discover`, `3: Agents`, `4: Doctor`, `5: MCP`, `6: Hooks`, `7: Subagents`, `8: Recipes`.
 
-The Matrix, MCP, Hooks, and Recipes tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
+The Matrix, MCP, Hooks, Subagents, and Recipes tabs use a clean 2-pane layout: an interactive **Items × Agents** grid (with inline badges, filter bar, and update indicators) alongside the collapsible details / `SKILL.md` preview drawer.
 
 Edits apply **instantly by default** (`tui.instant_apply = true`). If an edit hits an unmanaged path or drift conflict, the **Diff & Resolve** modal opens automatically. Press `m` anytime to toggle between **Instant** and **Staged** (Plan → Review → Apply) modes, or `u` to undo (which also re-syncs in Instant mode). Upstream update checks run automatically on launch and periodically in the background (`tui.auto_check_updates = true`), with the last check time or failure shown unobtrusively in the top bar; `U` still checks manually and opens review/confirmation before applying updates.
 
@@ -139,6 +139,7 @@ Cell glyphs:
 | `◇` | pending / staged add or update |
 | `×` | staged removal |
 | `⚠` | conflict / drift |
+| `—` | unsupported by agent (MCP / subagents; `⊘` for hooks) |
 | `○` | off |
 
 Common keys:
@@ -147,19 +148,19 @@ Common keys:
 |---|---|
 | `j/k` or `↓/↑` | Move between skills / items |
 | `h/l` or `←/→` | Move between agent columns |
-| `Space` | Toggle focused agent for focused skill/MCP/hook (applies immediately in Instant mode) |
+| `Space` | Toggle focused agent for focused skill/MCP/hook/subagent (applies immediately in Instant mode) |
 | `a` | Toggle all active agents for focused item (Agents tab: show/hide undetected agents) |
 | `+` / `n` | Jump to Discover tab to add a skill |
-| `d` | Remove focused skill / MCP server / hook |
+| `d` | Remove focused skill / MCP server / hook / subagent |
 | `Enter` / `p` | Open or toggle preview drawer (Agents tab: `p` pins/unpins agent) |
-| `/` / `Esc` | Fuzzy filter skill list / clear filter or close modal |
+| `/` / `Esc` | Fuzzy filter skills or subagents / clear filter or close modal |
 | `m` | Toggle **Instant** vs **Staged** apply mode |
 | `s` | Open Diff & Apply / Conflict Resolution modal |
 | `u` | Undo last edit (re-syncs disk in Instant mode) |
 | `U` | Check upstream updates; press `U` again to apply available updates in-TUI |
 | `g` | Toggle Global vs. Project scope (if no `skm.toml` exists, previews existing project skills before initializing) |
 | `r` | Refresh filesystem scan and SyncPlan |
-| `Tab` / `Shift+Tab` / `1`–`7` | Switch tabs |
+| `Tab` / `Shift+Tab` / `1`–`8` | Switch tabs |
 | `?` / `q` | Help overlay / quit (prompts if staged changes are unapplied) |
 | Text inputs | `←/→`, `Home`/`End`, `Delete`, `Ctrl+A`/`Ctrl+E`, `Ctrl+W`, `Ctrl+K`; `Ctrl+U` clears the Matrix filter; bracketed paste inserts cleanly (on legacy Windows consoles paste may arrive as individual keystrokes) |
 | Preview scrolling | `PgUp`/`PgDn`, `J`/`K`, `Ctrl+d`/`Ctrl+u`, or mouse wheel; the title shows `[first-last/total]` when content overflows |
@@ -174,7 +175,8 @@ Other tab keys:
 * **Doctor:** `j/k` (or `↓/↑`) selects a finding to view its plain-language summary, suggested next action, and details in the bottom pane; `f` repairs safe diagnostics (broken targets, copy drift, stale workspaces); `i` previews existing unmanaged agent skills, MCP servers, and native command hooks, then lets you toggle items (`j/k`, `Space`, `a`) before importing the selected set; `r` re-runs checks.
 * **MCP (`5`):** `h/j/k/l` navigate MCP × Agents matrix, `Space` toggle agent, `a` toggle all MCP-capable agents, `d` remove, `p` toggle details drawer (shows `${ENV_VAR}` set/unset status without printing secrets), and `+` / `n` open the Add MCP Server form (ID, stdio command or HTTP/SSE URL, env/headers with inline secret-literal validation, and target agents). The form applies through the normal Instant/Staged flow.
 * **Hooks (`6`):** toggle a native command hook per agent with `Space`, `a` toggle all compatible agents, `d` remove, and `+` / `n` open the Add Native Command Hook form (ID, event picker with plain-language descriptions, optional matcher, command, and target agents).
-* **Recipes (`7`):** `Space` enable an available recipe/integration (such as `rtk`, written to `[recipes.<id>]`) or disable/uninstall a configured recipe, `d` remove, and `Enter`/`p` toggle the details drawer. Legacy `[hooks.<id>] kind = "recipe"` entries still appear here and remain manageable. Missing recipe binaries show the recipe's optional `homepage` and `install_hint` in Recipe Details and `skm recipes available`.
+* **Subagents (`7`):** `h/j/k/l` navigate the Subagents × Agents grid (agents without `[subagents]` show `—`), `/` filters, `Space` toggles the focused agent, `a` toggles all subagent-capable agents, `d` removes/disables, and `Enter`/`p` toggles the preview drawer. The preview shows the source body plus the rendered output and conversion notices for the focused agent. Discover accepts pasted sources containing only subagents (opens the subagent picker) or both skills and subagents (asks which kind to add).
+* **Recipes (`8`):** `Space` enable an available recipe/integration (such as `rtk`, written to `[recipes.<id>]`) or disable/uninstall a configured recipe, `d` remove, and `Enter`/`p` toggle the details drawer. Legacy `[hooks.<id>] kind = "recipe"` entries still appear here and remain manageable. Missing recipe binaries show the recipe's optional `homepage` and `install_hint` in Recipe Details and `skm recipes available`.
 * **Accessibility:** set `tui.ascii_glyphs = true` in `config.toml` to replace status glyphs with ASCII fallbacks (`* ~ + > x ! ? -`) and ASCII legends, and `tui.monochrome = true` to drop all colors while preserving emphasis with bold/reverse text and bold+underline for the focused cell. The preview drawers spell out the focused cell state in plain language, and `skm status --json` is the screen-reader-friendly plain-text equivalent.
 
 ## Manifest & lockfile
@@ -307,6 +309,8 @@ skm add internal-deploy
 
 The public community index requires a keyword of at least 2 characters; browsing without a keyword (`skm search --list` or bare `skm search`) searches enabled team/static catalogs only. Tag filters apply to static catalogs because community index entries currently expose no tags. Search results show `[official]` / `[verified]` markers when a registry exposes those flags. When a static catalog entry omits `description`, skm falls back to the skill's `SKILL.md` frontmatter description (cached after first read). Bare `<skill-id>` references resolve against enabled registry sources in configured priority order. `--ref` can override a catalog entry's `default_ref` during `skm add`.
 
+Catalog entries may set `"kind": "subagent"` (default `"skill"`) with `subpath` pointing at the subagent Markdown file. `skm search` displays the `KIND` column, and `skm subagents add registry:<provider>/<id>` (or a bare ID) installs the subagent; a bare ID that matches entries of both kinds asks which one to use. The public community index does not currently advertise a subagent kind, so subagents are private/static-catalog only for now.
+
 ## Presets
 
 ```bash
@@ -318,7 +322,7 @@ skm add github:org/agent-kit --preset --local
 
 In the TUI Discover tab, enter `preset:<git-url>` in the direct source input to add and sync a preset bundle.
 
-Preset commits and `preset.toml` content hashes are locked in `skm.lock`; `skm update --check` reports upstream preset updates as `preset:<preset-id>`, and `skm update` re-locks and applies them.
+Preset commits and `preset.toml` content hashes are locked in `skm.lock`; `skm update --check` reports upstream preset updates as `preset:<preset-id>`, and `skm update` re-locks and applies them. A `preset.toml` may also contain `[subagents.<id>]` entries, merged like preset skills and locked in `[[subagents]]` with `from_preset`.
 
 ## Agents & paths
 

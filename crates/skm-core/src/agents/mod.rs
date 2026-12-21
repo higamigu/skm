@@ -422,6 +422,17 @@ impl ResolvedAgent {
         }
     }
 
+    /// Format used when deploying subagents to this agent, when supported.
+    pub fn subagent_format(&self) -> Option<SubagentFormat> {
+        let cfg = self.descriptor.subagents.as_ref()?;
+        crate::subagents::is_format_implemented(cfg.format).then_some(cfg.format)
+    }
+
+    /// Whether this agent has a native subagent format that skm can deploy.
+    pub fn supports_subagents(&self) -> bool {
+        self.subagent_format().is_some()
+    }
+
     pub fn supports_mcp(&self) -> bool {
         self.descriptor
             .mcp

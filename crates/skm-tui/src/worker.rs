@@ -1,12 +1,12 @@
 use skm_core::adapters::mcp::collect_mcp_env_refs;
 use skm_core::agents::{ResolvedAgent, ensure_user_descriptor_file, probe_agents};
 use skm_core::config::{AppPaths, GlobalConfig, expand_path};
-use skm_core::discovery::parse_skill_md_str;
+use skm_core::discovery::{parse_skill_md_str, parse_subagent_md_str};
 use skm_core::engine::plan::SyncPlan;
 use skm_core::engine::{
     ConflictKey, ConflictResolution, DoctorReport, Engine, InitProjectPreview, PresetAddPlan,
-    SkillAddPlan, SourceSkillCandidate, StatusReport, SyncExecutionReport, SyncOptions,
-    UpdateCheckItem,
+    SkillAddPlan, SourceSkillCandidate, SourceSubagentCandidate, StatusReport, SubagentAddPlan,
+    SyncExecutionReport, SyncOptions, UpdateCheckItem,
 };
 use skm_core::error::{SkillSourceConflict, SkmError};
 use skm_core::import::{
@@ -75,6 +75,37 @@ pub struct HookDetail {
 }
 
 #[derive(Debug, Clone)]
+pub struct SubagentRenderedDetail {
+    pub format: skm_core::agents::SubagentFormat,
+    pub contents: String,
+    pub notices: Vec<skm_core::subagents::RenderNotice>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentDetail {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub source_badge: String,
+    pub source_hint: Option<String>,
+    pub agent_selection: AgentSelection,
+    pub from_preset: Option<String>,
+    pub is_local_override: bool,
+    pub locked_commit: Option<String>,
+    pub source_raw: Option<String>,
+    pub source_body: Option<String>,
+    pub parse_error: Option<String>,
+    /// Rendered output and notices keyed by agent ID for every agent that supports subagents.
+    pub rendered: BTreeMap<String, SubagentRenderedDetail>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredSource {
+    pub skills: Vec<SourceSkillCandidate>,
+    pub subagents: Vec<SourceSubagentCandidate>,
+}
+
+#[derive(Debug, Clone)]
 pub struct RefreshPayload {
     pub scope: LedgerScope,
     pub status: StatusReport,
@@ -82,6 +113,7 @@ pub struct RefreshPayload {
     pub plan: SyncPlan,
     pub plan_error: Option<String>,
     pub details: BTreeMap<String, SkillDetail>,
+    pub subagent_details: BTreeMap<String, SubagentDetail>,
     pub mcp_details: BTreeMap<String, McpDetail>,
     pub hook_details: BTreeMap<String, HookDetail>,
     pub detail_error: Option<String>,
@@ -116,6 +148,11 @@ pub enum AddError {
         conflicts: Vec<SkillSourceConflict>,
         plan: Box<SkillAddPlan>,
     },
+    /// Planned subagent IDs already exist from a different source; nothing was written.
+    SubagentConflict {
+        conflicts: Vec<SkillSourceConflict>,
+        plan: Box<SubagentAddPlan>,
+    },
     /// Planned skill(s) require explicit user review before installing (public registry or
     /// security risk warnings). Carries the request scope, origin kind, preview, and plan so
     /// confirmation writes exact entries to the intended scope.
@@ -145,14 +182,23 @@ impl std::fmt::Display for AddError {
                     ids.join(", ")
                 )
             }
+            AddError::SubagentConflict { conflicts, .. } => {
+                let ids: Vec<&str> = conflicts.iter().map(|c| c.skill_id.as_str()).collect();
+                write!(
+                    f,
+                    "subagent ID(s) already defined from a different source: {}",
+                    ids.join(", ")
+                )
+            }
             AddError::ConfirmInstall { previews, .. } => {
                 write!(f, "confirmation required for {} skill(s)", previews.len())
             }
             AddError::ConfirmPreset { plan, .. } => {
                 write!(
                     f,
-                    "confirmation required for preset with {} skill(s), {} hook(s), and {} MCP server(s)",
+                    "confirmation required for preset with {} skill(s), {} subagent(s), {} hook(s), and {} MCP server(s)",
                     plan.preview().skills.len(),
+                    plan.preview().subagents.len(),
                     plan.preview().hooks.len(),
                     plan.preview().mcp.len()
                 )
@@ -308,6 +354,20 @@ pub enum Command {
         ref_name: Option<String>,
         skills: Vec<SourceSkillCandidate>,
     },
+    AddSourceSubagents {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        source: String,
+        ref_name: Option<String>,
+        subagents: Vec<SourceSubagentCandidate>,
+    },
+    ReplaceSubagents {
+        request_id: u64,
+        scope: LedgerScope,
+        workspace_root: Option<PathBuf>,
+        plan: Box<SubagentAddPlan>,
+    },
     AddRegistrySkill {
         request_id: u64,
         scope: LedgerScope,
@@ -440,9 +500,17 @@ pub enum Event {
     SourceDiscovered {
         request_id: u64,
         source: String,
-        result: Result<Vec<SourceSkillCandidate>, String>,
+        result: Result<DiscoveredSource, String>,
     },
     SourceSkillsAdded {
+        request_id: u64,
+        result: Result<AddOutcome, AddError>,
+    },
+    SourceSubagentsAdded {
+        request_id: u64,
+        result: Result<AddOutcome, AddError>,
+    },
+    SubagentsReplaced {
         request_id: u64,
         result: Result<AddOutcome, AddError>,
     },
@@ -602,6 +670,35 @@ fn apply_add_plan_and_sync(
         Ok(ids) => ids,
         Err(SkmError::SkillIdConflict { conflicts }) => {
             return Err(AddError::Conflict {
+                conflicts,
+                plan: Box::new(plan),
+            });
+        }
+        Err(e) => return Err(AddError::Failed(e.to_string())),
+    };
+    let report = engine
+        .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+        .map_err(|e| sync_error_hint(e.to_string(), true))?;
+    let refresh = build_refresh(paths, scope, workspace_root).map_err(|e| e.to_string())?;
+    Ok(AddOutcome {
+        added,
+        report,
+        refresh,
+    })
+}
+
+fn apply_subagent_add_plan_and_sync(
+    engine: &Engine,
+    paths: &AppPaths,
+    scope: LedgerScope,
+    workspace_root: Option<PathBuf>,
+    plan: SubagentAddPlan,
+    replace: bool,
+) -> Result<AddOutcome, AddError> {
+    let added = match engine.apply_subagent_add_plan(&plan, replace) {
+        Ok(ids) => ids,
+        Err(SkmError::SubagentIdConflict { conflicts }) => {
+            return Err(AddError::SubagentConflict {
                 conflicts,
                 plan: Box::new(plan),
             });
@@ -1071,9 +1168,21 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let result = run_blocking(move || {
                 let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
                 let base_dir = scope_base_dir(&paths, scope, workspace_root.as_deref());
-                engine
-                    .discover_source(&base_dir, &source, ref_name.as_deref())
-                    .map_err(|e| e.to_string())
+                let skills = engine.discover_source(&base_dir, &source, ref_name.as_deref());
+                let subagents =
+                    engine.discover_subagent_source(&base_dir, &source, ref_name.as_deref(), &[]);
+                match (skills, subagents) {
+                    (Ok(skills), Ok(subagents)) => Ok(DiscoveredSource { skills, subagents }),
+                    (Ok(skills), Err(_)) => Ok(DiscoveredSource {
+                        skills,
+                        subagents: Vec::new(),
+                    }),
+                    (Err(_), Ok(subagents)) => Ok(DiscoveredSource {
+                        skills: Vec::new(),
+                        subagents,
+                    }),
+                    (Err(e), Err(_)) => Err(e.to_string()),
+                }
             })
             .await;
             vec![Event::SourceDiscovered {
@@ -1081,6 +1190,64 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 source: source_copy,
                 result,
             }]
+        }
+        Command::AddSourceSubagents {
+            request_id,
+            scope,
+            workspace_root,
+            source,
+            ref_name,
+            subagents,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                let filters: Vec<String> = subagents.iter().map(|c| c.id.clone()).collect();
+                let opts = skm_core::engine::AddSubagentOptions {
+                    source: &source,
+                    subagent_filters: &filters,
+                    subdirs: &[],
+                    all: false,
+                    rename_as: None,
+                    ref_name: ref_name.as_deref(),
+                    local_override_file: false,
+                    replace: false,
+                };
+                let plan = engine
+                    .plan_add_subagents(scope, workspace_root.as_deref(), &opts)
+                    .map_err(|e| e.to_string())?;
+                apply_subagent_add_plan_and_sync(
+                    &engine,
+                    &paths,
+                    scope,
+                    workspace_root,
+                    plan,
+                    false,
+                )
+            })
+            .await;
+            vec![Event::SourceSubagentsAdded { request_id, result }]
+        }
+        Command::ReplaceSubagents {
+            request_id,
+            scope,
+            workspace_root,
+            plan,
+        } => {
+            let paths = paths.clone();
+            let result = run_blocking(move || {
+                let engine = Engine::open(paths.clone()).map_err(|e| e.to_string())?;
+                apply_subagent_add_plan_and_sync(
+                    &engine,
+                    &paths,
+                    scope,
+                    workspace_root,
+                    *plan,
+                    true,
+                )
+            })
+            .await;
+            vec![Event::SubagentsReplaced { request_id, result }]
         }
         Command::AddSourceSkills {
             request_id,
@@ -1313,6 +1480,7 @@ pub fn build_refresh(
         .map_err(|e| e.to_string());
 
     let mut details = BTreeMap::new();
+    let mut subagent_details = BTreeMap::new();
     let mut mcp_details = BTreeMap::new();
     let mut hook_details = BTreeMap::new();
     let mut detail_error = None;
@@ -1458,6 +1626,118 @@ pub fn build_refresh(
                     },
                 );
             }
+            for (id, entry) in &resolved.subagents {
+                let locked = if entry.is_local_origin {
+                    local_lockfile.find_subagent(id)
+                } else {
+                    lockfile.find_subagent(id)
+                };
+                let locked_commit = locked.and_then(|l| l.resolved_commit.clone());
+                let source_badge = if entry.spec.path.is_some() {
+                    "local"
+                } else if entry.from_preset.is_some() {
+                    "preset"
+                } else if entry.spec.registry.is_some() {
+                    "reg"
+                } else {
+                    "git"
+                }
+                .to_string();
+                let source_hint = entry
+                    .spec
+                    .path
+                    .clone()
+                    .or_else(|| entry.spec.source.clone());
+                let source_file = if let Some(raw_path) = &entry.spec.path {
+                    let local_path = resolve_local_from_base(&base_dir, raw_path);
+                    match entry
+                        .spec
+                        .link_mode
+                        .unwrap_or(skm_core::manifest::LocalLinkMode::Direct)
+                    {
+                        skm_core::manifest::LocalLinkMode::Direct => Some(local_path),
+                        skm_core::manifest::LocalLinkMode::Snapshot => {
+                            let blob = locked
+                                .map(|l| {
+                                    engine
+                                        .store
+                                        .blob_path_for_hash(&l.content_hash)
+                                        .join("source.md")
+                                })
+                                .filter(|path| path.is_file());
+                            Some(blob.unwrap_or(local_path))
+                        }
+                    }
+                } else {
+                    locked.map(|l| {
+                        engine
+                            .store
+                            .blob_path_for_hash(&l.content_hash)
+                            .join("source.md")
+                    })
+                };
+
+                let mut source_raw = None;
+                let mut source_body = None;
+                let mut name = locked.map(|l| l.display_name.clone());
+                let mut description = None;
+                let mut parse_error = None;
+                let mut rendered = BTreeMap::new();
+                if let Some(path) = source_file
+                    && path.is_file()
+                {
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => {
+                            match parse_subagent_md_str(&raw, &path) {
+                                Ok(parsed) => {
+                                    name = Some(parsed.frontmatter.name.clone());
+                                    description = Some(parsed.frontmatter.description.clone());
+                                    source_body = Some(parsed.body.clone());
+                                    for agent in &all_agents {
+                                        let Some(format) = agent.subagent_format() else {
+                                            continue;
+                                        };
+                                        if let Ok(out) =
+                                            skm_core::subagents::render(&parsed, id, format)
+                                            && let Some(file) = out.files.into_iter().next()
+                                        {
+                                            rendered.insert(
+                                                agent.id().to_string(),
+                                                SubagentRenderedDetail {
+                                                    format,
+                                                    contents: file.contents,
+                                                    notices: out.notices,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => parse_error = Some(e.to_string()),
+                            }
+                            source_raw = Some(raw);
+                        }
+                        Err(e) => parse_error = Some(e.to_string()),
+                    }
+                }
+                subagent_details.insert(
+                    id.clone(),
+                    SubagentDetail {
+                        id: id.clone(),
+                        name,
+                        description,
+                        source_badge,
+                        source_hint,
+                        agent_selection: entry.agents.clone(),
+                        from_preset: entry.from_preset.clone(),
+                        is_local_override: entry.is_local_override,
+                        locked_commit,
+                        source_raw,
+                        source_body,
+                        parse_error,
+                        rendered,
+                    },
+                );
+            }
         }
         Err(e) => detail_error = Some(e.to_string()),
     }
@@ -1469,6 +1749,7 @@ pub fn build_refresh(
         plan,
         plan_error,
         details,
+        subagent_details,
         mcp_details,
         hook_details,
         detail_error,
