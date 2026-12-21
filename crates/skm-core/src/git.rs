@@ -569,30 +569,53 @@ fn url_has_embedded_credentials(url: &str) -> bool {
     authority.contains('@')
 }
 
-fn git_has_existing_https_auth(bare_dir: &Path, canonical_url: &str) -> bool {
+fn credential_helper_applies_to_github_hosts(keys: &str, hosts: &BTreeSet<String>) -> bool {
+    keys.lines().any(|line| {
+        let key = line.trim().to_ascii_lowercase();
+        let Some(rest) = key.strip_prefix("credential.") else {
+            return false;
+        };
+        if rest == "helper" {
+            return true;
+        }
+        let Some(scope) = rest.strip_suffix(".helper") else {
+            return false;
+        };
+        hosts.iter().any(|host| {
+            let base = format!("https://{}", host.to_ascii_lowercase());
+            scope == base || scope.starts_with(&format!("{base}/"))
+        })
+    })
+}
+
+fn git_has_existing_https_auth(
+    bare_dir: &Path,
+    canonical_url: &str,
+    github_hosts: &BTreeSet<String>,
+    askpass: Option<&str>,
+    extra_envs: &[(&str, &str)],
+) -> bool {
     if url_has_embedded_credentials(canonical_url) {
         return true;
     }
-    if std::env::var("GIT_ASKPASS")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
+    if askpass.is_some_and(|value| !value.trim().is_empty()) {
         return true;
     }
     let bare_str = bare_dir.to_string_lossy();
-    let has_credential_helper = run_git(
+    let helper_keys = run_git(
         &[
             "--git-dir",
             bare_str.as_ref(),
             "config",
+            "--name-only",
             "--get-regexp",
             "^credential.*helper$",
         ],
         None,
-        &[],
+        extra_envs,
     )
-    .is_ok_and(|out| !out.trim().is_empty());
-    if has_credential_helper {
+    .unwrap_or_default();
+    if credential_helper_applies_to_github_hosts(&helper_keys, github_hosts) {
         return true;
     }
     run_git(
@@ -604,16 +627,19 @@ fn git_has_existing_https_auth(bare_dir: &Path, canonical_url: &str) -> bool {
             "^http.*extraheader$",
         ],
         None,
-        &[],
+        extra_envs,
     )
     .is_ok_and(|out| !out.trim().is_empty())
 }
 
 fn git_header_config_env(header: &str) -> Vec<(String, String)> {
-    let count = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    let count = match std::env::var("GIT_CONFIG_COUNT") {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(count) => count,
+            Err(_) => return Vec::new(),
+        },
+        Err(_) => 0,
+    };
     vec![
         ("GIT_CONFIG_COUNT".to_string(), (count + 1).to_string()),
         (
@@ -624,11 +650,13 @@ fn git_header_config_env(header: &str) -> Vec<(String, String)> {
     ]
 }
 
-fn github_auth_env_for(
+fn github_auth_env_for_with(
     bare_dir: &Path,
     canonical_url: &str,
     github_hosts: &BTreeSet<String>,
     token: Option<&str>,
+    askpass: Option<&str>,
+    extra_envs: &[(&str, &str)],
 ) -> Vec<(String, String)> {
     let Some(host) = https_github_host(canonical_url) else {
         return Vec::new();
@@ -642,10 +670,27 @@ fn github_auth_env_for(
     else {
         return Vec::new();
     };
-    if git_has_existing_https_auth(bare_dir, canonical_url) {
+    if git_has_existing_https_auth(bare_dir, canonical_url, github_hosts, askpass, extra_envs) {
         return Vec::new();
     }
     git_header_config_env(&format!("Authorization: Bearer {token}"))
+}
+
+fn github_auth_env_for(
+    bare_dir: &Path,
+    canonical_url: &str,
+    github_hosts: &BTreeSet<String>,
+    token: Option<&str>,
+) -> Vec<(String, String)> {
+    let askpass = std::env::var("GIT_ASKPASS").ok();
+    github_auth_env_for_with(
+        bare_dir,
+        canonical_url,
+        github_hosts,
+        token,
+        askpass.as_deref(),
+        &[],
+    )
 }
 
 fn env_refs(envs: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -2969,6 +3014,12 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         assert_eq!(git_github_token_from_values(None, None), None);
     }
 
+    fn isolated_git_env(tmp: &TempDir) -> String {
+        let global = tmp.path().join("gitconfig-isolated");
+        std::fs::write(&global, "").unwrap();
+        global.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn github_auth_env_scopes_token_to_github_https_hosts() {
         let tmp = TempDir::new().unwrap();
@@ -2979,12 +3030,19 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
             &[],
         )
         .unwrap();
+        let global_str = isolated_git_env(&tmp);
+        let isolation = [
+            ("GIT_CONFIG_GLOBAL", global_str.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
         let hosts = configured_github_hosts(&BTreeMap::new());
-        let env = github_auth_env_for(
+        let env = github_auth_env_for_with(
             &bare,
             "https://github.com/org/repo.git",
             &hosts,
             Some("secret-token"),
+            None,
+            &isolation,
         );
         assert_eq!(env.len(), 3, "{env:?}");
         assert!(!env.iter().any(|(key, _)| key.contains("secret-token")));
@@ -3004,25 +3062,49 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         assert_eq!(header.trim(), "Authorization: Bearer secret-token");
 
         assert!(
-            github_auth_env_for(
+            github_auth_env_for_with(
                 &bare,
                 "https://gitlab.com/org/repo.git",
                 &hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
             )
             .is_empty()
         );
         assert!(
-            github_auth_env_for(
+            github_auth_env_for_with(
                 &bare,
                 "git@github.com:org/repo.git",
                 &hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
             )
             .is_empty()
         );
         assert!(
-            github_auth_env_for(&bare, "https://github.com/org/repo.git", &hosts, None).is_empty()
+            github_auth_env_for_with(
+                &bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                None,
+                None,
+                &isolation,
+            )
+            .is_empty()
+        );
+        assert!(
+            github_auth_env_for_with(
+                &bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                Some("secret-token"),
+                Some("/usr/bin/askpass"),
+                &isolation,
+            )
+            .is_empty(),
+            "explicit GIT_ASKPASS should disable token injection"
         );
 
         let mut compare_urls = BTreeMap::new();
@@ -3030,20 +3112,24 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         let ghe_hosts = configured_github_hosts(&compare_urls);
         assert!(ghe_hosts.contains("github.enterprise.test"));
         assert!(
-            !github_auth_env_for(
+            !github_auth_env_for_with(
                 &bare,
                 "https://github.enterprise.test/org/repo.git",
                 &ghe_hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
             )
             .is_empty()
         );
         assert!(
-            github_auth_env_for(
+            github_auth_env_for_with(
                 &bare,
                 "https://other.example.test/org/repo.git",
                 &ghe_hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
             )
             .is_empty()
         );
@@ -3052,6 +3138,11 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
     #[test]
     fn github_auth_env_skips_existing_git_credentials_and_headers() {
         let tmp = TempDir::new().unwrap();
+        let global_str = isolated_git_env(&tmp);
+        let isolation = [
+            ("GIT_CONFIG_GLOBAL", global_str.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
         let hosts = configured_github_hosts(&BTreeMap::new());
 
         let helper_bare = tmp.path().join("helper.git");
@@ -3080,11 +3171,102 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         )
         .unwrap();
         assert!(
-            github_auth_env_for(
+            github_auth_env_for_with(
                 &helper_bare,
                 "https://github.com/org/repo.git",
                 &hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
+            )
+            .is_empty()
+        );
+
+        // URL-scoped helpers for unrelated hosts must not suppress GitHub token injection.
+        let other_host_bare = tmp.path().join("other-host.git");
+        run_git(
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--",
+                other_host_bare.to_str().unwrap(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                other_host_bare.to_str().unwrap(),
+                "config",
+                "credential.https://gitlab.com.helper",
+                "store",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !github_auth_env_for_with(
+                &other_host_bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                Some("secret-token"),
+                None,
+                &isolation,
+            )
+            .is_empty()
+        );
+
+        // A GitHub-scoped helper suppresses injection.
+        run_git(
+            &[
+                "--git-dir",
+                other_host_bare.to_str().unwrap(),
+                "config",
+                "credential.https://github.com.helper",
+                "manager",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            github_auth_env_for_with(
+                &other_host_bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                Some("secret-token"),
+                None,
+                &isolation,
+            )
+            .is_empty()
+        );
+
+        // A global helper file suppresses injection too.
+        let global_helper_config = tmp.path().join("gitconfig-with-helper");
+        std::fs::write(
+            &global_helper_config,
+            "[credential]
+	helper = manager
+",
+        )
+        .unwrap();
+        let global_helper_str = global_helper_config.to_string_lossy().into_owned();
+        let global_helper_isolation = [
+            ("GIT_CONFIG_GLOBAL", global_helper_str.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
+        assert!(
+            github_auth_env_for_with(
+                &helper_bare,
+                "https://github.com/org/repo.git",
+                &hosts,
+                Some("secret-token"),
+                None,
+                &global_helper_isolation,
             )
             .is_empty()
         );
@@ -3115,21 +3297,25 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         )
         .unwrap();
         assert!(
-            github_auth_env_for(
+            github_auth_env_for_with(
                 &header_bare,
                 "https://github.com/org/repo.git",
                 &hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
             )
             .is_empty()
         );
 
         assert!(
-            github_auth_env_for(
+            github_auth_env_for_with(
                 &header_bare,
                 "https://user:pass@github.com/org/repo.git",
                 &hosts,
-                Some("secret-token")
+                Some("secret-token"),
+                None,
+                &isolation,
             )
             .is_empty()
         );
