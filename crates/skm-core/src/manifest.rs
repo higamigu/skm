@@ -1755,14 +1755,19 @@ pub fn upsert_recipe_migrating_legacy_hook(
         (target_manifest, target_hook.as_ref()),
         (other_manifest, other_hook.as_ref()),
     ] {
-        if let Some(hook) = hook
-            && hook_is_recipe_override(hook)
-            && !has_recipe_evidence
-        {
-            return Err(SkmError::InvalidArgument(format!(
-                "cannot migrate [hooks.{id}] in {} because it has no recipe fields and may override a preset hook; remove it or convert it to [recipes.{id}] manually",
-                path.display()
-            )));
+        if let Some(hook) = hook {
+            if hook.matcher.is_some() || hook.timeout_secs.is_some() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "cannot migrate [hooks.{id}] in {} because it has command-hook fields (matcher/timeout_secs); remove it or convert it manually",
+                    path.display()
+                )));
+            }
+            if hook_is_recipe_override(hook) && !has_recipe_evidence {
+                return Err(SkmError::InvalidArgument(format!(
+                    "cannot migrate [hooks.{id}] in {} because it has no recipe evidence (kind = \"recipe\", recipe, binary, install_cmd, uninstall_cmd, status_cmd, or min_version) and may override a preset hook; remove it or convert it to [recipes.{id}] manually",
+                    path.display()
+                )));
+            }
         }
     }
 
@@ -1883,6 +1888,9 @@ fn write_manifest_batch(writes: Vec<PendingManifestWrite>) -> Result<()> {
 
 fn hook_is_explicit_recipe(hook: &HookSpec) -> bool {
     matches!(hook.resolved_kind(), Some(HookKind::Recipe))
+        || hook.min_version.is_some()
+        || hook.uninstall_cmd.is_some()
+        || hook.status_cmd.is_some()
 }
 
 fn hook_is_recipe_override(hook: &HookSpec) -> bool {
@@ -2423,6 +2431,47 @@ agents = "all"
             only.disable_agents(&["claude".into()]),
             AgentSelection::Only(vec![])
         );
+    }
+
+    #[test]
+    fn write_manifest_batch_rolls_back_on_later_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("skm.toml");
+        std::fs::write(&target, "original-target").unwrap();
+        let bad = tmp.path().join("not-a-file");
+        std::fs::create_dir(&bad).unwrap();
+        let err = write_manifest_batch(vec![
+            PendingManifestWrite {
+                path: target.clone(),
+                original: Some(b"original-target".to_vec()),
+                contents: b"new-target".to_vec(),
+            },
+            PendingManifestWrite {
+                path: bad,
+                original: None,
+                contents: b"new-sibling".to_vec(),
+            },
+        ]);
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-target");
+
+        let new_target = tmp.path().join("new.toml");
+        let bad = tmp.path().join("not-a-file-2");
+        std::fs::create_dir(&bad).unwrap();
+        let err = write_manifest_batch(vec![
+            PendingManifestWrite {
+                path: new_target.clone(),
+                original: None,
+                contents: b"new-target".to_vec(),
+            },
+            PendingManifestWrite {
+                path: bad,
+                original: None,
+                contents: b"new-sibling".to_vec(),
+            },
+        ]);
+        assert!(err.is_err());
+        assert!(!new_target.exists());
     }
 
     #[test]
