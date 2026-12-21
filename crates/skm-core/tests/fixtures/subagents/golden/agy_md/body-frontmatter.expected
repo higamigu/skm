@@ -1,0 +1,10 @@
+---
+name: frontmatter-body
+description: Body contains delimiter lines.
+subagent: true
+mainAgent: false
+---
+---
+key: value
+---
+# Frontmatter Body

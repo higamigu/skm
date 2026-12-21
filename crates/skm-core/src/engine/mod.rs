@@ -16968,15 +16968,17 @@ link_mode = "snapshot"
         };
         std::fs::create_dir_all(paths.user_agents_dir()).unwrap();
         std::fs::create_dir_all(tmp.join("global-subagents")).unwrap();
-        for (id, format, project_dir) in [
-            ("claude", "claude_md", ".claude/agents"),
-            ("cursor", "cursor_md", ".cursor/agents"),
-            ("opencode", "opencode_md", ".opencode/agents"),
+        for (id, format, project_dir, supports_symlinks) in [
+            ("claude", "claude_md", ".claude/agents", true),
+            ("cursor", "cursor_md", ".cursor/agents", true),
+            ("opencode", "opencode_md", ".opencode/agents", true),
+            ("codex", "codex_toml", ".codex/agents", true),
+            ("agy", "agy_md", ".agents/agents", false),
         ] {
             let global_skills = tmp.join(format!("global-{id}-skills"));
             let global_subagents = tmp.join(format!("global-{id}-agents"));
             let raw = format!(
-                "schema_version = 1\nid = \"{id}\"\nname = \"{id}\"\n[detect]\nbinaries = []\nconfig_dirs = []\n[skills]\nglobal_dir = \"{}\"\nproject_dir = \".{id}/skills\"\n[subagents]\nglobal_dir = \"{}\"\nproject_dir = \"{project_dir}\"\nformat = \"{format}\"\nsupports_symlinks = true\n",
+                "schema_version = 1\nid = \"{id}\"\nname = \"{id}\"\n[detect]\nbinaries = []\nconfig_dirs = []\n[skills]\nglobal_dir = \"{}\"\nproject_dir = \".{id}/skills\"\n[subagents]\nglobal_dir = \"{}\"\nproject_dir = \"{project_dir}\"\nformat = \"{format}\"\nsupports_symlinks = {supports_symlinks}\n",
                 global_skills.display().to_string().replace('\\', "/"),
                 global_subagents.display().to_string().replace('\\', "/"),
             );
@@ -17370,18 +17372,18 @@ link_mode = "snapshot"
                 ..
             } if code == "unsupported_agent"
         )));
-        assert!(dry.plan.ops.iter().any(|op| matches!(
+        assert!(!dry.plan.ops.iter().any(|op| matches!(
             op,
-            SyncOp::Notice {
-                artifact_kind: ArtifactKind::Subagent,
-                agent_id,
-                code,
-                ..
-            } if agent_id == "codex" && code == "unsupported_format"
+            SyncOp::Notice { code, .. } if code == "unsupported_format"
         )));
         assert!(dry.plan.ops.iter().any(|op| matches!(
             op,
             SyncOp::Install { target: t, .. } if t == &target
+        )));
+        let codex_target = ws.join(".codex/agents/reviewer.toml");
+        assert!(dry.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Install { target: t, .. } if t == &codex_target
         )));
         assert!(!target.exists());
         assert!(!paths.ledger_file().exists());
@@ -17406,13 +17408,21 @@ link_mode = "snapshot"
         )));
         assert!(target.is_file());
         assert!(!is_link_target(&target));
-        assert!(!ws.join(".codex/agents/reviewer.md").exists());
+        let codex_target = ws.join(".codex/agents/reviewer.toml");
+        assert!(codex_target.is_file());
+        assert!(!is_link_target(&codex_target));
         let entry = OwnershipLedger::load(&paths.ledger_file())
             .unwrap()
             .find_by_target(&target)
             .cloned()
             .unwrap();
         assert_eq!(entry.strategy, DeployedStrategy::Copy);
+        let codex_entry = OwnershipLedger::load(&paths.ledger_file())
+            .unwrap()
+            .find_by_target(&codex_target)
+            .cloned()
+            .unwrap();
+        assert_eq!(codex_entry.strategy, DeployedStrategy::Copy);
     }
 
     #[test]
@@ -18338,6 +18348,118 @@ link_mode = "snapshot"
             std::fs::read_to_string(ws_skill.join(".claude/agents/reviewer.md")).unwrap(),
             rendered_v1
         );
+    }
+
+    #[test]
+    fn codex_and_agy_subagents_install_update_remove_in_both_scopes() {
+        for (agent_id, project_rel, format, expect_copy) in [
+            (
+                "codex",
+                ".codex/agents",
+                crate::agents::SubagentFormat::CodexToml,
+                false,
+            ),
+            (
+                "agy",
+                ".agents/agents",
+                crate::agents::SubagentFormat::AgyMd,
+                true,
+            ),
+        ] {
+            for scope in [LedgerScope::Project, LedgerScope::Global] {
+                let tmp = TempDir::new().unwrap();
+                let (paths, _) = setup_subagent_env(tmp.path(), &[agent_id], false);
+                let engine = Engine::open(paths.clone()).unwrap();
+                let ws = tmp.path().join("ws");
+                std::fs::create_dir_all(&ws).unwrap();
+                let (base_dir, manifest_path, workspace_root, target) = match scope {
+                    LedgerScope::Project => {
+                        crate::git::run_git(&["init"], Some(&ws), &[]).unwrap();
+                        (
+                            ws.clone(),
+                            ws.join("skm.toml"),
+                            Some(ws.clone()),
+                            ws.join(project_rel).join(if agent_id == "codex" {
+                                "reviewer.toml"
+                            } else {
+                                "reviewer.md"
+                            }),
+                        )
+                    }
+                    LedgerScope::Global => (
+                        paths.config_dir.clone(),
+                        paths.global_manifest_file(),
+                        None,
+                        tmp.path().join(format!("global-{agent_id}-agents")).join(
+                            if agent_id == "codex" {
+                                "reviewer.toml"
+                            } else {
+                                "reviewer.md"
+                            },
+                        ),
+                    ),
+                };
+                let source = base_dir.join("personas/reviewer.md");
+                write_subagent_file(&source, "Reviewer", "Reviews");
+                std::fs::write(
+                    &manifest_path,
+                    "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+                )
+                .unwrap();
+                let rendered = |source: &Path| {
+                    let parsed = crate::discovery::parse_subagent_md(source).unwrap();
+                    crate::subagents::render(&parsed, "reviewer", format)
+                        .unwrap()
+                        .files[0]
+                        .contents
+                        .clone()
+                };
+                engine
+                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    rendered(&source),
+                    "{agent_id}/{scope:?}"
+                );
+                let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+                let entry = ledger.find_by_target(&target).unwrap();
+                assert_eq!(entry.artifact_kind, ArtifactKind::Subagent);
+                if expect_copy {
+                    assert_eq!(entry.strategy, DeployedStrategy::Copy);
+                    assert!(!is_link_target(&target));
+                }
+
+                write_subagent_file(&source, "Reviewer", "Reviews deeply");
+                engine
+                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    rendered(&source),
+                    "updated {agent_id}/{scope:?}"
+                );
+
+                let removed = engine
+                    .remove_subagent_with_force(
+                        scope,
+                        workspace_root.as_deref(),
+                        "reviewer",
+                        false,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(removed, 1);
+                assert!(!target.exists(), "removed {agent_id}/{scope:?}");
+                assert!(
+                    !Manifest::load(&manifest_path)
+                        .unwrap()
+                        .subagents
+                        .contains_key("reviewer")
+                );
+            }
+        }
     }
 
     #[test]

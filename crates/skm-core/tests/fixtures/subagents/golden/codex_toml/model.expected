@@ -1,0 +1,6 @@
+name = "model-persona"
+description = "Tests model handling."
+developer_instructions = """
+# Model Persona
+Body.
+"""

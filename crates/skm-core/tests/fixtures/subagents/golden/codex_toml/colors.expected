@@ -1,0 +1,6 @@
+name = "palette"
+description = "Tests color mapping."
+developer_instructions = """
+# Palette
+Body.
+"""

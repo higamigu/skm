@@ -1,0 +1,8 @@
+name = "frontmatter-body"
+description = "Body contains delimiter lines."
+developer_instructions = """
+---
+key: value
+---
+# Frontmatter Body
+"""
