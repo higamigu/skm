@@ -115,7 +115,12 @@ impl OwnershipLedger {
             && let Ok(previous) = std::fs::read(path)
         {
             let backup = path.with_extension("json.bak");
-            let _ = crate::config::atomic_write(&backup, &previous);
+            if let Err(err) = crate::config::atomic_write(&backup, &previous) {
+                eprintln!(
+                    "Warning: could not update ledger backup {}: {err}",
+                    backup.display()
+                );
+            }
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to serialize state.json: {e}")))?;

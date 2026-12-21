@@ -3872,42 +3872,114 @@ impl Engine {
         let backup_path = ledger_path.with_extension("json.bak");
         let mut diagnostics = Vec::new();
         let mut ledger_dirty = false;
-        let mut ledger = match OwnershipLedger::load(&ledger_path) {
-            Ok(ledger) => ledger,
-            Err(err) => {
-                let backup = OwnershipLedger::load(&backup_path).ok();
-                let mut fixed = false;
-                let restored = if fix {
-                    if let Some(backup) = backup {
-                        let json = serde_json::to_string_pretty(&backup).map_err(|e| {
-                            SkmError::Other(anyhow::anyhow!("failed to serialize state.json: {e}"))
-                        })?;
-                        crate::config::atomic_write(&ledger_path, json.as_bytes())?;
-                        fixed = true;
-                        backup
-                    } else {
-                        OwnershipLedger::default()
-                    }
+        let workspace_has_deployments = workspace_root.is_some_and(|ws| {
+            load_descriptors(&self.paths)
+                .map(|descriptors| {
+                    descriptors.iter().any(|(desc, _)| {
+                        let mut dirs = vec![ws.join(&desc.skills.project_dir)];
+                        if let Some(shared) = &desc.skills.shared_project_dir {
+                            dirs.push(ws.join(shared));
+                        }
+                        dirs.into_iter().any(|dir| {
+                            dir.is_dir()
+                                && std::fs::read_dir(&dir)
+                                    .map(|mut entries| entries.any(|e| e.is_ok()))
+                                    .unwrap_or(false)
+                        })
+                    })
+                })
+                .unwrap_or(false)
+        });
+        let mut ledger = if !ledger_path.exists() {
+            let backup = OwnershipLedger::load(&backup_path).ok();
+            let backup_loaded = backup.is_some();
+            let mut fixed = false;
+            let restored = if fix {
+                if let Some(backup) = backup {
+                    let json = serde_json::to_string_pretty(&backup).map_err(|e| {
+                        SkmError::Other(anyhow::anyhow!("failed to serialize state.json: {e}"))
+                    })?;
+                    crate::config::atomic_write(&ledger_path, json.as_bytes())?;
+                    fixed = true;
+                    backup
                 } else {
                     OwnershipLedger::default()
-                };
-                diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: "corrupt_ledger".into(),
-                    message: if backup_path.is_file() {
-                        format!(
-                            "state.json could not be read ({err}); a backup exists at {} — run `skm doctor --fix` to restore it",
-                            backup_path.display()
-                        )
+                }
+            } else {
+                OwnershipLedger::default()
+            };
+            diagnostics.push(Diagnostic {
+                severity: if backup_loaded || workspace_has_deployments {
+                    DiagnosticSeverity::Warning
+                } else {
+                    DiagnosticSeverity::Info
+                },
+                code: "missing_ledger".into(),
+                message: if fixed {
+                    format!(
+                        "state.json was missing and was restored from {}",
+                        backup_path.display()
+                    )
+                } else if backup_loaded {
+                    format!(
+                        "state.json was not found; a backup exists at {} — run `skm doctor --fix` to restore it",
+                        backup_path.display()
+                    )
+                } else if workspace_has_deployments {
+                    "state.json was not found but agent deployments exist in this project; run `skm sync --adopt` to re-register them".to_string()
+                } else {
+                    "state.json was not found yet (no deployments are recorded)".to_string()
+                },
+                path: Some(ledger_path.clone()),
+                fixed,
+            });
+            restored
+        } else {
+            match OwnershipLedger::load(&ledger_path) {
+                Ok(ledger) => ledger,
+                Err(err) => {
+                    let backup = OwnershipLedger::load(&backup_path).ok();
+                    let backup_loaded = backup.is_some();
+                    let mut fixed = false;
+                    let restored = if fix {
+                        if let Some(backup) = backup {
+                            let json = serde_json::to_string_pretty(&backup).map_err(|e| {
+                                SkmError::Other(anyhow::anyhow!(
+                                    "failed to serialize state.json: {e}"
+                                ))
+                            })?;
+                            crate::config::atomic_write(&ledger_path, json.as_bytes())?;
+                            fixed = true;
+                            backup
+                        } else {
+                            OwnershipLedger::default()
+                        }
                     } else {
-                        format!(
-                            "state.json could not be read ({err}); no backup was found. Existing deployments may show as conflicts until you run `skm sync --adopt`."
-                        )
-                    },
-                    path: Some(ledger_path.clone()),
-                    fixed,
-                });
-                restored
+                        OwnershipLedger::default()
+                    };
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "corrupt_ledger".into(),
+                        message: if fixed {
+                            format!(
+                                "state.json could not be read ({err}) and was restored from {}",
+                                backup_path.display()
+                            )
+                        } else if backup_loaded {
+                            format!(
+                                "state.json could not be read ({err}); a backup exists at {} — run `skm doctor --fix` to restore it",
+                                backup_path.display()
+                            )
+                        } else {
+                            format!(
+                                "state.json could not be read ({err}); no backup was found. Existing deployments may show as conflicts until you run `skm sync --adopt`."
+                            )
+                        },
+                        path: Some(ledger_path.clone()),
+                        fixed,
+                    });
+                    restored
+                }
             }
         };
 
@@ -3964,49 +4036,9 @@ impl Engine {
             .map(|(desc, _)| (desc.id, desc.skills.supports_symlinks))
             .collect();
 
-        // 1b. Missing ledger with existing project deployments
-        if !ledger_path.exists()
-            && let Some(ws) = workspace_root
-        {
-            let descriptors = load_descriptors(&self.paths)?;
-            let mut found_deployment = false;
-            for (desc, _) in &descriptors {
-                let mut dirs = vec![ws.join(&desc.skills.project_dir)];
-                if let Some(shared) = &desc.skills.shared_project_dir {
-                    dirs.push(ws.join(shared));
-                }
-                for dir in dirs {
-                    if dir.is_dir()
-                        && std::fs::read_dir(&dir)
-                            .map(|mut entries| entries.any(|e| e.is_ok()))
-                            .unwrap_or(false)
-                    {
-                        found_deployment = true;
-                        break;
-                    }
-                }
-                if found_deployment {
-                    break;
-                }
-            }
-            if found_deployment {
-                diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: "missing_ledger".into(),
-                    message: format!(
-                        "state.json was not found but agent deployments exist in {}; run `skm sync --adopt` to re-register them or restore {} if available",
-                        ws.display(),
-                        backup_path.display()
-                    ),
-                    path: Some(ledger_path.clone()),
-                    fixed: false,
-                });
-            }
-        }
-
         // 1c. Project deployment targets accidentally tracked in Git
         if let Some(ws) = workspace_root
-            && ws.join(".git").exists()
+            && let Some(git_root) = crate::config::find_git_root(ws)
         {
             for entry in ledger.entries.iter().filter(|e| {
                 e.scope == LedgerScope::Project && e.artifact_kind == ArtifactKind::Skill
@@ -4016,9 +4048,9 @@ impl Engine {
                 };
                 let tracked = std::process::Command::new("git")
                     .arg("-C")
-                    .arg(ws)
+                    .arg(&git_root)
                     .args(["ls-files", "--error-unmatch", "--"])
-                    .arg(rel)
+                    .arg(format!(":(literal){}", rel.display()))
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status()

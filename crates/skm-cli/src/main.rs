@@ -3794,7 +3794,7 @@ fn print_status_summary(report: &skm_core::engine::StatusReport, ansi: &Ansi) {
         println!(
             "{}",
             ansi.dim(
-                "Tip: run `skm sync --adopt`, `skm sync --force`, or `skm` to resolve conflicts."
+                "Tip: run `skm sync --adopt` to keep existing files and record them as managed, `skm sync --force` to overwrite them with skm's version, or `skm` to resolve interactively."
             )
         );
     } else if report.pending_ops > 0 {
