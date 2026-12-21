@@ -4054,6 +4054,7 @@ impl App {
                         &pending.hook_id,
                         &spec,
                     )
+                    .map(|_| ())
                 } else {
                     let spec = HookSpec {
                         kind: Some(HookKind::Recipe),

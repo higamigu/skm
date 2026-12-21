@@ -8267,6 +8267,21 @@ enabled = false
         }
         let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
         assert!(local.contains(expected), "{label}: {local}");
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&migrated.stdout),
+            String::from_utf8_lossy(&migrated.stderr)
+        );
+        assert!(
+            out.matches("Migrated legacy [hooks.rtk] -> [recipes.rtk] in")
+                .count()
+                >= 2,
+            "{label}: {out}"
+        );
+        if label == "disabled" {
+            assert!(out.contains("still disabled in"), "{label}: {out}");
+            assert!(out.contains("skm.local.toml"), "{label}: {out}");
+        }
         let list = env.skm_with_env(
             ws.path(),
             &["recipes", "list", "--json"],
@@ -8282,4 +8297,64 @@ enabled = false
             assert_eq!(rows.as_array().unwrap().len(), 0, "{label}: {rows}");
         }
     }
+
+    // --local re-enables a base entry that is disabled.
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[recipes.rtk]
+recipe = "rtk"
+enabled = false
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let reenabled = env.skm_with_env(
+        ws.path(),
+        &["recipes", "enable", "rtk", "--local", "--no-sync", "--yes"],
+        &[("PATH", &path_env)],
+    );
+    assert!(
+        reenabled.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&reenabled.stdout),
+        String::from_utf8_lossy(&reenabled.stderr)
+    );
+    let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
+    assert!(local.contains("enabled = true"), "{local}");
+    let list = env.skm_with_env(
+        ws.path(),
+        &["recipes", "list", "--json"],
+        &[("PATH", &path_env)],
+    );
+    assert!(list.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+
+    // An override-only legacy hook with no recipe evidence is not silently migrated.
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[hooks.rtk]
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let refused = env.skm(
+        ws.path(),
+        &["recipes", "enable", "rtk", "--no-sync", "--yes"],
+    );
+    assert_eq!(refused.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("no recipe fields"), "{err}");
+    let base = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(!base.contains("[recipes.rtk]"), "{base}");
+    let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
+    assert!(local.contains("[hooks.rtk]"), "{local}");
 }

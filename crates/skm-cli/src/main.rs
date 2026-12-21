@@ -3586,8 +3586,38 @@ fn run_sync_command(
                         recipe: Some(recipe),
                         ..Default::default()
                     };
-                    engine.add_recipe(scope, ws, &recipe_id, &spec, local)?;
+                    let migrated_paths = engine.add_recipe(scope, ws, &recipe_id, &spec, local)?;
+                    for path in &migrated_paths {
+                        println!(
+                            "Migrated legacy [hooks.{recipe_id}] -> [recipes.{recipe_id}] in {}",
+                            path.display()
+                        );
+                    }
                     println!("Enabled recipe '{recipe_id}' in {}", scope_desc(scope, ws));
+                    let (resolved, _, _) = engine.load_and_resolve_manifest(scope, ws, false)?;
+                    if !resolved.recipes.contains_key(&recipe_id) {
+                        let (base_path, local_path, _) = engine.manifest_paths(scope, ws)?;
+                        let disabled_in = [local_path, base_path].into_iter().find(|path| {
+                            Manifest::load(path).is_ok_and(|manifest| {
+                                manifest
+                                    .recipes
+                                    .get(&recipe_id)
+                                    .and_then(|entry| entry.enabled)
+                                    == Some(false)
+                                    || manifest
+                                        .hooks
+                                        .get(&recipe_id)
+                                        .and_then(|entry| entry.enabled)
+                                        == Some(false)
+                            })
+                        });
+                        if let Some(path) = disabled_in {
+                            eprintln!(
+                                "Warning: recipe '{recipe_id}' is still disabled in {}",
+                                path.display()
+                            );
+                        }
+                    }
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
                         print_sync_human(&report);
