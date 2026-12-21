@@ -1,0 +1,28 @@
+# Winget manifest template (submit to microsoft/winget-pkgs).
+# Replace version and SHA256 placeholders from the release SHA256SUMS.
+PackageIdentifier: Higamigu.Skm
+PackageVersion: "{{VERSION}}"
+PackageName: skm
+Publisher: Higamigu
+License: MIT OR Apache-2.0
+ShortDescription: Agent-agnostic skills manager for AI coding agents
+PackageUrl: https://github.com/higamigu/skm
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    InstallerUrl: https://github.com/higamigu/skm/releases/download/v{{VERSION}}/skm-{{VERSION}}-x86_64-pc-windows-msvc.zip
+    InstallerSha256: "{{SHA256_X86_64_PC_WINDOWS_MSVC}}"
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: skm.exe
+        PortableCommandAlias: skm
+  - Architecture: arm64
+    InstallerType: zip
+    InstallerUrl: https://github.com/higamigu/skm/releases/download/v{{VERSION}}/skm-{{VERSION}}-aarch64-pc-windows-msvc.zip
+    InstallerSha256: "{{SHA256_AARCH64_PC_WINDOWS_MSVC}}"
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: skm.exe
+        PortableCommandAlias: skm
+ManifestType: singleton
+ManifestVersion: 1.6.0
