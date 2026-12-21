@@ -66,6 +66,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedSubagentRender {
+    file_name: String,
+    content_hash: String,
+    notices: Vec<RenderNotice>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SyncOptions {
     pub dry_run: bool,
@@ -1806,13 +1813,6 @@ impl Engine {
         materialized: &HashMap<String, MaterializedSubagent>,
         dry_run: bool,
     ) -> Result<HashMap<String, BTreeMap<SubagentFormat, MaterializedSubagentRender>>> {
-        #[derive(Debug, Clone, Serialize, Deserialize)]
-        struct CachedSubagentRender {
-            file_name: String,
-            content_hash: String,
-            notices: Vec<RenderNotice>,
-        }
-
         let mut result: HashMap<String, BTreeMap<SubagentFormat, MaterializedSubagentRender>> =
             HashMap::new();
         let sync_agents: Vec<&ResolvedAgent> = agents
@@ -1828,6 +1828,7 @@ impl Engine {
             for agent in &sync_agents {
                 if entry.agents.matches(agent.id())
                     && let Some(cfg) = agent.descriptor.subagents.as_ref()
+                    && crate::subagents::is_format_implemented(cfg.format)
                 {
                     formats.insert(cfg.format);
                 }
@@ -1862,8 +1863,7 @@ impl Engine {
                     }
                 }
                 if parsed.is_none() {
-                    let raw = std::fs::read_to_string(&mat.source_file)?;
-                    parsed = Some(parse_subagent_md_str(&raw, &mat.source_file)?);
+                    parsed = Some(parse_subagent_md_str(&mat.raw_source, &mat.source_file)?);
                 }
                 let rendered = render(parsed.as_ref().unwrap(), subagent_id, format)?;
                 let notices = rendered.notices;
@@ -1981,6 +1981,7 @@ impl Engine {
                                 store_blob_path: None,
                                 content_hash,
                                 is_local_direct: true,
+                                raw_source: raw,
                             },
                         );
                     }
@@ -2020,6 +2021,7 @@ impl Engine {
                                 store_blob_path: Some(blob_path),
                                 content_hash,
                                 is_local_direct: false,
+                                raw_source: raw,
                             },
                         );
                     }
@@ -2074,6 +2076,7 @@ impl Engine {
                     .store
                     .verify_blob(&candidate_blob, &locked.content_hash)?
                 {
+                    let raw_source = std::fs::read_to_string(candidate_blob.join("source.md"))?;
                     materialized.insert(
                         subagent_id.clone(),
                         MaterializedSubagent {
@@ -2083,6 +2086,7 @@ impl Engine {
                             store_blob_path: Some(candidate_blob),
                             content_hash: locked.content_hash.clone(),
                             is_local_direct: false,
+                            raw_source,
                         },
                     );
                     continue;
@@ -2238,6 +2242,7 @@ impl Engine {
                             store_blob_path: Some(blob_path),
                             content_hash,
                             is_local_direct: false,
+                            raw_source: raw,
                         },
                     );
                 }
@@ -3165,6 +3170,10 @@ impl Engine {
                     cells.insert(agent.id().to_string(), SubagentCellStatus::Unsupported);
                     continue;
                 };
+                if !crate::subagents::is_format_implemented(cfg.format) {
+                    cells.insert(agent.id().to_string(), SubagentCellStatus::Unsupported);
+                    continue;
+                }
                 let Some(dir) = agent.target_subagents_dir(scope, workspace_root) else {
                     cells.insert(agent.id().to_string(), SubagentCellStatus::Unsupported);
                     continue;
@@ -3190,7 +3199,41 @@ impl Engine {
                 let on_disk = std::fs::symlink_metadata(&target).is_ok();
                 let led = ledger.find_by_target(&target);
                 let cell = match (expected, led, on_disk) {
-                    (None, _, _) => {
+                    (None, Some(l), true) => {
+                        if is_broken_link(&target) {
+                            conflicts += 1;
+                            SubagentCellStatus::Conflict
+                        } else if l.strategy == DeployedStrategy::Copy {
+                            let drifted = std::fs::read(&target)
+                                .map(|bytes| {
+                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
+                                })
+                                .unwrap_or(true);
+                            if drifted {
+                                conflicts += 1;
+                                SubagentCellStatus::Conflict
+                            } else if l.managed_value_json.as_deref()
+                                != Some(RENDERER_VERSION.to_string().as_str())
+                            {
+                                pending_ops += 1;
+                                SubagentCellStatus::Pending
+                            } else {
+                                SubagentCellStatus::Copied
+                            }
+                        } else if l.managed_value_json.as_deref()
+                            != Some(RENDERER_VERSION.to_string().as_str())
+                        {
+                            pending_ops += 1;
+                            SubagentCellStatus::Pending
+                        } else {
+                            SubagentCellStatus::Linked
+                        }
+                    }
+                    (None, None, true) => {
+                        conflicts += 1;
+                        SubagentCellStatus::Conflict
+                    }
+                    (None, _, false) => {
                         pending_ops += 1;
                         SubagentCellStatus::Pending
                     }
@@ -5866,6 +5909,9 @@ impl Engine {
         let pruned = ledger.prune_stale_workspaces();
         let referenced = ledger.referenced_store_paths();
         let removed_blobs = self.store.garbage_collect(&referenced, dry_run)?;
+        if !dry_run {
+            self.prune_subagent_render_cache()?;
+        }
         if !dry_run && !pruned.is_empty() {
             ledger.save_atomic(&self.paths.ledger_file())?;
         }
@@ -5874,6 +5920,36 @@ impl Engine {
             pruned_workspaces: pruned.len(),
             removed_blobs,
         })
+    }
+
+    fn prune_subagent_render_cache(&self) -> Result<()> {
+        let dir = self.paths.subagent_render_cache_dir();
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let keep = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<CachedSubagentRender>(&raw).ok())
+                .map(|cached| {
+                    let blob = self.store.blob_path_for_hash(&cached.content_hash);
+                    blob.exists()
+                        && self
+                            .store
+                            .verify_blob(&blob, &cached.content_hash)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !keep {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        Ok(())
     }
 
     /// Scans `workspace_root` read-only to preview what `skm init` would adopt and sync.
@@ -16358,6 +16434,9 @@ link_mode = "snapshot"
             };
             let source_path = base_dir.join("personas/reviewer.md");
             write_subagent_file(&source_path, "Reviewer", "Reviews code");
+            if scope == LedgerScope::Project {
+                crate::git::run_git(&["init"], Some(&ws), &[]).unwrap();
+            }
             std::fs::write(
                 &manifest_path,
                 "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\nlink_mode = \"direct\"\n",
@@ -16420,6 +16499,20 @@ link_mode = "snapshot"
                     entry.content_hash,
                     hash_single_file_entry("reviewer.md", expected(format).as_bytes())
                 );
+            }
+            if scope == LedgerScope::Project {
+                let exclude =
+                    std::fs::read_to_string(ws.join(".git/info/exclude")).unwrap_or_default();
+                for expected_entry in [
+                    ".claude/agents/reviewer.md",
+                    ".cursor/agents/reviewer.md",
+                    ".opencode/agents/reviewer.md",
+                ] {
+                    assert!(
+                        exclude.contains(expected_entry),
+                        "missing {expected_entry} in exclude:\n{exclude}"
+                    );
+                }
             }
             let status = engine.status(scope, workspace_root.as_deref()).unwrap();
             let row = status
@@ -16638,7 +16731,7 @@ link_mode = "snapshot"
     #[test]
     fn subagent_sync_emits_unsupported_agent_vendored_copies_and_dry_run_writes_nothing() {
         let tmp = TempDir::new().unwrap();
-        let (paths, _) = setup_subagent_env(tmp.path(), &["claude", "pi"], false);
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude", "pi", "codex"], false);
         let engine = Engine::open(paths.clone()).unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -16670,6 +16763,15 @@ link_mode = "snapshot"
         )));
         assert!(dry.plan.ops.iter().any(|op| matches!(
             op,
+            SyncOp::Notice {
+                artifact_kind: ArtifactKind::Subagent,
+                agent_id,
+                code,
+                ..
+            } if agent_id == "codex" && code == "unsupported_format"
+        )));
+        assert!(dry.plan.ops.iter().any(|op| matches!(
+            op,
             SyncOp::Install { target: t, .. } if t == &target
         )));
         assert!(!target.exists());
@@ -16695,12 +16797,334 @@ link_mode = "snapshot"
         )));
         assert!(target.is_file());
         assert!(!is_link_target(&target));
+        assert!(!ws.join(".codex/agents/reviewer.md").exists());
         let entry = OwnershipLedger::load(&paths.ledger_file())
             .unwrap()
             .find_by_target(&target)
             .cloned()
             .unwrap();
         assert_eq!(entry.strategy, DeployedStrategy::Copy);
+    }
+
+    #[test]
+    fn subagent_dry_run_supports_snapshot_and_git_sources_without_writing_blobs() {
+        // Snapshot source: the source blob does not exist until the real sync.
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\nlink_mode = \"snapshot\"\n",
+        )
+        .unwrap();
+        let dry = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Install { target, .. } if target == &ws.join(".claude/agents/reviewer.md")
+        )));
+        assert!(!ws.join(".claude/agents/reviewer.md").exists());
+        assert!(
+            !engine.store.blobs_dir.exists()
+                || std::fs::read_dir(&engine.store.blobs_dir)
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+
+        // Git source: dry-run renders from the fetched raw source without writing store blobs.
+        let tmp2 = TempDir::new().unwrap();
+        let (paths2, _) = setup_subagent_env(tmp2.path(), &["claude"], false);
+        let engine2 = Engine::open(paths2.clone()).unwrap();
+        let work = tmp2.path().join("git-work");
+        std::fs::create_dir_all(&work).unwrap();
+        write_subagent_file(&work.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+        let bare = tmp2.path().join("git-bare.git");
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                bare.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        let ws2 = tmp2.path().join("ws2");
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::write(
+            ws2.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[subagents.reviewer]\nsource = \"{bare_arg}\"\nsubpath = \"personas/reviewer.md\"\nref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        let dry2 = engine2
+            .sync(
+                LedgerScope::Project,
+                Some(&ws2),
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry2.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Install { target, .. } if target == &ws2.join(".claude/agents/reviewer.md")
+        )));
+        assert!(!ws2.join(".claude/agents/reviewer.md").exists());
+        assert!(
+            !engine2.store.blobs_dir.exists()
+                || std::fs::read_dir(&engine2.store.blobs_dir)
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+    }
+
+    #[test]
+    fn subagent_agent_filter_limits_targets_notices_and_removal() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude", "pi"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        let claude_only = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    agent_filter: Some(vec!["claude".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(claude_only.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Install { target, agent_ids, .. }
+                if target == &ws.join(".claude/agents/reviewer.md") && agent_ids == &vec!["claude".to_string()]
+        )));
+        assert!(!claude_only.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Notice { agent_id, .. } if agent_id == "pi"
+        )));
+
+        let pi_only = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    agent_filter: Some(vec!["pi".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(pi_only.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Notice { agent_id, code, .. }
+                if agent_id == "pi" && code == "unsupported_agent"
+        )));
+
+        // Removal with --agent only removes entries fully covered by the filter.
+        let tmp2 = TempDir::new().unwrap();
+        let (paths2, _) = setup_subagent_env(tmp2.path(), &["claude", "cursor"], false);
+        let engine2 = Engine::open(paths2.clone()).unwrap();
+        let ws2 = tmp2.path().join("ws");
+        std::fs::create_dir_all(&ws2).unwrap();
+        write_subagent_file(&ws2.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine2
+            .sync(LedgerScope::Project, Some(&ws2), &SyncOptions::default())
+            .unwrap();
+        std::fs::write(ws2.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let filtered = engine2
+            .sync(
+                LedgerScope::Project,
+                Some(&ws2),
+                &SyncOptions {
+                    agent_filter: Some(vec!["claude".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(filtered.plan.ops.iter().any(|op| matches!(
+            op,
+            SyncOp::Remove { target, .. } if target == &ws2.join(".claude/agents/reviewer.md")
+        )));
+        assert!(!ws2.join(".claude/agents/reviewer.md").exists());
+        assert!(ws2.join(".cursor/agents/reviewer.md").exists());
+        engine2
+            .sync(LedgerScope::Project, Some(&ws2), &SyncOptions::default())
+            .unwrap();
+        assert!(!ws2.join(".cursor/agents/reviewer.md").exists());
+    }
+
+    #[test]
+    fn subagent_conflict_resolutions_and_sync_removal_cover_all_formats_and_scopes() {
+        for (agent_id, project_dir, format) in [
+            (
+                "claude",
+                ".claude/agents",
+                crate::agents::SubagentFormat::ClaudeMd,
+            ),
+            (
+                "cursor",
+                ".cursor/agents",
+                crate::agents::SubagentFormat::CursorMd,
+            ),
+            (
+                "opencode",
+                ".opencode/agents",
+                crate::agents::SubagentFormat::OpencodeMd,
+            ),
+        ] {
+            for scope in [LedgerScope::Project, LedgerScope::Global] {
+                let tmp = TempDir::new().unwrap();
+                let (paths, _) = setup_subagent_env(tmp.path(), &[agent_id], false);
+                let engine = Engine::open(paths.clone()).unwrap();
+                let ws = tmp.path().join("ws");
+                let (base_dir, manifest_path, workspace_root, target_dir) = match scope {
+                    LedgerScope::Project => {
+                        std::fs::create_dir_all(&ws).unwrap();
+                        (
+                            ws.clone(),
+                            ws.join("skm.toml"),
+                            Some(ws.clone()),
+                            ws.join(project_dir),
+                        )
+                    }
+                    LedgerScope::Global => (
+                        paths.config_dir.clone(),
+                        paths.global_manifest_file(),
+                        None,
+                        tmp.path().join(format!("global-{agent_id}-agents")),
+                    ),
+                };
+                std::fs::create_dir_all(&target_dir).unwrap();
+                let mut manifest = String::from("schema_version = 1\n");
+                let ids = ["default", "skip", "adopt", "replace"];
+                for id in ids {
+                    let file = format!("personas/{id}.md");
+                    write_subagent_file(&base_dir.join(&file), id, &format!("{id} agent"));
+                    manifest.push_str(&format!("[subagents.{id}]\npath = \"./{file}\"\n"));
+                    std::fs::write(target_dir.join(format!("{id}.md")), format!("manual-{id}"))
+                        .unwrap();
+                }
+                std::fs::write(&manifest_path, &manifest).unwrap();
+                let resolutions = BTreeMap::from([
+                    (
+                        ConflictKey::path(target_dir.join("skip.md")),
+                        ConflictResolution::Skip,
+                    ),
+                    (
+                        ConflictKey::path(target_dir.join("adopt.md")),
+                        ConflictResolution::Adopt,
+                    ),
+                    (
+                        ConflictKey::path(target_dir.join("replace.md")),
+                        ConflictResolution::Replace,
+                    ),
+                ]);
+                let report = engine
+                    .sync(
+                        scope,
+                        workspace_root.as_deref(),
+                        &SyncOptions {
+                            conflict_resolutions: resolutions,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(report.skipped_conflicts, 2, "{agent_id}/{scope:?}");
+                assert_eq!(
+                    std::fs::read_to_string(target_dir.join("default.md")).unwrap(),
+                    "manual-default"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(target_dir.join("skip.md")).unwrap(),
+                    "manual-skip"
+                );
+                for id in ["adopt", "replace"] {
+                    let parsed = crate::discovery::parse_subagent_md(
+                        &base_dir.join(format!("personas/{id}.md")),
+                    )
+                    .unwrap();
+                    let expected = crate::subagents::render(&parsed, id, format).unwrap().files[0]
+                        .contents
+                        .clone();
+                    assert_eq!(
+                        std::fs::read_to_string(target_dir.join(format!("{id}.md"))).unwrap(),
+                        expected,
+                        "{agent_id}/{scope:?}/{id}"
+                    );
+                    let entry = OwnershipLedger::load(&paths.ledger_file())
+                        .unwrap()
+                        .find_by_target(&target_dir.join(format!("{id}.md")))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            panic!("missing ledger entry for {agent_id}/{scope:?}/{id}")
+                        });
+                    assert_eq!(entry.artifact_kind, ArtifactKind::Subagent);
+                }
+
+                // Deleting manifest entries makes sync remove the managed targets.
+                std::fs::write(&manifest_path, "schema_version = 1\n").unwrap();
+                let remove = engine
+                    .sync(scope, workspace_root.as_deref(), &SyncOptions::default())
+                    .unwrap();
+                assert_eq!(
+                    remove
+                        .plan
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op, SyncOp::Remove { .. }))
+                        .count(),
+                    2
+                );
+                assert!(!target_dir.join("adopt.md").exists());
+                assert!(!target_dir.join("replace.md").exists());
+                let ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+                assert!(
+                    ledger
+                        .entries_for_scope(scope, workspace_root.as_deref(), ArtifactKind::Subagent)
+                        .is_empty()
+                );
+            }
+        }
     }
 
     #[test]
@@ -16714,7 +17138,7 @@ link_mode = "snapshot"
         write_subagent_file(&source, "Reviewer", "Reviews");
         std::fs::write(
             ws.join("skm.toml"),
-            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\nlink_mode = \"snapshot\"\n",
         )
         .unwrap();
         engine
@@ -16769,6 +17193,13 @@ link_mode = "snapshot"
         assert!(blob2.join("reviewer.md").is_file());
         assert!(!blob1.exists());
         assert!(gc.removed_blobs.contains(&blob1));
+        let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        let row = status
+            .subagents
+            .iter()
+            .find(|row| row.subagent_id == "reviewer")
+            .unwrap();
+        assert_eq!(row.cells.get("claude"), Some(&SubagentCellStatus::Copied));
     }
 
     #[test]

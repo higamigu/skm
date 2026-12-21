@@ -1,7 +1,7 @@
 ---
 name: code-reviewer
 description: Reviews code for correctness.
-tools: Read, Grep, Glob
+tools: "Read, Grep, Glob"
 ---
 # Code Reviewer
 Report findings by severity.

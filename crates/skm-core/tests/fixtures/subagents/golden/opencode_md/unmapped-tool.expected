@@ -1,0 +1,13 @@
+---
+description: Uses an unknown tool.
+mode: subagent
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "*"
+    effect: allow
+---
+# Unmapped Tool
+Body.

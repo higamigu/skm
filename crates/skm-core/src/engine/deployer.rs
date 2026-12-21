@@ -187,7 +187,11 @@ fn replace_file_with_copy(source_file: &Path, target_path: &Path) -> Result<()> 
         .into_temp_path()
         .keep()
         .map_err(|e| SkmError::Io(e.error))?;
-    remove_existing_path_safely(target_path)?;
+    if std::fs::symlink_metadata(target_path)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        remove_existing_path_safely(target_path)?;
+    }
     if let Err(e) = std::fs::rename(&staging_path, target_path) {
         let _ = std::fs::remove_file(&staging_path);
         return Err(SkmError::Io(e));
