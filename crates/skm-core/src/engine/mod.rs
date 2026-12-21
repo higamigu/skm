@@ -3868,9 +3868,48 @@ impl Engine {
         } else {
             None
         };
-        let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
+        let ledger_path = self.paths.ledger_file();
+        let backup_path = ledger_path.with_extension("json.bak");
         let mut diagnostics = Vec::new();
         let mut ledger_dirty = false;
+        let mut ledger = match OwnershipLedger::load(&ledger_path) {
+            Ok(ledger) => ledger,
+            Err(err) => {
+                let backup = OwnershipLedger::load(&backup_path).ok();
+                let mut fixed = false;
+                let restored = if fix {
+                    if let Some(backup) = backup {
+                        let json = serde_json::to_string_pretty(&backup).map_err(|e| {
+                            SkmError::Other(anyhow::anyhow!("failed to serialize state.json: {e}"))
+                        })?;
+                        crate::config::atomic_write(&ledger_path, json.as_bytes())?;
+                        fixed = true;
+                        backup
+                    } else {
+                        OwnershipLedger::default()
+                    }
+                } else {
+                    OwnershipLedger::default()
+                };
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "corrupt_ledger".into(),
+                    message: if backup_path.is_file() {
+                        format!(
+                            "state.json could not be read ({err}); a backup exists at {} — run `skm doctor --fix` to restore it",
+                            backup_path.display()
+                        )
+                    } else {
+                        format!(
+                            "state.json could not be read ({err}); no backup was found. Existing deployments may show as conflicts until you run `skm sync --adopt`."
+                        )
+                    },
+                    path: Some(ledger_path.clone()),
+                    fixed,
+                });
+                restored
+            }
+        };
 
         // 0. System `git` prerequisite (Warning when any manifest/registry uses Git; Info for local-only setups)
         if which::which("git").is_err() {
@@ -3924,6 +3963,82 @@ impl Engine {
             .into_iter()
             .map(|(desc, _)| (desc.id, desc.skills.supports_symlinks))
             .collect();
+
+        // 1b. Missing ledger with existing project deployments
+        if !ledger_path.exists()
+            && let Some(ws) = workspace_root
+        {
+            let descriptors = load_descriptors(&self.paths)?;
+            let mut found_deployment = false;
+            for (desc, _) in &descriptors {
+                let mut dirs = vec![ws.join(&desc.skills.project_dir)];
+                if let Some(shared) = &desc.skills.shared_project_dir {
+                    dirs.push(ws.join(shared));
+                }
+                for dir in dirs {
+                    if dir.is_dir()
+                        && std::fs::read_dir(&dir)
+                            .map(|mut entries| entries.any(|e| e.is_ok()))
+                            .unwrap_or(false)
+                    {
+                        found_deployment = true;
+                        break;
+                    }
+                }
+                if found_deployment {
+                    break;
+                }
+            }
+            if found_deployment {
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "missing_ledger".into(),
+                    message: format!(
+                        "state.json was not found but agent deployments exist in {}; run `skm sync --adopt` to re-register them or restore {} if available",
+                        ws.display(),
+                        backup_path.display()
+                    ),
+                    path: Some(ledger_path.clone()),
+                    fixed: false,
+                });
+            }
+        }
+
+        // 1c. Project deployment targets accidentally tracked in Git
+        if let Some(ws) = workspace_root
+            && ws.join(".git").exists()
+        {
+            for entry in ledger.entries.iter().filter(|e| {
+                e.scope == LedgerScope::Project && e.artifact_kind == ArtifactKind::Skill
+            }) {
+                let Ok(rel) = entry.target_path.strip_prefix(ws) else {
+                    continue;
+                };
+                let tracked = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(ws)
+                    .args(["ls-files", "--error-unmatch", "--"])
+                    .arg(rel)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                if tracked {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "tracked_deployment".into(),
+                        message: format!(
+                            "deployed skill folder '{}' is tracked by Git; run `git rm --cached -r {}` and commit skm.toml/skm.lock (plus your local skill sources) instead",
+                            entry.target_path.display(),
+                            rel.display()
+                        ),
+                        path: Some(entry.target_path.clone()),
+                        fixed: false,
+                    });
+                }
+            }
+        }
 
         // 2. Broken links, drifted managed copies, invalid SKILL.md, name mismatch (Skills only)
         for entry in ledger

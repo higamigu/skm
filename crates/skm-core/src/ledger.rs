@@ -111,6 +111,12 @@ impl OwnershipLedger {
                 .cmp(&b.target_path)
                 .then_with(|| a.managed_key.cmp(&b.managed_key))
         });
+        if path.exists()
+            && let Ok(previous) = std::fs::read(path)
+        {
+            let backup = path.with_extension("json.bak");
+            let _ = crate::config::atomic_write(&backup, &previous);
+        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to serialize state.json: {e}")))?;
         atomic_write(path, json.as_bytes())
@@ -269,5 +275,38 @@ mod tests {
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].artifact_id, "s2");
         assert_eq!(loaded.entries.len(), 1);
+    }
+
+    #[test]
+    fn save_atomic_rotates_last_known_good_backup() {
+        let tmp = TempDir::new().unwrap();
+        let ledger_path = tmp.path().join("state.json");
+        let backup_path = ledger_path.with_extension("json.bak");
+        let mut first = OwnershipLedger::default();
+        first.upsert(LedgerEntry {
+            scope: LedgerScope::Global,
+            workspace_root: None,
+            artifact_kind: ArtifactKind::Skill,
+            artifact_id: "first".into(),
+            agent_ids: vec!["claude".into()],
+            target_path: tmp.path().join("first"),
+            managed_key: None,
+            managed_value_json: None,
+            store_path: None,
+            strategy: DeployedStrategy::Symlink,
+            content_hash: "blake3:first".into(),
+            updated_at: Utc::now(),
+        });
+        first.save_atomic(&ledger_path).unwrap();
+        assert!(!backup_path.exists());
+
+        let mut second = first.clone();
+        second.entries[0].artifact_id = "second".into();
+        second.save_atomic(&ledger_path).unwrap();
+        assert!(backup_path.is_file());
+        let backup = OwnershipLedger::load(&backup_path).unwrap();
+        assert_eq!(backup.entries[0].artifact_id, "first");
+        let current = OwnershipLedger::load(&ledger_path).unwrap();
+        assert_eq!(current.entries[0].artifact_id, "second");
     }
 }
