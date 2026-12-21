@@ -29,8 +29,7 @@ use skm_core::manifest::{
     set_skill_pinned_in_manifest, set_skill_ref_in_manifest, upsert_skill_in_manifest,
 };
 use skm_core::mcp_health::{
-    McpHealthReport, check_mcp_server_health_in, clear_stale_mcp_health_entries,
-    record_mcp_health_result,
+    McpHealthReport, clear_stale_mcp_health_entries, record_mcp_health_result,
 };
 use skm_core::recipes::{check_recipe_health, probe_recipes};
 use skm_core::registry::{RegistryManager, RegistryResolveOutcome, sanitize_terminal_multiline};
@@ -3242,7 +3241,14 @@ fn run_sync_command(
                             } else {
                                 None
                             };
-                            let report = check_mcp_server_health_in(&mcp_id, &spec, timeout, base);
+                            let report = skm_core::mcp_health::check_mcp_server_health_in_scope(
+                                &mcp_id,
+                                &spec,
+                                timeout,
+                                base,
+                                sc,
+                                &engine.paths.config_dir,
+                            );
                             (sc, spec, report)
                         })
                         .collect();
@@ -8166,6 +8172,24 @@ fn disabled_mcp_hint(
     String::new()
 }
 
+fn resolve_mcp_command(cmd: &str, env: &BTreeMap<String, String>, base: &Path) -> Result<PathBuf> {
+    let path_env = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok());
+    let lookup = if (cmd.contains('/') || cmd.contains('\\')) && Path::new(cmd).is_relative() {
+        base.join(cmd)
+    } else {
+        PathBuf::from(cmd)
+    };
+    which::which_in(&lookup, path_env.as_deref(), base).map_err(|_| {
+        SkmError::InvalidArgument(format!(
+            "MCP server command '{cmd}' was not found on PATH or under {}",
+            base.display()
+        ))
+    })
+}
+
 fn run_mcp_exec(
     engine: &Engine,
     id: &str,
@@ -8208,11 +8232,8 @@ fn run_mcp_exec(
     };
     let raw_cmd = spec.command.as_deref().unwrap_or_default().trim();
     let cmd = skm_core::mcp_env::expand_env_refs_with_lookup(raw_cmd, &env)?;
-    let candidate = match Path::new(&cmd) {
-        rel if rel.is_relative() && (cmd.contains('/') || cmd.contains('\\')) => base.join(rel),
-        _ => PathBuf::from(&cmd),
-    };
-    let mut command = std::process::Command::new(&candidate);
+    let resolved = resolve_mcp_command(&cmd, &env, base)?;
+    let mut command = std::process::Command::new(&resolved);
     if let Some(args) = &spec.args {
         for arg in args {
             command.arg(skm_core::mcp_env::expand_env_refs_with_lookup(arg, &env)?);
@@ -8221,13 +8242,23 @@ fn run_mcp_exec(
     for (key, value) in &env {
         command.env(key, value);
     }
-    let status = command.status().map_err(|err| {
+    let launch_error = |err: &std::io::Error| {
         SkmError::Other(anyhow::anyhow!(
             "failed to launch MCP server '{id}' command '{}': {err}",
-            sanitize_terminal_multiline(&cmd)
+            sanitize_terminal_multiline(raw_cmd)
         ))
-    })?;
-    Ok(status.code().unwrap_or(1))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = command.exec();
+        Err(launch_error(&err))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|err| launch_error(&err))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 fn format_mcp_add_preview(
@@ -9549,5 +9580,31 @@ mod tests {
         std::fs::create_dir_all(&empty_paths.config_dir).unwrap();
         std::fs::create_dir_all(&empty_paths.data_dir).unwrap();
         assert!(validate_uninstall_dirs_impl(&empty_paths, &empty_kinds).is_ok());
+    }
+    #[test]
+    fn resolve_mcp_command_finds_tools_on_configured_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let tool = {
+            let path = tmp.path().join("fake-mcp-tool.cmd");
+            std::fs::write(&path, "@echo off\r\nexit /b 0\r\n").unwrap();
+            path
+        };
+        #[cfg(unix)]
+        let tool = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = tmp.path().join("fake-mcp-tool");
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let path_env = std::env::join_paths([tmp.path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let env = BTreeMap::from([("PATH".to_string(), path_env)]);
+        let resolved = resolve_mcp_command("fake-mcp-tool", &env, tmp.path()).unwrap();
+        assert_eq!(resolved, tool);
+        assert!(resolve_mcp_command("definitely-missing-tool-xyz", &env, tmp.path()).is_err());
     }
 }
