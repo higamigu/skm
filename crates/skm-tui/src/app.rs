@@ -506,6 +506,7 @@ pub struct UndoEntry {
     pub scope: LedgerScope,
     pub path: PathBuf,
     pub previous: Option<Vec<u8>>,
+    pub extra_paths: Vec<(PathBuf, Option<Vec<u8>>)>,
     pub from_add: bool,
 }
 
@@ -1182,6 +1183,7 @@ impl App {
             scope: self.scope,
             previous: std::fs::read(&path).ok(),
             path,
+            extra_paths: Vec::new(),
             from_add: true,
         });
     }
@@ -2866,6 +2868,23 @@ impl App {
             scope: self.scope,
             path: path.to_path_buf(),
             previous,
+            extra_paths: Vec::new(),
+            from_add: false,
+        });
+    }
+
+    fn push_undo_snapshot_paths(&mut self, paths: &[PathBuf]) {
+        let Some((first, rest)) = paths.split_first() else {
+            return;
+        };
+        self.undo_stack.push(UndoEntry {
+            scope: self.scope,
+            path: first.clone(),
+            previous: std::fs::read(first).ok(),
+            extra_paths: rest
+                .iter()
+                .map(|path| (path.clone(), std::fs::read(path).ok()))
+                .collect(),
             from_add: false,
         });
     }
@@ -3023,16 +3042,28 @@ impl App {
                 return;
             }
         };
-        let restore = match entry.previous.as_ref() {
-            Some(bytes) => atomic_write(&entry.path, bytes).map_err(|e| e.to_string()),
-            None => {
-                if entry.path.exists() {
-                    std::fs::remove_file(&entry.path).map_err(|e| e.to_string())
-                } else {
-                    Ok(())
+        let restore_path =
+            |path: &Path, previous: Option<&Vec<u8>>| -> std::result::Result<(), String> {
+                match previous {
+                    Some(bytes) => atomic_write(path, bytes).map_err(|e| e.to_string()),
+                    None => {
+                        if path.exists() {
+                            std::fs::remove_file(path).map_err(|e| e.to_string())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            };
+        let mut restore = restore_path(&entry.path, entry.previous.as_ref());
+        if restore.is_ok() {
+            for (path, previous) in &entry.extra_paths {
+                if let Err(e) = restore_path(path, previous.as_ref()) {
+                    restore = Err(e);
+                    break;
                 }
             }
-        };
+        }
         match restore {
             Ok(()) => {
                 if self.instant_apply {
@@ -4032,29 +4063,47 @@ impl App {
                 return;
             }
         };
-        self.push_undo_snapshot(&pending.manifest_path);
+        let sibling_manifest =
+            if pending.action == RecipeAction::Install && pending.use_recipes_section {
+                Some(
+                if self.base_manifest_path().as_deref() == Some(pending.manifest_path.as_path()) {
+                    self.local_manifest_path()
+                } else {
+                    self.base_manifest_path()
+                }
+                .unwrap_or_else(|| pending.manifest_path.clone()),
+            )
+            } else {
+                None
+            };
+        if let Some(other) = &sibling_manifest {
+            self.push_undo_snapshot_paths(&[pending.manifest_path.clone(), other.clone()]);
+        } else {
+            self.push_undo_snapshot(&pending.manifest_path);
+        }
         match pending.action {
             RecipeAction::Install => {
+                let mut migrated_paths = Vec::new();
                 let res = if pending.use_recipes_section {
                     let spec = RecipeSpec {
                         recipe: Some(pending.recipe_id.clone()),
                         ..Default::default()
                     };
-                    let other_manifest = if self.base_manifest_path().as_deref()
-                        == Some(pending.manifest_path.as_path())
-                    {
-                        self.local_manifest_path()
-                    } else {
-                        self.base_manifest_path()
-                    }
-                    .unwrap_or_else(|| pending.manifest_path.clone());
-                    upsert_recipe_migrating_legacy_hook(
+                    let other_manifest = sibling_manifest
+                        .clone()
+                        .unwrap_or_else(|| pending.manifest_path.clone());
+                    match upsert_recipe_migrating_legacy_hook(
                         &pending.manifest_path,
                         &other_manifest,
                         &pending.hook_id,
                         &spec,
-                    )
-                    .map(|_| ())
+                    ) {
+                        Ok(paths) => {
+                            migrated_paths = paths;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     let spec = HookSpec {
                         kind: Some(HookKind::Recipe),
@@ -4072,11 +4121,26 @@ impl App {
                     ));
                     return;
                 }
+                let migration_note = if migrated_paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (migrated legacy hooks in {})",
+                        migrated_paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 if self.instant_apply {
-                    self.toast_info(format!("Enabling recipe '{}'…", pending.hook_id));
+                    self.toast_info(format!(
+                        "Enabling recipe '{}'…{migration_note}",
+                        pending.hook_id
+                    ));
                 } else {
                     self.toast_info(format!(
-                        "Staged recipe '{}' (press s to apply)",
+                        "Staged recipe '{}' (press s to apply){migration_note}",
                         pending.hook_id
                     ));
                 }
