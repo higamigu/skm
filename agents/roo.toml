@@ -1,0 +1,29 @@
+schema_version = 1
+id = "roo"
+name = "Roo Code"
+
+[detect]
+binaries = []
+config_dirs = ["~/.roo"]
+
+[detect.app_paths]
+macos = []
+windows = []
+linux = []
+
+[skills]
+global_dir = "~/.roo/skills"
+project_dir = ".roo/skills"
+shared_project_dir = ".agents/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+[mcp]
+global_file_macos = "~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json"
+global_file_windows = "%APPDATA%\\Code\\User\\globalStorage\\rooveterinaryinc.roo-cline\\settings\\mcp_settings.json"
+global_file_linux = "~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json"
+project_file = ".roo/mcp.json"
+format = "json"
+root_key = "mcpServers"
+adapter = "standard_mcp"

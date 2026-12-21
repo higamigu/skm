@@ -6203,9 +6203,16 @@ fn print_add_onboarding(
 fn agent_onboarding_hint(agent_id: &str, agent_name: &str) -> String {
     match agent_id {
         "claude" => "In Claude Code,".to_string(),
+        "claude-desktop" => "In Claude Desktop,".to_string(),
         "codex" => "In Codex,".to_string(),
         "cursor" => "In Cursor (legacy),".to_string(),
         "grok" => "In Grok Build,".to_string(),
+        "gemini" => "In Gemini CLI,".to_string(),
+        "windsurf" => "In Windsurf,".to_string(),
+        "copilot" => "In VS Code / Copilot,".to_string(),
+        "cline" => "In Cline,".to_string(),
+        "roo" => "In Roo Code,".to_string(),
+        "zed" => "In Zed,".to_string(),
         "opencode" => "In OpenCode,".to_string(),
         "agy" => "In Antigravity,".to_string(),
         "pi" => "In Pi,".to_string(),

@@ -1,0 +1,30 @@
+schema_version = 1
+id = "claude-desktop"
+name = "Claude Desktop"
+
+[detect]
+binaries = []
+config_dirs_macos = ["~/Library/Application Support/Claude"]
+config_dirs_windows = ["%APPDATA%\\Claude", "%LOCALAPPDATA%\\Claude-Data"]
+config_dirs_linux = ["~/.config/Claude"]
+
+[detect.app_paths]
+macos = ["/Applications/Claude.app"]
+windows = ["%LOCALAPPDATA%\\AnthropicClaude\\Claude.exe"]
+linux = ["/usr/bin/claude-desktop", "~/.local/share/applications/claude-desktop.desktop"]
+
+# Local Claude sessions read the same personal/project skill folders as Claude Code.
+[skills]
+global_dir = "~/.claude/skills"
+project_dir = ".claude/skills"
+shared_root_only = false
+layout = "flat"
+supports_symlinks = true
+
+[mcp]
+global_file_macos = "~/Library/Application Support/Claude/claude_desktop_config.json"
+global_file_windows = "%APPDATA%\\Claude\\claude_desktop_config.json"
+global_file_linux = "~/.config/Claude/claude_desktop_config.json"
+format = "json"
+root_key = "mcpServers"
+adapter = "standard_mcp"
