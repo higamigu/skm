@@ -1078,11 +1078,26 @@ fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpS
                 obj.insert("enabled".into(), JsonValue::Bool(true));
             }
         }
-        "standard_mcp" | "cursor_mcp" | "windsurf_mcp" => {
+        "standard_mcp" | "cursor_mcp" => {
             if original.get("type").and_then(JsonValue::as_str) == Some("stdio")
                 && let Some(obj) = original.as_object_mut()
             {
                 obj.remove("type");
+            }
+        }
+        "windsurf_mcp" => {
+            if let Some(obj) = original.as_object_mut() {
+                if obj.get("serverUrl").is_none()
+                    && let Some(url) = obj.remove("url")
+                {
+                    obj.insert("serverUrl".into(), url);
+                }
+                if matches!(
+                    obj.get("type").and_then(JsonValue::as_str),
+                    Some("stdio" | "sse" | "http")
+                ) {
+                    obj.remove("type");
+                }
             }
         }
         _ => {}
@@ -2100,6 +2115,14 @@ mod tests {
             spec.headers.as_ref().unwrap().get("Authorization"),
             Some(&"Bearer ${TOKEN}".to_string())
         );
+        let windsurf_legacy = serde_json::json!({
+            "type": "sse",
+            "url": "https://example.com/mcp",
+            "headers": { "Authorization": "Bearer ${env:TOKEN}" }
+        });
+        let spec = parse_mcp_value("windsurf_mcp", &windsurf_legacy).unwrap();
+        assert_eq!(spec.transport, Some(McpTransport::Sse));
+        assert_eq!(spec.url.as_deref(), Some("https://example.com/mcp"));
     }
     #[test]
     fn import_skips_hook_groups_that_would_duplicate_on_sync() {
