@@ -8679,3 +8679,151 @@ timeout_secs = 30
     let local = std::fs::read_to_string(ws.path().join("skm.local.toml")).unwrap();
     assert!(local.contains("timeout_secs = 30"), "{local}");
 }
+
+#[cfg(unix)]
+#[test]
+fn mcp_env_file_launches_via_exec_excludes_file_and_doctor_checks_it() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude", "codex", "opencode"]
+ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "grok", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join(".env.local"),
+        "# project-local MCP secret\nexport CLICKUP_API_KEY='super-secret-value'\n",
+    )
+    .unwrap();
+
+    let add = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "clickup",
+            "--command",
+            "sh",
+            "--arg",
+            "-c",
+            "--arg",
+            "printf %s \"$CLICKUP_API_KEY\"",
+            "--env",
+            "CLICKUP_API_KEY=${CLICKUP_API_KEY}",
+            "--env-file",
+            ".env.local",
+            "--yes",
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    for config in [".mcp.json", ".codex/config.toml", "opencode.json"] {
+        let raw = std::fs::read_to_string(ws.path().join(config)).unwrap();
+        assert!(
+            raw.contains("skm") && raw.contains("exec") && raw.contains("clickup"),
+            "{config}: {raw}"
+        );
+        assert!(
+            !raw.contains("super-secret-value"),
+            "secret leaked into {config}: {raw}"
+        );
+    }
+    let exclude = std::fs::read_to_string(ws.path().join(".git/info/exclude")).unwrap_or_default();
+    assert!(exclude.contains(".env.local"), "{exclude}");
+
+    let exec = env.skm(ws.path(), &["mcp", "exec", "clickup"]);
+    assert!(
+        exec.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec.stdout).trim(),
+        "super-secret-value"
+    );
+
+    // Untracked env file is recognized as providing the variable.
+    let clean_doctor = env.skm(ws.path(), &["doctor", "--json"]);
+    let clean_report: serde_json::Value =
+        serde_json::from_slice(&clean_doctor.stdout).unwrap_or(serde_json::json!({}));
+    let clean_diags = clean_report["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !clean_diags.iter().any(|d| d["code"] == "mcp_missing_env"),
+        "env_file should satisfy mcp_missing_env: {clean_report}"
+    );
+    assert!(
+        !clean_diags
+            .iter()
+            .any(|d| d["code"] == "mcp_env_file_tracked"),
+        "{clean_report}"
+    );
+
+    // Tracking the env file in Git triggers a doctor warning.
+    git(ws.path(), &["add", "-f", ".env.local"]);
+    let tracked_doctor = env.skm(ws.path(), &["doctor", "--json"]);
+    let tracked_report: serde_json::Value =
+        serde_json::from_slice(&tracked_doctor.stdout).unwrap_or(serde_json::json!({}));
+    let tracked_diags = tracked_report["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        tracked_diags
+            .iter()
+            .any(|d| d["code"] == "mcp_env_file_tracked"),
+        "tracked env_file must be flagged: {tracked_report}"
+    );
+
+    let http = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "--env-file",
+            ".env.local",
+            "--no-sync",
+            "remote",
+            "https://mcp.example.com/v1",
+        ],
+    );
+    assert_eq!(http.status.code(), Some(3));
+    let http_err = String::from_utf8_lossy(&http.stderr);
+    assert!(http_err.contains("only supported for stdio"), "{http_err}");
+
+    let escaping = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "escape",
+            "--command",
+            "sh",
+            "--arg",
+            "-c",
+            "--arg",
+            "true",
+            "--env-file",
+            "../outside.env",
+            "--no-sync",
+        ],
+    );
+    assert_eq!(escaping.status.code(), Some(3));
+    let escape_err = String::from_utf8_lossy(&escaping.stderr);
+    assert!(
+        escape_err.contains("must stay inside the project"),
+        "{escape_err}"
+    );
+}

@@ -4549,6 +4549,7 @@ impl App {
                 url,
                 headers,
                 env,
+                env_file: None,
                 agents: Some(selection),
                 enabled: None,
                 allow_missing_binary: form.allow_missing_binary,
