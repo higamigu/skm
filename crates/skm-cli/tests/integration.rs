@@ -2196,6 +2196,171 @@ allow_missing_binary = true
 }
 
 #[test]
+fn self_update_check_reports_latest_release() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"tag_name":"v99.0.0"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let api = format!("http://127.0.0.1:{port}");
+    let out = env.skm_with_env(
+        ws.path(),
+        &["self-update", "--check"],
+        &[
+            ("SKM_API_URL", &api),
+            ("SKM_GITHUB_URL", &api),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("no_proxy", "127.0.0.1,localhost"),
+        ],
+    );
+    handle.join().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("99.0.0"), "{stdout}");
+    assert!(stdout.contains("Update available"), "{stdout}");
+}
+
+#[test]
+fn uninstall_dry_run_then_removes_managed_deployments_and_skm_files() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = ["claude"]
+
+[mcp.demo]
+command = "npx"
+args = ["-y", "demo-mcp"]
+allow_missing_binary = true
+"#,
+    )
+    .unwrap();
+    let sync = env.skm(ws.path(), &["sync"]);
+    assert!(
+        sync.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    assert!(ws.path().join(".claude/skills/demo/SKILL.md").is_file());
+    assert!(
+        std::fs::read_to_string(ws.path().join(".mcp.json"))
+            .unwrap()
+            .contains("demo")
+    );
+
+    let dry = env.skm(ws.path(), &["uninstall", "--dry-run"]);
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("would remove"), "{dry_out}");
+    assert!(ws.path().join(".claude/skills/demo/SKILL.md").is_file());
+    assert!(env.config_dir.exists());
+
+    let out = env.skm(ws.path(), &["uninstall", "--yes"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!ws.path().join(".claude/skills/demo").exists());
+    let mcp = std::fs::read_to_string(ws.path().join(".mcp.json")).unwrap_or_default();
+    assert!(!mcp.contains("demo"), "{mcp}");
+    assert!(!env.config_dir.exists());
+    assert!(!env.data_dir.exists());
+    assert!(!env.cache_dir.exists());
+}
+
+#[test]
+fn uninstall_keep_files_clears_ledger_but_preserves_skm_dirs() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    assert!(env.skm(ws.path(), &["sync"]).status.success());
+    let out = env.skm(ws.path(), &["uninstall", "--yes", "--keep-files"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!ws.path().join(".claude/skills/demo").exists());
+    assert!(env.config_dir.exists());
+    assert!(env.data_dir.exists());
+    assert!(env.cache_dir.exists());
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.data_dir.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ledger["entries"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn agy_global_deploys_managed_copy_while_other_agents_symlink() {
     let env = TestEnv::new();
     env.write_config(
