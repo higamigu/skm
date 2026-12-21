@@ -315,6 +315,41 @@ pub(crate) fn normalize_subagent_subdirs(
     Ok(out)
 }
 
+fn collect_subagent_git_tree_path_sets(raw_tree: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut tree_dirs: HashSet<String> = HashSet::new();
+    let mut tree_files: HashSet<String> = HashSet::new();
+    for entry in raw_tree.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((_meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        tree_files.insert(path.to_string());
+        let path_parts: Vec<&str> = path.split('/').collect();
+        for depth in 1..path_parts.len() {
+            tree_dirs.insert(path_parts[..depth].join("/"));
+        }
+    }
+    (tree_dirs, tree_files)
+}
+
+fn validate_subagent_git_subdirs_in_sets(
+    tree_dirs: &HashSet<String>,
+    tree_files: &HashSet<String>,
+    normalized_subdirs: &[String],
+    canonical_url: &str,
+) -> Result<()> {
+    for dir in normalized_subdirs {
+        if !tree_dirs.contains(dir) && !tree_files.contains(dir) {
+            return Err(SkmError::InvalidArgument(format!(
+                "--subdir '{dir}' was not found in repository {canonical_url}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_subagent_git_subdirs(
     git: &GitClient,
     canonical_url: &str,
@@ -327,43 +362,29 @@ pub(crate) fn validate_subagent_git_subdirs(
     crate::git::validate_git_ref(commit)?;
     let bare_dir = git.cache_repo_path(canonical_url);
     let bare_str = bare_dir.to_string_lossy().into_owned();
-    let raw_names = crate::git::run_git(
+    let raw_tree = crate::git::run_git(
         &[
             "--git-dir",
             bare_str.as_str(),
             "ls-tree",
             "-r",
             "-z",
-            "--name-only",
             "--full-tree",
             commit,
         ],
         None,
         &[],
     )?;
-    let mut tree_dirs: HashSet<String> = HashSet::new();
-    let mut tree_files: HashSet<String> = HashSet::new();
-    for path in raw_names.split('\0') {
-        if path.is_empty() {
-            continue;
-        }
-        tree_files.insert(path.to_string());
-        let path_parts: Vec<&str> = path.split('/').collect();
-        for depth in 1..path_parts.len() {
-            tree_dirs.insert(path_parts[..depth].join("/"));
-        }
-    }
-    for dir in normalized_subdirs {
-        if !tree_dirs.contains(dir) && !tree_files.contains(dir) {
-            return Err(SkmError::InvalidArgument(format!(
-                "--subdir '{dir}' was not found in repository {canonical_url}"
-            )));
-        }
-    }
-    Ok(())
+    let (tree_dirs, tree_files) = collect_subagent_git_tree_path_sets(&raw_tree);
+    validate_subagent_git_subdirs_in_sets(
+        &tree_dirs,
+        &tree_files,
+        normalized_subdirs,
+        canonical_url,
+    )
 }
 
-fn subagent_path_in_subdirs(rel: &str, subdirs: &[String]) -> bool {
+pub(crate) fn subagent_path_in_subdirs(rel: &str, subdirs: &[String]) -> bool {
     subdirs.is_empty()
         || subdirs.iter().any(|dir| {
             rel == dir
@@ -517,8 +538,6 @@ pub fn discover_subagents_git_with_skipped(
 
     let mut tree_entries: Vec<(String, String)> = Vec::new();
     let mut skill_dirs: HashSet<String> = HashSet::new();
-    let mut tree_dirs: HashSet<String> = HashSet::new();
-    let mut tree_files: HashSet<String> = HashSet::new();
     for entry in raw_tree.split('\0') {
         if entry.is_empty() {
             continue;
@@ -526,11 +545,6 @@ pub fn discover_subagents_git_with_skipped(
         let Some((meta, path)) = entry.split_once('\t') else {
             continue;
         };
-        tree_files.insert(path.to_string());
-        let path_parts: Vec<&str> = path.split('/').collect();
-        for depth in 1..path_parts.len() {
-            tree_dirs.insert(path_parts[..depth].join("/"));
-        }
         let mut parts = meta.split(' ');
         let mode = parts.next().unwrap_or("");
         let _kind = parts.next();
@@ -548,13 +562,13 @@ pub fn discover_subagents_git_with_skipped(
         }
         tree_entries.push((path.to_string(), oid.to_string()));
     }
-    for dir in &normalized_subdirs {
-        if !tree_dirs.contains(dir) && !tree_files.contains(dir) {
-            return Err(SkmError::InvalidArgument(format!(
-                "--subdir '{dir}' was not found in repository {canonical_url}"
-            )));
-        }
-    }
+    let (tree_dirs, tree_files) = collect_subagent_git_tree_path_sets(&raw_tree);
+    validate_subagent_git_subdirs_in_sets(
+        &tree_dirs,
+        &tree_files,
+        &normalized_subdirs,
+        canonical_url,
+    )?;
     if skill_dirs.contains("") {
         return Ok((Vec::new(), Vec::new()));
     }

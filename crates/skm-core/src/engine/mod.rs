@@ -22,7 +22,7 @@ use crate::discovery::{
     DiscoveredSubagent, SkippedSubagent, discover_skills, discover_skills_following_symlinks,
     discover_skills_git, discover_subagents_git_with_skipped, discover_subagents_with_skipped,
     parse_skill_md, parse_skill_md_str, parse_subagent_md, parse_subagent_md_str,
-    slugify_skill_name,
+    slugify_skill_name, subagent_path_in_subdirs,
 };
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
@@ -6741,15 +6741,7 @@ impl Engine {
                     &checkout.resolved_commit,
                     &extra_filters,
                 )?;
-                found.retain(|d| {
-                    extra_filters.iter().any(|dir| {
-                        dir.is_empty()
-                            || d.rel_subpath == *dir
-                            || d.rel_subpath
-                                .strip_prefix(dir)
-                                .is_some_and(|rest| rest.starts_with('/'))
-                    })
-                });
+                found.retain(|d| subagent_path_in_subdirs(&d.rel_subpath, &extra_filters));
             }
             Ok((found, skipped))
         } else {
@@ -6858,12 +6850,11 @@ impl Engine {
                 self.discover_subagents_in_checkout(&checkout, url_subpath, opts.subdirs)?;
             skipped = git_skipped;
             if discovered.is_empty() {
-                let detail = url_subpath
-                    .map(|sub| format!(" at '{sub}'"))
-                    .unwrap_or_default();
-                return Err(SkmError::InvalidArgument(format!(
-                    "no subagent files found{detail} in repository {effective_source}"
-                )));
+                return Err(no_subagent_files_found_error(
+                    effective_source,
+                    url_subpath,
+                    opts.subdirs,
+                ));
             }
             (
                 discovered,
@@ -8352,6 +8343,29 @@ fn select_discovered<'a>(
         "This source contains {} skills. Pick one or more with `--skill <name>` (repeatable) or add them all with `--all`:\n{list}\n\nExamples:\n  skm add {source_label} --skill <name> [--skill <name2>]\n  skm add {source_label} --all",
         discovered.len()
     )))
+}
+
+fn no_subagent_files_found_error(
+    source: &str,
+    url_subpath: Option<&str>,
+    subdirs: &[String],
+) -> SkmError {
+    let detail = url_subpath
+        .map(|sub| format!(" at '{sub}'"))
+        .unwrap_or_default();
+    let filters = if subdirs.is_empty() {
+        String::new()
+    } else {
+        let list = subdirs
+            .iter()
+            .map(|dir| format!("'{dir}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" matching --subdir {list}")
+    };
+    SkmError::InvalidArgument(format!(
+        "no subagent files found{detail}{filters} in repository {source}"
+    ))
 }
 
 fn select_discovered_subagents<'a>(
@@ -15415,6 +15429,20 @@ link_mode = "snapshot"
             scoped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             vec!["growth"]
         );
+        let (file_scoped, _) = discover_subagents_git_with_skipped(
+            &engine.git,
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &["marketing/growth.md".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            file_scoped
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["growth"]
+        );
         let err = discover_subagents_git_with_skipped(
             &engine.git,
             &checkout.canonical_url,
@@ -15467,6 +15495,18 @@ link_mode = "snapshot"
             .to_string();
         assert!(err.contains("--subdir 'missing'"), "{err}");
         assert!(err.contains("not found"), "{err}");
+        let (outside, _) = engine
+            .discover_subagents_in_checkout(&checkout, Some("marketing"), &["sales".to_string()])
+            .unwrap();
+        assert!(outside.is_empty());
+        let msg = no_subagent_files_found_error(
+            "https://github.com/o/r",
+            Some("marketing"),
+            &["sales".to_string()],
+        )
+        .to_string();
+        assert!(msg.contains("at 'marketing'"), "{msg}");
+        assert!(msg.contains("matching --subdir 'sales'"), "{msg}");
     }
 
     #[test]
