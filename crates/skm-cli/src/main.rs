@@ -26,7 +26,7 @@ use skm_core::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLed
 use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, Manifest, McpServerSpec,
     McpTransport, PresetSpec, SkillSpec, derive_preset_id, remove_preset_from_manifest,
-    upsert_skill_in_manifest,
+    set_skill_pinned_in_manifest, set_skill_ref_in_manifest, upsert_skill_in_manifest,
 };
 use skm_core::mcp_health::{
     McpHealthReport, check_mcp_server_health_in, clear_stale_mcp_health_entries,
@@ -887,6 +887,9 @@ struct UpdateArgs {
     /// Show readable SKILL.md and supporting file diffs for available updates
     #[arg(short = 'd', long)]
     diff: bool,
+    /// Switch the specified skill to another Git ref before updating
+    #[arg(long = "ref")]
+    ref_name: Option<String>,
     /// Preview update plan without applying
     #[arg(short = 'n', long)]
     dry_run: bool,
@@ -1277,6 +1280,22 @@ enum Commands {
     Registry {
         #[command(subcommand)]
         action: RegistryCommands,
+    },
+    /// Pin a skill so `skm update` skips it until unpinned
+    Pin {
+        /// Skill ID
+        id: String,
+        /// Pin in global skm.toml instead of the current project
+        #[arg(short, long)]
+        global: bool,
+    },
+    /// Unpin a skill so `skm update` tracks upstream again
+    Unpin {
+        /// Skill ID
+        id: String,
+        /// Unpin in global skm.toml instead of the current project
+        #[arg(short, long)]
+        global: bool,
     },
     /// List or remove installed preset bundles
     Preset {
@@ -3148,6 +3167,12 @@ fn run_sync_command(
         Commands::Preset { action } => {
             run_preset_command(&paths, workspace_root.as_deref(), action)
         }
+        Commands::Pin { id, global } => {
+            run_set_skill_pinned(&paths, workspace_root.as_deref(), &id, global, true)
+        }
+        Commands::Unpin { id, global } => {
+            run_set_skill_pinned(&paths, workspace_root.as_deref(), &id, global, false)
+        }
         Commands::Hooks { action } => {
             let engine = Engine::open(paths)?;
             match action {
@@ -4953,6 +4978,43 @@ fn run_update_command(
     let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
     let multi_scope = scopes.len() > 1;
 
+    if let Some(ref_name) = args.ref_name.as_deref() {
+        let Some(target_id) = args.id.as_deref() else {
+            return Err(SkmError::InvalidArgument(
+                "`--ref` requires a skill ID: `skm update <id> --ref <ref>`".into(),
+            ));
+        };
+        if args.check || args.dry_run {
+            return Err(SkmError::InvalidArgument(
+                "`--ref` cannot be combined with --check or --dry-run".into(),
+            ));
+        }
+        if scopes.len() != 1 {
+            return Err(SkmError::InvalidArgument(
+                "`--ref` requires a single scope; pass --global or run inside a project".into(),
+            ));
+        }
+        let scope = scopes[0];
+        let manifest_path = match scope {
+            LedgerScope::Global => engine.paths.global_manifest_file(),
+            LedgerScope::Project => workspace_root
+                .as_ref()
+                .map(|ws| ws.join("skm.toml"))
+                .ok_or_else(|| {
+                    SkmError::InvalidArgument("project scope requires a workspace".into())
+                })?,
+        };
+        let manifest = Manifest::load(&manifest_path)?;
+        if !manifest.skills.contains_key(target_id) {
+            return Err(SkmError::UnknownSkill(target_id.to_string()));
+        }
+        set_skill_ref_in_manifest(&manifest_path, target_id, ref_name)?;
+        println!(
+            "Set ref for '{target_id}' to '{ref_name}' in {}",
+            manifest_path.display()
+        );
+    }
+
     if args.check {
         let mut progress = ProgressLine::stderr(!args.json);
         progress.update("Checking for upstream updates...");
@@ -6144,6 +6206,35 @@ fn run_new_command(
     Ok(0)
 }
 
+fn run_set_skill_pinned(
+    paths: &AppPaths,
+    workspace_root: Option<&Path>,
+    id: &str,
+    global: bool,
+    pinned: bool,
+) -> Result<i32> {
+    let scope = if global || workspace_root.is_none() {
+        LedgerScope::Global
+    } else {
+        LedgerScope::Project
+    };
+    let manifest_path = match scope {
+        LedgerScope::Global => paths.global_manifest_file(),
+        LedgerScope::Project => workspace_root.unwrap().join("skm.toml"),
+    };
+    let manifest = Manifest::load(&manifest_path)?;
+    if !manifest.skills.contains_key(id) {
+        return Err(SkmError::UnknownSkill(id.to_string()));
+    }
+    set_skill_pinned_in_manifest(&manifest_path, id, pinned)?;
+    println!(
+        "{} skill '{id}' in {}",
+        if pinned { "Pinned" } else { "Unpinned" },
+        manifest_path.display()
+    );
+    Ok(0)
+}
+
 fn entry_config_format(
     entry: &skm_core::ledger::LedgerEntry,
     agents: &[ResolvedAgent],
@@ -7205,6 +7296,29 @@ fn print_add_onboarding(
         out,
         "  Note: skm cannot verify the running agent loaded it; if a skill does not appear, run `skm show {example_id}` or `skm doctor`."
     );
+    let direct_local = skill_ids.iter().any(|sid| {
+        let mut manifests = Vec::new();
+        if let Some(ws) = workspace_root {
+            manifests.push(ws.join("skm.toml"));
+            manifests.push(ws.join("skm.local.toml"));
+        }
+        manifests.push(engine.paths.global_manifest_file());
+        manifests.push(engine.paths.global_local_manifest_file());
+        manifests.into_iter().any(|path| {
+            Manifest::load(&path)
+                .ok()
+                .and_then(|m| m.skills.get(sid).cloned())
+                .is_some_and(|spec| {
+                    spec.path.is_some() && spec.link_mode == Some(LocalLinkMode::Direct)
+                })
+        })
+    });
+    if direct_local {
+        let _ = writeln!(
+            out,
+            "  Note: direct local skills are symlinked to your source folder — editing the skill through an agent folder edits your source files for every project."
+        );
+    }
     let ansi = Ansi::stdout();
     print!("{}", ansi.dim(out.trim_end()));
     println!();

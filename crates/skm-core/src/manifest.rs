@@ -199,6 +199,9 @@ pub struct SkillSpec {
     /// Registry provider ID when a skill was added from a registry catalog.
     #[serde(default)]
     pub registry: Option<String>,
+    /// When true, `skm update` leaves this skill pinned at its locked revision.
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1140,6 +1143,9 @@ fn apply_skill_spec(doc: &mut DocumentMut, path: &Path, id: &str, spec: &SkillSp
     if let Some(enabled) = spec.enabled {
         entry_table["enabled"] = toml_edit::value(enabled);
     }
+    if let Some(pinned) = spec.pinned {
+        entry_table["pinned"] = toml_edit::value(pinned);
+    }
     Ok(())
 }
 
@@ -1255,6 +1261,26 @@ pub fn set_skill_enabled_in_manifest(path: &Path, id: &str, enabled: bool) -> Re
     ensure_schema_version(&mut doc);
     let entry_table = ensure_skill_entry_table(&mut doc, path, id)?;
     entry_table["enabled"] = toml_edit::value(enabled);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn set_skill_pinned_in_manifest(path: &Path, id: &str, pinned: bool) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry_table = ensure_skill_entry_table(&mut doc, path, id)?;
+    if pinned {
+        entry_table["pinned"] = toml_edit::value(true);
+    } else {
+        entry_table.remove("pinned");
+    }
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+pub fn set_skill_ref_in_manifest(path: &Path, id: &str, ref_name: &str) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    let entry_table = ensure_skill_entry_table(&mut doc, path, id)?;
+    entry_table["ref"] = toml_edit::value(ref_name);
     atomic_write(path, doc.to_string().as_bytes())
 }
 
