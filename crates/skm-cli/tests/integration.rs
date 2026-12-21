@@ -21,6 +21,10 @@ impl TestEnv {
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&cache_dir).unwrap();
         std::fs::create_dir_all(&home_dir).unwrap();
+        // Env-overridden skm directories must carry an ownership marker for uninstall.
+        for dir in [&config_dir, &data_dir, &cache_dir] {
+            std::fs::write(dir.join(".skm-owned"), "").unwrap();
+        }
         Self {
             _root: root,
             config_dir,
@@ -2527,6 +2531,38 @@ fn update_preview_skips_pinned_skills() {
     );
     let diffs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(diffs.as_array().unwrap().len(), 0, "{diffs}");
+}
+
+#[test]
+fn uninstall_refuses_unowned_env_override_dir() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let docs = TempDir::new().unwrap();
+    std::fs::write(docs.path().join("important.txt"), "keep me").unwrap();
+    let docs_arg = toml_path(docs.path());
+
+    let out = env.skm_with_env(
+        ws.path(),
+        &["uninstall", "--yes"],
+        &[("SKM_DATA_DIR", docs_arg.as_str())],
+    );
+    assert!(!out.status.success(), "unowned override must fail closed");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("SKM_DATA_DIR"), "{err}");
+    assert!(err.contains("skm-owned"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(docs.path().join("important.txt")).unwrap(),
+        "keep me"
+    );
 }
 
 #[test]
