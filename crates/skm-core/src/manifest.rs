@@ -728,11 +728,7 @@ fn resolve_manifest_with_disabled(
             apply_hook_overlay(&mut merged_hooks, hook_id, spec, true);
         }
     }
-    if !include_disabled {
-        merged_hooks.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
-    }
-
-    // 7. Resolve first-class recipes/integrations (base -> local, filter enabled=false)
+    // 7. Resolve first-class recipes/integrations (base -> local)
     let mut merged_recipes: BTreeMap<String, ResolvedRecipeEntry> = BTreeMap::new();
     for (recipe_id, spec) in &base.recipes {
         apply_recipe_overlay(&mut merged_recipes, recipe_id, spec, false);
@@ -742,9 +738,7 @@ fn resolve_manifest_with_disabled(
             apply_recipe_overlay(&mut merged_recipes, recipe_id, spec, true);
         }
     }
-    if !include_disabled {
-        merged_recipes.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
-    }
+    // Reject duplicate IDs even when one side is disabled via an overlay.
     for recipe_id in merged_recipes.keys() {
         if let Some(hook) = merged_hooks.get(recipe_id)
             && matches!(hook.spec.resolved_kind(), Some(HookKind::Recipe))
@@ -753,6 +747,10 @@ fn resolve_manifest_with_disabled(
                 "artifact ID '{recipe_id}' is defined as both [recipes.{recipe_id}] and legacy [hooks.{recipe_id}] kind = \"recipe\"; keep only one entry"
             )));
         }
+    }
+    if !include_disabled {
+        merged_hooks.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
+        merged_recipes.retain(|_, entry| entry.spec.enabled.unwrap_or(true));
     }
 
     Ok(ResolvedManifest {
@@ -1700,7 +1698,28 @@ pub fn upsert_recipe_in_manifest(path: &Path, id: &str, spec: &RecipeSpec) -> Re
     let mut doc = load_or_new_doc(path)?;
     ensure_schema_version(&mut doc);
     let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
+    write_recipe_entry_fields(entry, spec);
+    atomic_write(path, doc.to_string().as_bytes())
+}
 
+/// Atomically moves a legacy `[hooks.<id>] kind = "recipe"` entry to `[recipes.<id>]` in the
+/// same manifest document (used when enabling a recipe whose legacy entry lives there).
+pub fn replace_legacy_hook_with_recipe_in_manifest(
+    path: &Path,
+    id: &str,
+    spec: &RecipeSpec,
+) -> Result<()> {
+    let mut doc = load_or_new_doc(path)?;
+    ensure_schema_version(&mut doc);
+    if let Some(hooks) = doc.get_mut("hooks").and_then(Item::as_table_mut) {
+        hooks.remove(id);
+    }
+    let entry = ensure_section_entry_table(&mut doc, path, "recipes", id)?;
+    write_recipe_entry_fields(entry, spec);
+    atomic_write(path, doc.to_string().as_bytes())
+}
+
+fn write_recipe_entry_fields(entry: &mut toml_edit::Table, spec: &RecipeSpec) {
     if let Some(recipe) = &spec.recipe {
         entry["recipe"] = toml_edit::value(recipe.as_str());
     } else {
@@ -1741,7 +1760,6 @@ pub fn upsert_recipe_in_manifest(path: &Path, id: &str, spec: &RecipeSpec) -> Re
     } else {
         entry.remove("enabled");
     }
-    atomic_write(path, doc.to_string().as_bytes())
 }
 
 pub fn remove_recipe_from_manifest(path: &Path, id: &str) -> Result<bool> {

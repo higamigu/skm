@@ -7960,4 +7960,182 @@ recipe = "rtk"
     assert_eq!(dup.status.code(), Some(3));
     let err = String::from_utf8_lossy(&dup.stderr);
     assert!(err.contains("defined as both [recipes.rtk]"), "{err}");
+
+    std::fs::write(
+        dup_ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[recipes.rtk]
+enabled = false
+recipe = "rtk"
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+"#,
+    )
+    .unwrap();
+    let dup_disabled = env.skm(dup_ws.path(), &["status"]);
+    assert_eq!(dup_disabled.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&dup_disabled.stderr);
+    assert!(err.contains("defined as both [recipes.rtk]"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_recipe_switched_to_recipes_section_is_rekeyed_without_uninstall() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let fake_bin = TempDir::new().unwrap();
+    let path_env = install_fake_rtk(fake_bin.path());
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[hooks.legacy]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let first = env.skm_with_env(ws.path(), &["sync", "--yes"], &[("PATH", &path_env)]);
+    assert!(
+        first.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let log_path = env.home_dir.join("rtk.log");
+    assert!(std::fs::read_to_string(&log_path).unwrap().contains("init"));
+    std::fs::remove_file(&log_path).unwrap();
+
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"
+schema_version = 1
+[recipes.legacy]
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let dry = env.skm_with_env(ws.path(), &["sync", "--dry-run"], &[("PATH", &path_env)]);
+    assert!(dry.status.success());
+    let dry_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!dry_out.contains("uninstall"), "{dry_out}");
+
+    let migrated = env.skm_with_env(ws.path(), &["sync", "--yes"], &[("PATH", &path_env)]);
+    assert!(
+        migrated.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&migrated.stdout),
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    assert!(
+        !log_path.exists(),
+        "rekey must not run install or uninstall: {}",
+        std::fs::read_to_string(&log_path).unwrap_or_default()
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.data_dir.join("state.json")).unwrap())
+            .unwrap();
+    let entry = ledger["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["artifact_id"] == "legacy" && e["strategy"] == "recipe")
+        .expect("recipe ledger entry");
+    assert_eq!(entry["artifact_kind"], "recipe", "{entry}");
+
+    let list = env.skm(ws.path(), &["recipes", "list", "--json"]);
+    assert!(list.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hook_id"] == "legacy")
+        .expect("migrated recipe row");
+    assert_eq!(row["artifact_kind"], "recipe", "{row}");
+    assert_eq!(row["cells"]["claude"], "synced", "{row}");
+}
+
+#[test]
+fn recipe_enable_migrates_legacy_entry_and_rejects_cross_section_conflicts() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let migrated = env.skm(
+        ws.path(),
+        &["recipes", "enable", "rtk", "--no-sync", "--yes"],
+    );
+    assert!(
+        migrated.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&migrated.stdout),
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[recipes.rtk]"), "{manifest}");
+    assert!(!manifest.contains("[hooks.rtk]"), "{manifest}");
+
+    let legacy = env.skm(ws.path(), &["hooks", "enable", "rtk", "--no-sync", "--yes"]);
+    assert_eq!(legacy.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&legacy.stderr);
+    assert!(err.contains("[recipes.rtk] already exists"), "{err}");
+    let manifest_after = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(!manifest_after.contains("[hooks.rtk]"), "{manifest_after}");
+
+    let other_ws = TempDir::new().unwrap();
+    assert!(
+        env.skm(other_ws.path(), &["init", "--empty"])
+            .status
+            .success()
+    );
+    let legacy_manifest = r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#;
+    std::fs::write(other_ws.path().join("skm.toml"), legacy_manifest).unwrap();
+    let conflict = env.skm(
+        other_ws.path(),
+        &["recipes", "enable", "rtk", "--local", "--no-sync", "--yes"],
+    );
+    assert_eq!(conflict.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(err.contains("legacy [hooks.rtk]"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(other_ws.path().join("skm.toml")).unwrap(),
+        legacy_manifest
+    );
+    let local = std::fs::read_to_string(other_ws.path().join("skm.local.toml")).unwrap_or_default();
+    assert!(!local.contains("[recipes.rtk]"), "{local}");
 }

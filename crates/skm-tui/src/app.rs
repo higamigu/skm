@@ -2476,7 +2476,7 @@ impl App {
                 });
             }
 
-            let mut ghost_recipes: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut ghost_recipes: BTreeSet<(ArtifactKind, String, String)> = BTreeSet::new();
             let mut uninstalling_recipes: HashSet<String> = HashSet::new();
             for op in &self.plan.ops {
                 if let SyncOp::RunHookRecipe {
@@ -2491,17 +2491,16 @@ impl App {
                     if !configured_ids.contains(hook_id)
                         && !configured_recipe_ids.contains(recipe_id)
                     {
-                        ghost_recipes.insert((hook_id.clone(), recipe_id.clone()));
+                        ghost_recipes.insert((*artifact_kind, hook_id.clone(), recipe_id.clone()));
                     }
-                    let _ = artifact_kind;
                 }
             }
-            for (hid, rid) in ghost_recipes {
+            for (artifact_kind, hid, rid) in ghost_recipes {
                 items.push(HookListItem::Configured {
                     row: Box::new(HookStatusRow {
                         hook_id: hid,
                         kind: HookKind::Recipe,
-                        artifact_kind: ArtifactKind::Recipe,
+                        artifact_kind,
                         recipe_id: Some(rid),
                         binary: None,
                         binary_found: false,

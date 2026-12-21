@@ -773,7 +773,7 @@ enum HookCommands {
         #[arg(long)]
         json: bool,
     },
-    /// List available external hook recipes and their binary/health status
+    /// Alias for `skm recipes available`
     Recipes {
         /// Check status with each recipe's project-scope command in the current workspace
         /// (default: global scope)
@@ -783,7 +783,7 @@ enum HookCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Enable an external tool hook recipe (e.g. rtk)
+    /// Enable a legacy external tool hook recipe (e.g. rtk); prefer `skm recipes enable`
     #[command(alias = "add-recipe")]
     Enable {
         /// Recipe ID (e.g. rtk)
@@ -1368,7 +1368,7 @@ enum Commands {
         #[command(subcommand)]
         action: PresetCommands,
     },
-    /// Manage external hook recipes and declarative native command hooks
+    /// Manage declarative native command hooks and legacy hook recipes (prefer `skm recipes`)
     Hooks {
         #[command(subcommand)]
         action: HookCommands,
@@ -3337,7 +3337,7 @@ fn run_sync_command(
                     }
                     let spec = HookSpec {
                         kind: Some(HookKind::Recipe),
-                        recipe: Some(recipe),
+                        recipe: Some(recipe.clone()),
                         agents: Some(AgentSelection::All),
                         ..Default::default()
                     };
@@ -3345,6 +3345,9 @@ fn run_sync_command(
                     println!(
                         "Enabled hook recipe '{hook_id}' in {}",
                         scope_desc(scope, ws)
+                    );
+                    eprintln!(
+                        "Note: wrote legacy [hooks.{hook_id}] kind = \"recipe\"; prefer `skm recipes enable {recipe}` to write a first-class [recipes.<id>] entry."
                     );
                     if !no_sync {
                         let report = engine.sync(scope, ws, &SyncOptions::default())?;
@@ -5751,7 +5754,7 @@ fn confirm_new_recipe_installs(
             category: None,
             provides: Vec::new(),
             dry_run_output: None,
-            undo_note: "Note: this external program edits agent config directly. Removing the hook later (or pressing `u` in TUI Instant mode) runs the recipe's uninstall command, which may not revert manual edits.".to_string(),
+            undo_note: "Note: this external program edits agent config directly. Removing the recipe later (or pressing `u` in TUI Instant mode) runs its uninstall command, which may not revert manual edits.".to_string(),
         };
         if !yes
             && let Ok(rich) = engine.preview_recipe_action(
