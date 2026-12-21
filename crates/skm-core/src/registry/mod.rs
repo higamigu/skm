@@ -159,6 +159,15 @@ pub enum RegistryProviderKind {
     Static,
 }
 
+/// Returns whether the public community index is effectively active: enabled and at
+/// least one enabled community registry source exists.
+pub fn public_index_effective(registries: &RegistriesConfig) -> bool {
+    registries.enable_public
+        && registries.sources.iter().any(|source| {
+            source.enabled && classify_provider_kind(source) == RegistryProviderKind::Community
+        })
+}
+
 pub fn classify_provider_kind(source: &RegistrySourceConfig) -> RegistryProviderKind {
     match source.provider.trim().to_ascii_lowercase().as_str() {
         "skills_sh" | "community" | "community_index" => RegistryProviderKind::Community,

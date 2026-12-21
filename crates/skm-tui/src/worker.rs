@@ -428,7 +428,7 @@ pub enum Event {
     PublicIndexSet {
         request_id: u64,
         enabled: bool,
-        result: Result<(), String>,
+        result: Result<bool, String>,
     },
     RegistrySkillPreviewed {
         request_id: u64,
@@ -948,6 +948,11 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let inspected = engine
                     .inspect_skill(scope, workspace_root.as_deref(), &skill_id)
                     .map_err(|e| e.to_string())?;
+                if inspected.is_store_copy {
+                    return Err(format!(
+                        "skill '{skill_id}' lives in skm's shared content cache; run `skm fork {skill_id}` and edit the local copy instead"
+                    ));
+                }
                 let dir = inspected.materialized_dir.ok_or_else(|| {
                     format!(
                         "skill '{skill_id}' is not materialized on disk yet — run `skm sync` first"
@@ -986,7 +991,10 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             let result = run_blocking(move || {
                 let mut config = GlobalConfig::load(&paths).map_err(|e| e.to_string())?;
                 config.registries.enable_public = enabled;
-                config.save(&paths).map_err(|e| e.to_string())
+                config.save(&paths).map_err(|e| e.to_string())?;
+                Ok(skm_core::registry::public_index_effective(
+                    &config.registries,
+                ))
             })
             .await;
             vec![Event::PublicIndexSet {
