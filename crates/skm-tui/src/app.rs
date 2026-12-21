@@ -1053,9 +1053,9 @@ impl App {
         });
     }
 
-    fn request_apply_updates_for_scope(&mut self, scope: LedgerScope) {
+    fn request_apply_updates_for_scope(&mut self, scope: LedgerScope) -> bool {
         if self.updating || self.applying {
-            return;
+            return false;
         }
         let id = self.next_id();
         self.apply_updates_request = Some(id);
@@ -1065,6 +1065,7 @@ impl App {
             scope,
             workspace_root: self.workspace_root.clone(),
         });
+        true
     }
 
     fn request_init_preview(&mut self) {
@@ -1179,8 +1180,9 @@ impl App {
         if self.updates_checked && !self.update_available.is_empty() {
             self.request_preview_updates();
         } else if self.updates_checked && !self.update_available_subagents.is_empty() {
-            self.toast_info("Applying subagent updates…");
-            self.request_apply_updates_for_scope(self.scope);
+            if self.request_apply_updates_for_scope(self.scope) {
+                self.toast_info("Applying subagent updates…");
+            }
         } else {
             self.request_check_updates();
         }
@@ -1600,8 +1602,9 @@ impl App {
                         self.updates_last_checked = Some(Instant::now());
                         self.update_check_error = None;
                         if had_subagents {
-                            self.toast_info("Applying subagent updates…");
-                            self.request_apply_updates_for_scope(scope);
+                            if self.request_apply_updates_for_scope(scope) {
+                                self.toast_info("Applying subagent updates…");
+                            }
                         } else {
                             self.update_available_subagents.clear();
                             self.toast_info("All Git-sourced skills are already up to date");
@@ -4535,7 +4538,9 @@ impl App {
         let Some(pending) = self.pending_update_review.take() else {
             return;
         };
-        self.request_apply_updates_for_scope(pending.scope);
+        if !self.request_apply_updates_for_scope(pending.scope) {
+            self.toast_error("An update or apply is already in progress");
+        }
     }
 
     fn cancel_pending_update_review(&mut self) {
@@ -7149,6 +7154,61 @@ mod tests {
             vec!["Installs", "Removals", "Conflicts", "Git Exclude"]
         );
         assert_eq!(ordered_plan_ops(&plan), vec![2, 0, 3, 1]);
+    }
+
+    #[test]
+    fn updates_previewed_empty_with_pending_subagents_queues_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(&tmp);
+        app.updates_checked = true;
+        app.checking_updates = true;
+        app.preview_updates_request = Some(7);
+        app.update_available.insert("skill-a".into());
+        app.update_available_subagents.insert("reviewer".into());
+        app.handle_event(Event::UpdatesPreviewed {
+            request_id: 7,
+            scope: LedgerScope::Global,
+            result: Ok(Vec::new()),
+        });
+        assert!(app.update_available.is_empty());
+        assert!(
+            app.update_available_subagents.contains("reviewer"),
+            "pending subagent updates must survive until ApplyUpdates finishes"
+        );
+        assert!(app.updating);
+        let toast = app.toast.as_ref().map(|t| t.message.as_str()).unwrap_or("");
+        assert!(toast.contains("Applying subagent updates"), "{toast}");
+        assert!(app.take_commands().iter().any(|cmd| matches!(
+            cmd,
+            Command::ApplyUpdates { scope, .. } if *scope == LedgerScope::Global
+        )));
+    }
+
+    #[test]
+    fn updates_checked_subagent_only_toast_promises_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(&tmp);
+        app.updates_request = Some(3);
+        app.checking_updates = true;
+        app.handle_event(Event::UpdatesChecked {
+            request_id: 3,
+            result: Ok(vec![skm_core::engine::UpdateCheckItem {
+                skill_id: "reviewer".into(),
+                kind: ArtifactKind::Subagent,
+                current_commit: Some("1111111".into()),
+                latest_commit: "2222222".into(),
+                has_update: true,
+                pinned: false,
+            }]),
+        });
+        assert!(app.update_available.is_empty());
+        assert!(app.update_available_subagents.contains("reviewer"));
+        let toast = app.toast.as_ref().map(|t| t.message.as_str()).unwrap_or("");
+        assert!(
+            toast.contains("subagent(s) have upstream updates")
+                && toast.contains("press U again to apply"),
+            "{toast}"
+        );
     }
 
     fn test_app(tmp: &tempfile::TempDir) -> App {
