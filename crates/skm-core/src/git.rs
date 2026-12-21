@@ -3537,16 +3537,33 @@ fatal: unable to access 'https://u:tok@host/r.git/': boom\r\n";
         )
         .unwrap();
 
-        let previous_token = std::env::var("GITHUB_TOKEN").ok();
+        let global_config = tmp.path().join("gitconfig-isolated");
+        std::fs::write(&global_config, "").unwrap();
+        let global_config_str = global_config.to_string_lossy().into_owned();
+        let env_vars = [
+            "GITHUB_TOKEN",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+        ];
+        let previous_env: Vec<(&str, Option<String>)> = env_vars
+            .iter()
+            .map(|name| (*name, std::env::var(name).ok()))
+            .collect();
         // SAFETY: test-only env mutation; restored before returning.
         unsafe {
             std::env::set_var("GITHUB_TOKEN", "secret-lazy-token");
+            std::env::set_var("GIT_CONFIG_GLOBAL", &global_config_str);
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            std::env::remove_var("GIT_CONFIG_COUNT");
         }
         let result = GitClient::new(cache_root).show_file(github_url, &commit, "hello.txt");
         unsafe {
-            match previous_token {
-                Some(value) => std::env::set_var("GITHUB_TOKEN", value),
-                None => std::env::remove_var("GITHUB_TOKEN"),
+            for (name, value) in previous_env {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
 
