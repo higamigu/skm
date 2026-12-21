@@ -7763,7 +7763,11 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
         .expect("recipe ledger entry");
     assert_eq!(entry["artifact_kind"], "recipe", "{entry}");
 
-    let list = env.skm(ws.path(), &["recipes", "list", "--json"]);
+    let list = env.skm_with_env(
+        ws.path(),
+        &["recipes", "list", "--json"],
+        &[("PATH", &path_env)],
+    );
     assert!(list.status.success());
     let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     let row = rows
@@ -8061,7 +8065,11 @@ agents = ["claude"]
         .expect("recipe ledger entry");
     assert_eq!(entry["artifact_kind"], "recipe", "{entry}");
 
-    let list = env.skm(ws.path(), &["recipes", "list", "--json"]);
+    let list = env.skm_with_env(
+        ws.path(),
+        &["recipes", "list", "--json"],
+        &[("PATH", &path_env)],
+    );
     assert!(list.status.success());
     let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     let row = rows
