@@ -2310,6 +2310,69 @@ allow_missing_binary = true
     assert!(!env.cache_dir.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn uninstall_does_not_delete_real_directory_replacing_managed_symlink() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let skill_dir = ws.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "local_exclude"
+[skills.demo]
+path = "./demo"
+link_mode = "direct"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    let sync = env.skm(ws.path(), &["sync"]);
+    assert!(
+        sync.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let target = ws.path().join(".claude/skills/demo");
+    assert!(
+        std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "expected a managed symlink at {}",
+        target.display()
+    );
+    // User replaces the symlink with their own real directory.
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("user.txt"), "keep me").unwrap();
+
+    let out = env.skm(ws.path(), &["uninstall", "--yes"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(target.join("user.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(env.data_dir.exists(), "failed entries should keep data dir");
+}
+
 #[test]
 fn uninstall_keep_files_clears_ledger_but_preserves_skm_dirs() {
     let env = TestEnv::new();
