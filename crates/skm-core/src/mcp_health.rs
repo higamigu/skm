@@ -254,6 +254,7 @@ pub fn check_mcp_server_health(
 
 /// Like [`check_mcp_server_health`], resolving relative stdio commands and running them in
 /// `working_dir` (the workspace root for project scope).
+#[doc(hidden)]
 pub fn check_mcp_server_health_in(
     mcp_id: &str,
     spec: &McpServerSpec,
