@@ -1830,7 +1830,9 @@ async fn run_add_command(
             false,
             &[],
         )? {
-            println!("Cancelled.");
+            println!(
+                "Manifest updated, but sync was cancelled before running pending recipe installs. Run `skm sync --yes` when ready."
+            );
             return Ok(0);
         }
         let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
@@ -2614,7 +2616,7 @@ fn run_sync_command(
                 },
                 conflict_resolutions: Default::default(),
                 trust_recipes,
-                approved_recipe_hooks: Default::default(),
+                approved_recipe_installs: Default::default(),
             };
 
             let mut reports = Vec::new();
@@ -3079,7 +3081,9 @@ fn run_sync_command(
                             false,
                             &[],
                         )? {
-                            println!("Cancelled.");
+                            println!(
+                                "Manifest updated, but sync was cancelled before running pending recipe installs. Run `skm sync --yes` when ready."
+                            );
                             return Ok(0);
                         }
                         let report = engine.sync(scope, ws, &sync_opts)?;
@@ -3468,6 +3472,7 @@ fn run_sync_command(
                     );
                     if !no_sync {
                         let mut sync_opts = SyncOptions::default();
+                        let preapproved = [(hook_id.clone(), recipe.clone())];
                         if !confirm_new_recipe_installs(
                             &engine,
                             scope,
@@ -3476,7 +3481,7 @@ fn run_sync_command(
                             interactive,
                             yes,
                             false,
-                            std::slice::from_ref(&hook_id),
+                            &preapproved,
                         )? {
                             println!("Cancelled.");
                             return Ok(0);
@@ -3555,7 +3560,9 @@ fn run_sync_command(
                             false,
                             &[],
                         )? {
-                            println!("Cancelled.");
+                            println!(
+                                "Manifest updated, but sync was cancelled before running pending recipe installs. Run `skm sync --yes` when ready."
+                            );
                             return Ok(0);
                         }
                         let report = engine.sync(scope, ws, &sync_opts)?;
@@ -3742,7 +3749,7 @@ fn run_sync_command(
                         }
                     }
                     let spec = RecipeSpec {
-                        recipe: Some(recipe),
+                        recipe: Some(recipe.clone()),
                         ..Default::default()
                     };
                     let migrated_paths = engine.add_recipe(scope, ws, &recipe_id, &spec, local)?;
@@ -3783,6 +3790,7 @@ fn run_sync_command(
                     }
                     if !no_sync {
                         let mut sync_opts = SyncOptions::default();
+                        let preapproved = [(recipe_id.clone(), recipe.clone())];
                         if !confirm_new_recipe_installs(
                             &engine,
                             scope,
@@ -3791,7 +3799,7 @@ fn run_sync_command(
                             interactive,
                             yes,
                             false,
-                            std::slice::from_ref(&recipe_id),
+                            &preapproved,
                         )? {
                             println!("Cancelled.");
                             return Ok(0);
@@ -5916,13 +5924,15 @@ fn confirm_new_recipe_installs(
     interactive: bool,
     yes: bool,
     json: bool,
-    preapproved_hook_ids: &[String],
+    preapproved_installs: &[(String, String)],
 ) -> Result<bool> {
-    opts.approved_recipe_hooks.clear();
-    opts.approved_recipe_hooks
-        .extend(preapproved_hook_ids.iter().cloned());
+    opts.approved_recipe_installs.clear();
+    opts.approved_recipe_installs
+        .extend(preapproved_installs.iter().cloned());
     let mut plan_opts = opts.clone();
     plan_opts.dry_run = true;
+    // The real sync will fetch again if needed; avoid a duplicate network round-trip here.
+    plan_opts.force_fetch = false;
     let plan_report = engine.sync(scope, workspace_root, &plan_opts)?;
     let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
     let mut pending_hooks = Vec::new();
@@ -5943,7 +5953,14 @@ fn confirm_new_recipe_installs(
         else {
             continue;
         };
-        if command.is_empty() || opts.approved_recipe_hooks.contains(hook_id) {
+        if command.is_empty()
+            || opts
+                .approved_recipe_installs
+                .iter()
+                .any(|(approved_hook, approved_recipe)| {
+                    approved_hook == hook_id && approved_recipe == recipe_id
+                })
+        {
             continue;
         }
         let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
@@ -5966,7 +5983,7 @@ fn confirm_new_recipe_installs(
         ) {
             continue;
         }
-        pending_hooks.push(hook_id.clone());
+        pending_hooks.push((hook_id.clone(), recipe_id.clone()));
         let mut preview = skm_core::engine::RecipeActionPreview {
             recipe_id: recipe_id.clone(),
             display_name: recipe_id.clone(),
@@ -6003,7 +6020,7 @@ fn confirm_new_recipe_installs(
         return Ok(true);
     }
     if yes {
-        opts.approved_recipe_hooks.extend(pending_hooks);
+        opts.approved_recipe_installs.extend(pending_hooks);
         return Ok(true);
     }
     let ansi = Ansi::stderr();
@@ -6013,7 +6030,7 @@ fn confirm_new_recipe_installs(
     }
     if !interactive || json {
         return Err(SkmError::InvalidArgument(format!(
-            "confirmation required before sync runs {} newly configured or changed recipe install(s); review the preview above and re-run with `--yes` to allow them",
+            "confirmation required before sync runs {} newly configured or changed recipe install(s); review the preview above and re-run with `--yes` to allow them (if an earlier command already wrote your manifest, run `skm sync --yes` to apply it)",
             previews.len()
         )));
     }
@@ -6023,7 +6040,7 @@ fn confirm_new_recipe_installs(
     std::io::stdin().read_line(&mut line)?;
     let answer = line.trim().to_ascii_lowercase();
     if answer == "y" || answer == "yes" {
-        opts.approved_recipe_hooks.extend(pending_hooks);
+        opts.approved_recipe_installs.extend(pending_hooks);
         Ok(true)
     } else {
         Ok(false)

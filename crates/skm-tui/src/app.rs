@@ -545,9 +545,10 @@ pub struct App {
     pub pending_install: Option<PendingInstall>,
     pub pending_update_review: Option<PendingUpdateReview>,
     pub pending_recipe_action: Option<PendingRecipeAction>,
-    /// Recipe hook IDs explicitly confirmed in the RecipeConfirm modal and awaiting the
-    /// matching sync apply. Passed through to `SyncOptions::approved_recipe_hooks`.
-    confirmed_recipe_hooks: BTreeSet<String>,
+    /// `(hook_id, recipe_id)` pairs explicitly confirmed in the RecipeConfirm modal and
+    /// awaiting the matching sync apply. Core sync only accepts a pair when the fresh plan
+    /// still contains that exact recipe install op.
+    confirmed_recipe_installs: BTreeSet<(String, String)>,
     pub mcp_add: Option<McpAddForm>,
     pub hook_add: Option<HookAddForm>,
     pub init_preview: Option<InitProjectPreview>,
@@ -676,7 +677,7 @@ impl App {
             pending_install: None,
             pending_update_review: None,
             pending_recipe_action: None,
-            confirmed_recipe_hooks: BTreeSet::new(),
+            confirmed_recipe_installs: BTreeSet::new(),
             mcp_add: None,
             hook_add: None,
             init_preview: None,
@@ -846,7 +847,7 @@ impl App {
             scope: self.scope,
             workspace_root: self.workspace_root.clone(),
             resolutions,
-            approved_recipe_hooks: std::mem::take(&mut self.confirmed_recipe_hooks),
+            approved_recipe_installs: std::mem::take(&mut self.confirmed_recipe_installs),
         });
     }
 
@@ -1281,6 +1282,7 @@ impl App {
 
     pub fn apply_refresh(&mut self, payload: RefreshPayload) {
         if self.scope != payload.scope {
+            self.confirmed_recipe_installs.clear();
             self.details.clear();
             self.mcp_details.clear();
             self.hook_details.clear();
@@ -1608,6 +1610,7 @@ impl App {
                         self.init_preview = None;
                         self.init_preview_error = None;
                         self.workspace_root = Some(outcome.workspace_root);
+                        self.confirmed_recipe_installs.clear();
                         self.apply_refresh(outcome.refresh);
                         self.tab = Tab::Matrix;
                         if outcome.adopted.is_empty() {
@@ -3044,6 +3047,7 @@ impl App {
             self.toast_info("Nothing to undo in current scope");
             return;
         };
+        self.confirmed_recipe_installs.clear();
         let entry = self.undo_stack.remove(pos);
         let _lock = match self.manifest_lock(&entry.path) {
             Ok(lock) => lock,
@@ -3219,6 +3223,7 @@ impl App {
             LedgerScope::Global => LedgerScope::Project,
             LedgerScope::Project => LedgerScope::Global,
         };
+        self.confirmed_recipe_installs.clear();
         self.selected_skill = 0;
         self.selected_agent = 0;
         self.selected_mcp = 0;
@@ -4094,7 +4099,8 @@ impl App {
         }
         match pending.action {
             RecipeAction::Install => {
-                self.confirmed_recipe_hooks.insert(pending.hook_id.clone());
+                self.confirmed_recipe_installs
+                    .insert((pending.hook_id.clone(), pending.recipe_id.clone()));
                 let mut migrated_paths = Vec::new();
                 let res = if pending.use_recipes_section {
                     let spec = RecipeSpec {

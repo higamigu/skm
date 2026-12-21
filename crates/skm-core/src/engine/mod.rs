@@ -73,9 +73,10 @@ pub struct SyncOptions {
     /// Allow running inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`) that are
     /// defined in the committed project `skm.toml`. Commands from team presets are never run.
     pub trust_recipes: bool,
-    /// Hook IDs explicitly approved to run their external install command during this sync
-    /// invocation. Without recorded ledger consent, any other recipe install fails closed.
-    pub approved_recipe_hooks: BTreeSet<String>,
+    /// `(hook_id, recipe_id)` pairs explicitly approved to run their external install command
+    /// during this sync invocation. Without recorded ledger consent, any other recipe install
+    /// fails closed.
+    pub approved_recipe_installs: BTreeSet<(String, String)>,
 }
 
 /// True when the ledger already records consent for this exact recipe install command/binary.
@@ -1798,6 +1799,8 @@ impl Engine {
             ops: ops.clone(),
         };
 
+        // Note: skill materialization/fetch runs before planning, but this fail-closed gate
+        // still runs before applying ops, running any recipe command, or saving the lockfile.
         if !opts.dry_run {
             let mut unconfirmed = Vec::new();
             for op in &plan.ops {
@@ -1817,7 +1820,13 @@ impl Engine {
                 };
                 // Re-keying an existing recipe entry without running an external command does
                 // not need fresh consent.
-                if command.is_empty() || opts.approved_recipe_hooks.contains(hook_id) {
+                if command.is_empty()
+                    || opts.approved_recipe_installs.iter().any(
+                        |(approved_hook, approved_recipe)| {
+                            approved_hook == hook_id && approved_recipe == recipe_id
+                        },
+                    )
+                {
                     continue;
                 }
                 let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
@@ -10389,7 +10398,10 @@ status_cmd = ["{tool_str}", "status"]
                 LedgerScope::Project,
                 Some(&ws),
                 &SyncOptions {
-                    approved_recipe_hooks: BTreeSet::from(["fake-tool".to_string()]),
+                    approved_recipe_installs: BTreeSet::from([(
+                        "fake-tool".to_string(),
+                        "fake-tool".to_string(),
+                    )]),
                     ..Default::default()
                 },
             )
@@ -10512,7 +10524,10 @@ status_cmd = ["{tool_str}", "status"]
                 Some(&ws),
                 &SyncOptions {
                     trust_recipes: true,
-                    approved_recipe_hooks: BTreeSet::from(["inline".to_string()]),
+                    approved_recipe_installs: BTreeSet::from([(
+                        "inline".to_string(),
+                        "inline".to_string(),
+                    )]),
                     ..Default::default()
                 },
             )
@@ -10562,7 +10577,10 @@ status_cmd = ["{tool_str}", "status"]
                     LedgerScope::Project,
                     Some(&ws),
                     &SyncOptions {
-                        approved_recipe_hooks: BTreeSet::from(["failing-tool".to_string()]),
+                        approved_recipe_installs: BTreeSet::from([(
+                            "failing-tool".to_string(),
+                            "failing-tool".to_string(),
+                        )]),
                         ..Default::default()
                     },
                 )
@@ -12412,7 +12430,10 @@ agents = ["claude"]
                 Some(&ws),
                 &SyncOptions {
                     trust_recipes: true,
-                    approved_recipe_hooks: BTreeSet::from(["mine".to_string()]),
+                    approved_recipe_installs: BTreeSet::from([(
+                        "mine".to_string(),
+                        "mine".to_string(),
+                    )]),
                     ..Default::default()
                 },
             )
@@ -12453,7 +12474,10 @@ agents = ["claude"]
                 Some(&ws),
                 &SyncOptions {
                     trust_recipes: true,
-                    approved_recipe_hooks: BTreeSet::from(["global-mine".to_string()]),
+                    approved_recipe_installs: BTreeSet::from([(
+                        "global-mine".to_string(),
+                        "global-mine".to_string(),
+                    )]),
                     ..Default::default()
                 },
             )
@@ -12512,7 +12536,10 @@ agents = ["claude"]
                 LedgerScope::Project,
                 Some(&ws),
                 &SyncOptions {
-                    approved_recipe_hooks: BTreeSet::from(["blocked-tool".to_string()]),
+                    approved_recipe_installs: BTreeSet::from([(
+                        "blocked-tool".to_string(),
+                        "blocked-tool".to_string(),
+                    )]),
                     ..Default::default()
                 },
             )
