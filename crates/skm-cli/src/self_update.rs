@@ -1,0 +1,403 @@
+use skm_core::error::{Result, SkmError};
+use std::cmp::Ordering;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+fn repo() -> String {
+    std::env::var("SKM_REPO")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "higamigu/skm".to_string())
+}
+
+fn github_base() -> String {
+    std::env::var("SKM_GITHUB_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://github.com".to_string())
+}
+
+fn api_base() -> String {
+    std::env::var("SKM_API_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://api.github.com".to_string())
+}
+
+fn target_triple() -> Result<&'static str> {
+    let arch = std::env::consts::ARCH;
+    #[cfg(target_os = "linux")]
+    {
+        match arch {
+            "x86_64" => Ok("x86_64-unknown-linux-gnu"),
+            "aarch64" => Ok("aarch64-unknown-linux-gnu"),
+            _ => Err(SkmError::InvalidArgument(format!(
+                "self-update does not support Linux architecture '{arch}'"
+            ))),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match arch {
+            "x86_64" => Ok("x86_64-apple-darwin"),
+            "aarch64" => Ok("aarch64-apple-darwin"),
+            _ => Err(SkmError::InvalidArgument(format!(
+                "self-update does not support macOS architecture '{arch}'"
+            ))),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match arch {
+            "x86_64" => Ok("x86_64-pc-windows-msvc"),
+            "aarch64" => Ok("aarch64-pc-windows-msvc"),
+            _ => Err(SkmError::InvalidArgument(format!(
+                "self-update does not support Windows architecture '{arch}'"
+            ))),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = arch;
+        Err(SkmError::InvalidArgument(
+            "self-update is not supported on this operating system".into(),
+        ))
+    }
+}
+
+fn asset_name(version: &str, triple: &str) -> String {
+    let ext = if triple.contains("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("skm-{version}-{triple}.{ext}")
+}
+
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    fn parts(v: &str) -> Vec<u64> {
+        v.trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let (a, b) = (parts(a), parts(b));
+    for i in 0..a.len().max(b.len()) {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    Ordering::Equal
+}
+
+async fn fetch_latest_version(client: &reqwest::Client, repo: &str) -> Result<String> {
+    let url = format!("{}/repos/{repo}/releases/latest", api_base());
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to check latest release: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "failed to check latest release: {} returned {}",
+            url,
+            resp.status()
+        )));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to read release response: {e}")))?;
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        SkmError::Other(anyhow::anyhow!(
+            "could not parse latest release response: {e}"
+        ))
+    })?;
+    let tag = value
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SkmError::Other(anyhow::anyhow!(
+                "latest release response did not include tag_name"
+            ))
+        })?;
+    Ok(tag.trim_start_matches('v').to_string())
+}
+
+async fn sha256_file(path: &Path) -> Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        for (bin, args) in [
+            ("sha256sum", vec![path.as_os_str()]),
+            (
+                "shasum",
+                vec![
+                    std::ffi::OsStr::new("-a"),
+                    std::ffi::OsStr::new("256"),
+                    path.as_os_str(),
+                ],
+            ),
+        ] {
+            if let Ok(out) = Command::new(bin).args(&args).output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(hash) = text.split_whitespace().next() {
+                    return Ok(Some(hash.to_ascii_lowercase()));
+                }
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(windows)]
+    {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let script = format!("(Get-FileHash -Algorithm SHA256 -LiteralPath '{escaped}').Hash");
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output();
+        match out {
+            Ok(out) if out.status.success() => {
+                let hash = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase();
+                Ok((!hash.is_empty()).then_some(hash))
+            }
+            _ => Ok(None),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            archive.to_string_lossy().replace('\'', "''"),
+            dest.to_string_lossy().replace('\'', "''")
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .status()
+            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to run Expand-Archive: {e}")))?;
+        if !status.success() {
+            return Err(SkmError::Other(anyhow::anyhow!(
+                "failed to extract {}",
+                archive.display()
+            )));
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let status = Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dest)
+            .status()
+            .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to run tar: {e}")))?;
+        if !status.success() {
+            return Err(SkmError::Other(anyhow::anyhow!(
+                "failed to extract {}",
+                archive.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn replace_binary(current: &Path, new_bin: &Path) -> Result<()> {
+    let file_name = current
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| SkmError::InvalidArgument("current executable has no file name".into()))?;
+    let staged = current.with_file_name(format!("{file_name}.new"));
+    std::fs::copy(new_bin, &staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&staged)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&staged, perms)?;
+    }
+    #[cfg(windows)]
+    {
+        let old = current.with_file_name(format!("{file_name}.old"));
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(current, &old)?;
+        if let Err(err) = std::fs::rename(&staged, current) {
+            let _ = std::fs::rename(&old, current);
+            let _ = std::fs::remove_file(&staged);
+            return Err(err.into());
+        }
+        let _ = std::fs::remove_file(&old);
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&staged, current)?;
+    }
+    Ok(())
+}
+
+pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32> {
+    let current = env!("CARGO_PKG_VERSION");
+    let repo = repo();
+    let client = reqwest::Client::builder()
+        .user_agent(format!("skm/{current}"))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to build HTTP client: {e}")))?;
+    let target_version = match version.as_ref() {
+        Some(v) => v.trim().trim_start_matches('v').to_string(),
+        None => fetch_latest_version(&client, &repo).await?,
+    };
+    if target_version.is_empty() {
+        return Err(SkmError::InvalidArgument(
+            "release version cannot be empty".into(),
+        ));
+    }
+    let cmp = compare_versions(&target_version, current);
+    if check {
+        println!("skm {current} (latest release: v{target_version})");
+        if cmp == Ordering::Greater {
+            println!("Update available: run `skm self-update`.");
+        } else {
+            println!("skm is up to date.");
+        }
+        return Ok(0);
+    }
+    if cmp == Ordering::Equal || (version.is_none() && cmp == Ordering::Less) {
+        println!("skm is already up to date (v{current}).");
+        return Ok(0);
+    }
+
+    let triple = target_triple()?;
+    let asset = asset_name(&target_version, triple);
+    let base_url = format!(
+        "{}/{repo}/releases/download/v{target_version}",
+        github_base()
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix("skm-self-update-")
+        .tempdir()?;
+    let archive = tmp.path().join(&asset);
+    println!("Downloading {asset} (v{target_version})...");
+    let resp = client
+        .get(format!("{base_url}/{asset}"))
+        .send()
+        .await
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to download {asset}: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "failed to download {asset}: HTTP {}",
+            resp.status()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to read {asset}: {e}")))?;
+    std::fs::write(&archive, &bytes)?;
+
+    if let Ok(sums_resp) = client.get(format!("{base_url}/SHA256SUMS")).send().await
+        && sums_resp.status().is_success()
+        && let Ok(sums_text) = sums_resp.text().await
+    {
+        let expected = sums_text.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == asset).then(|| hash.to_ascii_lowercase())
+        });
+        if let Some(expected) = expected {
+            if let Some(actual) = sha256_file(&archive).await? {
+                if actual != expected {
+                    return Err(SkmError::Other(anyhow::anyhow!(
+                        "checksum verification failed for {asset}"
+                    )));
+                }
+            } else {
+                eprintln!(
+                    "Warning: no SHA-256 tool found; skipping checksum verification for {asset}."
+                );
+            }
+        } else {
+            eprintln!("Warning: SHA256SUMS did not list {asset}; skipping checksum verification.");
+        }
+    } else {
+        eprintln!("Warning: SHA256SUMS not available; skipping checksum verification.");
+    }
+
+    extract_archive(&archive, tmp.path())?;
+    let binary_name = if cfg!(windows) { "skm.exe" } else { "skm" };
+    let new_bin = tmp.path().join(binary_name);
+    if !new_bin.is_file() {
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "downloaded archive did not contain {binary_name}"
+        )));
+    }
+    let current_exe = std::env::current_exe()?;
+    replace_binary(&current_exe, &new_bin)?;
+    println!(
+        "Updated skm {current} -> v{target_version} ({})",
+        current_exe.display()
+    );
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_versions_handles_padding_and_v_prefix() {
+        assert_eq!(compare_versions("v0.6.0", "0.5.0"), Ordering::Greater);
+        assert_eq!(compare_versions("0.5.0", "0.5"), Ordering::Equal);
+        assert_eq!(compare_versions("0.4.9", "0.5.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn asset_name_uses_platform_archive_extension() {
+        assert_eq!(
+            asset_name("0.6.0", "x86_64-unknown-linux-gnu"),
+            "skm-0.6.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            asset_name("0.6.0", "aarch64-pc-windows-msvc"),
+            "skm-0.6.0-aarch64-pc-windows-msvc.zip"
+        );
+    }
+
+    #[test]
+    fn replace_binary_swaps_in_new_binary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let current = tmp
+            .path()
+            .join(if cfg!(windows) { "skm.exe" } else { "skm" });
+        let new_bin = tmp
+            .path()
+            .join(if cfg!(windows) { "new.exe" } else { "new" });
+        std::fs::write(&current, b"old").unwrap();
+        std::fs::write(&new_bin, b"new").unwrap();
+        replace_binary(&current, &new_bin).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
+    }
+}
