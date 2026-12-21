@@ -2440,6 +2440,39 @@ subpath = "skills/remote-only"
 }
 
 #[test]
+fn pin_and_unpin_edit_manifest_skill_entries() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        r#"
+schema_version = 1
+[skills.remote]
+source = "github:acme/skills"
+subpath = "skills/remote"
+"#,
+    )
+    .unwrap();
+    let pin = env.skm(ws.path(), &["pin", "remote"]);
+    assert!(
+        pin.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pin.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("pinned = true"), "{manifest}");
+    let unpin = env.skm(ws.path(), &["unpin", "remote"]);
+    assert!(
+        unpin.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&unpin.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(!manifest.contains("pinned"), "{manifest}");
+}
+
+#[test]
 fn uninstall_dry_run_then_removes_managed_deployments_and_skm_files() {
     let env = TestEnv::new();
     env.write_config(

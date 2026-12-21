@@ -285,6 +285,7 @@ impl Diagnostic {
             "missing_ledger" => "Ownership ledger is missing",
             "corrupt_ledger" => "Ownership ledger could not be read",
             "tracked_deployment" => "Deployed skill folder is tracked by Git",
+            "store_blob_drift" => "Shared skill store copy was edited",
             _ => &self.code,
         }
     }
@@ -364,6 +365,9 @@ impl Diagnostic {
             ),
             "tracked_deployment" => Some(
                 "Run `git rm --cached -r <path>` and commit skm.toml/skm.lock (plus local skill sources) instead.",
+            ),
+            "store_blob_drift" => Some(
+                "Run `skm fork <id>` to keep local edits in a local skill, then `skm sync --force` to restore the shared store from the locked revision.",
             ),
             _ => None,
         }
@@ -1346,6 +1350,7 @@ impl Engine {
             })?;
 
             let force_this_skill = force_fetch
+                && entry.spec.pinned != Some(true)
                 && match update_filter {
                     None => true,
                     Some(filter) => {
@@ -2757,6 +2762,9 @@ impl Engine {
                 if skill_id != filter && entry.from_preset.as_deref() != Some(preset_filter) {
                     continue;
                 }
+            }
+            if entry.spec.pinned == Some(true) {
+                continue;
             }
             let Some(source) = entry.spec.source.as_deref() else {
                 continue;
@@ -4199,6 +4207,23 @@ impl Engine {
                             path: Some(entry.target_path.clone()),
                             fixed,
                         });
+            }
+
+            if let Some(blob) = &entry.store_path
+                && blob.is_dir()
+                && let Ok(actual) = hash_directory(blob)
+                && actual != entry.content_hash
+            {
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "store_blob_drift".into(),
+                    message: format!(
+                        "shared content cache copy for '{}' was edited; every project linked to this blob sees the change (run `skm fork {}` to keep edits, then `skm sync --force` to restore the store)",
+                        entry.artifact_id, entry.artifact_id
+                    ),
+                    path: Some(blob.clone()),
+                    fixed: false,
+                });
             }
 
             let skill_md = entry.target_path.join("SKILL.md");
