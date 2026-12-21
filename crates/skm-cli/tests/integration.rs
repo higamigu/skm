@@ -9211,3 +9211,194 @@ ignored = ["agy", "claude", "claude-desktop", "cline", "codex", "copilot", "gemi
             .any(|d| { d["code"] == "subagent_restriction_dropped" && d["fixed"] == false })
     );
 }
+
+#[test]
+fn subagents_registry_catalog_search_kind_add_and_mixed_bare_id() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let repos = TempDir::new().unwrap();
+    let work = repos.path().join("catalog-work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(work.join("skills/alpha")).unwrap();
+    std::fs::write(
+        work.join("skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("agents")).unwrap();
+    std::fs::write(
+        work.join("agents/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews changes\n---\n# Reviewer\nReview carefully.\n",
+    )
+    .unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "fixtures"]);
+    let bare = repos.path().join("catalog.git");
+    git(
+        repos.path(),
+        &["clone", "--bare", &toml_path(&work), &toml_path(&bare)],
+    );
+    let bare_arg = toml_path(&bare);
+    let catalog_path = repos.path().join("catalog.json");
+    std::fs::write(
+        &catalog_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "Test Catalog",
+            "skills": [
+                {
+                    "id": "org/catalog/alpha-skill",
+                    "name": "Alpha Skill",
+                    "description": "Legacy catalog skill without kind",
+                    "source": bare_arg,
+                    "subpath": "skills/alpha",
+                    "default_ref": "main"
+                },
+                {
+                    "id": "org/catalog/solo-subagent",
+                    "name": "Solo Subagent",
+                    "description": "Single subagent entry",
+                    "source": bare_arg,
+                    "subpath": "agents/reviewer.md",
+                    "default_ref": "main",
+                    "kind": "subagent"
+                },
+                {
+                    "id": "org/catalog/shared-skill",
+                    "name": "shared",
+                    "description": "Shared skill",
+                    "source": bare_arg,
+                    "subpath": "skills/alpha",
+                    "default_ref": "main"
+                },
+                {
+                    "id": "org/catalog/shared-subagent",
+                    "name": "shared",
+                    "description": "Shared subagent",
+                    "source": bare_arg,
+                    "subpath": "agents/reviewer.md",
+                    "default_ref": "main",
+                    "kind": "subagent"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.write_config(&format!(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+[registries]
+enable_public = false
+[[registries.sources]]
+id = "company"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+        toml_path(&catalog_path)
+    ));
+
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let out = env.skm(ws.path(), &["init", "--empty"]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Search shows KIND and distinguishes catalog subagents from legacy skills.
+    let out = env.skm(ws.path(), &["search", "--list"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing = String::from_utf8_lossy(&out.stdout);
+    assert!(listing.contains("KIND"), "{listing}");
+    assert!(listing.contains("subagent"), "{listing}");
+    assert!(listing.contains("skill"), "{listing}");
+    let out = env.skm(ws.path(), &["search", "solo-subagent", "--json"]);
+    assert!(out.status.success());
+    let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hits[0]["entry"]["kind"], "subagent");
+    let out = env.skm(ws.path(), &["search", "alpha-skill", "--json"]);
+    assert!(out.status.success());
+    let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hits[0]["entry"]["kind"], "skill");
+
+    // Explicit registry reference installs a subagent and syncs it.
+    let out = env.skm(
+        ws.path(),
+        &[
+            "subagents",
+            "add",
+            "registry:company/org/catalog/solo-subagent",
+            "--no-sync",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[subagents.solo-subagent]"), "{manifest}");
+    assert!(manifest.contains("registry = \"company\""), "{manifest}");
+    assert!(
+        manifest.contains("subpath = \"agents/reviewer.md\""),
+        "{manifest}"
+    );
+    let out = env.skm(ws.path(), &["sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deployed =
+        std::fs::read_to_string(ws.path().join(".claude/agents/solo-subagent.md")).unwrap();
+    assert!(deployed.contains("name: solo-subagent"), "{deployed}");
+    assert!(deployed.contains("# Reviewer"), "{deployed}");
+
+    // Bare ID matching both kinds asks which one for both commands.
+    let out = env.skm(ws.path(), &["subagents", "add", "shared"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Multiple registry entries match"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("shared-skill"), "{stderr}");
+    assert!(stderr.contains("shared-subagent"), "{stderr}");
+
+    let out = env.skm(ws.path(), &["add", "shared"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Multiple registry entries match"),
+        "{stderr}"
+    );
+
+    // A subagent entry is rejected by `skm add` with a clear hint.
+    let out = env.skm(ws.path(), &["add", "solo-subagent"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is a subagent, not a skill") && stderr.contains("skm subagents add"),
+        "{stderr}"
+    );
+}

@@ -356,8 +356,9 @@ skm subagents remove <id> [-g|--global] [-l|--local] [--force]
 
 ## TUI
 
-- New tab `7: Subagents` with the same Items × Agents grid, glyphs, filter,
-  `Space`/`a`/`d`, Instant/Staged modes and undo as the MCP and Hooks tabs.
+- New tab `7: Subagents` (the existing Recipes tab moved to `8`) with the same
+  Items × Agents grid, glyphs, filter, `Space`/`a`/`d`, Instant/Staged modes
+  and undo as the MCP and Hooks tabs. Unsupported agents show `—`.
 - The preview drawer shows the source body and, per focused agent, the
   rendered output and its notices.
 - Discover: pasting a source that contains subagents and no skills offers the
@@ -368,6 +369,13 @@ skm subagents remove <id> [-g|--global] [-l|--local] [--force]
 - Catalog entries gain `kind = "skill" | "subagent"` (default `skill`, so
   existing catalogs keep working). `subpath` points at the file for subagents.
   `skm search` shows the kind.
+- `skm subagents add registry:<provider>/<id>` and bare IDs resolve through
+  enabled catalogs, and a subagent entry is rejected by `skm add` (and vice
+  versa). A bare ID matching entries of both kinds asks which one to use.
+- The public community index response parser accepts an optional `kind`
+  field, but the current skills.sh API does not advertise one: community-index
+  entries default to skills, so subagent entries are private/static-catalog
+  only unless the index supplies `kind`.
 - `preset.toml` may contain `[subagents]`, merged like preset skills, with
   `from_preset` recorded in the lockfile.
 

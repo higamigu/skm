@@ -13,8 +13,29 @@ use std::time::Duration;
 
 pub const DEFAULT_COMMUNITY_CACHE_TTL_SECS: i64 = 3600;
 
+/// Artifact kind advertised by a registry catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryEntryKind {
+    #[default]
+    Skill,
+    Subagent,
+}
+
+impl RegistryEntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RegistryEntryKind::Skill => "skill",
+            RegistryEntryKind::Subagent => "subagent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryEntry {
+    /// Entry kind. Existing catalogs without `kind` are skills.
+    #[serde(default)]
+    pub kind: RegistryEntryKind,
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +71,10 @@ impl RegistryEntry {
     }
 
     /// Human marker for verified/official registry entries, when exposed.
+    pub fn is_subagent(&self) -> bool {
+        self.kind == RegistryEntryKind::Subagent
+    }
+
     pub fn trust_marker(&self) -> Option<&'static str> {
         if self.official == Some(true) {
             Some("official")
@@ -340,17 +365,40 @@ impl StaticCatalogProvider {
     }
 
     pub fn find_entry(&self, id_or_name: &str) -> Result<RegistryEntry> {
-        let entries = self.load_entries()?;
-        entries
-            .iter()
-            .find(|e| e.id == id_or_name)
-            .or_else(|| {
-                entries
-                    .iter()
-                    .find(|e| e.name.eq_ignore_ascii_case(id_or_name))
-            })
-            .cloned()
+        self.matching_entries(id_or_name)?
+            .into_iter()
+            .next()
             .ok_or_else(|| SkmError::UnknownSkill(id_or_name.to_string()))
+    }
+
+    /// Returns all entries matching `id_or_name` by exact ID, falling back to
+    /// case-insensitive display name, then the ID's leaf segment. Preserves catalog order.
+    pub fn matching_entries(&self, id_or_name: &str) -> Result<Vec<RegistryEntry>> {
+        let entries = self.load_entries()?;
+        let exact: Vec<RegistryEntry> = entries
+            .iter()
+            .filter(|e| e.id == id_or_name)
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+        let by_name: Vec<RegistryEntry> = entries
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(id_or_name))
+            .cloned()
+            .collect();
+        if !by_name.is_empty() {
+            return Ok(by_name);
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|e| {
+                e.id.rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(id_or_name))
+            })
+            .collect())
     }
 }
 
@@ -631,6 +679,8 @@ struct SkillsShSearchSkill {
     owner_verified: Option<bool>,
     #[serde(default)]
     official: Option<bool>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 impl SkillsShSearchSkill {
@@ -703,7 +753,18 @@ impl SkillsShSearchSkill {
             .as_deref()
             .map(collapse_whitespace)
             .filter(|s| !s.is_empty());
+        let kind = match self
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("subagent") | Some("subagents") => RegistryEntryKind::Subagent,
+            _ => RegistryEntryKind::Skill,
+        };
         Some(RegistryEntry {
+            kind,
             id,
             name,
             author,
@@ -1952,6 +2013,33 @@ impl RegistryManager {
         &self,
         raw: &str,
     ) -> Result<Option<RegistryResolveOutcome>> {
+        self.resolve_source_detailed_for(raw, None).await
+    }
+
+    fn registry_kind_mismatch_error(
+        entry: &RegistryEntry,
+        expected: RegistryEntryKind,
+    ) -> SkmError {
+        let hint = match expected {
+            RegistryEntryKind::Skill => "use `skm subagents add` for subagents",
+            RegistryEntryKind::Subagent => "use `skm add` for skills",
+        };
+        SkmError::InvalidArgument(format!(
+            "registry entry '{}' is a {}, not a {}; {hint}",
+            entry.id,
+            entry.kind.as_str(),
+            expected.as_str()
+        ))
+    }
+
+    /// Like [`RegistryManager::resolve_source_detailed`], optionally requiring entries of
+    /// `expected_kind`. A bare ID that matches entries of both kinds is reported as ambiguous so
+    /// callers can ask the user which one to use.
+    pub async fn resolve_source_detailed_for(
+        &self,
+        raw: &str,
+        expected_kind: Option<RegistryEntryKind>,
+    ) -> Result<Option<RegistryResolveOutcome>> {
         let Some(reference) = classify_source_reference(raw)? else {
             return Ok(None);
         };
@@ -1967,6 +2055,14 @@ impl RegistryManager {
                         skill_id,
                     })
                     .await?;
+                if let Some(expected) = expected_kind
+                    && resolved.entry.kind != expected
+                {
+                    return Err(Self::registry_kind_mismatch_error(
+                        &resolved.entry,
+                        expected,
+                    ));
+                }
                 if resolved.is_public
                     && let Some(source) =
                         self.registries.sources.iter().find(|s| s.id == provider_id)
@@ -1989,28 +2085,85 @@ impl RegistryManager {
                     }
                 }
                 let mut errors = Vec::new();
+                let mut skill_match: Option<ResolvedRegistrySkill> = None;
+                let mut subagent_match: Option<ResolvedRegistrySkill> = None;
                 for source in &self.registries.sources {
                     if !self.source_enabled(source) {
                         continue;
                     }
                     match classify_provider_kind(source) {
                         RegistryProviderKind::Static => {
-                            match self.resolve_in_source(source, &skill_id).await {
-                                Ok(Some(entry)) => {
-                                    return Ok(Some(RegistryResolveOutcome::Single(
-                                        ResolvedRegistrySkill {
-                                            provider_id: source.id.clone(),
-                                            entry,
-                                            is_public: false,
-                                            from_bare_id: true,
-                                        },
-                                    )));
+                            let provider = match materialize_static_catalog_with_client(
+                                &self.paths,
+                                source,
+                                &self.client,
+                            )
+                            .await
+                            {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    errors.push(format!("{}: {e}", source.id));
+                                    continue;
                                 }
-                                Ok(None) => {}
-                                Err(e) => errors.push(format!("{}: {e}", source.id)),
+                            };
+                            let entries = match provider.matching_entries(&skill_id) {
+                                Ok(entries) => entries,
+                                Err(e) => {
+                                    errors.push(format!("{}: {e}", source.id));
+                                    continue;
+                                }
+                            };
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            let has_skill =
+                                entries.iter().any(|e| e.kind == RegistryEntryKind::Skill);
+                            let has_subagent = entries
+                                .iter()
+                                .any(|e| e.kind == RegistryEntryKind::Subagent);
+                            if has_skill && has_subagent {
+                                let hits = entries
+                                    .into_iter()
+                                    .map(|entry| RegistrySearchHit {
+                                        provider_id: source.id.clone(),
+                                        entry,
+                                    })
+                                    .collect();
+                                return Ok(Some(RegistryResolveOutcome::Ambiguous {
+                                    query: skill_id,
+                                    matches: hits,
+                                }));
+                            }
+                            let (entry, slot) = if has_subagent {
+                                (
+                                    entries.into_iter().find(|e| e.is_subagent()),
+                                    &mut subagent_match,
+                                )
+                            } else {
+                                (
+                                    entries
+                                        .into_iter()
+                                        .find(|e| e.kind == RegistryEntryKind::Skill),
+                                    &mut skill_match,
+                                )
+                            };
+                            if let Some(entry) = entry
+                                && slot.is_none()
+                            {
+                                *slot = Some(ResolvedRegistrySkill {
+                                    provider_id: source.id.clone(),
+                                    entry,
+                                    is_public: false,
+                                    from_bare_id: true,
+                                });
                             }
                         }
                         RegistryProviderKind::Community => {
+                            // Preserve static-catalog priority: don't query the public index
+                            // once a configured static catalog matched.
+                            if skill_match.is_some() || subagent_match.is_some() {
+                                continue;
+                            }
                             let provider = self.community_provider(source);
                             match provider.resolve_best_matches(&skill_id).await {
                                 Ok(mut matches) if matches.len() > 1 => {
@@ -2040,18 +2193,76 @@ impl RegistryManager {
                                     provider
                                         .enrich_descriptions(std::slice::from_mut(&mut entry), 1)
                                         .await;
-                                    return Ok(Some(RegistryResolveOutcome::Single(
-                                        ResolvedRegistrySkill {
-                                            provider_id: source.id.clone(),
-                                            entry,
-                                            is_public: true,
-                                            from_bare_id: true,
-                                        },
-                                    )));
+                                    let resolved = ResolvedRegistrySkill {
+                                        provider_id: source.id.clone(),
+                                        entry,
+                                        is_public: true,
+                                        from_bare_id: true,
+                                    };
+                                    match resolved.entry.kind {
+                                        RegistryEntryKind::Skill => {
+                                            if skill_match.is_none() {
+                                                skill_match = Some(resolved);
+                                            }
+                                        }
+                                        RegistryEntryKind::Subagent => {
+                                            if subagent_match.is_none() {
+                                                subagent_match = Some(resolved);
+                                            }
+                                        }
+                                    }
                                 }
                                 Ok(_) => {}
                                 Err(e) => errors.push(format!("{}: {e}", source.id)),
                             }
+                        }
+                    }
+                }
+
+                if let (Some(skill), Some(subagent)) = (&skill_match, &subagent_match) {
+                    return Ok(Some(RegistryResolveOutcome::Ambiguous {
+                        query: skill_id,
+                        matches: vec![
+                            RegistrySearchHit {
+                                provider_id: skill.provider_id.clone(),
+                                entry: skill.entry.clone(),
+                            },
+                            RegistrySearchHit {
+                                provider_id: subagent.provider_id.clone(),
+                                entry: subagent.entry.clone(),
+                            },
+                        ],
+                    }));
+                }
+
+                match expected_kind {
+                    Some(expected) => match expected {
+                        RegistryEntryKind::Skill => {
+                            if let Some(resolved) = skill_match {
+                                return Ok(Some(RegistryResolveOutcome::Single(resolved)));
+                            }
+                            if let Some(resolved) = subagent_match {
+                                return Err(Self::registry_kind_mismatch_error(
+                                    &resolved.entry,
+                                    expected,
+                                ));
+                            }
+                        }
+                        RegistryEntryKind::Subagent => {
+                            if let Some(resolved) = subagent_match {
+                                return Ok(Some(RegistryResolveOutcome::Single(resolved)));
+                            }
+                            if let Some(resolved) = skill_match {
+                                return Err(Self::registry_kind_mismatch_error(
+                                    &resolved.entry,
+                                    expected,
+                                ));
+                            }
+                        }
+                    },
+                    None => {
+                        if let Some(resolved) = skill_match.or(subagent_match) {
+                            return Ok(Some(RegistryResolveOutcome::Single(resolved)));
                         }
                     }
                 }
@@ -2115,6 +2326,7 @@ mod tests {
 
     fn entry(id: &str, source_url: &str) -> RegistryEntry {
         RegistryEntry {
+            kind: Default::default(),
             id: id.into(),
             name: format!("{id} name"),
             author: None,
@@ -2267,6 +2479,138 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn catalog_without_kind_still_lists_skills() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.json");
+        std::fs::write(
+            &catalog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "Legacy Catalog",
+                "skills": [{
+                    "id": "legacy-skill",
+                    "name": "Legacy Skill",
+                    "description": "Old catalog entry",
+                    "source": "github:org/repo",
+                    "subpath": "skills/legacy"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "company",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let hits = mgr.search("legacy", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.kind, RegistryEntryKind::Skill);
+        let resolved = mgr
+            .resolve_source_detailed_for("legacy-skill", Some(RegistryEntryKind::Subagent))
+            .await
+            .unwrap_err();
+        assert!(
+            resolved.to_string().contains("is a skill, not a subagent"),
+            "{resolved}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_catalog_entries_resolve_by_kind_and_ask_on_mixed_bare_id() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.json");
+        write_catalog(
+            &catalog_path,
+            &[
+                RegistryEntry {
+                    kind: RegistryEntryKind::Skill,
+                    id: "acme/skill/shared".into(),
+                    name: "shared".into(),
+                    source: "github:org/skills".into(),
+                    subpath: Some("skills/shared".into()),
+                    ..entry("shared-skill", "github:org/skills")
+                },
+                RegistryEntry {
+                    kind: RegistryEntryKind::Subagent,
+                    id: "acme/subagent/shared".into(),
+                    name: "shared".into(),
+                    source: "github:org/agents".into(),
+                    subpath: Some("agents/shared.md".into()),
+                    ..entry("shared-subagent", "github:org/agents")
+                },
+                entry("solo-skill", "github:org/skills"),
+            ],
+        );
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "company",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let outcome = mgr
+            .resolve_source_detailed_for("shared", Some(RegistryEntryKind::Subagent))
+            .await
+            .unwrap()
+            .unwrap();
+        match outcome {
+            RegistryResolveOutcome::Ambiguous { matches, .. } => {
+                assert_eq!(matches.len(), 2);
+                assert!(matches.iter().any(|h| h.entry.is_subagent()));
+                assert!(
+                    matches
+                        .iter()
+                        .any(|h| h.entry.kind == RegistryEntryKind::Skill)
+                );
+            }
+            RegistryResolveOutcome::Single(_) => panic!("expected mixed-kind ambiguity"),
+        }
+
+        let explicit = mgr
+            .resolve_source_detailed_for(
+                "registry:company/acme/subagent/shared",
+                Some(RegistryEntryKind::Subagent),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        match explicit {
+            RegistryResolveOutcome::Single(resolved) => {
+                assert!(resolved.entry.is_subagent());
+                assert_eq!(resolved.entry.subpath.as_deref(), Some("agents/shared.md"));
+            }
+            RegistryResolveOutcome::Ambiguous { .. } => panic!("expected Single"),
+        }
+        let mismatch = mgr
+            .resolve_source_detailed_for(
+                "registry:company/acme/subagent/shared",
+                Some(RegistryEntryKind::Skill),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            mismatch.to_string().contains("is a subagent, not a skill"),
+            "{mismatch}"
+        );
+
+        let solo = mgr
+            .resolve_source_detailed_for("solo-skill", Some(RegistryEntryKind::Skill))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(solo, RegistryResolveOutcome::Single(_)));
     }
 
     #[tokio::test]
@@ -2971,6 +3315,7 @@ default_ref = "main"
         let picked = select_community_entry(
             vec![
                 RegistryEntry {
+                    kind: Default::default(),
                     id: "other/repo/different".into(),
                     name: "caveman".into(),
                     author: None,
@@ -3083,6 +3428,21 @@ default_ref = "main"
             parse_skills_sh_description("<html><body></body></html>"),
             None
         );
+    }
+
+    #[test]
+    fn community_search_response_carries_optional_kind() {
+        let entries = parse_community_search_response(
+            r#"{"skills":[
+                {"id":"acme/tools/reviewer","source":"acme/tools","skillId":"reviewer","name":"Reviewer","kind":"subagent"},
+                {"id":"acme/tools/pdf","source":"acme/tools","skillId":"pdf","name":"pdf"}
+            ]}"#,
+            "community",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, RegistryEntryKind::Subagent);
+        assert_eq!(entries[1].kind, RegistryEntryKind::Skill);
     }
 
     #[tokio::test]
