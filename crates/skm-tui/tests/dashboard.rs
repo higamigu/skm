@@ -4451,3 +4451,66 @@ enabled = false
         "locally disabled recipe should not be offered as available"
     );
 }
+
+#[tokio::test]
+async fn tui_undo_restores_target_and_sibling_after_recipe_migration() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let base = r#"
+schema_version = 1
+[hooks.rtk]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#;
+    let local = r#"
+schema_version = 1
+[hooks.rtk]
+agents = ["claude"]
+"#;
+    env.write_manifest(base);
+    std::fs::write(env.ws.join("skm.local.toml"), local).unwrap();
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    app.pending_recipe_action = Some(skm_tui::app::PendingRecipeAction {
+        scope: LedgerScope::Project,
+        manifest_path: env.ws.join("skm.toml"),
+        hook_id: "rtk".into(),
+        recipe_id: "rtk".into(),
+        display_name: "RTK".into(),
+        binary: "rtk".into(),
+        action: skm_core::engine::plan::RecipeAction::Install,
+        steps: Vec::new(),
+        touches: Vec::new(),
+        category: Some("hook".into()),
+        provides: vec!["hooks".into()],
+        dry_run_output: None,
+        is_instant: false,
+        remove_via_disable: false,
+        use_recipes_section: true,
+        scroll: 0,
+        max_scroll: std::cell::Cell::new(None),
+        page_height: std::cell::Cell::new(10),
+    });
+    app.modal = Some(ModalState::RecipeConfirm);
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    let migrated_base = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    let migrated_local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(migrated_base.contains("[recipes.rtk]"), "{migrated_base}");
+    assert!(migrated_local.contains("[recipes.rtk]"), "{migrated_local}");
+    assert!(!migrated_base.contains("[hooks.rtk]"), "{migrated_base}");
+    assert!(!migrated_local.contains("[hooks.rtk]"), "{migrated_local}");
+
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap(),
+        local
+    );
+}
