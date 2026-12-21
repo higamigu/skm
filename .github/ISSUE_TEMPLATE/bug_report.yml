@@ -1,0 +1,113 @@
+name: Bug report
+description: Something in skm doesn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please search [existing issues](https://github.com/higamigu/skm/issues) first.
+        **Remove tokens, secrets, and private paths** from anything you paste. For security issues, use [private vulnerability reporting](https://github.com/higamigu/skm/security/advisories/new) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, including any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands you ran, or the TUI steps you took.
+      placeholder: |
+        1. skm add owner/repo --skill foo
+        2. skm sync
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - TUI dashboard
+        - CLI
+        - Skills (add / sync / update / remove)
+        - Subagents
+        - MCP servers
+        - Hooks / recipes
+        - Registries / presets
+        - Doctor
+        - Install / self-update / uninstall
+        - Other
+  - type: dropdown
+    id: agents
+    attributes:
+      label: Affected agents
+      description: Which coding agents are involved, if any?
+      multiple: true
+      options:
+        - agy (Google Antigravity)
+        - claude (Claude Code)
+        - claude-desktop
+        - cline
+        - codex
+        - copilot
+        - cursor (legacy)
+        - gemini
+        - grok
+        - opencode
+        - pi
+        - roo
+        - windsurf
+        - zed
+        - Custom agent descriptor
+        - Not agent-specific
+  - type: input
+    id: version
+    attributes:
+      label: skm version
+      description: Output of `skm --version`.
+      placeholder: skm 0.7.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: install-method
+    attributes:
+      label: Install method
+      placeholder: install.sh, install.ps1, Homebrew, Scoop, Winget, built from source, ...
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`skm doctor` output"
+      description: Run `skm doctor` (add `--json` if useful) and paste the output.
+      render: text
+  - type: textarea
+    id: manifest
+    attributes:
+      label: Relevant manifest
+      description: The relevant part of `skm.toml`, `skm.local.toml`, or your agent config. Redact secrets.
+      render: toml
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Logs, screenshots, or anything else that might help.

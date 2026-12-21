@@ -1,0 +1,50 @@
+name: Feature request
+description: Suggest a new capability or an improvement to skm.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for the idea! Please search [existing issues](https://github.com/higamigu/skm/issues) first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what makes it hard today?
+      placeholder: When I ..., I have to ..., because ...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How should skm behave? Example commands, manifest keys, or TUI interactions help.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, or other approaches you thought about.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - TUI dashboard
+        - CLI
+        - Skills (add / sync / update / remove)
+        - Subagents
+        - MCP servers
+        - Hooks / recipes
+        - Registries / presets
+        - Doctor
+        - Install / self-update / uninstall
+        - Documentation
+        - Other
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd be willing to open a pull request for this.
