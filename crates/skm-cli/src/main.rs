@@ -2611,6 +2611,18 @@ fn run_sync_command(
                         for report in &reports {
                             print_mcp_section(report, false);
                         }
+                        if reports.iter().any(|r| r.scope == LedgerScope::Project)
+                            && !reports.iter().any(|r| r.scope == LedgerScope::Global)
+                            && global_has_mcp_entries(&engine)
+                        {
+                            let ansi = Ansi::stdout();
+                            println!(
+                                "{}",
+                                ansi.dim(
+                                    "Global MCP servers remain active in agents' own config; project entries shadow global ones on name collisions. Run `skm mcp list --scope all` to include global servers."
+                                )
+                            );
+                        }
                     }
                     Ok(0)
                 }
@@ -3015,6 +3027,18 @@ fn run_sync_command(
                         for report in &reports {
                             print_hooks_section(report, false);
                         }
+                        if reports.iter().any(|r| r.scope == LedgerScope::Project)
+                            && !reports.iter().any(|r| r.scope == LedgerScope::Global)
+                            && global_has_hook_entries(&engine)
+                        {
+                            let ansi = Ansi::stdout();
+                            println!(
+                                "{}",
+                                ansi.dim(
+                                    "Global hooks remain active in agents' own config; project entries shadow global ones on ID collisions. Run `skm hooks list --scope all` to include global hooks."
+                                )
+                            );
+                        }
                     }
                     Ok(0)
                 }
@@ -3334,6 +3358,8 @@ fn cmd_status(
     }
 
     let ansi = Ansi::stdout();
+    let project_only = reports.iter().any(|r| r.scope == LedgerScope::Project)
+        && !reports.iter().any(|r| r.scope == LedgerScope::Global);
     for report in &reports {
         let scope_label = match report.scope {
             LedgerScope::Global => "Global".to_string(),
@@ -3574,7 +3600,33 @@ fn cmd_status(
         }
         println!();
     }
+    if project_only && global_has_entries(engine) {
+        println!(
+            "{}",
+            ansi.dim(
+                "Note: project and global scopes are independent manifests. Global skills, MCP servers, and hooks remain active in agents' own config; project entries shadow global ones on ID collisions. Run `skm status --scope all` to include global entries."
+            )
+        );
+    }
     Ok(0)
+}
+
+fn global_has_entries(engine: &Engine) -> bool {
+    engine
+        .resolved_manifest_cached(LedgerScope::Global, None)
+        .is_ok_and(|m| !m.skills.is_empty() || !m.mcp.is_empty() || !m.hooks.is_empty())
+}
+
+fn global_has_mcp_entries(engine: &Engine) -> bool {
+    engine
+        .resolved_manifest_cached(LedgerScope::Global, None)
+        .is_ok_and(|m| !m.mcp.is_empty())
+}
+
+fn global_has_hook_entries(engine: &Engine) -> bool {
+    engine
+        .resolved_manifest_cached(LedgerScope::Global, None)
+        .is_ok_and(|m| !m.hooks.is_empty())
 }
 
 fn print_status_summary(report: &skm_core::engine::StatusReport, ansi: &Ansi) {

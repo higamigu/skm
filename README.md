@@ -328,6 +328,23 @@ Layout summary:
 * `<data>/store/blobs/<blake3-16>/`, `state.json`, `state.lock`
 * `<cache>/git/<url-blake3-16>/`, `registries/<provider-id>.json`
 
+### Scope semantics (Global vs. Project)
+
+* **Independent manifests:** Global (`<config>/skm.toml`) and Project (`./skm.toml`) are separate manifests. A project manifest never inherits or copies skills, MCP servers, hooks, or presets from the global manifest.
+* **Runtime visibility:** Agents still merge their own global config with project config at runtime, so global skills, MCP servers, and hooks remain active inside a project even when `skm status` (project scope) doesn't list them. Project entries shadow global ones on ID/name collisions where the agent supports that merge.
+* **Viewing both scopes:** In a project, `skm status`, `skm mcp list`, and `skm hooks list` default to project scope and print a hint when global entries remain active. Pass `--scope all` to show Global and Project sections together.
+* **Syncing:** `skm sync` in a project defaults to project scope and only manages project deployments; it leaves global deployments untouched. Use `skm sync --scope all` to manage both scopes.
+
+Compare links in `skm update --check` / `skm update` support GitHub Enterprise and self-hosted GitLab via `config.toml`:
+
+```toml
+[updates.compare_urls]
+"github.enterprise.example" = "github"          # /compare/<old>..<new>
+"gitlab.internal.example" = "gitlab"            # /-/compare/<old>...<new>
+"code.internal.example" = "https://code.internal.example/{repo}/diff/{old}...{new}"
+# Placeholders: {host}, {repo}, {old}, {new}
+```
+
 ## CLI reference
 
 | Command | Description |
@@ -399,7 +416,7 @@ Delete those directories (plus any project-local `skm.toml`, `skm.lock`, and `sk
 
 ## Glossary
 
-* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`). In a project folder without `skm.toml`, write commands warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` explicitly to skip the prompt/warning.
+* **Scope (Global vs. Project):** Where a manifest applies. **Global** scope (`-g`) syncs skills into your home directory for every project; **Project** scope uses the `skm.toml` in the current repository and syncs into that repository's agent folders (such as `.claude/skills`). The manifests are independent — project scope does not inherit global entries — but agents merge global + project config at runtime, with project entries shadowing global ones on collisions. Use `--scope all` to view or sync both scopes. In a project folder without `skm.toml`, write commands warn before falling back to Global (and offer to initialize a project in a TTY); pass `--global` explicitly to skip the prompt/warning.
 * **Preset:** A shareable bundle (`preset.toml` in a Git repo) declaring a curated set of skills, MCP servers, or hooks so a team can install and update the same setup together.
 * **Registry:** A searchable catalog of skills (such as the public community index on `skills.sh` or a private `catalog.json` / `catalog.toml`) so you can search and install by name instead of full Git URLs.
 * **Linked / Copy / Shared (`●` / `◐` / `⫘`):** How a skill is placed into an agent's directory. **Linked** (`●`) creates a symlink (or Windows directory junction) to `skm`'s central store. **Copy** (`◐`) writes a managed copy of the files (used in `vendored` projects or when symlinks aren't supported). **Shared** (`⫘`) means an agent automatically sees a skill placed in a shared project folder (like `.agents/skills`) by another agent.

@@ -47,6 +47,14 @@ Both the TUI and CLI are thin frontends over a single deterministic engine (`skm
 2. **Preview:** Render the `SyncPlan` in the TUI Diff/Apply modal or CLI `--dry-run` / `--json` output. Zero filesystem writes occur before this stage completes.
 3. **Apply:** Acquire the local state lock, execute approved operations transactionally where possible, atomically update the ownership ledger (`state.json`) and lockfile (`skm.lock`), and refresh project Git exclude blocks.
 
+* **Global config (`<config>/config.toml`):** `[tui]`, `[deploy]`, `[registries]`, `[agents.overrides]`, and `[updates.compare_urls]` (host map for enterprise GitHub/GitLab compare links, using `github`, `gitlab`, or a `{host}`/`{repo}`/`{old}`/`{new}` template).
+
+### Scope Semantics (Global vs. Project)
+
+* **Manifests are independent per scope.** Project `skm.toml` never inherits or copies entries from global `<config>/skm.toml`; `skm sync` in a project defaults to project scope and leaves global deployments untouched (`--scope all` manages both).
+* **Agents merge at runtime.** Agents load their own global and project configs together, so global skills/MCP/hooks stay active inside a project even when project-scope `skm status` only lists project entries. Project entries shadow global entries on ID/name collisions where the agent supports that merge.
+* **Default views and hints.** In a project, `skm status`, `skm mcp list`, and `skm hooks list` show project scope only and print a hint when global entries remain active; `--scope all` shows both scopes.
+
 ### Repository Layout
 
 ```text
