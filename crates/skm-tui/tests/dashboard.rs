@@ -2344,21 +2344,30 @@ agents = ["claude", "opencode"]
     assert!(env.ws.join(".mcp.json").is_file());
     assert!(env.ws.join(".claude/settings.json").is_file());
 
-    // Switch to Tab 6 (Hooks) -> shows configured lint-guard (with ⊘ for opencode) + available rtk recipe
+    // Switch to Tab 6 (Hooks) -> shows configured native command hook lint-guard (⊘ for opencode)
     press(&mut app, KeyCode::Char('6'));
     assert_eq!(app.tab, Tab::Hooks);
     let hooks_screen = render_text(&app, 140, 35);
     assert!(hooks_screen.contains("6: Hooks"), "hooks: {hooks_screen}");
     assert!(hooks_screen.contains("lint-guard"), "hooks: {hooks_screen}");
-    assert!(hooks_screen.contains("rtk"), "hooks: {hooks_screen}");
     assert!(
         hooks_screen.contains('⊘'),
         "unsupported driver glyph missing: {hooks_screen}"
     );
+    assert!(
+        !hooks_screen.contains("rtk"),
+        "recipes belong in the Recipes tab: {hooks_screen}"
+    );
 
-    // Navigate down to available `rtk` recipe and press Space -> opens RecipeConfirm modal
-    // showing program, command, declared files it may modify, and undo note.
-    press(&mut app, KeyCode::Char('j'));
+    // Switch to Tab 7 (Recipes) -> shows available rtk recipe; Space opens RecipeConfirm
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Recipes);
+    let recipes_screen = render_text(&app, 140, 35);
+    assert!(
+        recipes_screen.contains("7: Recipes"),
+        "recipes: {recipes_screen}"
+    );
+    assert!(recipes_screen.contains("rtk"), "recipes: {recipes_screen}");
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
     assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
@@ -2376,7 +2385,7 @@ agents = ["claude", "opencode"]
     assert!(
         !std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
-            .contains("[hooks.rtk]"),
+            .contains("[recipes.rtk]"),
         "skm.toml must not be edited before confirming"
     );
 
@@ -2386,7 +2395,7 @@ agents = ["claude", "opencode"]
     assert!(
         !std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
-            .contains("[hooks.rtk]")
+            .contains("[recipes.rtk]")
     );
 
     // Open again and press `y` to confirm staging it, then undo with `u`.
@@ -2398,14 +2407,14 @@ agents = ["claude", "opencode"]
     assert!(
         std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
-            .contains("[hooks.rtk]")
+            .contains("[recipes.rtk]")
     );
     press(&mut app, KeyCode::Char('u'));
     pump(&mut app, &mut worker).await;
     assert!(
         !std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
-            .contains("[hooks.rtk]")
+            .contains("[recipes.rtk]")
     );
 }
 
@@ -2694,8 +2703,8 @@ async fn discover_keeps_digits_in_input_and_switches_tabs_with_alt_digits() {
     assert_eq!(app.tab, Tab::Discover);
     let discover_screen = render_text(&app, 140, 35);
     assert!(
-        discover_screen.contains("Tab/Alt+1-6"),
-        "Discover footer should advertise Tab/Alt+1-6 tab switching:\n{discover_screen}"
+        discover_screen.contains("Tab/Alt+1-7"),
+        "Discover footer should advertise Tab/Alt+1-7 tab switching:\n{discover_screen}"
     );
 
     // A leading digit in an empty input is text, not a tab switch: pasted/typed queries such as
@@ -2908,7 +2917,10 @@ async fn help_overlay_scrolls_at_80x24_and_lists_mcp_hooks_and_picker() {
         "{combined}"
     );
     assert!(combined.contains("Picker: Space"), "{combined}");
-    assert!(combined.contains("MCP (5) & Hooks (6)"), "{combined}");
+    assert!(
+        combined.contains("MCP (5), Hooks (6) & Recipes (7)"),
+        "{combined}"
+    );
     assert!(combined.contains("MCP: Space / a"), "{combined}");
     assert!(combined.contains("Hooks: Space / a"), "{combined}");
     assert!(combined.contains("Diff & Apply / Conflicts"), "{combined}");
@@ -3020,13 +3032,13 @@ install_hint = "Install missing-tool from https://example.com/missing-tool and r
     let mut app = env.new_app();
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
-    press(&mut app, KeyCode::Char('6'));
+    press(&mut app, KeyCode::Char('7'));
     let idx = app
-        .hook_items()
+        .recipe_items()
         .iter()
         .position(|item| item.id() == "missing-tool")
         .expect("custom recipe should be listed");
-    app.selected_hook = idx;
+    app.selected_recipe = idx;
     let preview = render_text(&app, 220, 35);
     assert!(preview.contains("NOT FOUND on PATH"), "{preview}");
     assert!(
@@ -3038,6 +3050,7 @@ install_hint = "Install missing-tool from https://example.com/missing-tool and r
         "{preview}"
     );
 
+    press(&mut app, KeyCode::Char('6'));
     press(&mut app, KeyCode::Char('+'));
     let form = render_text(&app, 140, 35);
     assert!(form.contains("Add Native Command Hook"), "{form}");
@@ -3853,6 +3866,7 @@ async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncat
         "4: Doctor",
         "5: MCP",
         "6: Hooks",
+        "7: Recipes",
     ] {
         assert!(
             tab_bar.contains(expected),
@@ -3865,7 +3879,14 @@ async fn standard_80x24_renders_top_bar_tabs_and_footer_without_mid_word_truncat
     assert!(screen.contains("Preview (p)"), "{screen}");
 
     // Footer on every non-text-input tab must keep `? help` visible without cutting mid-word
-    for tab in [Tab::Matrix, Tab::Agents, Tab::Doctor, Tab::Mcp, Tab::Hooks] {
+    for tab in [
+        Tab::Matrix,
+        Tab::Agents,
+        Tab::Doctor,
+        Tab::Mcp,
+        Tab::Hooks,
+        Tab::Recipes,
+    ] {
         app.set_tab(tab);
         let tab_screen = render_text(&app, 80, 24);
         let footer = tab_screen.lines().last().unwrap();
@@ -4132,8 +4153,8 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
     pump(&mut app, &mut worker).await;
 
     // Switch to Hooks tab and press Space on available `rtk` recipe in Instant mode.
-    press(&mut app, KeyCode::Char('6'));
-    assert_eq!(app.tab, Tab::Hooks);
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Recipes);
     press(&mut app, KeyCode::Char(' '));
     pump(&mut app, &mut worker).await;
     assert_eq!(app.modal, Some(ModalState::RecipeConfirm));
@@ -4150,7 +4171,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
     assert!(
         !std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
-            .contains("[hooks.rtk]"),
+            .contains("[recipes.rtk]"),
         "Instant mode must NOT write skm.toml or run recipe before confirmation"
     );
 
@@ -4160,7 +4181,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
     assert!(
         !std::fs::read_to_string(env.ws.join("skm.toml"))
             .unwrap()
-            .contains("[hooks.rtk]")
+            .contains("[recipes.rtk]")
     );
 
     // Verify B5: Instant-mode Uninstall modal clearly explains that `u` re-runs install.
@@ -4183,6 +4204,7 @@ async fn instant_mode_hooks_tab_confirms_external_recipe_before_running() {
         dry_run_output: None,
         is_instant: true,
         remove_via_disable: false,
+        use_recipes_section: true,
         scroll: 0,
         max_scroll: std::cell::Cell::new(None),
         page_height: std::cell::Cell::new(10),
@@ -4310,5 +4332,47 @@ async fn doctor_tab_import_preview_shows_existing_configs_and_applies() {
             .is_some_and(|t| t.message.contains("Imported 1 skill(s)")),
         "toast: {:?}",
         app.toast
+    );
+}
+
+#[tokio::test]
+async fn tui_recipes_tab_lists_first_class_and_legacy_recipes() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest(
+        r#"
+schema_version = 1
+[recipes.rtk]
+recipe = "rtk"
+agents = ["claude"]
+
+[hooks.legacy-recipe]
+kind = "recipe"
+recipe = "rtk"
+agents = ["claude"]
+"#,
+    );
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Recipes);
+    let recipes_screen = render_text(&app, 140, 35);
+    assert!(recipes_screen.contains("7: Recipes"), "{recipes_screen}");
+    assert!(recipes_screen.contains("rtk"), "{recipes_screen}");
+    assert!(recipes_screen.contains("legacy-recipe"), "{recipes_screen}");
+    let ids: Vec<String> = app
+        .recipe_items()
+        .iter()
+        .map(|item| item.id().to_string())
+        .collect();
+    assert!(ids.iter().any(|id| id == "rtk"), "{ids:?}");
+    assert!(ids.iter().any(|id| id == "legacy-recipe"), "{ids:?}");
+
+    press(&mut app, KeyCode::Char('6'));
+    let hooks_screen = render_text(&app, 140, 35);
+    assert!(
+        !hooks_screen.contains("legacy-recipe"),
+        "legacy hook recipes belong in the Recipes tab:\n{hooks_screen}"
     );
 }

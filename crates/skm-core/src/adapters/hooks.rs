@@ -368,12 +368,33 @@ impl ArtifactAdapter for HookAdapter {
             .collect();
 
         let mut ops = Vec::new();
-        let mut desired_recipe_keys: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+        let mut desired_recipe_keys: BTreeSet<(ArtifactKind, PathBuf, String)> = BTreeSet::new();
         // Hooks that keep per-agent ledger keys this sync; only these may drop a legacy
         // whole-recipe key (`recipe:<id>`) without running its uninstall command.
         let mut per_agent_recipe_hooks: BTreeSet<String> = BTreeSet::new();
         let mut desired_native: BTreeMap<(PathBuf, String), DesiredNativeHookBucket> =
             BTreeMap::new();
+
+        let mut recipe_entries: Vec<(String, ResolvedHookEntry, ArtifactKind)> = Vec::new();
+        for (hook_id, entry) in &desired.hooks {
+            if matches!(entry.spec.resolved_kind(), Some(HookKind::Recipe)) {
+                recipe_entries.push((hook_id.clone(), entry.clone(), ArtifactKind::Hook));
+            }
+        }
+        for (recipe_id, entry) in &desired.recipes {
+            recipe_entries.push((
+                recipe_id.clone(),
+                ResolvedHookEntry {
+                    id: recipe_id.clone(),
+                    spec: entry.spec.to_hook_spec(),
+                    agents: entry.agents.clone(),
+                    from_preset: None,
+                    is_local_override: entry.is_local_override,
+                    command_origins: entry.command_origins,
+                },
+                ArtifactKind::Recipe,
+            ));
+        }
 
         for (hook_id, entry) in &desired.hooks {
             validate_skill_id(hook_id)?;
@@ -382,342 +403,350 @@ impl ArtifactAdapter for HookAdapter {
                     "hook '{hook_id}' must specify kind = \"recipe\" (with recipe/binary) or kind = \"command\" (with event + command)"
                 ))
             })?;
+            if kind == HookKind::Recipe {
+                continue;
+            }
 
-            match kind {
-                HookKind::Recipe => {
-                    let matched_agents: Vec<String> = all_sync_agents
-                        .iter()
-                        .filter(|a| entry.agents.matches(a.id()))
-                        .map(|a| a.id().to_string())
-                        .collect();
-                    if let Some(filter) = &ctx.agent_filter {
-                        let touches = matched_agents
-                            .iter()
-                            .any(|id| filter.iter().any(|f| f == id));
-                        if !touches && !matched_agents.is_empty() {
-                            continue;
+            let event = entry.spec.event.ok_or_else(|| {
+                SkmError::InvalidArgument(format!(
+                    "native command hook '{hook_id}' requires 'event' (pre_tool_use | post_tool_use | user_prompt_submit | stop | session_start)"
+                ))
+            })?;
+            // Validate command early
+            let _ = entry
+                .spec
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SkmError::InvalidArgument(format!(
+                        "native command hook '{hook_id}' requires a non-empty 'command'"
+                    ))
+                })?;
+
+            for agent in &all_sync_agents {
+                if !entry.agents.matches(agent.id()) {
+                    continue;
+                }
+                if let Some(filter) = &ctx.agent_filter
+                    && !filter.iter().any(|f| f == agent.id())
+                {
+                    continue;
+                }
+                let driver = agent.hooks_driver().unwrap_or("none");
+                if !agent.supports_native_hooks() {
+                    ops.push(SyncOp::Notice {
+                        artifact_kind: ArtifactKind::Hook,
+                        artifact_id: hook_id.clone(),
+                        agent_id: agent.id().to_string(),
+                        code: "unsupported_driver".into(),
+                        message: format!(
+                            "agent '{}' uses hook driver '{}' (plugin-only) and does not support declarative native command hooks",
+                            agent.id(),
+                            driver
+                        ),
+                    });
+                    continue;
+                }
+                let Some(target_file) =
+                    agent.target_hooks_file(ctx.scope, ctx.workspace_root.as_deref())
+                else {
+                    continue;
+                };
+                let (format, key_or_array_key, rendered, is_array_item) =
+                    render_native_hook(driver, hook_id, event, &entry.spec)?;
+                let managed_key = if is_array_item {
+                    format!("hook:{hook_id}")
+                } else {
+                    key_or_array_key.clone()
+                };
+                let content_hash = hash_json_value(&rendered);
+
+                desired_native
+                    .entry((target_file, managed_key.clone()))
+                    .and_modify(|b| {
+                        if !b.agent_ids.iter().any(|id| id == agent.id()) {
+                            b.agent_ids.push(agent.id().to_string());
                         }
-                    }
+                    })
+                    .or_insert_with(|| DesiredNativeHookBucket {
+                        hook_id: hook_id.clone(),
+                        agent_ids: vec![agent.id().to_string()],
+                        driver: driver.to_string(),
+                        format,
+                        key_or_array_key,
+                        rendered,
+                        content_hash,
+                        is_array_item,
+                    });
+            }
+        }
 
-                    let target =
-                        recipe_target_path(ctx.scope, ctx.workspace_root.as_deref(), hook_id);
-                    if let Some((source, hint)) =
-                        untrusted_recipe_source(entry, ctx.scope, ctx.trust_recipes)
+        for (hook_id, entry, artifact_kind) in &recipe_entries {
+            validate_skill_id(hook_id)?;
+            let artifact_kind = *artifact_kind;
+
+            let matched_agents: Vec<String> = all_sync_agents
+                .iter()
+                .filter(|a| entry.agents.matches(a.id()))
+                .map(|a| a.id().to_string())
+                .collect();
+            if let Some(filter) = &ctx.agent_filter {
+                let touches = matched_agents
+                    .iter()
+                    .any(|id| filter.iter().any(|f| f == id));
+                if !touches && !matched_agents.is_empty() {
+                    continue;
+                }
+            }
+
+            let target = recipe_target_path(ctx.scope, ctx.workspace_root.as_deref(), hook_id);
+            if let Some((source, hint)) =
+                untrusted_recipe_source(entry, ctx.scope, ctx.trust_recipes)
+            {
+                // Do not resolve or probe anything: even `binary --version` would run
+                // an executable chosen by an untrusted manifest. Preserve existing ledger
+                // keys so an earlier install is kept, not uninstalled.
+                for e in ledger.entries_for_scope(
+                    ctx.scope,
+                    ctx.workspace_root.as_deref(),
+                    artifact_kind,
+                ) {
+                    if e.strategy == DeployedStrategy::Recipe
+                        && e.artifact_id == *hook_id
+                        && let Some(mk) = &e.managed_key
                     {
-                        // Do not resolve or probe anything: even `binary --version` would run
-                        // an executable chosen by an untrusted manifest. Preserve existing ledger
-                        // keys so an earlier install is kept, not uninstalled.
-                        for e in ledger.entries_for_scope(
-                            ctx.scope,
-                            ctx.workspace_root.as_deref(),
-                            ArtifactKind::Hook,
-                        ) {
-                            if e.strategy == DeployedStrategy::Recipe
-                                && e.artifact_id == *hook_id
-                                && let Some(mk) = &e.managed_key
-                            {
-                                desired_recipe_keys.insert((e.target_path.clone(), mk.clone()));
-                            }
-                        }
-                        ops.push(SyncOp::SkipConflict {
-                            artifact_id: hook_id.clone(),
-                            agent_ids: matched_agents,
-                            target,
-                            reason: ConflictReason::UntrustedRecipeCommand { source, hint },
-                        });
-                        continue;
-                    }
-
-                    let (desc, binary_path) =
-                        resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
-
-                    if ctx.scope == LedgerScope::Project {
-                        for agent_id in matched_agents
-                            .iter()
-                            .filter(|id| desc.is_global_only_for_agent(id))
-                        {
-                            ops.push(SyncOp::Notice {
-                                artifact_kind: ArtifactKind::Hook,
-                                artifact_id: hook_id.clone(),
-                                agent_id: agent_id.clone(),
-                                code: "recipe_global_only".into(),
-                                message: format!(
-                                    "recipe '{}' is global-only for agent '{}'; skipping project-scope install (enable it in Global scope instead)",
-                                    desc.id, agent_id
-                                ),
-                            });
-                        }
-                    }
-
-                    let all_supported_agents: Vec<String> = matched_agents
-                        .iter()
-                        .filter(|id| desc.supports_agent_in_scope(id, ctx.scope))
-                        .cloned()
-                        .collect();
-                    let mut supported_agents = all_supported_agents.clone();
-                    if let Some(filter) = &ctx.agent_filter {
-                        supported_agents.retain(|id| filter.iter().any(|f| f == id));
-                    }
-
-                    // Keep existing keys alive if the binary is missing / version too low so
-                    // sync reports a conflict rather than uninstalling a prior install.
-                    let preserve_existing_keys =
-                        |desired_keys: &mut BTreeSet<(PathBuf, String)>| {
-                            for e in ledger.entries_for_scope(
-                                ctx.scope,
-                                ctx.workspace_root.as_deref(),
-                                ArtifactKind::Hook,
-                            ) {
-                                if e.strategy == DeployedStrategy::Recipe
-                                    && e.artifact_id == *hook_id
-                                    && let Some(mk) = &e.managed_key
-                                {
-                                    desired_keys.insert((e.target_path.clone(), mk.clone()));
-                                }
-                            }
-                        };
-
-                    if binary_path.is_none() {
-                        preserve_existing_keys(&mut desired_recipe_keys);
-                        ops.push(SyncOp::SkipConflict {
-                            artifact_id: hook_id.clone(),
-                            agent_ids: supported_agents,
-                            target,
-                            reason: ConflictReason::MissingRecipeBinary {
-                                binary: desc.binary.clone(),
-                            },
-                        });
-                        continue;
-                    }
-
-                    if let Some(min_ver) = &desc.min_version
-                        && let Some(found_ver) =
-                            probe_binary_version(&desc.binary, &desc.version_args)
-                        && compare_semver(&found_ver, min_ver) == Some(std::cmp::Ordering::Less)
-                    {
-                        preserve_existing_keys(&mut desired_recipe_keys);
-                        ops.push(SyncOp::SkipConflict {
-                            artifact_id: hook_id.clone(),
-                            agent_ids: supported_agents,
-                            target,
-                            reason: ConflictReason::RecipeVersionTooLow {
-                                binary: desc.binary.clone(),
-                                found: found_ver,
-                                required: min_ver.clone(),
-                            },
-                        });
-                        continue;
-                    }
-
-                    let working_dir = if ctx.scope == LedgerScope::Project {
-                        ctx.workspace_root.clone()
-                    } else {
-                        None
-                    };
-
-                    if desc.uses_per_agent_commands() {
-                        let has_legacy_key = ledger
-                            .find_by_target_and_key(&target, &recipe_managed_key(hook_id))
-                            .is_some();
-                        if !supported_agents.is_empty() {
-                            per_agent_recipe_hooks.insert(hook_id.clone());
-                        } else if has_legacy_key && !all_supported_agents.is_empty() {
-                            // An agent filter excludes every supported agent: keep the legacy
-                            // install until an unfiltered sync migrates it.
-                            desired_recipe_keys
-                                .insert((target.clone(), recipe_managed_key(hook_id)));
-                        }
-                        // Emit one RunHookRecipe per supported active agent so each agent runs
-                        // its own flags (e.g. `--opencode`, `--agent cursor`, `--codex`) and is
-                        // tracked independently in the ledger.
-                        for agent_id in &supported_agents {
-                            let mkey = recipe_agent_managed_key(hook_id, agent_id);
-                            desired_recipe_keys.insert((target.clone(), mkey.clone()));
-                            let install_cmd = desc.install_command_for_agent(ctx.scope, agent_id);
-                            if install_cmd.is_empty() {
-                                return Err(SkmError::InvalidArgument(format!(
-                                    "recipe '{}' defines no install command for agent '{agent_id}' in scope {:?}",
-                                    desc.id, ctx.scope
-                                )));
-                            }
-                            let uninstall_cmd =
-                                desc.uninstall_command_for_agent(ctx.scope, agent_id);
-                            let touches = desc.touches_for_agent(ctx.scope, agent_id);
-                            let meta = StoredRecipeMetadata {
-                                recipe_id: desc.id.clone(),
-                                binary: desc.binary.clone(),
-                                uninstall_cmd,
-                                working_dir: working_dir.clone(),
-                                touches: touches.clone(),
-                            };
-                            let meta_json = serde_json::to_string(&meta).unwrap_or_default();
-                            let content_hash =
-                                recipe_content_hash_for_agent(&desc, ctx.scope, Some(agent_id));
-                            let existing = ledger.find_by_target_and_key(&target, &mkey);
-                            let needs_run = match existing {
-                                None => true,
-                                Some(e) => e.content_hash != content_hash,
-                            };
-                            if needs_run {
-                                ops.push(SyncOp::RunHookRecipe {
-                                    hook_id: hook_id.clone(),
-                                    recipe_id: desc.id.clone(),
-                                    action: RecipeAction::Install,
-                                    binary: desc.binary.clone(),
-                                    command: install_cmd,
-                                    working_dir: working_dir.clone(),
-                                    agent_ids: vec![agent_id.clone()],
-                                    content_hash,
-                                    managed_key: Some(mkey),
-                                    uninstall_metadata_json: Some(meta_json),
-                                    hook_status_message: desc
-                                        .agents
-                                        .get(agent_id)
-                                        .and_then(|c| c.hook_status_message.clone()),
-                                    hook_command_prefix: desc
-                                        .agents
-                                        .get(agent_id)
-                                        .and_then(|c| c.hook_command_prefix.clone()),
-                                    touches,
-                                });
-                            }
-                        }
-                    } else {
-                        let mkey = recipe_managed_key(hook_id);
-                        if !desc.supported_agents.is_empty() && supported_agents.is_empty() {
-                            if !all_supported_agents.is_empty() {
-                                // Only an agent filter excluded this hook: keep its install.
-                                desired_recipe_keys.insert((target.clone(), mkey));
-                            }
-                            // Otherwise no matched agent is supported, so an existing install
-                            // falls through to the removal pass and is uninstalled.
-                            continue;
-                        }
-                        desired_recipe_keys.insert((target.clone(), mkey.clone()));
-                        let install_cmd = desc.install_command_for(ctx.scope);
-                        if install_cmd.is_empty() {
-                            return Err(SkmError::InvalidArgument(format!(
-                                "recipe '{}' defines no install command for scope {:?}",
-                                desc.id, ctx.scope
-                            )));
-                        }
-                        let uninstall_cmd = desc.uninstall_command_for(ctx.scope);
-                        let touches = desc.touches_for(ctx.scope);
-                        let meta = StoredRecipeMetadata {
-                            recipe_id: desc.id.clone(),
-                            binary: desc.binary.clone(),
-                            uninstall_cmd,
-                            working_dir: working_dir.clone(),
-                            touches: touches.clone(),
-                        };
-                        let meta_json = serde_json::to_string(&meta).unwrap_or_default();
-                        let content_hash = recipe_content_hash_for_agent(&desc, ctx.scope, None);
-
-                        // Compare and record the unfiltered agent list: one shared command serves
-                        // every supported agent, so `--agent` must not narrow the ledger entry.
-                        let existing = ledger.find_by_target_and_key(&target, &mkey);
-                        let needs_run = match existing {
-                            None => true,
-                            Some(e) => {
-                                e.content_hash != content_hash
-                                    || e.agent_ids.iter().collect::<BTreeSet<_>>()
-                                        != all_supported_agents.iter().collect::<BTreeSet<_>>()
-                            }
-                        };
-                        if needs_run {
-                            ops.push(SyncOp::RunHookRecipe {
-                                hook_id: hook_id.clone(),
-                                recipe_id: desc.id,
-                                action: RecipeAction::Install,
-                                binary: desc.binary,
-                                command: install_cmd,
-                                working_dir,
-                                agent_ids: all_supported_agents,
-                                content_hash,
-                                managed_key: Some(mkey),
-                                uninstall_metadata_json: Some(meta_json),
-                                hook_status_message: None,
-                                hook_command_prefix: None,
-                                touches,
-                            });
-                        }
+                        desired_recipe_keys.insert((
+                            artifact_kind,
+                            e.target_path.clone(),
+                            mk.clone(),
+                        ));
                     }
                 }
-                HookKind::Command => {
-                    let event = entry.spec.event.ok_or_else(|| {
-                        SkmError::InvalidArgument(format!(
-                            "native command hook '{hook_id}' requires 'event' (pre_tool_use | post_tool_use | user_prompt_submit | stop | session_start)"
-                        ))
-                    })?;
-                    // Validate command early
-                    let _ = entry
-                        .spec
-                        .command
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            SkmError::InvalidArgument(format!(
-                                "native command hook '{hook_id}' requires a non-empty 'command'"
-                            ))
-                        })?;
+                ops.push(SyncOp::SkipConflict {
+                    artifact_id: hook_id.clone(),
+                    agent_ids: matched_agents,
+                    target,
+                    reason: ConflictReason::UntrustedRecipeCommand { source, hint },
+                });
+                continue;
+            }
 
-                    for agent in &all_sync_agents {
-                        if !entry.agents.matches(agent.id()) {
-                            continue;
-                        }
-                        if let Some(filter) = &ctx.agent_filter
-                            && !filter.iter().any(|f| f == agent.id())
+            let (desc, binary_path) = resolve_recipe_for_hook(hook_id, &entry.spec, &ctx.recipes)?;
+
+            if ctx.scope == LedgerScope::Project {
+                for agent_id in matched_agents
+                    .iter()
+                    .filter(|id| desc.is_global_only_for_agent(id))
+                {
+                    ops.push(SyncOp::Notice {
+                        artifact_kind,
+                        artifact_id: hook_id.clone(),
+                        agent_id: agent_id.clone(),
+                        code: "recipe_global_only".into(),
+                        message: format!(
+                            "recipe '{}' is global-only for agent '{}'; skipping project-scope install (enable it in Global scope instead)",
+                            desc.id, agent_id
+                        ),
+                    });
+                }
+            }
+
+            let all_supported_agents: Vec<String> = matched_agents
+                .iter()
+                .filter(|id| desc.supports_agent_in_scope(id, ctx.scope))
+                .cloned()
+                .collect();
+            let mut supported_agents = all_supported_agents.clone();
+            if let Some(filter) = &ctx.agent_filter {
+                supported_agents.retain(|id| filter.iter().any(|f| f == id));
+            }
+
+            // Keep existing keys alive if the binary is missing / version too low so
+            // sync reports a conflict rather than uninstalling a prior install.
+            let preserve_existing_keys =
+                |desired_keys: &mut BTreeSet<(ArtifactKind, PathBuf, String)>| {
+                    for e in ledger.entries_for_scope(
+                        ctx.scope,
+                        ctx.workspace_root.as_deref(),
+                        artifact_kind,
+                    ) {
+                        if e.strategy == DeployedStrategy::Recipe
+                            && e.artifact_id == *hook_id
+                            && let Some(mk) = &e.managed_key
                         {
-                            continue;
+                            desired_keys.insert((artifact_kind, e.target_path.clone(), mk.clone()));
                         }
-                        let driver = agent.hooks_driver().unwrap_or("none");
-                        if !agent.supports_native_hooks() {
-                            ops.push(SyncOp::Notice {
-                                artifact_kind: ArtifactKind::Hook,
-                                artifact_id: hook_id.clone(),
-                                agent_id: agent.id().to_string(),
-                                code: "unsupported_driver".into(),
-                                message: format!(
-                                    "agent '{}' uses hook driver '{}' (plugin-only) and does not support declarative native command hooks",
-                                    agent.id(),
-                                    driver
-                                ),
-                            });
-                            continue;
-                        }
-                        let Some(target_file) =
-                            agent.target_hooks_file(ctx.scope, ctx.workspace_root.as_deref())
-                        else {
-                            continue;
-                        };
-                        let (format, key_or_array_key, rendered, is_array_item) =
-                            render_native_hook(driver, hook_id, event, &entry.spec)?;
-                        let managed_key = if is_array_item {
-                            format!("hook:{hook_id}")
-                        } else {
-                            key_or_array_key.clone()
-                        };
-                        let content_hash = hash_json_value(&rendered);
-
-                        desired_native
-                            .entry((target_file, managed_key.clone()))
-                            .and_modify(|b| {
-                                if !b.agent_ids.iter().any(|id| id == agent.id()) {
-                                    b.agent_ids.push(agent.id().to_string());
-                                }
-                            })
-                            .or_insert_with(|| DesiredNativeHookBucket {
-                                hook_id: hook_id.clone(),
-                                agent_ids: vec![agent.id().to_string()],
-                                driver: driver.to_string(),
-                                format,
-                                key_or_array_key,
-                                rendered,
-                                content_hash,
-                                is_array_item,
-                            });
                     }
+                };
+
+            if binary_path.is_none() {
+                preserve_existing_keys(&mut desired_recipe_keys);
+                ops.push(SyncOp::SkipConflict {
+                    artifact_id: hook_id.clone(),
+                    agent_ids: supported_agents,
+                    target,
+                    reason: ConflictReason::MissingRecipeBinary {
+                        binary: desc.binary.clone(),
+                    },
+                });
+                continue;
+            }
+
+            if let Some(min_ver) = &desc.min_version
+                && let Some(found_ver) = probe_binary_version(&desc.binary, &desc.version_args)
+                && compare_semver(&found_ver, min_ver) == Some(std::cmp::Ordering::Less)
+            {
+                preserve_existing_keys(&mut desired_recipe_keys);
+                ops.push(SyncOp::SkipConflict {
+                    artifact_id: hook_id.clone(),
+                    agent_ids: supported_agents,
+                    target,
+                    reason: ConflictReason::RecipeVersionTooLow {
+                        binary: desc.binary.clone(),
+                        found: found_ver,
+                        required: min_ver.clone(),
+                    },
+                });
+                continue;
+            }
+
+            let working_dir = if ctx.scope == LedgerScope::Project {
+                ctx.workspace_root.clone()
+            } else {
+                None
+            };
+
+            if desc.uses_per_agent_commands() {
+                let has_legacy_key = ledger
+                    .find_by_target_and_key(&target, &recipe_managed_key(hook_id))
+                    .is_some();
+                if !supported_agents.is_empty() {
+                    per_agent_recipe_hooks.insert(hook_id.clone());
+                } else if has_legacy_key && !all_supported_agents.is_empty() {
+                    // An agent filter excludes every supported agent: keep the legacy
+                    // install until an unfiltered sync migrates it.
+                    desired_recipe_keys.insert((
+                        artifact_kind,
+                        target.clone(),
+                        recipe_managed_key(hook_id),
+                    ));
+                }
+                // Emit one RunHookRecipe per supported active agent so each agent runs
+                // its own flags (e.g. `--opencode`, `--agent cursor`, `--codex`) and is
+                // tracked independently in the ledger.
+                for agent_id in &supported_agents {
+                    let mkey = recipe_agent_managed_key(hook_id, agent_id);
+                    desired_recipe_keys.insert((artifact_kind, target.clone(), mkey.clone()));
+                    let install_cmd = desc.install_command_for_agent(ctx.scope, agent_id);
+                    if install_cmd.is_empty() {
+                        return Err(SkmError::InvalidArgument(format!(
+                            "recipe '{}' defines no install command for agent '{agent_id}' in scope {:?}",
+                            desc.id, ctx.scope
+                        )));
+                    }
+                    let uninstall_cmd = desc.uninstall_command_for_agent(ctx.scope, agent_id);
+                    let touches = desc.touches_for_agent(ctx.scope, agent_id);
+                    let meta = StoredRecipeMetadata {
+                        recipe_id: desc.id.clone(),
+                        binary: desc.binary.clone(),
+                        uninstall_cmd,
+                        working_dir: working_dir.clone(),
+                        touches: touches.clone(),
+                    };
+                    let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                    let content_hash =
+                        recipe_content_hash_for_agent(&desc, ctx.scope, Some(agent_id));
+                    let existing = ledger.find_by_target_and_key(&target, &mkey);
+                    let needs_run = match existing {
+                        None => true,
+                        Some(e) => e.content_hash != content_hash,
+                    };
+                    if needs_run {
+                        ops.push(SyncOp::RunHookRecipe {
+                            artifact_kind,
+                            hook_id: hook_id.clone(),
+                            recipe_id: desc.id.clone(),
+                            action: RecipeAction::Install,
+                            binary: desc.binary.clone(),
+                            command: install_cmd,
+                            working_dir: working_dir.clone(),
+                            agent_ids: vec![agent_id.clone()],
+                            content_hash,
+                            managed_key: Some(mkey),
+                            uninstall_metadata_json: Some(meta_json),
+                            hook_status_message: desc
+                                .agents
+                                .get(agent_id)
+                                .and_then(|c| c.hook_status_message.clone()),
+                            hook_command_prefix: desc
+                                .agents
+                                .get(agent_id)
+                                .and_then(|c| c.hook_command_prefix.clone()),
+                            touches,
+                        });
+                    }
+                }
+            } else {
+                let mkey = recipe_managed_key(hook_id);
+                if !desc.supported_agents.is_empty() && supported_agents.is_empty() {
+                    if !all_supported_agents.is_empty() {
+                        // Only an agent filter excluded this hook: keep its install.
+                        desired_recipe_keys.insert((artifact_kind, target.clone(), mkey));
+                    }
+                    // Otherwise no matched agent is supported, so an existing install
+                    // falls through to the removal pass and is uninstalled.
+                    continue;
+                }
+                desired_recipe_keys.insert((artifact_kind, target.clone(), mkey.clone()));
+                let install_cmd = desc.install_command_for(ctx.scope);
+                if install_cmd.is_empty() {
+                    return Err(SkmError::InvalidArgument(format!(
+                        "recipe '{}' defines no install command for scope {:?}",
+                        desc.id, ctx.scope
+                    )));
+                }
+                let uninstall_cmd = desc.uninstall_command_for(ctx.scope);
+                let touches = desc.touches_for(ctx.scope);
+                let meta = StoredRecipeMetadata {
+                    recipe_id: desc.id.clone(),
+                    binary: desc.binary.clone(),
+                    uninstall_cmd,
+                    working_dir: working_dir.clone(),
+                    touches: touches.clone(),
+                };
+                let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                let content_hash = recipe_content_hash_for_agent(&desc, ctx.scope, None);
+
+                // Compare and record the unfiltered agent list: one shared command serves
+                // every supported agent, so `--agent` must not narrow the ledger entry.
+                let existing = ledger.find_by_target_and_key(&target, &mkey);
+                let needs_run = match existing {
+                    None => true,
+                    Some(e) => {
+                        e.content_hash != content_hash
+                            || e.agent_ids.iter().collect::<BTreeSet<_>>()
+                                != all_supported_agents.iter().collect::<BTreeSet<_>>()
+                    }
+                };
+                if needs_run {
+                    ops.push(SyncOp::RunHookRecipe {
+                        artifact_kind,
+                        hook_id: hook_id.clone(),
+                        recipe_id: desc.id,
+                        action: RecipeAction::Install,
+                        binary: desc.binary,
+                        command: install_cmd,
+                        working_dir,
+                        agent_ids: all_supported_agents,
+                        content_hash,
+                        managed_key: Some(mkey),
+                        uninstall_metadata_json: Some(meta_json),
+                        hook_status_message: None,
+                        hook_command_prefix: None,
+                        touches,
+                    });
                 }
             }
         }
@@ -1014,18 +1043,26 @@ impl ArtifactAdapter for HookAdapter {
             }
         }
 
-        // Plan removals for managed hooks (both recipes and native hooks) no longer desired
-        for entry in
-            ledger.entries_for_scope(ctx.scope, ctx.workspace_root.as_deref(), ArtifactKind::Hook)
+        // Plan removals for managed hooks/recipes no longer desired
+        for (artifact_kind, entry) in [ArtifactKind::Hook, ArtifactKind::Recipe]
+            .into_iter()
+            .flat_map(|kind| {
+                ledger
+                    .entries_for_scope(ctx.scope, ctx.workspace_root.as_deref(), kind)
+                    .into_iter()
+                    .map(move |entry| (kind, entry))
+            })
         {
             let Some(managed_key) = entry.managed_key.as_ref() else {
                 continue;
             };
             match entry.strategy {
                 DeployedStrategy::Recipe => {
-                    if desired_recipe_keys
-                        .contains(&(entry.target_path.clone(), managed_key.clone()))
-                    {
+                    if desired_recipe_keys.contains(&(
+                        artifact_kind,
+                        entry.target_path.clone(),
+                        managed_key.clone(),
+                    )) {
                         continue;
                     }
                     if let Some(filter) = &ctx.agent_filter {
@@ -1110,6 +1147,7 @@ impl ArtifactAdapter for HookAdapter {
                         }
                     });
                     ops.push(SyncOp::RunHookRecipe {
+                        artifact_kind,
                         hook_id: entry.artifact_id.clone(),
                         recipe_id,
                         action: RecipeAction::Uninstall,

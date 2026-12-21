@@ -25,7 +25,7 @@ use skm_core::import::{
 use skm_core::ledger::{ArtifactKind, DeployedStrategy, LedgerScope, OwnershipLedger};
 use skm_core::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, Manifest, McpServerSpec,
-    McpTransport, PresetSpec, SkillSpec, derive_preset_id, remove_preset_from_manifest,
+    McpTransport, PresetSpec, RecipeSpec, SkillSpec, derive_preset_id, remove_preset_from_manifest,
     set_skill_pinned_in_manifest, set_skill_ref_in_manifest, upsert_skill_in_manifest,
 };
 use skm_core::mcp_health::{
@@ -1037,6 +1037,72 @@ struct ForkArgs {
 }
 
 #[derive(Subcommand, Debug)]
+enum RecipeCommands {
+    /// List configured recipes/integrations
+    #[command(visible_alias = "ls")]
+    List {
+        /// Target scope (default: project if inside one, else global)
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Shortcut for --scope global
+        #[arg(short, long, conflicts_with = "scope")]
+        global: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List available external recipes/integrations and their binary/health status
+    Available {
+        /// Check status with each recipe's project-scope command in the current workspace
+        /// (default: global scope)
+        #[arg(short, long)]
+        project: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable an external recipe/integration (e.g. rtk) in [recipes.<id>]
+    #[command(alias = "add-recipe")]
+    Enable {
+        /// Recipe ID (e.g. rtk)
+        recipe: String,
+        /// Optional custom recipe ID in manifest (defaults to recipe ID)
+        #[arg(long)]
+        id: Option<String>,
+        /// Write to global skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Write to gitignored skm.local.toml
+        #[arg(short, long)]
+        local: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
+        /// Skip interactive confirmation on a TTY before running the external recipe command
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Remove a recipe/integration from the manifest and uninstall it
+    #[command(visible_aliases = ["rm", "disable"])]
+    Remove {
+        /// Recipe ID
+        id: String,
+        /// Remove from global skm.toml
+        #[arg(short, long)]
+        global: bool,
+        /// Remove from skm.local.toml
+        #[arg(short, long)]
+        local: bool,
+        /// Skip syncing after updating the manifest
+        #[arg(long)]
+        no_sync: bool,
+        /// Skip interactive confirmation on a TTY before running the external uninstall command
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Commands {
     /// Initialize a project skm.toml (previews existing agent skills before adopting them)
     Init {
@@ -1306,6 +1372,11 @@ enum Commands {
     Hooks {
         #[command(subcommand)]
         action: HookCommands,
+    },
+    /// Manage external recipes/integrations ([recipes.<id>]) and legacy hook recipes
+    Recipes {
+        #[command(subcommand)]
+        action: RecipeCommands,
     },
     /// Generate shell completion scripts
     Completions {
@@ -3225,101 +3296,7 @@ fn run_sync_command(
                     Ok(0)
                 }
                 HookCommands::Recipes { project, json } => {
-                    let scope = if project {
-                        if workspace_root.is_none() {
-                            return Err(SkmError::InvalidArgument(
-                                "`--project` needs a project workspace: run it inside one".into(),
-                            ));
-                        }
-                        LedgerScope::Project
-                    } else {
-                        LedgerScope::Global
-                    };
-                    let recipes = probe_recipes(&engine.paths)?;
-                    let health: Vec<_> = recipes
-                        .iter()
-                        .map(|r| check_recipe_health(r, scope, workspace_root.as_deref()))
-                        .collect();
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&health)
-                                .map_err(|e| SkmError::Other(e.into()))?
-                        );
-                    } else if recipes.is_empty() {
-                        println!("No hook recipes found.");
-                    } else {
-                        println!(
-                            "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} DESCRIPTION",
-                            "RECIPE", "BINARY", "STATUS", "VERSION", "KIND", "PROVIDES"
-                        );
-                        for (r, h) in recipes.iter().zip(health.iter()) {
-                            let st = if !h.binary_found {
-                                "missing"
-                            } else if !h.version_ok {
-                                "old"
-                            } else if h.status_ok == Some(false) {
-                                "warn"
-                            } else {
-                                "ready"
-                            };
-                            // BINARY carries the runtime's version; VERSION the tool's own when
-                            // the recipe says how to read it (e.g. `node` running `agy-fast`).
-                            let binary = match &h.detected_version {
-                                Some(v) => format!("{} {v}", r.descriptor.binary),
-                                None => r.descriptor.binary.clone(),
-                            };
-                            let version = h
-                                .tool_version
-                                .as_deref()
-                                .or(h.detected_version.as_deref())
-                                .unwrap_or("-");
-                            let kind = skm_core::registry::sanitize_remote_text(
-                                &r.descriptor.kind_label(),
-                            );
-                            let provides = if r.descriptor.provides.is_empty() {
-                                "-".to_string()
-                            } else {
-                                skm_core::registry::sanitize_remote_text(
-                                    &r.descriptor.provides.join(", "),
-                                )
-                            };
-                            println!(
-                                "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} {}",
-                                r.descriptor.id,
-                                binary,
-                                st,
-                                version,
-                                kind,
-                                provides,
-                                r.descriptor.description.as_deref().unwrap_or("")
-                            );
-                        }
-                        for (r, h) in recipes.iter().zip(health.iter()) {
-                            if h.binary_found {
-                                continue;
-                            }
-                            if let Some(hint) = r
-                                .descriptor
-                                .install_hint
-                                .as_deref()
-                                .map(skm_core::registry::sanitize_remote_text)
-                                .filter(|hint| !hint.is_empty())
-                            {
-                                println!("  {} install: {hint}", r.descriptor.id);
-                            }
-                            if let Some(homepage) = r
-                                .descriptor
-                                .homepage
-                                .as_deref()
-                                .map(skm_core::registry::sanitize_remote_text)
-                                .filter(|url| !url.is_empty())
-                            {
-                                println!("  {} homepage: {homepage}", r.descriptor.id);
-                            }
-                        }
-                    }
-                    Ok(0)
+                    cmd_recipe_available(&engine, workspace_root.as_deref(), project, json)
                 }
                 HookCommands::Enable {
                     recipe,
@@ -3502,6 +3479,183 @@ fn run_sync_command(
                 }
             }
         }
+        Commands::Recipes { action } => {
+            let engine = Engine::open(paths)?;
+            match action {
+                RecipeCommands::List {
+                    scope,
+                    global,
+                    json,
+                } => {
+                    let effective_scope = if global {
+                        Some(ScopeArg::Global)
+                    } else {
+                        scope
+                    };
+                    let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
+                    let mut reports = Vec::new();
+                    for sc in scopes {
+                        let ws = if sc == LedgerScope::Project {
+                            workspace_root.as_deref()
+                        } else {
+                            None
+                        };
+                        reports.push(engine.status(sc, ws)?);
+                    }
+                    let rows: Vec<_> = reports
+                        .iter()
+                        .flat_map(|r| {
+                            r.recipe_rows
+                                .iter()
+                                .chain(
+                                    r.hook_rows
+                                        .iter()
+                                        .filter(|row| row.kind == HookKind::Recipe),
+                                )
+                                .cloned()
+                        })
+                        .collect();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rows)
+                                .map_err(|e| SkmError::Other(e.into()))?
+                        );
+                    } else {
+                        for report in &reports {
+                            let report_rows: Vec<_> = report
+                                .recipe_rows
+                                .iter()
+                                .chain(
+                                    report
+                                        .hook_rows
+                                        .iter()
+                                        .filter(|row| row.kind == HookKind::Recipe),
+                                )
+                                .cloned()
+                                .collect();
+                            print_recipe_rows_section(&report_rows, &report.agents, false);
+                        }
+                    }
+                    Ok(0)
+                }
+                RecipeCommands::Available { project, json } => {
+                    cmd_recipe_available(&engine, workspace_root.as_deref(), project, json)
+                }
+                RecipeCommands::Enable {
+                    recipe,
+                    id,
+                    global,
+                    local,
+                    no_sync,
+                    yes,
+                } => {
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                        true,
+                        yes,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
+                    let recipe_id = id.unwrap_or_else(|| recipe.clone());
+                    if !no_sync {
+                        let preview = engine.preview_recipe_action(
+                            scope,
+                            ws,
+                            &recipe,
+                            RecipeAction::Install,
+                        )?;
+                        if !confirm_recipe_action(&preview, interactive, yes)? {
+                            println!("Cancelled enabling recipe '{recipe_id}'.");
+                            return Ok(0);
+                        }
+                    }
+                    let spec = RecipeSpec {
+                        recipe: Some(recipe),
+                        agents: Some(AgentSelection::All),
+                        ..Default::default()
+                    };
+                    engine.add_recipe(scope, ws, &recipe_id, &spec, local)?;
+                    println!("Enabled recipe '{recipe_id}' in {}", scope_desc(scope, ws));
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+                RecipeCommands::Remove {
+                    id,
+                    global,
+                    local,
+                    no_sync,
+                    yes,
+                } => {
+                    let interactive =
+                        std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                    let Some((scope, ws)) = resolve_write_scope_guarded(
+                        &engine,
+                        global,
+                        workspace_root.as_deref(),
+                        &cwd,
+                        interactive,
+                        false,
+                        false,
+                    )?
+                    else {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    };
+                    let ws = ws.as_deref();
+                    if !no_sync
+                        && let Some(preview) = engine.preview_recipe_removal(scope, ws, &id)?
+                        && !confirm_recipe_action(&preview, interactive, yes)?
+                    {
+                        println!("Cancelled removing recipe '{id}'.");
+                        return Ok(0);
+                    }
+                    if let Err(err) = engine.remove_recipe(scope, ws, &id, local) {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            err,
+                            ArtifactKind::Recipe,
+                            &id,
+                            scope,
+                            ws.or(workspace_root.as_deref()),
+                            "skm recipes remove",
+                        ));
+                    }
+                    println!("Removed recipe '{id}' from {}", scope_desc(scope, ws));
+                    print_other_scope_shadow_note(
+                        &engine,
+                        ArtifactKind::Recipe,
+                        &id,
+                        scope,
+                        ws.or(workspace_root.as_deref()),
+                        "skm recipes remove",
+                    );
+                    if !no_sync {
+                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        print_sync_human(&report);
+                        if report.skipped_conflicts > 0 {
+                            return Ok(2);
+                        }
+                    }
+                    Ok(0)
+                }
+            }
+        }
     }
 }
 
@@ -3580,7 +3734,11 @@ fn cmd_status(
             })
             .collect();
 
-        if report.rows.is_empty() && report.mcp_rows.is_empty() && report.hook_rows.is_empty() {
+        if report.rows.is_empty()
+            && report.mcp_rows.is_empty()
+            && report.hook_rows.is_empty()
+            && report.recipe_rows.is_empty()
+        {
             println!("  (no skills, MCP servers, or hooks configured)");
             if visible_agents.is_empty() {
                 println!(
@@ -3623,6 +3781,17 @@ fn cmd_status(
                     "  Hooks configured: {}",
                     report
                         .hook_rows
+                        .iter()
+                        .map(|r| r.hook_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if !report.recipe_rows.is_empty() {
+                println!(
+                    "  Recipes configured: {}",
+                    report
+                        .recipe_rows
                         .iter()
                         .map(|r| r.hook_id.as_str())
                         .collect::<Vec<_>>()
@@ -3737,6 +3906,9 @@ fn cmd_status(
         if !report.hook_rows.is_empty() {
             print_hooks_section(report, show_all_agents);
         }
+        if !report.recipe_rows.is_empty() {
+            print_recipe_rows_section(&report.recipe_rows, &report.agents, show_all_agents);
+        }
         if !show_all_agents && !project_only_agents.is_empty() {
             let desc: Vec<String> = project_only_agents
                 .iter()
@@ -3796,7 +3968,12 @@ fn cmd_status(
 fn global_has_entries(engine: &Engine) -> bool {
     engine
         .resolved_manifest_cached(LedgerScope::Global, None)
-        .is_ok_and(|m| !m.skills.is_empty() || !m.mcp.is_empty() || !m.hooks.is_empty())
+        .is_ok_and(|m| {
+            !m.skills.is_empty()
+                || !m.mcp.is_empty()
+                || !m.hooks.is_empty()
+                || !m.recipes.is_empty()
+        })
 }
 
 fn global_has_mcp_entries(engine: &Engine) -> bool {
@@ -3896,9 +4073,134 @@ fn print_mcp_section(report: &skm_core::engine::StatusReport, show_all_agents: b
     );
 }
 
+fn cmd_recipe_available(
+    engine: &Engine,
+    workspace_root: Option<&Path>,
+    project: bool,
+    json: bool,
+) -> Result<i32> {
+    let scope = if project {
+        if workspace_root.is_none() {
+            return Err(SkmError::InvalidArgument(
+                "`--project` needs a project workspace: run it inside one".into(),
+            ));
+        }
+        LedgerScope::Project
+    } else {
+        LedgerScope::Global
+    };
+    let recipes = probe_recipes(&engine.paths)?;
+    let health: Vec<_> = recipes
+        .iter()
+        .map(|r| check_recipe_health(r, scope, workspace_root))
+        .collect();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&health).map_err(|e| SkmError::Other(e.into()))?
+        );
+    } else if recipes.is_empty() {
+        println!("No recipes found.");
+    } else {
+        println!(
+            "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} DESCRIPTION",
+            "RECIPE", "BINARY", "STATUS", "VERSION", "KIND", "PROVIDES"
+        );
+        for (r, h) in recipes.iter().zip(health.iter()) {
+            let st = if !h.binary_found {
+                "missing"
+            } else if !h.version_ok {
+                "old"
+            } else if h.status_ok == Some(false) {
+                "warn"
+            } else {
+                "ready"
+            };
+            let binary = match &h.detected_version {
+                Some(v) => format!("{} {v}", r.descriptor.binary),
+                None => r.descriptor.binary.clone(),
+            };
+            let version = h
+                .tool_version
+                .as_deref()
+                .or(h.detected_version.as_deref())
+                .unwrap_or("-");
+            let kind = skm_core::registry::sanitize_remote_text(&r.descriptor.kind_label());
+            let provides = if r.descriptor.provides.is_empty() {
+                "-".to_string()
+            } else {
+                skm_core::registry::sanitize_remote_text(&r.descriptor.provides.join(", "))
+            };
+            println!(
+                "{:<14} {:<20} {:<10} {:<12} {:<12} {:<24} {}",
+                r.descriptor.id,
+                binary,
+                st,
+                version,
+                kind,
+                provides,
+                r.descriptor.description.as_deref().unwrap_or("")
+            );
+        }
+        for (r, h) in recipes.iter().zip(health.iter()) {
+            if h.binary_found {
+                continue;
+            }
+            if let Some(hint) = r
+                .descriptor
+                .install_hint
+                .as_deref()
+                .map(skm_core::registry::sanitize_remote_text)
+                .filter(|hint| !hint.is_empty())
+            {
+                println!("  {} install: {hint}", r.descriptor.id);
+            }
+            if let Some(homepage) = r
+                .descriptor
+                .homepage
+                .as_deref()
+                .map(skm_core::registry::sanitize_remote_text)
+                .filter(|url| !url.is_empty())
+            {
+                println!("  {} homepage: {homepage}", r.descriptor.id);
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn print_hooks_section(report: &skm_core::engine::StatusReport, show_all_agents: bool) {
-    let visible_agents: Vec<_> = report
-        .agents
+    print_hook_rows_section(
+        &report.hook_rows,
+        &report.agents,
+        show_all_agents,
+        "HOOK",
+        "  (no hooks configured)",
+    );
+}
+
+fn print_recipe_rows_section(
+    rows: &[skm_core::engine::HookStatusRow],
+    agents: &[ResolvedAgent],
+    show_all_agents: bool,
+) {
+    print_hook_rows_section(
+        rows,
+        agents,
+        show_all_agents,
+        "RECIPE",
+        "  (no recipes configured)",
+    );
+}
+
+fn print_hook_rows_section(
+    rows: &[skm_core::engine::HookStatusRow],
+    agents: &[ResolvedAgent],
+    show_all_agents: bool,
+    header: &str,
+    empty_message: &str,
+) {
+    let visible_agents: Vec<_> = agents
         .iter()
         .filter(|a| {
             if show_all_agents {
@@ -3908,16 +4210,16 @@ fn print_hooks_section(report: &skm_core::engine::StatusReport, show_all_agents:
             }
         })
         .collect();
-    if report.hook_rows.is_empty() {
-        println!("  (no hooks configured)");
+    if rows.is_empty() {
+        println!("{empty_message}");
         return;
     }
-    print!("{:<28}", "HOOK");
+    print!("{:<28}", header);
     for a in &visible_agents {
         print!(" {:<10}", a.id());
     }
     println!();
-    for row in &report.hook_rows {
+    for row in rows {
         let label = match row.kind {
             HookKind::Recipe => {
                 let kind = skm_core::recipes::recipe_kind_label(
@@ -5414,9 +5716,9 @@ fn confirm_new_recipe_installs(
         else {
             continue;
         };
-        let entries: Vec<_> = ledger
-            .entries_for_scope(scope, workspace_root, ArtifactKind::Hook)
+        let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
             .into_iter()
+            .flat_map(|kind| ledger.entries_for_scope(scope, workspace_root, kind))
             .filter(|entry| {
                 entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
             })
@@ -6899,6 +7201,7 @@ fn enrich_global_scope_miss(
         (SkmError::UnknownSkill(_), ArtifactKind::Skill)
             | (SkmError::UnknownMcp(_), ArtifactKind::Mcp)
             | (SkmError::UnknownHook(_), ArtifactKind::Hook)
+            | (SkmError::UnknownRecipe(_), ArtifactKind::Recipe)
     );
     if !is_matching_unknown {
         return err;
@@ -6919,6 +7222,7 @@ fn enrich_global_scope_miss(
         ArtifactKind::Skill => SkmError::UnknownSkill(detail),
         ArtifactKind::Mcp => SkmError::UnknownMcp(detail),
         ArtifactKind::Hook => SkmError::UnknownHook(detail),
+        ArtifactKind::Recipe => SkmError::UnknownRecipe(detail),
     }
 }
 
