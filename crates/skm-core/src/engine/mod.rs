@@ -19,9 +19,10 @@ use crate::adapters::patcher::{
 use crate::agents::{AgentState, ResolvedAgent, load_descriptors, probe_agents};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig, LinkMode};
 use crate::discovery::{
-    DiscoveredSubagent, discover_skills, discover_skills_following_symlinks, discover_skills_git,
-    discover_subagents, discover_subagents_git, parse_skill_md, parse_skill_md_str,
-    parse_subagent_md, parse_subagent_md_str, slugify_skill_name,
+    DiscoveredSubagent, SkippedSubagent, discover_skills, discover_skills_following_symlinks,
+    discover_skills_git, discover_subagents_git_with_skipped, discover_subagents_with_skipped,
+    parse_skill_md, parse_skill_md_str, parse_subagent_md, parse_subagent_md_str,
+    slugify_skill_name,
 };
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
@@ -827,6 +828,7 @@ pub struct SubagentAddPlan {
     sibling_manifest: PathBuf,
     base_dir: PathBuf,
     entries: Vec<(String, SubagentSpec)>,
+    skipped: Vec<SkippedSubagent>,
     pub(crate) pinned_commits: BTreeMap<String, String>,
 }
 
@@ -837,6 +839,11 @@ impl SubagentAddPlan {
 
     pub fn target_manifest(&self) -> &Path {
         &self.target_manifest
+    }
+
+    /// Candidate files skipped during discovery (invalid ID/frontmatter/body), for verbose output.
+    pub fn skipped(&self) -> &[SkippedSubagent] {
+        &self.skipped
     }
 
     pub fn with_agents(mut self, selection: AgentSelection) -> Self {
@@ -6712,8 +6719,19 @@ impl Engine {
         Ok(plan.skill_ids().map(str::to_string).collect())
     }
 
+    /// Discovers subagent files inside a Git or local source and applies the resulting plan.
+    pub fn add_subagent_source(
+        &self,
+        scope: LedgerScope,
+        workspace_root: Option<&Path>,
+        opts: &AddSubagentOptions<'_>,
+    ) -> Result<Vec<String>> {
+        let plan = self.plan_add_subagents(scope, workspace_root, opts)?;
+        self.apply_subagent_add_plan(&plan, opts.replace)
+    }
+
     /// Discovers subagent files inside a Git or local source and returns the manifest entries
-    /// [`Engine::apply_subagent_add_plan`] would write, without writing them.
+    /// [`Engine::apply_subagent_add_plan`] would write, without writing them. `opts.replace` is ignored.
     pub fn plan_add_subagents(
         &self,
         scope: LedgerScope,
@@ -6742,6 +6760,7 @@ impl Engine {
         }
 
         let mut pinned_commits = BTreeMap::new();
+        let mut skipped = Vec::new();
         let (discovered, effective_source, effective_ref, checkout_commit) = if is_local_file {
             let parsed = parse_subagent_md(&candidate_local)?;
             let id = slugify_skill_name(
@@ -6765,7 +6784,9 @@ impl Engine {
                 None,
             )
         } else if is_local_dir {
-            let discovered = discover_subagents(&candidate_local, opts.subdirs)?;
+            let (discovered, local_skipped) =
+                discover_subagents_with_skipped(&candidate_local, opts.subdirs)?;
+            skipped = local_skipped;
             if discovered.is_empty() {
                 return Err(SkmError::InvalidArgument(format!(
                     "no subagent files found under {}",
@@ -6785,12 +6806,13 @@ impl Engine {
             let checkout = self
                 .git
                 .ensure_commit(effective_source, effective_ref, None, true)?;
-            let mut discovered = discover_subagents_git(
+            let (mut discovered, git_skipped) = discover_subagents_git_with_skipped(
                 &self.git,
                 &checkout.canonical_url,
                 &checkout.resolved_commit,
                 opts.subdirs,
             )?;
+            skipped = git_skipped;
             if let Some(url_subpath) = parsed.subpath.as_deref() {
                 let prefix = format!("{url_subpath}/");
                 let narrowed: Vec<_> = discovered
@@ -6867,6 +6889,7 @@ impl Engine {
             sibling_manifest,
             base_dir,
             entries: planned,
+            skipped,
             pinned_commits,
         })
     }
@@ -6905,6 +6928,9 @@ impl Engine {
         };
         let mut lockfile = Lockfile::load(&lock_path)?;
         let mut lock_dirty = false;
+        type PinnedSubagentEntry = (String, String, Option<String>);
+        let mut pinned_groups: BTreeMap<(String, String), Vec<PinnedSubagentEntry>> =
+            BTreeMap::new();
         for (subagent_id, spec) in &plan.entries {
             let Some(commit) = plan.pinned_commits.get(subagent_id) else {
                 continue;
@@ -6917,23 +6943,41 @@ impl Engine {
             };
             let parsed_source = crate::git::parse_source_shorthand(source);
             let canonical_source = GitClient::normalize_source_url(&parsed_source.source);
-            let raw = self.git.show_file(&canonical_source, commit, subpath)?;
-            let parsed = parse_subagent_md_str(&raw, Path::new(subpath))?;
-            let (content_hash, _) = self.ingest_subagent_source_bytes(raw.as_bytes(), false)?;
-            let new_locked = LockedSubagent {
-                id: subagent_id.clone(),
-                source_kind: LockedSourceKind::Git,
-                source: canonical_source,
-                subpath: Some(subpath.to_string()),
-                ref_name: spec.ref_name.clone(),
-                resolved_commit: Some(commit.clone()),
-                content_hash,
-                display_name: parsed.frontmatter.name,
-                from_preset: None,
-            };
-            if lockfile.find_subagent(subagent_id) != Some(&new_locked) {
-                lockfile.upsert_subagent(new_locked);
-                lock_dirty = true;
+            pinned_groups
+                .entry((canonical_source, commit.clone()))
+                .or_default()
+                .push((
+                    subagent_id.clone(),
+                    subpath.to_string(),
+                    spec.ref_name.clone(),
+                ));
+        }
+        for ((canonical_source, commit), entries) in pinned_groups {
+            let paths: Vec<String> = entries
+                .iter()
+                .map(|(_, subpath, _)| subpath.clone())
+                .collect();
+            let raws = self
+                .git
+                .read_files_at_commit(&canonical_source, &commit, &paths)?;
+            for ((subagent_id, subpath, ref_name), raw) in entries.into_iter().zip(raws) {
+                let parsed = parse_subagent_md_str(&raw, Path::new(&subpath))?;
+                let (content_hash, _) = self.ingest_subagent_source_bytes(raw.as_bytes(), false)?;
+                let new_locked = LockedSubagent {
+                    id: subagent_id.clone(),
+                    source_kind: LockedSourceKind::Git,
+                    source: canonical_source.clone(),
+                    subpath: Some(subpath),
+                    ref_name,
+                    resolved_commit: Some(commit.clone()),
+                    content_hash,
+                    display_name: parsed.frontmatter.name,
+                    from_preset: None,
+                };
+                if lockfile.find_subagent(&subagent_id) != Some(&new_locked) {
+                    lockfile.upsert_subagent(new_locked);
+                    lock_dirty = true;
+                }
             }
         }
         let entries = plan.entries.clone();
@@ -15143,6 +15187,8 @@ link_mode = "snapshot"
             "Architect",
             "System design",
         );
+        write_subagent_file(&work.join("docs/中文.md"), "Unicode", "Invalid id");
+        write_subagent_file(&work.join("personas/con.md"), "Reserved", "Reserved id");
         std::fs::write(work.join("README.md"), "# Collection\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "subagents"]);
@@ -15178,6 +15224,17 @@ link_mode = "snapshot"
                 },
             )
             .unwrap();
+        let skipped_paths: Vec<&str> = plan.skipped().iter().map(|s| s.rel_path.as_str()).collect();
+        assert!(
+            skipped_paths.contains(&"docs/中文.md"),
+            "invalid unicode id should be skipped: {:?}",
+            plan.skipped()
+        );
+        assert!(
+            skipped_paths.contains(&"personas/con.md"),
+            "reserved id should be skipped: {:?}",
+            plan.skipped()
+        );
         let added = engine.apply_subagent_add_plan(&plan, false).unwrap();
         assert_eq!(added, vec!["architect"]);
         let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
@@ -15200,6 +15257,250 @@ link_mode = "snapshot"
                 .blob_path_for_hash(&locked.content_hash)
                 .join("source.md")
                 .is_file()
+        );
+
+        // Add -> materialize round trip reuses the pinned lock and already-ingested blob
+        // without another repository checkout/fetch.
+        let (resolved, mut lockfile, _) = engine
+            .load_and_resolve_manifest(LedgerScope::Project, Some(&ws), false)
+            .unwrap();
+        let mut fetches = 0usize;
+        let (materialized, _, _) = engine
+            .materialize_subagents_with_options(
+                LedgerScope::Project,
+                Some(&ws),
+                &resolved,
+                &mut lockfile,
+                &mut Lockfile::default(),
+                false,
+                false,
+                &mut |progress| {
+                    if matches!(progress, SyncProgress::FetchingRepo { .. }) {
+                        fetches += 1;
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(fetches, 0, "pinned subagent should materialize offline");
+        assert_eq!(materialized["architect"].display_name, "Architect");
+    }
+
+    #[test]
+    fn subagent_git_discovery_matches_fixture_rules_and_rejects_duplicates() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let make_repo = |name: &str, files: &[(&str, &str)]| {
+            let work = tmp.path().join(format!("{name}-work"));
+            std::fs::create_dir_all(&work).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .current_dir(&work)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            git(&["init", "-b", "main"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["config", "user.name", "Test"]);
+            for (rel, raw) in files {
+                let path = work.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, raw).unwrap();
+            }
+            git(&["add", "."]);
+            git(&["commit", "-m", "fixture"]);
+            let bare = tmp.path().join(format!("{name}.git"));
+            let work_arg = work.to_string_lossy().replace('\\', "/");
+            let bare_arg = bare.to_string_lossy().replace('\\', "/");
+            let out = std::process::Command::new("git")
+                .current_dir(tmp.path())
+                .args(["clone", "--bare", &work_arg, &bare_arg])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            bare_arg
+        };
+        let valid = |name: &str| {
+            format!("---\nname: {name}\ndescription: {name} desc\n---\n# {name}\nBody\n")
+        };
+        let growth = valid("Growth");
+        let readme = valid("Readme");
+        let reference = valid("Reference");
+        let ci = valid("CI");
+        let repo = make_repo(
+            "fixture",
+            &[
+                ("marketing/growth.md", growth.as_str()),
+                ("integrations/claude/README.md", readme.as_str()),
+                ("strategy/playbook.md", "# Playbook\nNo frontmatter\n"),
+                (
+                    "skills/banner/SKILL.md",
+                    "---\nname: banner\ndescription: skill\n---\n# Banner\n",
+                ),
+                ("skills/banner/reference.md", reference.as_str()),
+                (".github/agents/ci.md", ci.as_str()),
+            ],
+        );
+        let checkout = engine
+            .git
+            .ensure_commit(&repo, Some("main"), None, true)
+            .unwrap();
+        let (found, skipped) = discover_subagents_git_with_skipped(
+            &engine.git,
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["growth"]
+        );
+        assert!(
+            skipped.iter().any(|s| s.rel_path == "strategy/playbook.md"),
+            "{:?}",
+            skipped
+        );
+
+        let marketing_foo = valid("Marketing Foo");
+        let sales_foo = valid("Sales Foo");
+        let duplicate_repo = make_repo(
+            "duplicate",
+            &[
+                ("marketing/foo.md", marketing_foo.as_str()),
+                ("sales/foo.md", sales_foo.as_str()),
+            ],
+        );
+        let checkout = engine
+            .git
+            .ensure_commit(&duplicate_repo, Some("main"), None, true)
+            .unwrap();
+        let err = discover_subagents_git_with_skipped(
+            &engine.git,
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("marketing/foo.md"), "{err}");
+        assert!(err.contains("sales/foo.md"), "{err}");
+        assert!(err.contains("--subdir"), "{err}");
+    }
+
+    #[test]
+    fn engine_materialize_subagents_prefetches_promisor_blobs_in_one_batch() {
+        let (tmp, paths) = test_env();
+        let work = tmp.path().join("promisor-work");
+        std::fs::create_dir_all(&work).unwrap();
+        write_subagent_file(&work.join("marketing/alpha.md"), "Alpha", "Alpha desc");
+        write_subagent_file(&work.join("engineering/beta.md"), "Beta", "Beta desc");
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+        let remote = tmp.path().join("remote.git");
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                remote.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(
+            &[
+                "--git-dir",
+                remote.to_string_lossy().as_ref(),
+                "config",
+                "uploadpack.allowFilter",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(
+            &[
+                "--git-dir",
+                remote.to_string_lossy().as_ref(),
+                "config",
+                "uploadpack.allowAnySHA1InWant",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        let file_url = format!("file://{}", remote.to_string_lossy().replace('\\', "/"));
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n[subagents.alpha]\nsource = \"{file_url}\"\nsubpath = \"marketing/alpha.md\"\nref = \"main\"\n[subagents.beta]\nsource = \"{file_url}\"\nsubpath = \"engineering/beta.md\"\nref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let (resolved, mut lockfile, _) = engine
+            .load_and_resolve_manifest(LedgerScope::Project, Some(&ws), false)
+            .unwrap();
+        let mut events = Vec::new();
+        let (materialized, dirty, _) = engine
+            .materialize_subagents_with_options(
+                LedgerScope::Project,
+                Some(&ws),
+                &resolved,
+                &mut lockfile,
+                &mut Lockfile::default(),
+                false,
+                false,
+                &mut |ev| events.push(ev),
+            )
+            .unwrap();
+        assert!(dirty);
+        assert_eq!(materialized.len(), 2);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            SyncProgress::PrefetchingBlobs { count, .. } if *count >= 1
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| matches!(ev, SyncProgress::MaterializingSubagent { total: 2, .. }))
+                .count(),
+            2
+        );
+        for id in ["alpha", "beta"] {
+            assert!(materialized[id].source_file.is_file());
+        }
+        let canonical_source = lockfile.find_subagent("alpha").unwrap().source.clone();
+        let bare_dir = engine.git.cache_repo_path(&canonical_source);
+        let pack_count = std::fs::read_dir(bare_dir.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pack"))
+            .count();
+        assert!(
+            pack_count <= 2,
+            "expected one initial + one batched prefetch pack, got {pack_count}"
         );
     }
 
