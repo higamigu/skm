@@ -180,9 +180,14 @@ fn format_secret_literal_error(artifact_id: &str, field: &str, reason: &str) -> 
         "secret literal detected in '{artifact_id}' ({field}): {reason}. Don't store raw secrets in skm.toml.\n\
          \n  Use an environment variable reference instead (single-quoted so your shell doesn't expand it):\n\
          \x20   {usage_hint}\n\
-         \n  Then set the real value where your agent can read it (e.g. in ~/.zshrc or ~/.bashrc) and restart your agent:\n\
-         \x20   export {env_var}=<your-secret>\n\
-         \n  Run `skm doctor` to verify the variable is set in your environment."
+         \n  Then provide the real value where your agent can read it (pick one):\n\
+         \x20   - project-local for one stdio MCP server: add `env_file = \".env.local\"` to [mcp.<id>] and put the variable in that gitignored file (skm launches it via `skm mcp exec <id>`)\n\
+         \x20   - direnv: put `export {env_var}=<your-secret>` in a project `.envrc`\n\
+         \x20   - secret manager wrapper: e.g. `op run --env-file=.env.local -- <command>`\n\
+         \x20   - project-local wrapper script that loads a gitignored secret file and execs the command\n\
+         \x20   - or globally in your shell profile (e.g. ~/.zshrc or ~/.bashrc), then restart your agent:\n\
+         \x20       export {env_var}=<your-secret>\n\
+         \n  Run `skm doctor` to verify the variable is available."
     )
 }
 
@@ -208,10 +213,14 @@ mod tests {
             "{env_err}"
         );
         assert!(env_err.contains("skm doctor"), "{env_err}");
+        assert!(env_err.contains("env_file = \".env.local\""), "{env_err}");
+        assert!(env_err.contains("direnv"), "{env_err}");
+        assert!(env_err.contains("op run"), "{env_err}");
+        assert!(env_err.contains("wrapper script"), "{env_err}");
         assert!(
             env_err.contains("\n  Use an environment variable reference")
                 && env_err.contains("\n    -e 'GITHUB_TOKEN=${GITHUB_TOKEN}'")
-                && env_err.contains("\n    export GITHUB_TOKEN=<your-secret>"),
+                && env_err.contains("\n        export GITHUB_TOKEN=<your-secret>"),
             "hint block should be indented: {env_err}"
         );
 

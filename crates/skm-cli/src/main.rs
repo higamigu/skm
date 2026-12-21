@@ -615,6 +615,9 @@ enum McpCommands {
         /// Environment variable mapping KEY=VALUE (use ${ENV_VAR} for secrets)
         #[arg(long = "env", short = 'e')]
         env: Vec<String>,
+        /// Project-local dotenv file loaded at launch by `skm mcp exec` (stdio servers only)
+        #[arg(long = "env-file")]
+        env_file: Option<String>,
         /// HTTP header mapping KEY=VALUE (use ${ENV_VAR} for secrets)
         #[arg(long = "header", short = 'H')]
         headers: Vec<String>,
@@ -639,6 +642,15 @@ enum McpCommands {
         /// Shorthand: URL (https://...) or stdio command + args (e.g. `-- npx -y @pkg/server`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         target: Vec<String>,
+    },
+    /// Internal launcher used by generated agent configs for env_file stdio servers
+    #[command(hide = true)]
+    Exec {
+        /// MCP server ID
+        id: String,
+        /// Resolve from global scope
+        #[arg(short, long)]
+        global: bool,
     },
     /// Probe configured MCP servers for startup/connectivity and report plain-language results
     Test {
@@ -2955,6 +2967,9 @@ fn run_sync_command(
                     }
                     Ok(0)
                 }
+                McpCommands::Exec { id, global } => {
+                    run_mcp_exec(&engine, &id, global, workspace_root.as_deref())
+                }
                 McpCommands::Add {
                     id,
                     transport,
@@ -2962,6 +2977,7 @@ fn run_sync_command(
                     mut args,
                     mut url,
                     env,
+                    env_file,
                     headers,
                     agents,
                     global,
@@ -3033,6 +3049,7 @@ fn run_sync_command(
                         } else {
                             Some(env_map)
                         },
+                        env_file: env_file.map(|value| value.trim().to_string()),
                         agents: Some(selection.clone()),
                         enabled: None,
                         allow_missing_binary,
@@ -8149,6 +8166,70 @@ fn disabled_mcp_hint(
     String::new()
 }
 
+fn run_mcp_exec(
+    engine: &Engine,
+    id: &str,
+    global: bool,
+    workspace_root: Option<&Path>,
+) -> Result<i32> {
+    let (scope, ws) = if global || workspace_root.is_none() {
+        (LedgerScope::Global, None)
+    } else {
+        (LedgerScope::Project, workspace_root)
+    };
+    let specs = engine.resolved_mcp_specs(scope, ws)?;
+    let spec = specs.get(id).ok_or_else(|| {
+        SkmError::InvalidArgument(format!(
+            "unknown MCP server '{id}' in {} scope",
+            match scope {
+                LedgerScope::Global => "global",
+                LedgerScope::Project => "project",
+            }
+        ))
+    })?;
+    if !skm_core::mcp_env::mcp_is_stdio(spec) {
+        return Err(SkmError::InvalidArgument(format!(
+            "skm mcp exec only supports stdio MCP servers ('{id}' is not stdio)"
+        )));
+    }
+    let env_file_path = match spec.env_file.as_deref() {
+        Some(raw) => Some(skm_core::mcp_env::resolve_env_file_path(
+            scope,
+            ws,
+            &engine.paths.config_dir,
+            raw,
+        )?),
+        None => None,
+    };
+    let env = skm_core::mcp_env::build_mcp_stdio_environment(spec, env_file_path.as_deref())?;
+    let base = match scope {
+        LedgerScope::Project => ws.unwrap_or_else(|| Path::new(".")),
+        LedgerScope::Global => &engine.paths.config_dir,
+    };
+    let raw_cmd = spec.command.as_deref().unwrap_or_default().trim();
+    let cmd = skm_core::mcp_env::expand_env_refs_with_lookup(raw_cmd, &env)?;
+    let candidate = match Path::new(&cmd) {
+        rel if rel.is_relative() && (cmd.contains('/') || cmd.contains('\\')) => base.join(rel),
+        _ => PathBuf::from(&cmd),
+    };
+    let mut command = std::process::Command::new(&candidate);
+    if let Some(args) = &spec.args {
+        for arg in args {
+            command.arg(skm_core::mcp_env::expand_env_refs_with_lookup(arg, &env)?);
+        }
+    }
+    for (key, value) in &env {
+        command.env(key, value);
+    }
+    let status = command.status().map_err(|err| {
+        SkmError::Other(anyhow::anyhow!(
+            "failed to launch MCP server '{id}' command '{}': {err}",
+            sanitize_terminal_multiline(&cmd)
+        ))
+    })?;
+    Ok(status.code().unwrap_or(1))
+}
+
 fn format_mcp_add_preview(
     engine: &Engine,
     scope: LedgerScope,
@@ -8208,6 +8289,13 @@ fn format_mcp_add_preview(
         );
     } else {
         let _ = writeln!(out, "  Affected agents: {}", affected.join(", "));
+    }
+    if let Some(env_file) = spec.env_file.as_deref() {
+        let _ = writeln!(
+            out,
+            "  Env file: {} (loaded only for the server process by `skm mcp exec`)",
+            sanitize_remote_text(env_file)
+        );
     }
     let env_refs = collect_mcp_env_refs(spec);
     if !env_refs.is_empty() {
