@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+// Environment overrides mirror install.sh and are intended for testing or internal mirrors.
 fn repo() -> String {
     std::env::var("SKM_REPO")
         .ok()
@@ -79,16 +80,22 @@ fn asset_name(version: &str, triple: &str) -> String {
 }
 
 fn compare_versions(a: &str, b: &str) -> Ordering {
-    fn parts(v: &str) -> Vec<u64> {
-        v.trim_start_matches('v')
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
-            .split('.')
+    fn split(v: &str) -> (&str, Option<&str>) {
+        let v = v.trim_start_matches('v');
+        let core = v.split(['-', '+']).next().unwrap_or("");
+        let pre = v
+            .split_once('-')
+            .map(|(_, p)| p.split('+').next().unwrap_or(p));
+        (core, pre)
+    }
+    fn parts(core: &str) -> Vec<u64> {
+        core.split('.')
             .map(|p| p.parse::<u64>().unwrap_or(0))
             .collect()
     }
-    let (a, b) = (parts(a), parts(b));
+    let (ac, ap) = split(a);
+    let (bc, bp) = split(b);
+    let (a, b) = (parts(ac), parts(bc));
     for i in 0..a.len().max(b.len()) {
         let av = a.get(i).copied().unwrap_or(0);
         let bv = b.get(i).copied().unwrap_or(0);
@@ -97,7 +104,25 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
             other => return other,
         }
     }
-    Ordering::Equal
+    match (ap, bp) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => a.cmp(b),
+    }
+}
+
+fn package_manager_hint(path: &Path) -> Option<&'static str> {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.contains("/Cellar/") || path.contains("/homebrew/") || path.contains("/linuxbrew/") {
+        Some("Homebrew")
+    } else if path.contains("/scoop/apps/") || path.contains("/scoop/shims/") {
+        Some("Scoop")
+    } else if path.contains("/WinGet/Packages/") {
+        Some("Winget")
+    } else {
+        None
+    }
 }
 
 async fn fetch_latest_version(client: &reqwest::Client, repo: &str) -> Result<String> {
@@ -288,6 +313,13 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         println!("skm is already up to date (v{current}).");
         return Ok(0);
     }
+    let current_exe = std::env::current_exe()?;
+    if let Some(manager) = package_manager_hint(&current_exe) {
+        return Err(SkmError::InvalidArgument(format!(
+            "skm at {} appears to be managed by {manager}; update it with {manager} instead of `skm self-update`.",
+            current_exe.display()
+        )));
+    }
 
     let triple = target_triple()?;
     let asset = asset_name(&target_version, triple);
@@ -354,8 +386,18 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
             "downloaded archive did not contain {binary_name}"
         )));
     }
-    let current_exe = std::env::current_exe()?;
-    replace_binary(&current_exe, &new_bin)?;
+    if let Err(err) = replace_binary(&current_exe, &new_bin) {
+        let hint = if matches!(&err, SkmError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            " (permission denied: re-run with sudo or reinstall with SKM_INSTALL_DIR pointing to a writable directory)"
+        } else {
+            ""
+        };
+        return Err(SkmError::Other(anyhow::anyhow!(
+            "failed to replace {}: {err}{hint}",
+            current_exe.display()
+        )));
+    }
     println!(
         "Updated skm {current} -> v{target_version} ({})",
         current_exe.display()
@@ -372,6 +414,24 @@ mod tests {
         assert_eq!(compare_versions("v0.6.0", "0.5.0"), Ordering::Greater);
         assert_eq!(compare_versions("0.5.0", "0.5"), Ordering::Equal);
         assert_eq!(compare_versions("0.4.9", "0.5.0"), Ordering::Less);
+        assert_eq!(compare_versions("0.6.0-rc.1", "0.6.0"), Ordering::Less);
+        assert_eq!(compare_versions("0.6.0", "0.6.0-rc.1"), Ordering::Greater);
+        assert_eq!(compare_versions("0.6.0-rc.1", "0.6.0-rc.2"), Ordering::Less);
+    }
+
+    #[test]
+    fn package_manager_paths_are_detected() {
+        assert_eq!(
+            package_manager_hint(Path::new("/opt/homebrew/Cellar/skm/0.5.0/bin/skm")),
+            Some("Homebrew")
+        );
+        assert_eq!(
+            package_manager_hint(Path::new(
+                "C:\\Users\\me\\scoop\\apps\\skm\\current\\skm.exe"
+            )),
+            Some("Scoop")
+        );
+        assert_eq!(package_manager_hint(Path::new("/usr/local/bin/skm")), None);
     }
 
     #[test]

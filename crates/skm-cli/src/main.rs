@@ -1055,6 +1055,9 @@ enum Commands {
         /// Keep skm config/data/cache files after unlinking deployments
         #[arg(long)]
         keep_files: bool,
+        /// Remove managed copies even if they have local edits
+        #[arg(short, long)]
+        force: bool,
         /// Confirm removal without prompting
         #[arg(short = 'y', long)]
         yes: bool,
@@ -2238,9 +2241,17 @@ fn run_sync_command(
         }
         Commands::Uninstall {
             keep_files,
+            force,
             yes,
             dry_run,
-        } => run_uninstall_command(&paths, workspace_root.as_deref(), keep_files, yes, dry_run),
+        } => run_uninstall_command(
+            &paths,
+            workspace_root.as_deref(),
+            keep_files,
+            force,
+            yes,
+            dry_run,
+        ),
         Commands::Fork(ForkArgs {
             id,
             global,
@@ -5660,6 +5671,7 @@ fn run_uninstall_command(
     paths: &AppPaths,
     workspace_root: Option<&Path>,
     keep_files: bool,
+    force: bool,
     yes: bool,
     dry_run: bool,
 ) -> Result<i32> {
@@ -5667,7 +5679,7 @@ fn run_uninstall_command(
     let ledger = OwnershipLedger::load(&ledger_path)?;
     let engine = Engine::open(paths.clone())?;
     let agents = probe_agents(paths, &engine.config, workspace_root)?;
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !dry_run && !yes {
         if interactive {
             eprint!(
@@ -5691,6 +5703,8 @@ fn run_uninstall_command(
     let mut removed_targets = 0usize;
     let mut removed_configs = 0usize;
     let mut failed = 0usize;
+    let mut skipped_modified = 0usize;
+    let mut kept_entries: Vec<skm_core::ledger::LedgerEntry> = Vec::new();
     for entry in &ledger.entries {
         match entry.strategy {
             DeployedStrategy::ConfigPatch => {
@@ -5720,18 +5734,34 @@ fn run_uninstall_command(
                         entry.target_path.display()
                     );
                 } else if entry.target_path.exists() {
-                    let patcher = patcher_for_format(format);
-                    let diff = patcher.plan_patch(&entry.target_path, &ops)?;
-                    if diff.is_changed() {
-                        patcher.apply_patch(&entry.target_path, &diff)?;
+                    let result = (|| -> Result<()> {
+                        let patcher = patcher_for_format(format);
+                        let diff = patcher.plan_patch(&entry.target_path, &ops)?;
+                        if diff.is_changed() {
+                            patcher.apply_patch(&entry.target_path, &diff)?;
+                        }
+                        Ok(())
+                    })();
+                    match result {
+                        Ok(()) => {
+                            removed_configs += 1;
+                            println!(
+                                "  {} config entry {} in {}",
+                                ansi.green("Removed"),
+                                entry.artifact_id,
+                                entry.target_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            kept_entries.push(entry.clone());
+                            eprintln!(
+                                "Warning: could not remove config entry {} from {}: {err}; leaving its ledger entry for a retry",
+                                entry.artifact_id,
+                                entry.target_path.display()
+                            );
+                        }
                     }
-                    removed_configs += 1;
-                    println!(
-                        "  {} config entry {} in {}",
-                        ansi.green("Removed"),
-                        entry.artifact_id,
-                        entry.target_path.display()
-                    );
                 }
             }
             DeployedStrategy::Recipe => {
@@ -5780,8 +5810,9 @@ fn run_uninstall_command(
                             }
                             _ => {
                                 failed += 1;
+                                kept_entries.push(entry.clone());
                                 eprintln!(
-                                    "Warning: recipe uninstall for {} failed; continuing with file removal",
+                                    "Warning: recipe uninstall for {} failed; leaving its ledger entry for a retry",
                                     entry.artifact_id
                                 );
                             }
@@ -5796,14 +5827,43 @@ fn run_uninstall_command(
                         ansi.cyan("would remove"),
                         entry.target_path.display()
                     );
-                } else {
-                    skm_core::engine::cleanup_path(&entry.target_path)?;
-                    removed_targets += 1;
-                    println!(
-                        "  {} deployment {}",
-                        ansi.green("Removed"),
+                    continue;
+                }
+                if entry.strategy == DeployedStrategy::Copy
+                    && !force
+                    && entry.target_path.exists()
+                    && skm_core::store::hash_directory(&entry.target_path)
+                        .map(|actual| actual != entry.content_hash)
+                        .unwrap_or(false)
+                {
+                    skipped_modified += 1;
+                    kept_entries.push(entry.clone());
+                    eprintln!(
+                        "Warning: managed copy at {} has local modifications; skipping (pass --force to remove it)",
                         entry.target_path.display()
                     );
+                    continue;
+                }
+                match skm_core::engine::deployer::remove_managed_target(
+                    &entry.target_path,
+                    entry.strategy,
+                ) {
+                    Ok(()) => {
+                        removed_targets += 1;
+                        println!(
+                            "  {} deployment {}",
+                            ansi.green("Removed"),
+                            entry.target_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        kept_entries.push(entry.clone());
+                        eprintln!(
+                            "Warning: could not remove deployment {}: {err}; leaving its ledger entry for a retry",
+                            entry.target_path.display()
+                        );
+                    }
                 }
             }
         }
@@ -5812,11 +5872,19 @@ fn run_uninstall_command(
         println!("Dry run: no files were removed.");
         return Ok(0);
     }
-    if keep_files {
+    if keep_files || !kept_entries.is_empty() {
         let mut ledger = ledger;
-        ledger.entries.clear();
+        let kept_count = kept_entries.len();
+        ledger.entries = kept_entries;
         ledger.save_atomic(&ledger_path)?;
-        println!("Kept skm config/data/cache files (cleared ownership ledger).");
+        if kept_count > 0 {
+            println!(
+                "Kept {kept_count} ownership entr{} and skm config/data/cache files for retry.",
+                if kept_count == 1 { "y" } else { "ies" }
+            );
+        } else {
+            println!("Kept skm config/data/cache files (cleared ownership ledger).");
+        }
     } else {
         for (label, dir) in [
             ("config", &paths.config_dir),
@@ -5830,10 +5898,14 @@ fn run_uninstall_command(
         }
     }
     println!(
-        "Uninstall complete: removed {removed_targets} deployment(s) and {removed_configs} config entr{}; {failed} recipe failure(s). Remove the skm binary manually if desired.",
+        "Uninstall complete: removed {removed_targets} deployment(s) and {removed_configs} config entr{}; {failed} failure(s), {skipped_modified} modified copy(ies) skipped. Remove the skm binary manually if desired.",
         if removed_configs == 1 { "y" } else { "ies" }
     );
-    Ok(if failed > 0 { 1 } else { 0 })
+    Ok(if failed > 0 || skipped_modified > 0 {
+        1
+    } else {
+        0
+    })
 }
 
 fn open_path_in_os(path: &Path) -> Result<()> {
