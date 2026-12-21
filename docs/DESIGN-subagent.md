@@ -1,6 +1,7 @@
 # Subagent Management Design
 
 Date: 2026-12-19
+Updated: 2026-12-21 (native Antigravity `agy_md` support)
 Milestone: v0.7.0 — Subagent Management
 Integration branch: `feat/subagents`
 
@@ -26,7 +27,7 @@ updated with `skm update`.
 - Discover subagent files inside a repository, including large multi-folder
   collections, and let users pick a subset.
 - Convert one source file into each agent's native format: Claude Code, Cursor,
-  OpenCode and Codex CLI, plus a skill fallback for Antigravity.
+  OpenCode, Codex CLI and Google Antigravity.
 - Reuse the Plan → Preview → Apply pipeline, ownership ledger, conflict guards
   (Adopt / Replace / Skip), Doctor and `--json` output unchanged in spirit.
 - Never silently widen what a subagent is allowed to do when a target agent
@@ -58,18 +59,22 @@ the reason.
 
 1. **Name: "subagents".** It is the term Claude Code, Cursor and Codex use, and
    it cannot be confused with skm's agents.
-2. **Antigravity gets a skill fallback; Pi is unsupported.** Antigravity has no
-   subagent files but loads skills, and a persona-as-skill is still useful there
-   (agency-agents does the same). It is opt-out per subagent with the usual
-   `agents` selection. Pi has no native subagents (only third-party extensions),
-   so its descriptor has no `[subagents]` section and skm reports
-   `unsupported_agent` the same way hooks report `unsupported_driver`.
+2. **Antigravity gets native Markdown (`agy_md`); Pi is unsupported.**
+   Antigravity natively discovers custom subagents from
+   `~/.gemini/config/agents/<id>.md` and `.agents/agents/<id>.md` (as well as
+   `<id>/agent.md`), matching the single-file Markdown model of Claude Code,
+   Cursor and OpenCode—with `supports_symlinks = false` (managed copy) because
+   Antigravity's boundary rules deny symlinks escaping its config roots. Pi has
+   no native subagents (only third-party extensions), so its descriptor has no
+   `[subagents]` section and skm reports `unsupported_agent` the same way hooks
+   report `unsupported_driver`.
 3. **Restrictions that cannot be expressed: warn, never widen silently.** When
-   the source restricts tools and the target can express "read-only", skm emits
-   the read-only setting. When the target cannot express the restriction at all,
-   skm still installs but emits a `restriction_dropped` notice in the plan and a
-   Doctor warning, so the user decides. A strict mode that refuses instead is
-   left for later if users ask for it.
+   the source restricts tools and the target can express tool grants
+   (`claude_md`, `opencode_md`, `agy_md`) or "read-only" (`cursor_md`,
+   `codex_toml`), skm emits them. When the target cannot express the
+   restriction at all, skm still installs but emits a `restriction_dropped`
+   notice in the plan and a Doctor warning, so the user decides. A strict mode
+   that refuses instead is left for later if users ask for it.
 
 ## Source Format
 
@@ -144,19 +149,23 @@ supports_symlinks = true
 | `cursor` | `~/.cursor/agents` | `.cursor/agents` | `cursor_md` |
 | `opencode` | `~/.config/opencode/agents` | `.opencode/agents` | `opencode_md` |
 | `codex` | `~/.codex/agents` | `.codex/agents` | `codex_toml` |
-| `agy` | — | — | `skill` (deploys into the agent's `[skills]` dirs) |
+| `agy` | `~/.gemini/config/agents` | `.agents/agents` | `agy_md` |
 | `pi` | no section | | |
 
 - Paths resolve exactly like `[skills]` dirs, including `env_home`
   (`CODEX_HOME`, `AGY_HOME`) and the user override files in
   `<config>/agents/*.toml`, so custom agents can add subagent support with TOML
   only.
-- `format = "skill"` needs no dirs; `global_dir`/`project_dir` are rejected with
-  it.
+- All formats require `global_dir` and `project_dir`. `agy` sets
+  `supports_symlinks = false` (managed copy), matching its `[skills]` section
+  because Antigravity's read boundary denies symlink targets escaping
+  `~/.gemini/config/` or `.agents/`.
 - Unknown `format` values are a descriptor validation error naming the valid
   ones.
 - Cursor's CLI and Cloud Agents do not read `~/.cursor/agents`; the Agents tab
-  and `skm agents` detail text say so for global scope.
+  and `skm agents` detail text say so for global scope. Workspace
+  `.agents/agents/` custom agents in the Antigravity App require workspace
+  trust (unlike skills/rules).
 
 ### Manifest
 
@@ -201,7 +210,7 @@ source file ──ingest──▶ store blob (source.md)
                            │
                            ├─render(claude_md)───▶ rendered blob ──link/copy──▶ ~/.claude/agents/<id>.md
                            ├─render(codex_toml)──▶ rendered blob ──link/copy──▶ ~/.codex/agents/<id>.toml
-                           └─render(skill)───────▶ rendered blob dir ─link/copy─▶ <skills_dir>/<id>/SKILL.md
+                           └─render(agy_md)──────▶ rendered blob ──copy───────▶ ~/.gemini/config/agents/<id>.md
 ```
 
 ### Store
@@ -211,7 +220,7 @@ source file ──ingest──▶ store blob (source.md)
   work unchanged.
 - Render: per `(source hash, format, renderer version)` the renderer writes a
   rendered blob, content-addressed by the rendered bytes, holding one file
-  (`<id>.md` / `<id>.toml`) or, for `skill`, a folder with `SKILL.md`.
+  (`<id>.md` / `<id>.toml`).
 - `RENDERER_VERSION` is a constant bumped whenever any renderer's output
   changes, so upgrades re-render and re-deploy without a source change.
 - Ledger `store_path` points at the rendered blob, so existing GC
@@ -253,8 +262,22 @@ Per format:
   string holding the body, `sandbox_mode = "read-only"` when read-only. A
   restricted but writable tool list → `restriction_dropped`. `model` is dropped
   with a notice, because Claude model aliases are not Codex models.
-- **`skill`**: folder `<id>/SKILL.md` with `name: <id>`, `description`, body.
-  Tool restrictions → `restriction_dropped` when restricted.
+- **`agy_md`**: frontmatter `name: <id>`, `description`, `subagent: true`,
+  `mainAgent: false`; body unchanged. Tool restrictions are mapped from Claude
+  Code tool names to Antigravity's native tools (`Read`/`Glob`/`Grep` →
+  `read_file`; `Edit`/`MultiEdit` → `edit_file`; `Write` → `write_file`;
+  `Bash` → `run_command`, `manage_task`; `WebSearch`/`WebFetch` →
+  `search_web`), deduplicated in deterministic order. Unmapped source tool
+  names are never emitted verbatim (Antigravity has a known issue where unknown
+  tool names in `tools` can hang subagent execution): if some tools map and
+  others do not, emit only the mapped tools with a notice naming the dropped
+  tools; if no tools map, omit `tools` and emit a `restriction_dropped` notice.
+  `model` is dropped with a notice (Claude aliases are not Antigravity tiers
+  `inherit`/`flash`/`pro`), and `color` is dropped without notice. If `<id>`
+  matches a reserved Antigravity built-in name (`default`, `self`, `research`,
+  `browser`, `image-generator`), emit a warning notice. Exact frontmatter keys
+  and tool names are verified against current Antigravity docs
+  (`antigravity.google/docs/subagents.md`) during implementation.
 
 ### Planning: `SubagentAdapter`
 
@@ -263,15 +286,12 @@ A new `ArtifactAdapter` with `kind() = ArtifactKind::Subagent`, structured like
 
 - For each enabled subagent × agent in sync (Active/Pinned) whose selection
   matches: no `[subagents]` → `Notice { code: "unsupported_agent" }`; otherwise
-  target = `<dir>/<id>.<ext>` (or `<skills_dir>/<id>` for `skill`).
+  target = `<dir>/<id>.<ext>`.
 - Install / Update / Remove / Adopt / SkipConflict follow the skill rules: a
   ledger-less existing target is `UnmanagedExisting`, drifted managed copies are
   protected, `--adopt`/`--force` and per-target resolutions apply.
 - Renderer notices become `SyncOp::Notice` with
   `artifact_kind: Subagent`.
-- **Skill/subagent collisions:** a `skill`-format target that equals a desired
-  skill target (same ID in the same skills dir) is a `SkipConflict` with a new
-  `ConflictReason::KindCollision`, never an overwrite.
 - Project scope adds subagent targets to the Git exclude block, like skills.
   `git_mode = vendored` forces copies, like skills.
 
@@ -286,9 +306,9 @@ held in `PlanContext.materialized_subagents`.
   `symlink_file` on Windows when allowed (developer mode), else managed copy
   written atomically. Junctions never apply to files.
 - `remove_managed_target` already handles files for every strategy.
-- Ledger entries use `artifact_kind = "subagent"`, `target_path` = the file
-  (or the skill folder), `strategy` = `symlink` or `copy`, and `content_hash` =
-  hash of the rendered output, used for copy-drift detection.
+- Ledger entries use `artifact_kind = "subagent"`, `target_path` = the file,
+  `strategy` = `symlink` or `copy`, and `content_hash` = hash of the rendered
+  output, used for copy-drift detection.
 
 ### Status and Doctor
 
@@ -358,8 +378,8 @@ merges to `main` once phase 1 is complete and documented.
 1. **Phase 1, native Markdown:** data model, discovery and sources, store and
    rendering for `claude_md`, `cursor_md`, `opencode_md`, adapter and single-file
    deploy, CLI, Doctor, docs.
-2. **Phase 2, conversion:** `codex_toml`, `skill` fallback for Antigravity,
-   kind-collision guard, restriction notices end-to-end.
+2. **Phase 2, conversion:** `codex_toml`, `agy_md` (native Antigravity Markdown
+   with tool mapping and managed-copy deploy), restriction notices end-to-end.
 3. **Phase 3, ecosystem:** TUI tab, registry `kind`, preset `[subagents]`.
 
 ## Testing
@@ -369,11 +389,13 @@ merges to `main` once phase 1 is complete and documented.
   duplicate IDs), ID slugging, restriction analysis.
 - Golden files per renderer for a fixture set: unrestricted, read-only,
   restricted-writable, named and hex colors, `model` present, body with TOML
-  special characters (`'''`, `"""`, backslashes) for `codex_toml`.
+  special characters (`'''`, `"""`, backslashes) for `codex_toml`, and unmapped
+  tools / reserved built-in IDs for `agy_md`.
 - Engine: install / update / remove / adopt / conflict for each format in
   global and project scope; renderer version bump triggers re-render;
-  skill-format kind collision; `unsupported_agent` notice for Pi;
-  vendored mode forces copies; GC keeps rendered blobs referenced by the ledger.
+  `agy` copy-mode deploy in global (`AGY_HOME`) and project (`.agents/agents`)
+  scope; `unsupported_agent` notice for Pi; vendored mode forces copies; GC
+  keeps rendered blobs referenced by the ledger.
 - Deployer: file symlink and copy, atomic replace of an existing link, Windows
   copy fallback (CI).
 - CLI integration: `skm subagents add` against a local fixture shaped like
