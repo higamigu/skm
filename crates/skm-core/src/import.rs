@@ -1025,7 +1025,8 @@ fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpS
             }
         }
         _ => {
-            // standard_mcp / cursor_mcp
+            // standard_mcp / cursor_mcp / grok_toml_mcp / zed_mcp / windsurf_mcp /
+            // copilot_mcp / vscode_mcp
             if let Some(command) = normalized_str("command")? {
                 McpServerSpec {
                     transport: Some(McpTransport::Stdio),
@@ -1034,7 +1035,13 @@ fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpS
                     env: normalized_map("env")?,
                     ..Default::default()
                 }
-            } else if let Some(url) = normalized_str("url")? {
+            } else if let Some(url) = normalized_str(
+                if adapter == "windsurf_mcp" && obj.get("serverUrl").is_some() {
+                    "serverUrl"
+                } else {
+                    "url"
+                },
+            )? {
                 let transport = if obj.get("type").and_then(JsonValue::as_str) == Some("sse") {
                     McpTransport::Sse
                 } else {
@@ -1071,7 +1078,7 @@ fn parse_mcp_value(adapter: &str, value: &JsonValue) -> std::result::Result<McpS
                 obj.insert("enabled".into(), JsonValue::Bool(true));
             }
         }
-        "standard_mcp" | "cursor_mcp" => {
+        "standard_mcp" | "cursor_mcp" | "windsurf_mcp" => {
             if original.get("type").and_then(JsonValue::as_str) == Some("stdio")
                 && let Some(obj) = original.as_object_mut()
             {
@@ -2076,6 +2083,22 @@ mod tests {
         assert_eq!(
             spec.env.as_ref().unwrap().get("TOKEN"),
             Some(&"${TOKEN}".to_string())
+        );
+        let windsurf_stdio_typed = serde_json::json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["srv"]
+        });
+        assert!(parse_mcp_value("windsurf_mcp", &windsurf_stdio_typed).is_ok());
+        let windsurf_remote = serde_json::json!({
+            "serverUrl": "https://example.com/mcp",
+            "headers": { "Authorization": "Bearer ${env:TOKEN}" }
+        });
+        let spec = parse_mcp_value("windsurf_mcp", &windsurf_remote).unwrap();
+        assert_eq!(spec.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            spec.headers.as_ref().unwrap().get("Authorization"),
+            Some(&"Bearer ${TOKEN}".to_string())
         );
     }
     #[test]
