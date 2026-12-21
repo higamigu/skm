@@ -282,6 +282,9 @@ impl Diagnostic {
             "mcp_missing_key" => "Managed MCP entry missing from agent config",
             "mcp_config_drift" => "Managed MCP entry was edited outside skm",
             "hook_config_drift" => "Managed hook entry was changed outside skm",
+            "missing_ledger" => "Ownership ledger is missing",
+            "corrupt_ledger" => "Ownership ledger could not be read",
+            "tracked_deployment" => "Deployed skill folder is tracked by Git",
             _ => &self.code,
         }
     }
@@ -353,6 +356,15 @@ impl Diagnostic {
             "hook_config_drift" => Some(
                 "Run `skm sync --force` or open `skm` to decide whether to overwrite or keep your edits.",
             ),
+            "missing_ledger" => Some(
+                "Run `skm doctor --fix` to restore state.json.bak, or `skm sync --adopt` to re-register existing deployments.",
+            ),
+            "corrupt_ledger" => Some(
+                "Run `skm doctor --fix` to restore state.json.bak, or `skm sync --adopt` to re-register existing deployments.",
+            ),
+            "tracked_deployment" => Some(
+                "Run `git rm --cached -r <path>` and commit skm.toml/skm.lock (plus local skill sources) instead.",
+            ),
             _ => None,
         }
     }
@@ -378,10 +390,11 @@ impl DoctorReport {
     pub fn has_fixable_issues(&self) -> bool {
         self.diagnostics.iter().any(|d| {
             !d.fixed
-                && matches!(
+                && (matches!(
                     d.code.as_str(),
                     "stale_workspace" | "broken_target" | "copy_drift"
-                )
+                ) || (matches!(d.code.as_str(), "missing_ledger" | "corrupt_ledger")
+                    && d.message.contains("backup exists")))
         })
     }
 }
@@ -3872,25 +3885,28 @@ impl Engine {
         let backup_path = ledger_path.with_extension("json.bak");
         let mut diagnostics = Vec::new();
         let mut ledger_dirty = false;
-        let workspace_has_deployments = workspace_root.is_some_and(|ws| {
-            load_descriptors(&self.paths)
-                .map(|descriptors| {
-                    descriptors.iter().any(|(desc, _)| {
-                        let mut dirs = vec![ws.join(&desc.skills.project_dir)];
-                        if let Some(shared) = &desc.skills.shared_project_dir {
-                            dirs.push(ws.join(shared));
-                        }
-                        dirs.into_iter().any(|dir| {
-                            dir.is_dir()
-                                && std::fs::read_dir(&dir)
-                                    .map(|mut entries| entries.any(|e| e.is_ok()))
-                                    .unwrap_or(false)
+        let mut ledger = if !ledger_path.exists() {
+            let workspace_has_deployments = workspace_root.is_some_and(|ws| {
+                load_descriptors(&self.paths)
+                    .map(|descriptors| {
+                        descriptors.iter().any(|(desc, _)| {
+                            let mut dirs = vec![ws.join(&desc.skills.project_dir)];
+                            if let Some(shared) = &desc.skills.shared_project_dir {
+                                dirs.push(ws.join(shared));
+                            }
+                            dirs.into_iter().any(|dir| {
+                                dir.is_dir()
+                                    && std::fs::read_dir(&dir)
+                                        .map(|mut entries| entries.any(|e| e.is_ok()))
+                                        .unwrap_or(false)
+                            })
                         })
                     })
-                })
-                .unwrap_or(false)
-        });
-        let mut ledger = if !ledger_path.exists() {
+                    .unwrap_or(false)
+            });
+            let has_manifest = workspace_root
+                .map(|ws| ws.join("skm.toml").exists())
+                .unwrap_or_else(|| self.paths.global_manifest_file().exists());
             let backup = backup_path
                 .is_file()
                 .then(|| OwnershipLedger::load(&backup_path).ok())
@@ -3911,31 +3927,33 @@ impl Engine {
             } else {
                 OwnershipLedger::default()
             };
-            diagnostics.push(Diagnostic {
-                severity: if backup_loaded || workspace_has_deployments {
-                    DiagnosticSeverity::Warning
-                } else {
-                    DiagnosticSeverity::Info
-                },
-                code: "missing_ledger".into(),
-                message: if fixed {
-                    format!(
-                        "state.json was missing and was restored from {}",
-                        backup_path.display()
-                    )
-                } else if backup_loaded {
-                    format!(
-                        "state.json was not found; a backup exists at {} — run `skm doctor --fix` to restore it",
-                        backup_path.display()
-                    )
-                } else if workspace_has_deployments {
-                    "state.json was not found but agent deployments exist in this project; run `skm sync --adopt` to re-register them".to_string()
-                } else {
-                    "state.json was not found yet (no deployments are recorded)".to_string()
-                },
-                path: Some(ledger_path.clone()),
-                fixed,
-            });
+            if fixed || backup_loaded || workspace_has_deployments || has_manifest {
+                diagnostics.push(Diagnostic {
+                    severity: if backup_loaded || workspace_has_deployments {
+                        DiagnosticSeverity::Warning
+                    } else {
+                        DiagnosticSeverity::Info
+                    },
+                    code: "missing_ledger".into(),
+                    message: if fixed {
+                        format!(
+                            "state.json was missing and was restored from {}",
+                            backup_path.display()
+                        )
+                    } else if backup_loaded {
+                        format!(
+                            "state.json was not found; a backup exists at {} — run `skm doctor --fix` to restore it",
+                            backup_path.display()
+                        )
+                    } else if workspace_has_deployments {
+                        "state.json was not found but agent deployments exist in this project; run `skm sync --adopt` to re-register them".to_string()
+                    } else {
+                        "state.json was not found yet (no deployments are recorded)".to_string()
+                    },
+                    path: Some(ledger_path.clone()),
+                    fixed,
+                });
+            }
             restored
         } else {
             match OwnershipLedger::load(&ledger_path) {
@@ -3949,6 +3967,10 @@ impl Engine {
                     let mut fixed = false;
                     let restored = if fix {
                         if let Some(backup) = backup {
+                            let _ = std::fs::copy(
+                                &ledger_path,
+                                ledger_path.with_extension("json.corrupt"),
+                            );
                             let json = serde_json::to_string_pretty(&backup).map_err(|e| {
                                 SkmError::Other(anyhow::anyhow!(
                                     "failed to serialize state.json: {e}"
@@ -4044,7 +4066,7 @@ impl Engine {
 
         // 1c. Project deployment targets accidentally tracked in Git
         if let Some(ws) = workspace_root
-            && let Some(git_root) = crate::config::find_git_root(ws)
+            && crate::config::find_git_root(ws).is_some()
         {
             for entry in ledger.entries.iter().filter(|e| {
                 e.scope == LedgerScope::Project && e.artifact_kind == ArtifactKind::Skill
@@ -4054,7 +4076,7 @@ impl Engine {
                 };
                 let tracked = std::process::Command::new("git")
                     .arg("-C")
-                    .arg(&git_root)
+                    .arg(ws)
                     .args(["ls-files", "--error-unmatch", "--"])
                     .arg(format!(":(literal){}", rel.display()))
                     .stdout(std::process::Stdio::null())

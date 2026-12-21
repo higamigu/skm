@@ -2815,6 +2815,69 @@ agents = ["claude"]
 }
 
 #[test]
+fn doctor_flags_tracked_deployment_in_repo_subfolder_workspace() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let root = TempDir::new().unwrap();
+    init_git_workspace(root.path());
+    let ws = root.path().join("pkg");
+    std::fs::create_dir_all(ws.join("demo")).unwrap();
+    std::fs::write(
+        ws.join("demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("skm.toml"),
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+[skills.demo]
+path = "./demo"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+    assert!(env.skm(&ws, &["sync"]).status.success());
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "-f", "pkg/.claude/skills/demo"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["commit", "-m", "track nested deployment"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let doc = env.skm(&ws, &["doctor", "--json"]);
+    assert_eq!(doc.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "tracked_deployment"),
+        "{report}"
+    );
+}
+
+#[test]
 fn agy_global_deploys_managed_copy_while_other_agents_symlink() {
     let env = TestEnv::new();
     env.write_config(
