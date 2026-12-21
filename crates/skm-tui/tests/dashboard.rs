@@ -4525,6 +4525,7 @@ async fn apply_plan_refuses_unconfirmed_recipe_install_and_accepts_explicit_appr
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n");
     let marker = env.ws.join("pending-recipe.log");
+    let marker_arg = marker.display().to_string().replace('\\', "/");
     let recipes_dir = env.paths.config_dir.join("recipes");
     std::fs::create_dir_all(&recipes_dir).unwrap();
     std::fs::write(
@@ -4538,7 +4539,7 @@ install_cmd = ["sh", "-c", "echo installed >> '{}'"]
 uninstall_cmd = ["sh", "-c", "true"]
 supported_agents = ["claude"]
 "#,
-            marker.display()
+            marker_arg
         ),
     )
     .unwrap();

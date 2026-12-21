@@ -12552,6 +12552,7 @@ agents = ["claude"]
     fn recipe_preview_does_not_execute_configured_dry_run_before_confirmation() {
         let (tmp, paths) = test_env();
         let marker = tmp.path().join("dry-run-ran");
+        let marker_arg = marker.display().to_string().replace('\\', "/");
         let recipes_dir = paths.user_recipes_dir();
         std::fs::create_dir_all(&recipes_dir).unwrap();
         std::fs::write(
@@ -12568,7 +12569,7 @@ dry_run_cmd = ["sh", "-c", "printf 'would touch ./dynamic-file\\n'; touch '{}'"]
 touches = ["./static-file"]
 supported_agents = ["claude"]
 "#,
-                marker.display()
+                marker_arg
             ),
         )
         .unwrap();
