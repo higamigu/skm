@@ -4775,6 +4775,63 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
 
 #[cfg(unix)]
 #[test]
+fn sync_confirmation_preview_does_not_execute_recipe_dry_run_cmd() {
+    let env = TestEnv::new();
+    env.write_config(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+"#,
+    );
+    let ws = TempDir::new().unwrap();
+    assert!(env.skm(ws.path(), &["init", "--empty"]).status.success());
+    let dry_marker = env.home_dir.join("dry-run.log");
+    let install_marker = env.home_dir.join("install.log");
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("drytool.toml"),
+        format!(
+            r#"schema_version = 1
+id = "drytool"
+name = "Dry Tool"
+binary = "sh"
+install_cmd = ["sh", "-c", "echo install >> '{}'"]
+uninstall_cmd = ["sh", "-c", "true"]
+dry_run_cmd = ["sh", "-c", "touch '{}'"]
+supported_agents = ["claude"]
+"#,
+            install_marker.display(),
+            dry_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.local.toml"),
+        r#"schema_version = 1
+[hooks.drytool]
+kind = "recipe"
+recipe = "drytool"
+agents = ["claude"]
+"#,
+    )
+    .unwrap();
+
+    let blocked = env.skm(ws.path(), &["sync"]);
+    assert_eq!(blocked.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err.contains("confirmation required"), "{err}");
+    assert!(!dry_marker.exists(), "dry_run_cmd executed before consent");
+    assert!(
+        !install_marker.exists(),
+        "install command executed before consent"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn sync_reconfirms_when_recorded_recipe_install_command_or_binary_changes() {
     let env = TestEnv::new();
     env.write_config(
