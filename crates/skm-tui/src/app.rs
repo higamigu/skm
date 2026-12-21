@@ -358,6 +358,7 @@ pub struct McpListRow {
     pub agent_selection: Option<AgentSelection>,
     pub last_test: Option<skm_core::mcp_health::McpHealthReport>,
     pub last_tested_at: Option<String>,
+    pub last_test_stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2217,6 +2218,7 @@ impl App {
                         agent_selection: detail.map(|d| d.agent_selection.clone()),
                         last_test: row.last_test.clone(),
                         last_tested_at: row.last_tested_at.map(|t| t.to_rfc3339()),
+                        last_test_stale: row.last_test_stale,
                     },
                 );
             }
@@ -2243,6 +2245,7 @@ impl App {
                                 agent_selection: None,
                                 last_test: None,
                                 last_tested_at: None,
+                                last_test_stale: false,
                             },
                         );
                     }
