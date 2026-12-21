@@ -104,7 +104,9 @@ skm/
 Inside the canonical data directory:
 * `store/blobs/<blake3-16>/` — Immutable content-addressed blobs. Skills store an extracted leaf directory (`SKILL.md` plus companion files such as `scripts/`, `references/`, `assets/`); subagents store a one-file source blob (`source.md`) and rendered output blobs (`<id>.md` or `<id>.toml`). Ledger `store_path` values point at rendered blobs for subagents so garbage collection keeps them alive while referenced.
 * `state.json` — Local ownership ledger (machine-local, never committed to Git), including `artifact_kind = "subagent"` entries whose `target_path` is the single deployed file and whose `content_hash` is the hash of the rendered output.
-* Inside `<cache>/`: `subagent-renders/<cache-key>.json` caches render metadata per `(source hash, subagent ID, format, RENDERER_VERSION)` so unchanged renders reuse store blobs without re-rendering.
+
+Inside the cache directory (`SKM_CACHE_DIR`):
+* `subagent-renders/<cache-key>.json` — Render metadata per `(source hash, subagent ID, format, RENDERER_VERSION)` so unchanged renders reuse store blobs without re-rendering.
 
 ---
 
@@ -222,7 +224,7 @@ source = "https://github.com/msitarzewski/agency-agents.git"
 subpath = "marketing/marketing-growth-hacker.md"
 ref = "main"
 resolved_commit = "a1b2c3d4e5f6..."
-content_hash = "blake3:9c8d7e6f5a4b..."  # hash of the source file bytes
+content_hash = "blake3:9c8d7e6f5a4b..."  # store hash of the one-file source blob (source.md)
 display_name = "Growth Hacker"
 # from_preset = "team-core"          # Present when expanded from a preset
 ```
@@ -341,7 +343,7 @@ project_dir = ".agents/plugins"
 
 > **Schema extensions:** `[detect]` also accepts `config_dirs_{macos,windows,linux}` and `env_home_subdir`; `[mcp]` accepts `global_file_{macos,windows,linux}`, `project_format`, `project_root_key`, and `project_adapter` so agents with OS-specific config paths or different global/project schemas (e.g. Copilot CLI `mcpServers` vs VS Code `servers`, Zed `context_servers`) are described declaratively. Built-in adapters: `standard_mcp`, `cursor_mcp`, `opencode_mcp`, `codex_toml_mcp`, `grok_toml_mcp`, `zed_mcp`, `windsurf_mcp`, `copilot_mcp`, and `vscode_mcp` (with `${env:VAR}` interpolation for Cursor, Windsurf, and VS Code). Claude Desktop shares Claude Code's skill folders but uses its own platform-specific `claude_desktop_config.json` for MCP.
 >
-> `[subagents]` is optional and requires `global_dir`, `project_dir`, and `format`; `supports_symlinks` defaults to `true` (`false` forces managed copies). An unknown `format` is a descriptor validation error, and omitting the section marks the agent unsupported for subagents (`unsupported_agent` notice / `—` in the TUI grid). Paths expand like `[skills]` directories, including `env_home` overrides (`CODEX_HOME`, `AGY_HOME`) and user descriptor overrides; custom agents can add subagent support with TOML only. Built-in formats: `claude` → `claude_md`, `cursor` → `cursor_md`, `opencode` → `opencode_md`, `codex` → `codex_toml`, `agy` → `agy_md` (managed copy because `supports_symlinks = false`); other built-ins omit `[subagents]`.
+> `[subagents]` is optional and requires `global_dir`, `project_dir`, and `format`; `supports_symlinks` defaults to `true` (`false` forces managed copies). An unknown `format` is a descriptor validation error, and omitting the section marks the agent unsupported for subagents (`unsupported_agent` notice / `—` in the TUI grid). Paths expand like `[skills]` directories, including `env_home` overrides (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`, resolving to `<env_home>/agents`) and user descriptor overrides; custom agents can add subagent support with TOML only. Built-in formats: `claude` → `claude_md`, `cursor` → `cursor_md`, `opencode` → `opencode_md`, `codex` → `codex_toml`, `agy` → `agy_md` (managed copy because `supports_symlinks = false`); other built-ins omit `[subagents]`.
 
 ### Built-In v1 Agent Matrix
 

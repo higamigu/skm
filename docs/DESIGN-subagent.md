@@ -145,7 +145,7 @@ supports_symlinks = true
 
 | Agent | `global_dir` | `project_dir` | `format` |
 |---|---|---|---|
-| `claude` | `~/.claude/agents` | `.claude/agents` | `claude_md` |
+| `claude` | `~/.claude/agents` (`CLAUDE_CONFIG_DIR` → `$CLAUDE_CONFIG_DIR/agents`) | `.claude/agents` | `claude_md` |
 | `cursor` | `~/.cursor/agents` | `.cursor/agents` | `cursor_md` |
 | `opencode` | `~/.config/opencode/agents` | `.opencode/agents` | `opencode_md` |
 | `codex` | `~/.codex/agents` | `.codex/agents` | `codex_toml` |
@@ -153,7 +153,8 @@ supports_symlinks = true
 | `pi` | no section | | |
 
 - Paths resolve exactly like `[skills]` dirs, including `env_home`
-  (`CODEX_HOME`, `AGY_HOME`) and the user override files in
+  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`, each resolving to
+  `<env_home>/agents`) and the user override files in
   `<config>/agents/*.toml`, so custom agents can add subagent support with TOML
   only.
 - All formats require `global_dir` and `project_dir`. `agy` sets
