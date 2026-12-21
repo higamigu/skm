@@ -5020,6 +5020,8 @@ impl Engine {
         for candidate in candidates {
             validate_skill_id(&candidate.name)?;
             let spec = if is_local_dir {
+                let candidate_dir = candidate_local.join(&candidate.rel_subpath);
+                validate_leaf_tree_no_escape(&candidate_dir)?;
                 let path_str = format_manifest_local_path(
                     scope,
                     workspace_root,
@@ -5173,6 +5175,19 @@ impl Engine {
 
             if let Some(local_raw) = &spec.path {
                 let dir = normalize_lexical_path(&resolve_local_path(&plan.base_dir, local_raw));
+                if let Err(err) = validate_leaf_tree_no_escape(&dir)
+                    && dir.is_dir()
+                {
+                    extra_findings.push(uninspected(
+                        ".",
+                        format!(
+                            "skill tree contains unsafe symlink(s): {}",
+                            crate::registry::sanitize_remote_text(
+                                err.to_string().lines().next().unwrap_or_default()
+                            )
+                        ),
+                    ));
+                }
                 let md_path = dir.join("SKILL.md");
                 match std::fs::File::open(&md_path) {
                     Ok(file) => {
