@@ -73,6 +73,49 @@ pub struct SyncOptions {
     /// Allow running inline recipe commands (`binary`, `install_cmd`, `uninstall_cmd`) that are
     /// defined in the committed project `skm.toml`. Commands from team presets are never run.
     pub trust_recipes: bool,
+    /// Hook IDs explicitly approved to run their external install command during this sync
+    /// invocation. Without recorded ledger consent, any other recipe install fails closed.
+    pub approved_recipe_hooks: BTreeSet<String>,
+}
+
+/// True when the ledger already records consent for this exact recipe install command/binary.
+///
+/// Per-agent entries compare their per-agent content hash; legacy whole-recipe entries
+/// (`recipe:<hook>`) are accepted only while their legacy hash still matches the current
+/// command and they cover the agent being installed.
+pub fn recipe_install_is_recorded(
+    entries: &[&LedgerEntry],
+    hook_id: &str,
+    managed_key: Option<&str>,
+    agent_ids: &[String],
+    content_hash: &str,
+    legacy_hash: &str,
+) -> bool {
+    let legacy_key = format!("recipe:{hook_id}");
+    entries.iter().any(|entry| {
+        if let Some(mk) = managed_key {
+            if entry.managed_key.as_deref() == Some(mk) {
+                return entry.content_hash == content_hash;
+            }
+            if mk != legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
+                let agent_covered = entry.agent_ids.is_empty()
+                    || agent_ids
+                        .iter()
+                        .all(|a| entry.agent_ids.iter().any(|covered| covered == a));
+                return agent_covered && entry.content_hash == legacy_hash;
+            }
+            if entry.managed_key.is_none() && entry.content_hash == legacy_hash {
+                let agent_covered = entry.agent_ids.is_empty()
+                    || agent_ids
+                        .iter()
+                        .all(|a| entry.agent_ids.iter().any(|covered| covered == a));
+                return agent_covered;
+            }
+            false
+        } else {
+            entry.content_hash == content_hash || entry.content_hash == legacy_hash
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1754,6 +1797,61 @@ impl Engine {
             workspace_root: workspace_root.map(Path::to_path_buf),
             ops: ops.clone(),
         };
+
+        if !opts.dry_run {
+            let mut unconfirmed = Vec::new();
+            for op in &plan.ops {
+                let SyncOp::RunHookRecipe {
+                    hook_id,
+                    recipe_id,
+                    action: RecipeAction::Install,
+                    binary,
+                    command,
+                    agent_ids,
+                    content_hash,
+                    managed_key,
+                    ..
+                } = op
+                else {
+                    continue;
+                };
+                // Re-keying an existing recipe entry without running an external command does
+                // not need fresh consent.
+                if command.is_empty() || opts.approved_recipe_hooks.contains(hook_id) {
+                    continue;
+                }
+                let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
+                    .into_iter()
+                    .flat_map(|kind| ledger.entries_for_scope(scope, workspace_root, kind))
+                    .filter(|entry| {
+                        entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
+                    })
+                    .collect();
+                let legacy_hash = crate::adapters::hooks::recipe_content_hash_parts(
+                    recipe_id, binary, command, scope, None,
+                );
+                if recipe_install_is_recorded(
+                    &entries,
+                    hook_id,
+                    managed_key.as_deref(),
+                    agent_ids,
+                    content_hash,
+                    &legacy_hash,
+                ) {
+                    continue;
+                }
+                if !unconfirmed.contains(hook_id) {
+                    unconfirmed.push(hook_id.clone());
+                }
+            }
+            if !unconfirmed.is_empty() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "confirmation required before running {} unconfirmed recipe install(s) ({}); review the preview with `skm sync --dry-run` and re-run with `skm sync --yes` to allow them",
+                    unconfirmed.len(),
+                    unconfirmed.join(", ")
+                )));
+            }
+        }
 
         let skipped_conflicts = plan
             .ops
@@ -10287,7 +10385,14 @@ status_cmd = ["{tool_str}", "status"]
 
         let engine = Engine::open(paths).unwrap();
         let installed = engine
-            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_hooks: BTreeSet::from(["fake-tool".to_string()]),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(installed.skipped_conflicts, 0);
         assert_eq!(installed.applied_ops, 1);
@@ -10407,6 +10512,7 @@ status_cmd = ["{tool_str}", "status"]
                 Some(&ws),
                 &SyncOptions {
                     trust_recipes: true,
+                    approved_recipe_hooks: BTreeSet::from(["inline".to_string()]),
                     ..Default::default()
                 },
             )
@@ -10452,7 +10558,14 @@ status_cmd = ["{tool_str}", "status"]
         let engine = Engine::open(paths.clone()).unwrap();
         assert!(
             engine
-                .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+                .sync(
+                    LedgerScope::Project,
+                    Some(&ws),
+                    &SyncOptions {
+                        approved_recipe_hooks: BTreeSet::from(["failing-tool".to_string()]),
+                        ..Default::default()
+                    },
+                )
                 .is_err()
         );
 
@@ -12299,6 +12412,7 @@ agents = ["claude"]
                 Some(&ws),
                 &SyncOptions {
                     trust_recipes: true,
+                    approved_recipe_hooks: BTreeSet::from(["mine".to_string()]),
                     ..Default::default()
                 },
             )
@@ -12339,6 +12453,7 @@ agents = ["claude"]
                 Some(&ws),
                 &SyncOptions {
                     trust_recipes: true,
+                    approved_recipe_hooks: BTreeSet::from(["global-mine".to_string()]),
                     ..Default::default()
                 },
             )
@@ -12354,6 +12469,56 @@ agents = ["claude"]
             global_prev.steps[0].command,
             vec![tool.to_string(), "uninstall-global".to_string()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_refuses_unconfirmed_recipe_install_without_explicit_approval() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "blocked-tool", 0);
+        let marker = ws.join(".blocked-tool-installed");
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        std::fs::write(
+            paths.user_recipes_dir().join("blocked-tool.toml"),
+            format!(
+                "schema_version = 1\nid = \"blocked-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"{tool}\", \"uninstall\"]\nstatus_cmd = [\"{tool}\", \"status\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.blocked-tool]\nkind = \"recipe\"\nrecipe = \"blocked-tool\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+
+        let err = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .expect_err("unconfirmed recipe install must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("confirmation required") || message.contains("unconfirmed"),
+            "{message}"
+        );
+        assert!(
+            !marker.exists(),
+            "recipe install command ran without explicit approval"
+        );
+
+        let installed = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_hooks: BTreeSet::from(["blocked-tool".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(installed.applied_ops, 1);
+        assert!(marker.exists());
     }
 
     #[test]

@@ -1819,7 +1819,21 @@ async fn run_add_command(
 
     let mut skipped_conflicts = 0;
     if !no_sync {
-        let report = run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+        let mut sync_opts = SyncOptions::default();
+        if !confirm_new_recipe_installs(
+            &engine,
+            scope,
+            ws,
+            &mut sync_opts,
+            interactive,
+            yes,
+            false,
+            &[],
+        )? {
+            println!("Cancelled.");
+            return Ok(0);
+        }
+        let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
         print_sync_human(&report);
         skipped_conflicts = report.skipped_conflicts;
     }
@@ -2032,14 +2046,28 @@ fn run_sync_command(
                     added.join(", ")
                 );
                 if !no_sync {
+                    let mut sync_opts = SyncOptions {
+                        adopt: true,
+                        ..Default::default()
+                    };
+                    if !confirm_new_recipe_installs(
+                        &engine,
+                        LedgerScope::Project,
+                        Some(&cwd),
+                        &mut sync_opts,
+                        interactive,
+                        yes,
+                        false,
+                        &[],
+                    )? {
+                        println!("Cancelled.");
+                        return Ok(0);
+                    }
                     let report = run_sync_with_progress(
                         &engine,
                         LedgerScope::Project,
                         Some(&cwd),
-                        &SyncOptions {
-                            adopt: true,
-                            ..Default::default()
-                        },
+                        &sync_opts,
                         true,
                     )?;
                     print_sync_human(&report);
@@ -2148,16 +2176,28 @@ fn run_sync_command(
             let mut skipped_conflicts = 0;
             if !no_sync && report.total() > 0 {
                 let conflict_resolutions = import_sync_resolutions(&engine, scope, ws, &preview)?;
-                let sync_report = run_sync_with_progress(
+                let mut sync_opts = SyncOptions {
+                    conflict_resolutions,
+                    ..Default::default()
+                };
+                if !confirm_new_recipe_installs(
                     &engine,
                     scope,
                     ws,
-                    &SyncOptions {
-                        conflict_resolutions,
-                        ..Default::default()
-                    },
-                    true,
-                )?;
+                    &mut sync_opts,
+                    interactive,
+                    yes,
+                    json,
+                    &[],
+                )? {
+                    if json {
+                        eprintln!("Cancelled.");
+                    } else {
+                        println!("Cancelled.");
+                    }
+                    return Ok(0);
+                }
+                let sync_report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
                 skipped_conflicts = sync_report.skipped_conflicts;
                 if !json {
                     print_sync_human(&sync_report);
@@ -2230,8 +2270,21 @@ fn run_sync_command(
             );
             warn_if_inactive_agents(&engine, ws, &validated);
             if !no_sync {
-                let report =
-                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                let mut sync_opts = SyncOptions::default();
+                if !confirm_new_recipe_installs(
+                    &engine,
+                    scope,
+                    ws,
+                    &mut sync_opts,
+                    interactive,
+                    false,
+                    false,
+                    &[],
+                )? {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+                let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
                 print_sync_human(&report);
                 if report.skipped_conflicts > 0 {
                     return Ok(2);
@@ -2296,8 +2349,21 @@ fn run_sync_command(
                 );
             }
             if !no_sync {
-                let report =
-                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                let mut sync_opts = SyncOptions::default();
+                if !confirm_new_recipe_installs(
+                    &engine,
+                    scope,
+                    ws,
+                    &mut sync_opts,
+                    interactive,
+                    false,
+                    false,
+                    &[],
+                )? {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+                let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
                 print_sync_human(&report);
                 if report.skipped_conflicts > 0 {
                     return Ok(2);
@@ -2491,8 +2557,21 @@ fn run_sync_command(
                 result.manifest_path
             );
             if !no_sync {
-                let report =
-                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                let mut sync_opts = SyncOptions::default();
+                if !confirm_new_recipe_installs(
+                    &engine,
+                    scope,
+                    ws,
+                    &mut sync_opts,
+                    interactive,
+                    false,
+                    false,
+                    &[],
+                )? {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+                let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
                 print_sync_human(&report);
                 if report.skipped_conflicts > 0 {
                     return Ok(2);
@@ -2521,7 +2600,7 @@ fn run_sync_command(
                 scope
             };
             let scopes = resolve_target_scopes(effective_scope, workspace_root.as_deref())?;
-            let opts = SyncOptions {
+            let mut opts = SyncOptions {
                 dry_run,
                 adopt,
                 force,
@@ -2535,6 +2614,7 @@ fn run_sync_command(
                 },
                 conflict_resolutions: Default::default(),
                 trust_recipes,
+                approved_recipe_hooks: Default::default(),
             };
 
             let mut reports = Vec::new();
@@ -2547,7 +2627,16 @@ fn run_sync_command(
                     None
                 };
                 if !dry_run
-                    && !confirm_new_recipe_installs(&engine, sc, ws, &opts, interactive, yes, json)?
+                    && !confirm_new_recipe_installs(
+                        &engine,
+                        sc,
+                        ws,
+                        &mut opts,
+                        interactive,
+                        yes,
+                        json,
+                        &[],
+                    )?
                 {
                     println!("Cancelled.");
                     return Ok(0);
@@ -2979,7 +3068,21 @@ fn run_sync_command(
                         scope_desc(scope, ws)
                     );
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            yes,
+                            false,
+                            &[],
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -3220,7 +3323,21 @@ fn run_sync_command(
                         "skm mcp remove",
                     );
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            false,
+                            false,
+                            &[],
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -3350,7 +3467,21 @@ fn run_sync_command(
                         "Note: wrote legacy [hooks.{hook_id}] kind = \"recipe\"; prefer `skm recipes enable {recipe}` to write a first-class [recipes.<id>] entry."
                     );
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            yes,
+                            false,
+                            std::slice::from_ref(&hook_id),
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -3413,7 +3544,21 @@ fn run_sync_command(
                     engine.add_hook(scope, ws, &id, &spec, local)?;
                     println!("Added native hook '{id}' to {}", scope_desc(scope, ws));
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            false,
+                            false,
+                            &[],
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -3472,7 +3617,21 @@ fn run_sync_command(
                         "skm hooks remove",
                     );
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            yes,
+                            false,
+                            &[],
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -3623,7 +3782,21 @@ fn run_sync_command(
                         );
                     }
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            yes,
+                            false,
+                            std::slice::from_ref(&recipe_id),
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -3682,7 +3855,21 @@ fn run_sync_command(
                         "skm recipes remove",
                     );
                     if !no_sync {
-                        let report = engine.sync(scope, ws, &SyncOptions::default())?;
+                        let mut sync_opts = SyncOptions::default();
+                        if !confirm_new_recipe_installs(
+                            &engine,
+                            scope,
+                            ws,
+                            &mut sync_opts,
+                            interactive,
+                            yes,
+                            false,
+                            &[],
+                        )? {
+                            println!("Cancelled.");
+                            return Ok(0);
+                        }
+                        let report = engine.sync(scope, ws, &sync_opts)?;
                         print_sync_human(&report);
                         if report.skipped_conflicts > 0 {
                             return Ok(2);
@@ -5597,7 +5784,7 @@ fn run_update_command(
         }
     }
 
-    let opts = SyncOptions {
+    let mut opts = SyncOptions {
         dry_run: args.dry_run,
         force_fetch: true,
         update_filter: args.id.clone(),
@@ -5612,6 +5799,44 @@ fn run_update_command(
         } else {
             None
         };
+        if !args.dry_run {
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let confirmed = match confirm_new_recipe_installs(
+                &engine,
+                sc,
+                ws,
+                &mut opts,
+                interactive,
+                args.yes,
+                args.json,
+                &[],
+            ) {
+                Ok(v) => v,
+                Err(SkmError::UnknownSkill(_)) if multi_scope && args.id.is_some() => continue,
+                Err(e) => {
+                    if let Some(target_id) = args.id.as_deref() {
+                        return Err(enrich_global_scope_miss(
+                            &engine,
+                            e,
+                            ArtifactKind::Skill,
+                            target_id,
+                            sc,
+                            workspace_root.as_deref(),
+                            "skm update",
+                        ));
+                    }
+                    return Err(e);
+                }
+            };
+            if !confirmed {
+                if args.json {
+                    eprintln!("Update cancelled.");
+                } else {
+                    println!("Update cancelled.");
+                }
+                return Ok(0);
+            }
+        }
         match run_sync_with_progress(&engine, sc, ws, &opts, !args.json) {
             Ok(r) => {
                 if r.skipped_conflicts > 0 {
@@ -5680,61 +5905,27 @@ fn run_update_command(
     Ok(if has_conflicts { 2 } else { 0 })
 }
 
-/// True when the ledger already records consent for this exact recipe install command/binary.
-///
-/// Per-agent entries compare their per-agent content hash; legacy whole-recipe entries
-/// (`recipe:<hook>`) are accepted only while their legacy hash still matches the current
-/// command and they cover the agent being installed.
-fn recipe_install_is_recorded(
-    entries: &[&skm_core::ledger::LedgerEntry],
-    hook_id: &str,
-    managed_key: Option<&str>,
-    agent_ids: &[String],
-    content_hash: &str,
-    legacy_hash: &str,
-) -> bool {
-    let legacy_key = format!("recipe:{hook_id}");
-    entries.iter().any(|entry| {
-        if let Some(mk) = managed_key {
-            if entry.managed_key.as_deref() == Some(mk) {
-                return entry.content_hash == content_hash;
-            }
-            if mk != legacy_key && entry.managed_key.as_deref() == Some(legacy_key.as_str()) {
-                let agent_covered = entry.agent_ids.is_empty()
-                    || agent_ids
-                        .iter()
-                        .all(|a| entry.agent_ids.iter().any(|covered| covered == a));
-                return agent_covered && entry.content_hash == legacy_hash;
-            }
-            if entry.managed_key.is_none() && entry.content_hash == legacy_hash {
-                let agent_covered = entry.agent_ids.is_empty()
-                    || agent_ids
-                        .iter()
-                        .all(|a| entry.agent_ids.iter().any(|covered| covered == a));
-                return agent_covered;
-            }
-            false
-        } else {
-            entry.content_hash == content_hash || entry.content_hash == legacy_hash
-        }
-    })
-}
-
 /// Previews newly configured recipe installs that sync would execute and requires
 /// confirmation before any external installer runs.
+#[allow(clippy::too_many_arguments)]
 fn confirm_new_recipe_installs(
     engine: &Engine,
     scope: LedgerScope,
     workspace_root: Option<&Path>,
-    opts: &SyncOptions,
+    opts: &mut SyncOptions,
     interactive: bool,
     yes: bool,
     json: bool,
+    preapproved_hook_ids: &[String],
 ) -> Result<bool> {
+    opts.approved_recipe_hooks.clear();
+    opts.approved_recipe_hooks
+        .extend(preapproved_hook_ids.iter().cloned());
     let mut plan_opts = opts.clone();
     plan_opts.dry_run = true;
     let plan_report = engine.sync(scope, workspace_root, &plan_opts)?;
     let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
+    let mut pending_hooks = Vec::new();
     let mut previews = Vec::new();
     for op in &plan_report.plan.ops {
         let SyncOp::RunHookRecipe {
@@ -5752,6 +5943,9 @@ fn confirm_new_recipe_installs(
         else {
             continue;
         };
+        if command.is_empty() || opts.approved_recipe_hooks.contains(hook_id) {
+            continue;
+        }
         let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
             .into_iter()
             .flat_map(|kind| ledger.entries_for_scope(scope, workspace_root, kind))
@@ -5762,7 +5956,7 @@ fn confirm_new_recipe_installs(
         let legacy_hash = skm_core::adapters::hooks::recipe_content_hash_parts(
             recipe_id, binary, command, scope, None,
         );
-        if recipe_install_is_recorded(
+        if skm_core::engine::recipe_install_is_recorded(
             &entries,
             hook_id,
             managed_key.as_deref(),
@@ -5772,6 +5966,7 @@ fn confirm_new_recipe_installs(
         ) {
             continue;
         }
+        pending_hooks.push(hook_id.clone());
         let mut preview = skm_core::engine::RecipeActionPreview {
             recipe_id: recipe_id.clone(),
             display_name: recipe_id.clone(),
@@ -5804,7 +5999,11 @@ fn confirm_new_recipe_installs(
         }
         previews.push(preview);
     }
-    if previews.is_empty() || yes {
+    if previews.is_empty() {
+        return Ok(true);
+    }
+    if yes {
+        opts.approved_recipe_hooks.extend(pending_hooks);
         return Ok(true);
     }
     let ansi = Ansi::stderr();
@@ -5823,7 +6022,12 @@ fn confirm_new_recipe_installs(
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+    if answer == "y" || answer == "yes" {
+        opts.approved_recipe_hooks.extend(pending_hooks);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 fn format_recipe_action_preview(
@@ -6493,8 +6697,22 @@ fn run_preset_command(
                 } else {
                     None
                 };
-                let report =
-                    run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+                let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                let mut sync_opts = SyncOptions::default();
+                if !confirm_new_recipe_installs(
+                    &engine,
+                    scope,
+                    ws,
+                    &mut sync_opts,
+                    interactive,
+                    false,
+                    false,
+                    &[],
+                )? {
+                    println!("Cancelled.");
+                    return Ok(0);
+                }
+                let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
                 print_sync_human(&report);
                 if report.skipped_conflicts > 0 {
                     return Ok(2);
@@ -6609,7 +6827,22 @@ fn run_new_command(
         } else {
             None
         };
-        let report = run_sync_with_progress(&engine, scope, ws, &SyncOptions::default(), true)?;
+        let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        let mut sync_opts = SyncOptions::default();
+        if !confirm_new_recipe_installs(
+            &engine,
+            scope,
+            ws,
+            &mut sync_opts,
+            interactive,
+            false,
+            false,
+            &[],
+        )? {
+            println!("Cancelled.");
+            return Ok(0);
+        }
+        let report = run_sync_with_progress(&engine, scope, ws, &sync_opts, true)?;
         print_sync_human(&report);
         if report.skipped_conflicts > 0 {
             return Ok(2);
@@ -8026,6 +8259,7 @@ fn validate_known_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skm_core::engine::recipe_install_is_recorded;
 
     fn engine_with_skill_in_scopes(
         in_global: bool,
