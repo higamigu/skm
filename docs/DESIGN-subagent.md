@@ -260,8 +260,15 @@ Per format:
 - **`codex_toml`**: built with `toml_edit` so escaping is correct:
   `name = "<id>"`, `description`, `developer_instructions` as a multi-line
   string holding the body, `sandbox_mode = "read-only"` when read-only. A
-  restricted but writable tool list → `restriction_dropped`. `model` is dropped
-  with a notice, because Claude model aliases are not Codex models.
+  restricted but writable tool list → `restriction_dropped`. Read-only sources
+  also emit `restriction_dropped` because the current Codex docs (checked
+  2026-12-21 at
+  <https://learn.chatgpt.com/docs/agent-configuration/subagents>) state that
+  custom agent files cannot override the parent session's `sandbox_mode` /
+  approval policy and do not create a separate read-only sandbox; skm still
+  writes `sandbox_mode` per this spec, for forward compatibility, but warns that
+  Codex does not enforce it today. `model` is dropped with a notice, because
+  Claude model aliases are not Codex models.
 - **`agy_md`**: frontmatter `name: <id>`, `description`, `subagent: true`,
   `mainAgent: false`; body unchanged. Tool restrictions are mapped from Claude
   Code tool names to Antigravity's native tools (`Read`/`Glob`/`Grep` →
@@ -275,9 +282,13 @@ Per format:
   `model` is dropped with a notice (Claude aliases are not Antigravity tiers
   `inherit`/`flash`/`pro`), and `color` is dropped without notice. If `<id>`
   matches a reserved Antigravity built-in name (`default`, `self`, `research`,
-  `browser`, `image-generator`), emit a warning notice. Exact frontmatter keys
-  and tool names are verified against current Antigravity docs
-  (`antigravity.google/docs/subagents.md`) during implementation.
+  `browser`, `image-generator`), emit a warning notice. Frontmatter keys and
+  tool names were checked on 2026-12-21 against
+  <https://antigravity.google/docs/subagents.md> and
+  <https://antigravity.google/docs/migration/claude-code>, including the
+  Claude→Antigravity tool mapping (`read_file`, `edit_file`, `write_file`,
+  `run_command`, `manage_task`, `search_web`) and the documented
+  `subagent`/`mainAgent`/`model`/`tools` fields.
 
 ### Planning: `SubagentAdapter`
 
