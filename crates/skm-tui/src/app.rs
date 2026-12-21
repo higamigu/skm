@@ -545,6 +545,9 @@ pub struct App {
     pub pending_install: Option<PendingInstall>,
     pub pending_update_review: Option<PendingUpdateReview>,
     pub pending_recipe_action: Option<PendingRecipeAction>,
+    /// Recipe hook IDs explicitly confirmed in the RecipeConfirm modal and awaiting the
+    /// matching sync apply. Passed through to `SyncOptions::approved_recipe_hooks`.
+    confirmed_recipe_hooks: BTreeSet<String>,
     pub mcp_add: Option<McpAddForm>,
     pub hook_add: Option<HookAddForm>,
     pub init_preview: Option<InitProjectPreview>,
@@ -673,6 +676,7 @@ impl App {
             pending_install: None,
             pending_update_review: None,
             pending_recipe_action: None,
+            confirmed_recipe_hooks: BTreeSet::new(),
             mcp_add: None,
             hook_add: None,
             init_preview: None,
@@ -842,6 +846,7 @@ impl App {
             scope: self.scope,
             workspace_root: self.workspace_root.clone(),
             resolutions,
+            approved_recipe_hooks: std::mem::take(&mut self.confirmed_recipe_hooks),
         });
     }
 
@@ -4089,6 +4094,7 @@ impl App {
         }
         match pending.action {
             RecipeAction::Install => {
+                self.confirmed_recipe_hooks.insert(pending.hook_id.clone());
                 let mut migrated_paths = Vec::new();
                 let res = if pending.use_recipes_section {
                     let spec = RecipeSpec {
