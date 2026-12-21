@@ -9060,9 +9060,18 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
     let out = env.skm(ws.path(), &["subagents", "list", "--json"]);
     assert!(out.status.success());
     let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let listed_reports = listed.as_array().unwrap();
-    assert_eq!(listed_reports.len(), 1);
-    assert_eq!(listed_reports[0]["subagents"].as_array().unwrap().len(), 2);
+    let listed_rows = listed.as_array().unwrap();
+    assert_eq!(listed_rows.len(), 2);
+    assert!(listed_rows[0]["subagent_id"].is_string());
+    // Multi-scope list keeps the same flat row-array shape.
+    let out = env.skm(
+        ws.path(),
+        &["subagents", "list", "--json", "--scope", "all"],
+    );
+    assert!(out.status.success());
+    let all_listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(all_listed.is_array());
+    assert!(all_listed.as_array().unwrap().len() >= 2);
     let out = env.skm(ws.path(), &["subagents", "list"]);
     let listed_human = String::from_utf8_lossy(&out.stdout);
     assert!(

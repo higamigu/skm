@@ -3513,9 +3513,11 @@ fn run_sync_command(
                         reports.push(engine.status(sc, ws)?);
                     }
                     if json {
+                        let rows: Vec<_> =
+                            reports.iter().flat_map(|r| r.subagents.clone()).collect();
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&reports)
+                            serde_json::to_string_pretty(&rows)
                                 .map_err(|e| SkmError::Other(e.into()))?
                         );
                     } else {
