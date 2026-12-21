@@ -1084,6 +1084,19 @@ global_dir = "~/.demo/agents"
 format = "claude_md"
 "#;
         assert!(toml::from_str::<AgentDescriptor>(missing_project).is_err());
+
+        let missing_global = r#"
+schema_version = 1
+id = "demo"
+name = "Demo"
+[skills]
+global_dir = "~/.demo/skills"
+project_dir = ".demo/skills"
+[subagents]
+project_dir = ".demo/agents"
+format = "claude_md"
+"#;
+        assert!(toml::from_str::<AgentDescriptor>(missing_global).is_err());
     }
 
     #[test]
