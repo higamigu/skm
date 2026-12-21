@@ -108,7 +108,22 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Greater,
         (Some(_), None) => Ordering::Less,
-        (Some(a), Some(b)) => a.cmp(b),
+        (Some(a), Some(b)) => {
+            let a_parts: Vec<&str> = a.split('.').collect();
+            let b_parts: Vec<&str> = b.split('.').collect();
+            for i in 0..a_parts.len().max(b_parts.len()) {
+                let av = a_parts.get(i).copied().unwrap_or("");
+                let bv = b_parts.get(i).copied().unwrap_or("");
+                let ord = match (av.parse::<u64>(), bv.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    _ => av.cmp(bv),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        }
     }
 }
 
@@ -404,7 +419,7 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
             "downloaded archive did not contain {binary_name}"
         )));
     }
-    if let Err(err) = replace_binary(&current_exe, &new_bin) {
+    if let Err(err) = replace_binary(&resolved_exe, &new_bin) {
         let hint = if matches!(&err, SkmError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
         {
             " (permission denied: re-run with sudo or reinstall with SKM_INSTALL_DIR pointing to a writable directory)"
@@ -413,12 +428,12 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         };
         return Err(SkmError::Other(anyhow::anyhow!(
             "failed to replace {}: {err}{hint}",
-            current_exe.display()
+            resolved_exe.display()
         )));
     }
     println!(
         "Updated skm {current} -> v{target_version} ({})",
-        current_exe.display()
+        resolved_exe.display()
     );
     Ok(0)
 }
@@ -435,6 +450,10 @@ mod tests {
         assert_eq!(compare_versions("0.6.0-rc.1", "0.6.0"), Ordering::Less);
         assert_eq!(compare_versions("0.6.0", "0.6.0-rc.1"), Ordering::Greater);
         assert_eq!(compare_versions("0.6.0-rc.1", "0.6.0-rc.2"), Ordering::Less);
+        assert_eq!(
+            compare_versions("0.6.0-rc.10", "0.6.0-rc.2"),
+            Ordering::Greater
+        );
     }
 
     #[test]
