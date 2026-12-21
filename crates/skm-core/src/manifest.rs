@@ -708,8 +708,7 @@ fn apply_skill_overlay(
     let overlay_has_origin = overlay.source.is_some()
         || overlay.subpath.is_some()
         || overlay.ref_name.is_some()
-        || overlay.path.is_some()
-        || overlay.link_mode.is_some();
+        || overlay.path.is_some();
     if let Some(existing) = merged.get_mut(skill_id) {
         if overlay.source.is_some() {
             existing.spec.source = overlay.source.clone();
@@ -736,7 +735,10 @@ fn apply_skill_overlay(
         if overlay.registry.is_some() {
             existing.spec.registry = overlay.registry.clone();
         }
-        if overlay_has_origin {
+        // `link_mode` only affects local-path skills; overriding it on a shared git
+        // skill must not move that skill's lock lookup to skm.local.lock.
+        let link_mode_changes_origin = overlay.link_mode.is_some() && existing.spec.path.is_some();
+        if overlay_has_origin || link_mode_changes_origin {
             existing.is_local_origin = is_local;
         }
         if !is_local {
@@ -1896,5 +1898,43 @@ agents = "all"
             only.disable_agents(&["claude".into()]),
             AgentSelection::Only(vec![])
         );
+    }
+
+    #[test]
+    fn link_mode_only_local_overlay_keeps_git_skill_shared_origin() {
+        let mut base = Manifest::default();
+        base.skills.insert(
+            "shared-git".into(),
+            SkillSpec {
+                source: Some("github:org/repo".into()),
+                ref_name: Some("main".into()),
+                ..Default::default()
+            },
+        );
+        base.skills.insert(
+            "shared-path".into(),
+            SkillSpec {
+                path: Some("./local".into()),
+                ..Default::default()
+            },
+        );
+        let mut local = Manifest::default();
+        local.skills.insert(
+            "shared-git".into(),
+            SkillSpec {
+                link_mode: Some(LocalLinkMode::Snapshot),
+                ..Default::default()
+            },
+        );
+        local.skills.insert(
+            "shared-path".into(),
+            SkillSpec {
+                link_mode: Some(LocalLinkMode::Snapshot),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_manifest(&base, Some(&local), &BTreeMap::new()).unwrap();
+        assert!(!resolved.skills["shared-git"].is_local_origin);
+        assert!(resolved.skills["shared-path"].is_local_origin);
     }
 }
