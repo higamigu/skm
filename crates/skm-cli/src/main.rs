@@ -5821,25 +5821,33 @@ fn run_uninstall_command(
                 }
             }
             _ => {
-                if dry_run {
-                    println!(
-                        "  {} deployment {}",
-                        ansi.cyan("would remove"),
-                        entry.target_path.display()
-                    );
-                    continue;
-                }
                 if entry.strategy == DeployedStrategy::Copy
                     && !force
                     && entry.target_path.exists()
                     && skm_core::store::hash_directory(&entry.target_path)
                         .map(|actual| actual != entry.content_hash)
-                        .unwrap_or(false)
+                        .unwrap_or(true)
                 {
-                    skipped_modified += 1;
-                    kept_entries.push(entry.clone());
-                    eprintln!(
-                        "Warning: managed copy at {} has local modifications; skipping (pass --force to remove it)",
+                    if dry_run {
+                        println!(
+                            "  {} deployment {} (local modifications; pass --force to remove)",
+                            ansi.yellow("would skip"),
+                            entry.target_path.display()
+                        );
+                    } else {
+                        skipped_modified += 1;
+                        kept_entries.push(entry.clone());
+                        eprintln!(
+                            "Warning: managed copy at {} has local modifications; skipping (pass --force to remove it)",
+                            entry.target_path.display()
+                        );
+                    }
+                    continue;
+                }
+                if dry_run {
+                    println!(
+                        "  {} deployment {}",
+                        ansi.cyan("would remove"),
                         entry.target_path.display()
                     );
                     continue;

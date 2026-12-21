@@ -2410,6 +2410,14 @@ agents = ["claude"]
     let target = ws.path().join(".claude/skills/demo/SKILL.md");
     std::fs::write(&target, "locally edited").unwrap();
 
+    let dry = env.skm(ws.path(), &["uninstall", "--dry-run"]);
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        dry_out.contains("would skip") && dry_out.contains("local modifications"),
+        "{dry_out}"
+    );
+
     let out = env.skm(ws.path(), &["uninstall", "--yes"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(target.is_file());
