@@ -5754,6 +5754,34 @@ ignored = ["agy", "codex", "cursor", "opencode", "pi"]
         &["mcp", "test", "nonexistent", "--refresh", "--yes", "--json"],
     );
     assert_eq!(unknown_refresh.status.code(), Some(3));
+    // A rejected non-interactive stdio `--refresh` also leaves the cache untouched.
+    let stdio_add = env.skm(
+        ws.path(),
+        &[
+            "mcp",
+            "add",
+            "--no-sync",
+            "--allow-missing-binary",
+            "stdiofresh",
+            "--",
+            "definitely-not-installed-xyz",
+        ],
+    );
+    assert!(
+        stdio_add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdio_add.stderr)
+    );
+    let refused_refresh = env.skm(
+        ws.path(),
+        &["mcp", "test", "stdiofresh", "--refresh", "--json"],
+    );
+    assert_eq!(refused_refresh.status.code(), Some(3));
+    let refused_err = String::from_utf8_lossy(&refused_refresh.stderr);
+    assert!(
+        refused_err.contains("refusing to execute MCP command"),
+        "{refused_err}"
+    );
     let still_stale = env.skm(ws.path(), &["status", "--json"]);
     let still_val: serde_json::Value = serde_json::from_slice(&still_stale.stdout).unwrap();
     let still_report = still_val

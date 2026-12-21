@@ -200,19 +200,18 @@ pub fn recipe_content_hash(desc: &RecipeDescriptor, scope: LedgerScope) -> Strin
     recipe_content_hash_for_agent(desc, scope, None)
 }
 
-/// Hash identifying what a recipe install would run for a specific agent (or whole recipe if `None`).
-pub fn recipe_content_hash_for_agent(
-    desc: &RecipeDescriptor,
+/// Hash identifying a recipe install payload (command, binary, scope, and optional agent).
+/// Changing any field means the next install must be treated as changed.
+pub fn recipe_content_hash_parts(
+    recipe_id: &str,
+    binary: &str,
+    install_cmd: &[String],
     scope: LedgerScope,
     agent_id: Option<&str>,
 ) -> String {
-    let install_cmd = match agent_id {
-        Some(aid) => desc.install_command_for_agent(scope, aid),
-        None => desc.install_command_for(scope),
-    };
     let mut value = json!({
-        "recipe_id": desc.id,
-        "binary": desc.binary,
+        "recipe_id": recipe_id,
+        "binary": binary,
         "install_cmd": install_cmd,
         "scope": scope,
     });
@@ -224,6 +223,19 @@ pub fn recipe_content_hash_for_agent(
         obj.insert("agent".into(), JsonValue::String(aid.to_string()));
     }
     hash_json_value(&value)
+}
+
+/// Hash identifying what a recipe install would run for a specific agent (or whole recipe if `None`).
+pub fn recipe_content_hash_for_agent(
+    desc: &RecipeDescriptor,
+    scope: LedgerScope,
+    agent_id: Option<&str>,
+) -> String {
+    let install_cmd = match agent_id {
+        Some(aid) => desc.install_command_for_agent(scope, aid),
+        None => desc.install_command_for(scope),
+    };
+    recipe_content_hash_parts(&desc.id, &desc.binary, &install_cmd, scope, agent_id)
 }
 
 fn claude_event_name(event: HookEvent) -> &'static str {
