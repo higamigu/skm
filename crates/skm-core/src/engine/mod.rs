@@ -2049,8 +2049,7 @@ impl Engine {
                         subagent_id: item.id.clone(),
                     });
                     let parsed = parse_subagent_md_str(&raw, Path::new(item.subpath))?;
-                    let (content_hash, blob_path) =
-                        self.ingest_subagent_source_bytes(raw.as_bytes(), dry_run)?;
+                    let content_hash = Self::single_subagent_blob_hash(raw.as_bytes());
                     if let Some(locked) = &item.existing_lock
                         && locked.content_hash != content_hash
                     {
@@ -2060,6 +2059,8 @@ impl Engine {
                             actual: content_hash,
                         });
                     }
+                    let (content_hash, blob_path) =
+                        self.ingest_subagent_source_bytes(raw.as_bytes(), dry_run)?;
                     let new_locked = LockedSubagent {
                         id: item.id.clone(),
                         source_kind: LockedSourceKind::Git,
@@ -6806,27 +6807,64 @@ impl Engine {
             let checkout = self
                 .git
                 .ensure_commit(effective_source, effective_ref, None, true)?;
-            let (mut discovered, git_skipped) = discover_subagents_git_with_skipped(
-                &self.git,
-                &checkout.canonical_url,
-                &checkout.resolved_commit,
-                opts.subdirs,
-            )?;
-            skipped = git_skipped;
-            if let Some(url_subpath) = parsed.subpath.as_deref() {
-                let prefix = format!("{url_subpath}/");
-                let narrowed: Vec<_> = discovered
-                    .iter()
-                    .filter(|d| d.rel_subpath == url_subpath || d.rel_subpath.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                if !narrowed.is_empty() {
-                    discovered = narrowed;
+            let url_subpath = parsed
+                .subpath
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".");
+            let (discovered, git_skipped) = if let Some(url_subpath) = url_subpath {
+                let (mut found, skipped) = discover_subagents_git_with_skipped(
+                    &self.git,
+                    &checkout.canonical_url,
+                    &checkout.resolved_commit,
+                    &[url_subpath.to_string()],
+                )?;
+                if !opts.subdirs.is_empty() {
+                    let extra_filters = opts
+                        .subdirs
+                        .iter()
+                        .map(|raw| {
+                            let clean = crate::store::validate_subpath(raw)?;
+                            Ok::<String, SkmError>(
+                                clean
+                                    .components()
+                                    .filter_map(|c| match c {
+                                        std::path::Component::Normal(s) => {
+                                            Some(s.to_string_lossy().into_owned())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("/"),
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    found.retain(|d| {
+                        extra_filters.iter().any(|dir| {
+                            dir.is_empty()
+                                || d.rel_subpath == *dir
+                                || d.rel_subpath
+                                    .strip_prefix(dir)
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    });
                 }
-            }
+                (found, skipped)
+            } else {
+                discover_subagents_git_with_skipped(
+                    &self.git,
+                    &checkout.canonical_url,
+                    &checkout.resolved_commit,
+                    opts.subdirs,
+                )?
+            };
+            skipped = git_skipped;
             if discovered.is_empty() {
+                let detail = url_subpath
+                    .map(|sub| format!(" at '{sub}'"))
+                    .unwrap_or_default();
                 return Err(SkmError::InvalidArgument(format!(
-                    "no subagent files found in repository {effective_source}"
+                    "no subagent files found{detail} in repository {effective_source}"
                 )));
             }
             (
@@ -15368,6 +15406,27 @@ link_mode = "snapshot"
             "{:?}",
             skipped
         );
+        let (scoped, _) = discover_subagents_git_with_skipped(
+            &engine.git,
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &["marketing".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            scoped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["growth"]
+        );
+        let err = discover_subagents_git_with_skipped(
+            &engine.git,
+            &checkout.canonical_url,
+            &checkout.resolved_commit,
+            &["missing".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--subdir 'missing'"), "{err}");
+        assert!(err.contains("not found"), "{err}");
 
         let marketing_foo = valid("Marketing Foo");
         let sales_foo = valid("Sales Foo");
@@ -15479,7 +15538,7 @@ link_mode = "snapshot"
         assert_eq!(materialized.len(), 2);
         assert!(events.iter().any(|ev| matches!(
             ev,
-            SyncProgress::PrefetchingBlobs { count, .. } if *count >= 1
+            SyncProgress::PrefetchingBlobs { count, .. } if *count == 2
         )));
         assert_eq!(
             events
