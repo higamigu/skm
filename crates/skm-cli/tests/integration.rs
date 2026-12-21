@@ -9402,3 +9402,60 @@ enabled = true
         "{stderr}"
     );
 }
+
+#[test]
+fn subagents_add_bare_local_filename_skips_registry_resolution() {
+    let env = TestEnv::new();
+    let tmp = TempDir::new().unwrap();
+    let catalog_path = tmp.path().join("catalog.json");
+    std::fs::write(
+        &catalog_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "Catalog",
+            "skills": [{
+                "id": "reviewer.md",
+                "name": "reviewer.md",
+                "description": "Would be a skill mismatch if the registry were consulted",
+                "source": "github:org/repo",
+                "subpath": "skills/reviewer.md"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.write_config(&format!(
+        r#"
+schema_version = 1
+[agents.overrides]
+pinned = ["claude"]
+ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemini", "grok", "opencode", "pi", "roo", "windsurf", "zed"]
+[registries]
+enable_public = false
+[[registries.sources]]
+id = "company"
+provider = "static"
+url = "{}"
+enabled = true
+"#,
+        toml_path(&catalog_path)
+    ));
+    let ws = TempDir::new().unwrap();
+    init_git_workspace(ws.path());
+    let out = env.skm(ws.path(), &["init", "--empty"]);
+    assert!(out.status.success());
+    std::fs::write(
+        ws.path().join("reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer\nBody\n",
+    )
+    .unwrap();
+    let out = env.skm(ws.path(), &["subagents", "add", "reviewer.md", "--no-sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest = std::fs::read_to_string(ws.path().join("skm.toml")).unwrap();
+    assert!(manifest.contains("[subagents.reviewer]"), "{manifest}");
+    assert!(manifest.contains("path = \"./reviewer.md\""), "{manifest}");
+}

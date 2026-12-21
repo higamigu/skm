@@ -4893,3 +4893,198 @@ async fn discover_source_with_both_kinds_asks_which_kind_to_add() {
     assert!(env.ws.join(".claude/agents/reviewer.md").is_file());
     assert!(!env.ws.join(".claude/skills/one-skill").exists());
 }
+
+#[tokio::test]
+async fn subagents_staged_removal_does_not_leak_into_matrix_tab() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let dir = env.ws.join("agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer\nReview.\n",
+    )
+    .unwrap();
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[subagents.reviewer]
+path = "./agents/reviewer.md"
+link_mode = "snapshot"
+agents = ["claude"]
+"#,
+    );
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    // Deploy once so removing the subagent produces a Remove op and ghost row.
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/agents/reviewer.md").is_file());
+
+    press(&mut app, KeyCode::Char('7'));
+    assert_eq!(app.tab, Tab::Subagents);
+    press(&mut app, KeyCode::Char('m'));
+    assert!(!app.instant_apply);
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+
+    let rows = app.subagent_rows();
+    assert!(
+        rows.iter()
+            .any(|row| row.subagent_id == "reviewer" && row.is_removed),
+        "expected ghost subagent removal row: {rows:?}"
+    );
+    assert!(
+        app.matrix_skill_rows()
+            .iter()
+            .all(|row| row.skill_id != "reviewer"),
+        "subagent removal must not appear as a Matrix skill row"
+    );
+    app.set_tab(Tab::Matrix);
+    let screen = render_text(&app, 140, 35);
+    assert!(!screen.contains("reviewer"), "{screen}");
+
+    // Undo restores the subagent and clears the removal op.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        app.subagent_rows()
+            .iter()
+            .any(|row| row.subagent_id == "reviewer" && !row.is_removed)
+    );
+}
+
+#[tokio::test]
+async fn subagents_instant_mode_toggles_install_and_remove_on_disk() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let dir = env.ws.join("agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer\nReview.\n",
+    )
+    .unwrap();
+    env.write_manifest(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[subagents.reviewer]
+path = "./agents/reviewer.md"
+link_mode = "snapshot"
+agents = []
+"#,
+    );
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('7'));
+    assert!(app.instant_apply);
+    let claude_idx = app
+        .visible_agents()
+        .iter()
+        .position(|a| a.id() == "claude")
+        .unwrap();
+    app.selected_subagent_agent = claude_idx;
+    press(&mut app, KeyCode::Char(' '));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        env.ws.join(".claude/agents/reviewer.md").is_file(),
+        "Instant mode Space toggle should apply the subagent file"
+    );
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(manifest.contains("agents = [\"claude\"]"), "{manifest}");
+
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    let manifest = std::fs::read_to_string(env.ws.join("skm.toml")).unwrap();
+    assert!(!manifest.contains("[subagents.reviewer]"), "{manifest}");
+    assert!(
+        !env.ws.join(".claude/agents/reviewer.md").exists(),
+        "Instant mode remove should unlink the deployed subagent"
+    );
+}
+
+#[tokio::test]
+async fn subagents_tab_update_check_and_u_apply_subagent_updates() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let work = root.join("subagent-work");
+    let bare = root.join("subagent.git");
+    std::fs::create_dir_all(&work).unwrap();
+    git_success(&work, &["init", "-b", "main"]);
+    git_success(&work, &["config", "user.email", "test@example.com"]);
+    git_success(&work, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(work.join("agents")).unwrap();
+    std::fs::write(
+        work.join("agents/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer v1\n",
+    )
+    .unwrap();
+    git_success(&work, &["add", "."]);
+    git_success(&work, &["commit", "-m", "v1"]);
+    git_success(
+        &root,
+        &["clone", "--bare", &toml_path(&work), &toml_path(&bare)],
+    );
+    env.write_manifest(&format!(
+        r#"
+schema_version = 1
+[project]
+git_mode = "vendored"
+
+[subagents.reviewer]
+source = "{}"
+subpath = "agents/reviewer.md"
+ref = "main"
+agents = ["claude"]
+"#,
+        toml_path(&bare)
+    ));
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+    assert!(env.ws.join(".claude/agents/reviewer.md").is_file());
+
+    // Push v2 upstream; U detects the subagent update and shows its indicator.
+    std::fs::write(
+        work.join("agents/reviewer.md"),
+        "---\nname: Reviewer\ndescription: Reviews code\n---\n# Reviewer v2\n",
+    )
+    .unwrap();
+    git_success(&work, &["add", "."]);
+    git_success(&work, &["commit", "-m", "v2"]);
+    git_success(&work, &["push", &toml_path(&bare), "main"]);
+    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('U'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        app.update_available_subagents.contains("reviewer"),
+        "expected reviewer subagent update, available={:?} subagents={:?}",
+        app.update_available,
+        app.update_available_subagents
+    );
+    let screen = render_text(&app, 140, 35);
+    assert!(screen.contains("7: Subagents ↑1"), "{screen}");
+    assert!(
+        app.subagent_rows()
+            .iter()
+            .any(|row| row.subagent_id == "reviewer" && row.update_available),
+        "subagent row should carry update_available"
+    );
+
+    // Second U applies the force-fetch sync and updates the deployed file.
+    press(&mut app, KeyCode::Char('U'));
+    pump(&mut app, &mut worker).await;
+    assert!(app.update_available_subagents.is_empty());
+    let deployed = std::fs::read_to_string(env.ws.join(".claude/agents/reviewer.md")).unwrap();
+    assert!(deployed.contains("# Reviewer v2"), "{deployed}");
+}

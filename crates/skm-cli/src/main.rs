@@ -3597,8 +3597,18 @@ async fn run_sync_command(
                         .sources
                         .iter()
                         .any(|registry_source| manager.source_enabled(registry_source));
-                    let looks_explicit_registry = source.trim().starts_with("registry:");
-                    let registry_outcome = if looks_explicit_registry || has_enabled_registry {
+                    let trimmed_source = source.trim();
+                    let looks_explicit_registry = trimmed_source.starts_with("registry:");
+                    let expanded_source = skm_core::config::expand_path(trimmed_source);
+                    let local_candidate = if expanded_source.is_absolute() {
+                        expanded_source
+                    } else {
+                        base_dir.join(expanded_source)
+                    };
+                    let source_is_existing_local = local_candidate.exists();
+                    let registry_outcome = if !source_is_existing_local
+                        && (looks_explicit_registry || has_enabled_registry)
+                    {
                         manager
                             .resolve_source_detailed_for(
                                 &source,

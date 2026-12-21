@@ -574,9 +574,23 @@ pub struct GcReport {
     pub removed_blobs: Vec<PathBuf>,
 }
 
+fn default_skill_artifact_kind() -> ArtifactKind {
+    ArtifactKind::Skill
+}
+
+fn is_skill_artifact_kind(kind: &ArtifactKind) -> bool {
+    *kind == ArtifactKind::Skill
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckItem {
     pub skill_id: String,
+    /// Artifact kind being checked (skills/presets keep the historical default).
+    #[serde(
+        default = "default_skill_artifact_kind",
+        skip_serializing_if = "is_skill_artifact_kind"
+    )]
+    pub kind: ArtifactKind,
     pub current_commit: Option<String>,
     pub latest_commit: String,
     pub has_update: bool,
@@ -3949,10 +3963,12 @@ impl Engine {
         if let Some(id) = skill_filter {
             let preset_id = id.strip_prefix("preset:").unwrap_or(id);
             let known_skill = resolved.skills.contains_key(id);
+            let known_subagent = resolved.subagents.contains_key(id);
             let known_preset = resolved.presets.contains_key(preset_id);
-            if !known_skill && !known_preset {
+            if !known_skill && !known_subagent && !known_preset {
                 let mut candidates: Vec<&str> =
                     resolved.skills.keys().map(String::as_str).collect();
+                candidates.extend(resolved.subagents.keys().map(String::as_str));
                 candidates.extend(resolved.presets.keys().map(String::as_str));
                 return Err(self.unknown_artifact_error(
                     ArtifactKind::Skill,
@@ -3989,10 +4005,40 @@ impl Engine {
             let has_update = !pinned && current.as_deref() != Some(latest.resolved_commit.as_str());
             items.push(UpdateCheckItem {
                 skill_id: skill_id.clone(),
+                kind: ArtifactKind::Skill,
                 current_commit: current,
                 latest_commit: latest.resolved_commit,
                 has_update,
                 pinned,
+            });
+        }
+        for (subagent_id, entry) in &resolved.subagents {
+            if let Some(filter) = skill_filter {
+                let preset_filter = filter.strip_prefix("preset:").unwrap_or(filter);
+                if subagent_id != filter && entry.from_preset.as_deref() != Some(preset_filter) {
+                    continue;
+                }
+            }
+            let Some(source) = entry.spec.source.as_deref() else {
+                continue;
+            };
+            let latest =
+                self.git
+                    .ensure_commit(source, entry.spec.ref_name.as_deref(), None, true)?;
+            let current = if entry.is_local_origin {
+                local_lockfile.find_subagent(subagent_id)
+            } else {
+                lockfile.find_subagent(subagent_id)
+            }
+            .and_then(|l| l.resolved_commit.clone());
+            let has_update = current.as_deref() != Some(latest.resolved_commit.as_str());
+            items.push(UpdateCheckItem {
+                skill_id: subagent_id.clone(),
+                kind: ArtifactKind::Subagent,
+                current_commit: current,
+                latest_commit: latest.resolved_commit,
+                has_update,
+                pinned: false,
             });
         }
         for (preset_id, spec) in &resolved.presets {
@@ -4011,6 +4057,7 @@ impl Engine {
             let has_update = current.as_deref() != Some(latest.resolved_commit.as_str());
             items.push(UpdateCheckItem {
                 skill_id: format!("preset:{preset_id}"),
+                kind: ArtifactKind::Skill,
                 current_commit: current,
                 latest_commit: latest.resolved_commit,
                 has_update,
@@ -7267,6 +7314,9 @@ impl Engine {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != ".");
+            if let Some(subpath) = entry_subpath {
+                crate::store::validate_subpath(subpath)?;
+            }
             let (source_arg, file_path) = if candidate_local.is_file() {
                 (source.to_string(), candidate_local.clone())
             } else if candidate_local.is_dir() {
@@ -7295,6 +7345,7 @@ impl Engine {
                                 })
                             })
                             .ok_or_else(|| SkmError::UnknownSkill(entry.id.clone()))?;
+                        crate::store::validate_subpath(&candidate.rel_subpath)?;
                         candidate_local.join(&candidate.rel_subpath)
                     }
                 };
@@ -7341,7 +7392,7 @@ impl Engine {
             .default_ref
             .as_deref()
             .or(parsed_source.ref_name.as_deref());
-        let subpath = match entry
+        let raw_subpath = match entry
             .subpath
             .as_deref()
             .map(str::trim)
@@ -7376,6 +7427,14 @@ impl Engine {
                 candidate.rel_subpath.replace('\\', "/")
             }
         };
+        let validated_subpath = crate::store::validate_subpath(&raw_subpath)?;
+        let subpath = validated_subpath.to_string_lossy().replace('\\', "/");
+        if subpath.is_empty() {
+            return Err(SkmError::InvalidArgument(format!(
+                "registry subagent '{}' has an empty subpath",
+                entry.id
+            )));
+        }
         let checkout = self
             .git
             .ensure_commit(effective_source, effective_ref, None, true)?;
@@ -16749,6 +16808,20 @@ link_mode = "snapshot"
             verified: None,
             official: None,
         };
+        let mut bad_subpath = entry.clone();
+        bad_subpath.subpath = Some("../escape.md".into());
+        let err = engine
+            .plan_add_registry_subagent(
+                LedgerScope::Project,
+                Some(&ws),
+                "company",
+                &bad_subpath,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SkmError::UnsafePath { .. }), "{err}");
+
         let plan = engine
             .plan_add_registry_subagent(
                 LedgerScope::Project,

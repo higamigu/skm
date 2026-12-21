@@ -70,11 +70,12 @@ impl RegistryEntry {
             .or_else(|| infer_author_from_source(&self.source))
     }
 
-    /// Human marker for verified/official registry entries, when exposed.
+    /// Whether this entry describes a subagent.
     pub fn is_subagent(&self) -> bool {
         self.kind == RegistryEntryKind::Subagent
     }
 
+    /// Human marker for verified/official registry entries, when exposed.
     pub fn trust_marker(&self) -> Option<&'static str> {
         if self.official == Some(true) {
             Some("official")
@@ -1990,7 +1991,7 @@ impl RegistryManager {
                 }
                 if !errors.is_empty() {
                     return Err(SkmError::Registry(format!(
-                        "could not resolve registry skill '{skill_id}': {}",
+                        "could not resolve registry entry '{skill_id}': {}",
                         errors.join("; ")
                     )));
                 }
@@ -2116,14 +2117,10 @@ impl RegistryManager {
                             if entries.is_empty() {
                                 continue;
                             }
-                            let has_skill =
-                                entries.iter().any(|e| e.kind == RegistryEntryKind::Skill);
-                            let has_subagent = entries
-                                .iter()
-                                .any(|e| e.kind == RegistryEntryKind::Subagent);
-                            if has_skill && has_subagent {
+                            if entries.len() > 1 {
                                 let hits = entries
                                     .into_iter()
+                                    .take(10)
                                     .map(|entry| RegistrySearchHit {
                                         provider_id: source.id.clone(),
                                         entry,
@@ -2134,22 +2131,13 @@ impl RegistryManager {
                                     matches: hits,
                                 }));
                             }
-                            let (entry, slot) = if has_subagent {
-                                (
-                                    entries.into_iter().find(|e| e.is_subagent()),
-                                    &mut subagent_match,
-                                )
+                            let entry = entries.into_iter().next().expect("one entry");
+                            let slot = if entry.is_subagent() {
+                                &mut subagent_match
                             } else {
-                                (
-                                    entries
-                                        .into_iter()
-                                        .find(|e| e.kind == RegistryEntryKind::Skill),
-                                    &mut skill_match,
-                                )
+                                &mut skill_match
                             };
-                            if let Some(entry) = entry
-                                && slot.is_none()
-                            {
+                            if slot.is_none() {
                                 *slot = Some(ResolvedRegistrySkill {
                                     provider_id: source.id.clone(),
                                     entry,
@@ -2268,7 +2256,7 @@ impl RegistryManager {
                 }
                 if !errors.is_empty() {
                     return Err(SkmError::Registry(format!(
-                        "could not resolve registry skill '{skill_id}': {}",
+                        "could not resolve registry entry '{skill_id}': {}",
                         errors.join("; ")
                     )));
                 }
@@ -2479,6 +2467,57 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn static_catalog_ambiguous_same_kind_bare_matches_require_specific_id() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let catalog_path = tmp.path().join("catalog.json");
+        write_catalog(
+            &catalog_path,
+            &[
+                RegistryEntry {
+                    id: "acme/a/shared-skill".into(),
+                    name: "shared-skill".into(),
+                    ..entry("shared-a", "github:org/a")
+                },
+                RegistryEntry {
+                    id: "acme/b/shared-skill".into(),
+                    name: "shared-skill".into(),
+                    ..entry("shared-b", "github:org/b")
+                },
+            ],
+        );
+        let mgr = manager(
+            &paths,
+            vec![source(
+                "company",
+                "static",
+                catalog_path.to_string_lossy().as_ref(),
+            )],
+            false,
+        );
+        let outcome = mgr
+            .resolve_source_detailed_for("shared-skill", Some(RegistryEntryKind::Skill))
+            .await
+            .unwrap()
+            .unwrap();
+        match outcome {
+            RegistryResolveOutcome::Ambiguous { matches, .. } => {
+                assert_eq!(matches.len(), 2);
+            }
+            RegistryResolveOutcome::Single(_) => panic!("expected same-kind ambiguity"),
+        }
+        let resolved = mgr
+            .resolve_source_detailed_for(
+                "registry:company/acme/b/shared-skill",
+                Some(RegistryEntryKind::Skill),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(resolved, RegistryResolveOutcome::Single(_)));
     }
 
     #[tokio::test]
