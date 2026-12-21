@@ -360,7 +360,7 @@ impl Diagnostic {
                 "Run `skm doctor --fix` to restore state.json.bak, or `skm sync --adopt` to re-register existing deployments.",
             ),
             "corrupt_ledger" => Some(
-                "Run `skm doctor --fix` to restore state.json.bak, or `skm sync --adopt` to re-register existing deployments.",
+                "Run `skm doctor --fix` to restore state.json.bak or move the corrupt file aside, then `skm sync --adopt` to re-register existing deployments.",
             ),
             "tracked_deployment" => Some(
                 "Run `git rm --cached -r <path>` and commit skm.toml/skm.lock (plus local skill sources) instead.",
@@ -392,9 +392,8 @@ impl DoctorReport {
             !d.fixed
                 && (matches!(
                     d.code.as_str(),
-                    "stale_workspace" | "broken_target" | "copy_drift"
-                ) || (matches!(d.code.as_str(), "missing_ledger" | "corrupt_ledger")
-                    && d.message.contains("backup exists")))
+                    "stale_workspace" | "broken_target" | "copy_drift" | "corrupt_ledger"
+                ) || (d.code == "missing_ledger" && d.message.contains("backup exists")))
         })
     }
 }
@@ -3964,13 +3963,17 @@ impl Engine {
                         .then(|| OwnershipLedger::load(&backup_path).ok())
                         .flatten();
                     let backup_loaded = backup.is_some();
+                    let corrupt_copy = ledger_path.with_extension("json.corrupt");
                     let mut fixed = false;
+                    let mut fixed_from_backup = false;
                     let restored = if fix {
                         if let Some(backup) = backup {
-                            let _ = std::fs::copy(
-                                &ledger_path,
-                                ledger_path.with_extension("json.corrupt"),
-                            );
+                            std::fs::copy(&ledger_path, &corrupt_copy).map_err(|e| {
+                                SkmError::Other(anyhow::anyhow!(
+                                    "could not preserve corrupt state.json at {}: {e}",
+                                    corrupt_copy.display()
+                                ))
+                            })?;
                             let json = serde_json::to_string_pretty(&backup).map_err(|e| {
                                 SkmError::Other(anyhow::anyhow!(
                                     "failed to serialize state.json: {e}"
@@ -3978,9 +3981,22 @@ impl Engine {
                             })?;
                             crate::config::atomic_write(&ledger_path, json.as_bytes())?;
                             fixed = true;
+                            fixed_from_backup = true;
                             backup
                         } else {
-                            OwnershipLedger::default()
+                            if corrupt_copy.exists() {
+                                std::fs::remove_file(&corrupt_copy)?;
+                            }
+                            std::fs::rename(&ledger_path, &corrupt_copy)?;
+                            let empty = OwnershipLedger::default();
+                            let json = serde_json::to_string_pretty(&empty).map_err(|e| {
+                                SkmError::Other(anyhow::anyhow!(
+                                    "failed to serialize state.json: {e}"
+                                ))
+                            })?;
+                            crate::config::atomic_write(&ledger_path, json.as_bytes())?;
+                            fixed = true;
+                            empty
                         }
                     } else {
                         OwnershipLedger::default()
@@ -3988,10 +4004,15 @@ impl Engine {
                     diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
                         code: "corrupt_ledger".into(),
-                        message: if fixed {
+                        message: if fixed && fixed_from_backup {
                             format!(
                                 "state.json could not be read ({err}) and was restored from {}",
                                 backup_path.display()
+                            )
+                        } else if fixed {
+                            format!(
+                                "state.json was unreadable ({err}); moved to {} and reset — run `skm sync --adopt` to re-register existing deployments",
+                                corrupt_copy.display()
                             )
                         } else if backup_loaded {
                             format!(
@@ -4000,7 +4021,7 @@ impl Engine {
                             )
                         } else {
                             format!(
-                                "state.json could not be read ({err}); no backup was found. Existing deployments may show as conflicts until you run `skm sync --adopt`."
+                                "state.json could not be read ({err}); run `skm doctor --fix` to move the corrupt file aside and reset the ledger, then `skm sync --adopt` to re-register existing deployments"
                             )
                         },
                         path: Some(ledger_path.clone()),
