@@ -404,6 +404,7 @@ impl Diagnostic {
             "subagent_invalid_source" => "Invalid subagent source",
             "subagent_orphan_ledger" => "Subagent ledger entry has no manifest entry",
             "subagent_shadowed" => "Unmanaged subagent file shadows a managed ID",
+            "subagent_reserved_builtin_name" => "Subagent ID shadows an Antigravity built-in",
             _ => &self.code,
         }
     }
@@ -522,6 +523,9 @@ impl Diagnostic {
             ),
             "subagent_shadowed" => Some(
                 "An unmanaged file uses the same ID; run `skm sync --adopt` to take ownership or rename/remove the unmanaged file.",
+            ),
+            "subagent_reserved_builtin_name" => Some(
+                "Rename the subagent ID (for example with `skm subagents add ... --as <id>`) or update the manifest entry so it does not shadow the built-in.",
             ),
             _ => None,
         }
@@ -18369,9 +18373,46 @@ link_mode = "snapshot"
             for scope in [LedgerScope::Project, LedgerScope::Global] {
                 let tmp = TempDir::new().unwrap();
                 let (paths, _) = setup_subagent_env(tmp.path(), &[agent_id], false);
+                let env_var = format!(
+                    "SKM_TEST_{}_HOME_{}_{}",
+                    agent_id.to_ascii_uppercase(),
+                    std::process::id(),
+                    match scope {
+                        LedgerScope::Project => "project",
+                        LedgerScope::Global => "global",
+                    }
+                );
+                let env_home = tmp.path().join("env-home");
+                let supports_symlinks = !expect_copy;
+                let descriptor = format!(
+                    "schema_version = 1\nid = \"{agent_id}\"\nname = \"{agent_id}\"\n[detect]\nbinaries = []\nconfig_dirs = []\nenv_home = \"{env_var}\"\n[skills]\nglobal_dir = \"{}\"\nproject_dir = \".{agent_id}/skills\"\n[subagents]\nglobal_dir = \"{}\"\nproject_dir = \"{project_rel}\"\nformat = \"{}\"\nsupports_symlinks = {supports_symlinks}\n",
+                    tmp.path()
+                        .join("unused-skills")
+                        .display()
+                        .to_string()
+                        .replace('\\', "/"),
+                    tmp.path()
+                        .join("unused-agents")
+                        .display()
+                        .to_string()
+                        .replace('\\', "/"),
+                    format.as_str(),
+                );
+                std::fs::write(
+                    paths.user_agents_dir().join(format!("{agent_id}.toml")),
+                    descriptor,
+                )
+                .unwrap();
+                // SAFETY: unique per-test environment variable; no other test reads it.
+                unsafe { std::env::set_var(&env_var, &env_home) };
                 let engine = Engine::open(paths.clone()).unwrap();
                 let ws = tmp.path().join("ws");
                 std::fs::create_dir_all(&ws).unwrap();
+                let file_name = if agent_id == "codex" {
+                    "reviewer.toml"
+                } else {
+                    "reviewer.md"
+                };
                 let (base_dir, manifest_path, workspace_root, target) = match scope {
                     LedgerScope::Project => {
                         crate::git::run_git(&["init"], Some(&ws), &[]).unwrap();
@@ -18379,24 +18420,14 @@ link_mode = "snapshot"
                             ws.clone(),
                             ws.join("skm.toml"),
                             Some(ws.clone()),
-                            ws.join(project_rel).join(if agent_id == "codex" {
-                                "reviewer.toml"
-                            } else {
-                                "reviewer.md"
-                            }),
+                            ws.join(project_rel).join(file_name),
                         )
                     }
                     LedgerScope::Global => (
                         paths.config_dir.clone(),
                         paths.global_manifest_file(),
                         None,
-                        tmp.path().join(format!("global-{agent_id}-agents")).join(
-                            if agent_id == "codex" {
-                                "reviewer.toml"
-                            } else {
-                                "reviewer.md"
-                            },
-                        ),
+                        env_home.join("agents").join(file_name),
                     ),
                 };
                 let source = base_dir.join("personas/reviewer.md");
@@ -18458,6 +18489,8 @@ link_mode = "snapshot"
                         .subagents
                         .contains_key("reviewer")
                 );
+                // SAFETY: unique per-test variable used only by this iteration's descriptor.
+                unsafe { std::env::remove_var(&env_var) };
             }
         }
     }
