@@ -20,9 +20,9 @@ use crate::agents::{AgentState, ResolvedAgent, load_descriptors, probe_agents};
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig, LinkMode};
 use crate::discovery::{
     DiscoveredSubagent, SkippedSubagent, discover_skills, discover_skills_following_symlinks,
-    discover_skills_git, discover_subagents_git_with_skipped, discover_subagents_with_skipped,
-    parse_skill_md, parse_skill_md_str, parse_subagent_md, parse_subagent_md_str,
-    slugify_skill_name, subagent_path_in_subdirs,
+    discover_skills_git, discover_subagents_git_scoped_with_skipped,
+    discover_subagents_git_with_skipped, discover_subagents_with_skipped, parse_skill_md,
+    parse_skill_md_str, parse_subagent_md, parse_subagent_md_str, slugify_skill_name,
 };
 use crate::engine::deployer::{
     deploy_target, is_broken_link, is_link_target, link_points_to, remove_existing_path_safely,
@@ -6727,23 +6727,13 @@ impl Engine {
         subdirs: &[String],
     ) -> Result<(Vec<DiscoveredSubagent>, Vec<SkippedSubagent>)> {
         if let Some(url_subpath) = url_subpath {
-            let (mut found, skipped) = discover_subagents_git_with_skipped(
+            discover_subagents_git_scoped_with_skipped(
                 &self.git,
                 &checkout.canonical_url,
                 &checkout.resolved_commit,
                 &[url_subpath.to_string()],
-            )?;
-            let extra_filters = crate::discovery::normalize_subagent_subdirs(subdirs, None)?;
-            if !extra_filters.is_empty() {
-                crate::discovery::validate_subagent_git_subdirs(
-                    &self.git,
-                    &checkout.canonical_url,
-                    &checkout.resolved_commit,
-                    &extra_filters,
-                )?;
-                found.retain(|d| subagent_path_in_subdirs(&d.rel_subpath, &extra_filters));
-            }
-            Ok((found, skipped))
+                subdirs,
+            )
         } else {
             discover_subagents_git_with_skipped(
                 &self.git,
@@ -15391,6 +15381,10 @@ link_mode = "snapshot"
                 ("integrations/claude/README.md", readme.as_str()),
                 ("strategy/playbook.md", "# Playbook\nNo frontmatter\n"),
                 (
+                    "marketing/playbook.md",
+                    "# Marketing playbook\nNo frontmatter\n",
+                ),
+                (
                     "skills/banner/SKILL.md",
                     "---\nname: banner\ndescription: skill\n---\n# Banner\n",
                 ),
@@ -15417,6 +15411,29 @@ link_mode = "snapshot"
             skipped.iter().any(|s| s.rel_path == "strategy/playbook.md"),
             "{:?}",
             skipped
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.rel_path == "marketing/playbook.md"),
+            "{:?}",
+            skipped
+        );
+        let (combined, combined_skipped) = engine
+            .discover_subagents_in_checkout(
+                &checkout,
+                Some("marketing"),
+                &["marketing/growth.md".to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            combined.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["growth"]
+        );
+        assert!(
+            combined_skipped.is_empty(),
+            "skipped files outside --subdir should be filtered: {:?}",
+            combined_skipped
         );
         let (scoped, _) = discover_subagents_git_with_skipped(
             &engine.git,
