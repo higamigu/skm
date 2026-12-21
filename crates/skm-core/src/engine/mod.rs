@@ -332,6 +332,7 @@ impl Diagnostic {
             "mcp_env_file_missing" => "MCP env file not found",
             "mcp_env_file_invalid" => "MCP env file could not be parsed",
             "mcp_env_file_tracked" => "MCP env file is tracked by Git",
+            "mcp_env_file_unignored" => "MCP env file is not ignored by Git",
             "mcp_invalid_url" => "Invalid MCP server URL",
             "mcp_missing_command" => "MCP server command not found on PATH",
             "recipe_inline_untrusted" => "Untrusted inline hook recipe commands",
@@ -397,6 +398,9 @@ impl Diagnostic {
             }
             "mcp_env_file_tracked" => Some(
                 "Run `git rm --cached <path>` so secrets stay untracked; skm adds env_file to the project Git exclude block on sync.",
+            ),
+            "mcp_env_file_unignored" => Some(
+                "Add the env_file to .gitignore (or run `skm sync` with git_mode local_exclude/gitignore to use the managed block).",
             ),
             "mcp_invalid_url" => {
                 Some("Use a well-formed http:// or https:// URL without embedded credentials.")
@@ -4763,6 +4767,31 @@ impl Engine {
                                                         "MCP server '{mcp_id}' env_file '{}' is tracked by Git; run `git rm --cached {}` and keep it ignored",
                                                         env_file_path.display(),
                                                         rel.display()
+                                                    ),
+                                                    path: Some(env_file_path.clone()),
+                                                    fixed: false,
+                                                });
+                                            }
+                                            let rel_slash =
+                                                rel.to_string_lossy().replace('\\', "/");
+                                            let ignored = std::process::Command::new("git")
+                                                .arg("-C")
+                                                .arg(ws)
+                                                .args(["check-ignore", "-q", "--"])
+                                                .arg(&rel_slash)
+                                                .stdout(std::process::Stdio::null())
+                                                .stderr(std::process::Stdio::null())
+                                                .status()
+                                                .map(|status| status.success())
+                                                .unwrap_or(false);
+                                            if !ignored {
+                                                diagnostics.push(Diagnostic {
+                                                    severity: DiagnosticSeverity::Warning,
+                                                    code: "mcp_env_file_unignored".into(),
+                                                    message: format!(
+                                                        "MCP server '{mcp_id}' env_file '{}' is not ignored by Git; add {} to .gitignore or run `skm sync` with a managed exclude mode",
+                                                        env_file_path.display(),
+                                                        rel_slash
                                                     ),
                                                     path: Some(env_file_path.clone()),
                                                     fixed: false,

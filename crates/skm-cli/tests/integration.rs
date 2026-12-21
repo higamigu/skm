@@ -8770,6 +8770,12 @@ ignored = ["agy", "claude-desktop", "cline", "copilot", "cursor", "gemini", "gro
             .any(|d| d["code"] == "mcp_env_file_tracked"),
         "{clean_report}"
     );
+    assert!(
+        !clean_diags
+            .iter()
+            .any(|d| d["code"] == "mcp_env_file_unignored"),
+        "{clean_report}"
+    );
 
     // Tracking the env file in Git triggers a doctor warning.
     git(ws.path(), &["add", "-f", ".env.local"]);
