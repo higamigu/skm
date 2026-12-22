@@ -81,10 +81,10 @@ Installs the latest GitHub Release binary to `~/.local/bin`. Configure with envi
 ### Windows
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/higamigu/skm/main/install.ps1 | iex"
+irm https://raw.githubusercontent.com/higamigu/skm/main/install.ps1 | iex
 ```
 
-Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin` and adds that directory to your user `PATH` (set `SKM_MODIFY_PATH=0` to skip the automatic `PATH` update; `SKM_NO_PATH_PROMPT=1` is kept as an alias). Supports both x86_64 and ARM64 Windows. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
+Run this in PowerShell. Installs `skm.exe` to `%LOCALAPPDATA%\Programs\skm\bin` and adds that directory to your user `PATH` (set `SKM_MODIFY_PATH=0` to skip the automatic `PATH` update; `SKM_NO_PATH_PROMPT=1` is kept as an alias). Supports both x86_64 and ARM64 Windows. Override with `$env:SKM_INSTALL_DIR`, `$env:SKM_VERSION`, or `$env:SKM_REPO`.
 
 ### Package managers
 
