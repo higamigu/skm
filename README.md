@@ -634,7 +634,8 @@ Layout summary:
 * **Viewing both scopes:** In a project, `skm status`, `skm mcp list`, and `skm hooks list` default to project scope and print a hint when global entries remain active. Pass `--scope all` to show Global and Project sections together.
 * **Syncing:** `skm sync` in a project defaults to project scope and only manages project deployments; it leaves global deployments untouched. Use `skm sync --scope all` to manage both scopes.
 
-Compare links in `skm update --check` / `skm update` support GitHub Enterprise and self-hosted GitLab via `config.toml`:
+Compare links in `skm update --check` / `skm update` support GitHub Enterprise and self-hosted GitLab via `config.toml`.
+`skm doctor` warns about entries that are neither `github`/`gitlab` nor templates containing both `{old}` and `{new}`; `--fix` leaves these entries for you to correct:
 
 ```toml
 [updates.compare_urls]
