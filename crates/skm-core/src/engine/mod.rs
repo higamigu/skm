@@ -363,6 +363,7 @@ impl Diagnostic {
     /// Human-readable title for CLI/TUI display so raw snake_case codes stay secondary.
     pub fn plain_title(&self) -> &str {
         match self.code.as_str() {
+            "invalid_compare_url" => "Invalid compare URL configuration",
             "git_missing" => "Git is not installed or not on PATH",
             "stale_workspace" => "Removed project still tracked",
             "broken_target" => "Missing or broken skill link",
@@ -5134,6 +5135,23 @@ impl Engine {
         let ledger_path = self.paths.ledger_file();
         let backup_path = ledger_path.with_extension("json.bak");
         let mut diagnostics = Vec::new();
+        for (host, template) in &self.config.updates.compare_urls {
+            let template = template.trim();
+            if !template.eq_ignore_ascii_case("github")
+                && !template.eq_ignore_ascii_case("gitlab")
+                && !(template.contains("{old}") && template.contains("{new}"))
+            {
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "invalid_compare_url".into(),
+                    message: format!(
+                        "updates.compare_urls entry for {host:?} must be github, gitlab, or a template containing both {{old}} and {{new}}"
+                    ),
+                    path: Some(self.paths.config_file()),
+                    fixed: false,
+                });
+            }
+        }
         let mut ledger_dirty = false;
         let mut ledger = if !ledger_path.exists() {
             let workspace_has_deployments = workspace_root.is_some_and(|ws| {
@@ -11183,6 +11201,47 @@ mod tests {
             format!("---\nname: {name}\ndescription: {name} test skill\n---\n{body}\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn doctor_reports_invalid_compare_url_templates_without_changing_config() {
+        let (_tmp, paths) = test_env();
+        let mut cfg = GlobalConfig::load(&paths).unwrap();
+        for (host, value) in [
+            ("typo.example", "githb"),
+            ("empty.example", " "),
+            ("missing-old.example", "https://example.test/{repo}/{new}"),
+            ("missing-new.example", "https://example.test/{repo}/{old}"),
+            ("github.example", " GitHub "),
+            ("gitlab.example", "gitlab"),
+            ("custom.example", "https://{host}/{repo}/diff/{old}...{new}"),
+        ] {
+            cfg.updates.compare_urls.insert(host.into(), value.into());
+        }
+        cfg.save(&paths).unwrap();
+        let before = std::fs::read(paths.config_file()).unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+        for fix in [false, true] {
+            let report = engine.doctor(None, fix).unwrap();
+            let warnings: Vec<_> = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "invalid_compare_url")
+                .collect();
+            assert_eq!(warnings.len(), 4);
+            for host in [
+                "typo.example",
+                "empty.example",
+                "missing-old.example",
+                "missing-new.example",
+            ] {
+                let warning = warnings.iter().find(|d| d.message.contains(host)).unwrap();
+                assert!(matches!(warning.severity, DiagnosticSeverity::Warning));
+                assert!(!warning.fixed);
+                assert!(warning.message.contains("{old}") && warning.message.contains("{new}"));
+            }
+            assert_eq!(std::fs::read(paths.config_file()).unwrap(), before);
+        }
     }
 
     #[test]
