@@ -4,4 +4,3 @@ developer_instructions = """
 # Unmapped Tool
 Body.
 """
-sandbox_mode = "read-only"
