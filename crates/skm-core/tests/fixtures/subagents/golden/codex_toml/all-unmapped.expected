@@ -4,4 +4,3 @@ developer_instructions = """
 # All Unmapped
 Body.
 """
-sandbox_mode = "read-only"
