@@ -9566,3 +9566,76 @@ ignored = ["agy", "claude-desktop", "cline", "codex", "copilot", "cursor", "gemi
     let deployed = std::fs::read_to_string(ws.path().join(".claude/agents/reviewer.md")).unwrap();
     assert!(deployed.contains("# Reviewer v2"), "{deployed}");
 }
+
+#[test]
+fn cli_uninstall_removes_clean_copy_subagent_and_preserves_edited_symlink_replacement() {
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let claude_home = env.home_dir.join(".claude");
+    std::fs::create_dir_all(&claude_home).unwrap();
+    // Configure deploy.strategy = "copy" for the first subagent, then switch to symlink for the second.
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        "schema_version = 1\n[deploy]\nstrategy = \"copy\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.path().join("personas")).unwrap();
+    std::fs::write(
+        ws.path().join("personas/clean-copy.md"),
+        "---\nname: Clean Copy\ndescription: Clean copy subagent\n---\n# Clean Copy\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("personas/edited-link.md"),
+        "---\nname: Edited Link\ndescription: Edited link subagent\n---\n# Edited Link\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n\
+         [subagents.clean-copy]\npath = \"./personas/clean-copy.md\"\n\
+         [subagents.edited-link]\npath = \"./personas/edited-link.md\"\n",
+    )
+    .unwrap();
+    let out = env.skm(ws.path(), &["sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let clean_target = ws.path().join(".claude/agents/clean-copy.md");
+    let edited_target = ws.path().join(".claude/agents/edited-link.md");
+    assert!(clean_target.is_file());
+    assert!(edited_target.is_file());
+
+    // Mark edited-link as Symlink in the ledger and replace it with a locally edited regular file.
+    let ledger_path = env.data_dir.join("state.json");
+    let mut ledger = skm_core::ledger::OwnershipLedger::load(&ledger_path).unwrap();
+    ledger
+        .entries
+        .iter_mut()
+        .find(|e| e.target_path == edited_target)
+        .expect("edited-link ledger entry")
+        .strategy = skm_core::ledger::DeployedStrategy::Symlink;
+    ledger.save_atomic(&ledger_path).unwrap();
+    std::fs::remove_file(&edited_target).unwrap();
+    std::fs::write(&edited_target, "user edited regular file").unwrap();
+
+    let out = env.skm(ws.path(), &["uninstall", "--yes"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("local modifications"),
+        "expected local modifications warning on stderr: {stderr}"
+    );
+    assert!(
+        !clean_target.exists(),
+        "clean copy-strategy subagent must be removed by uninstall"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&edited_target).unwrap(),
+        "user edited regular file",
+        "locally edited symlink-replacement subagent must be preserved by uninstall without --force"
+    );
+}
