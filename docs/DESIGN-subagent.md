@@ -225,7 +225,10 @@ source file ──ingest──▶ store blob (source.md)
 - `RENDERER_VERSION` is a constant bumped whenever any renderer's output
   changes, so upgrades re-render and re-deploy without a source change.
 - Ledger `store_path` points at the rendered blob, so existing GC
-  (`referenced_store_paths`) keeps it alive.
+  (`referenced_store_paths`) keeps it alive. GC also keeps source blobs
+  referenced by `[[subagents]]` entries in global and live project lockfiles
+  (`skm.lock` / `skm.local.lock`) alive so offline re-sync and doctor continue
+  to work.
 - Local `link_mode = "direct"` skips the store for the source but still renders
   into the store; every sync re-reads the live file.
 
@@ -237,8 +240,11 @@ All renderers are pure functions `(ParsedSubagent, id) -> RenderedSubagent
 Tool restriction analysis, shared by all renderers:
 
 - No `tools` key → unrestricted; nothing to translate.
-- `tools` present → restricted. It is **read-only** when it contains none of
-  `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`.
+- `tools` present → restricted. It is **read-only** only when every listed tool
+  is in the known read-only Claude allowlist (`Read`, `Glob`, `Grep`, `LS`,
+  `WebFetch`, `WebSearch`, `NotebookRead`, `TodoRead`, `TodoWrite`); unknown,
+  custom, MCP (`mcp__*`), and delegating (`Task`/`Agent`/`Skill`) tools are
+  treated conservatively as potentially writable.
 
 Per format:
 
@@ -326,7 +332,9 @@ held in `PlanContext.materialized_subagents`.
 
 - `StatusReport` gains `subagents: Vec<SubagentStatusRow>` with per-agent cells
   (`linked`, `copied`, `pending`, `conflict`, `unsupported`, `off`).
-- Doctor checks: broken link, copy drift (fixable by re-render and redeploy),
+- Doctor checks: broken link, symlink mismatch (`subagent_link_mismatch` when a
+  managed symlink was replaced by a regular file/directory or retargeted;
+  fixable for files and symlinks), copy drift (fixable by redeploy),
   stale render (`RENDERER_VERSION` changed; fixable by sync), `restriction_dropped`
   and other lossy-render notices (warning), invalid source frontmatter (error),
   orphan ledger entries, and unmanaged files in subagent dirs that shadow a

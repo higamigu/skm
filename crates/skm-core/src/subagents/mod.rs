@@ -56,6 +56,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "WebSearch",
     "NotebookRead",
     "TodoRead",
+    "TodoWrite",
 ];
 const OPENCODE_ACTIONS: &[&str] = &[
     "read",
@@ -892,6 +893,7 @@ mod tests {
                 "WebSearch",
                 "NotebookRead",
                 "TodoRead",
+                "TodoWrite",
             ]))),
             ToolRestriction::Restricted { read_only: true }
         );
