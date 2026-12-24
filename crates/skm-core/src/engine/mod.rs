@@ -9668,14 +9668,16 @@ impl Engine {
             return Ok(0);
         }
 
-        for entry in &matching {
-            if std::fs::symlink_metadata(&entry.target_path)
-                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-            {
-                return Err(SkmError::Other(anyhow::anyhow!(
-                    "managed subagent '{subagent_id}' at {} was replaced by a directory; remove it manually before retrying `skm subagents remove`",
-                    entry.target_path.display()
-                )));
+        if !in_other_manifest {
+            for entry in &matching {
+                if std::fs::symlink_metadata(&entry.target_path)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                {
+                    return Err(SkmError::Other(anyhow::anyhow!(
+                        "managed subagent '{subagent_id}' at {} was replaced by a directory; remove it manually before retrying `skm subagents remove`",
+                        entry.target_path.display()
+                    )));
+                }
             }
         }
 
@@ -19849,7 +19851,7 @@ link_mode = "snapshot"
             "gc must not delete blobs when a lockfile fails to parse"
         );
 
-        // Removing an unrelated global skill with purge_store=true while a project lockfile is corrupt
+        // Removing an unrelated project skill with purge_store=true while another workspace's lockfile is corrupt
         // must complete the removal while skipping GC (leaving unreferenced stray blobs untouched).
         let stray = paths.store_blobs_dir().join("cafebabe00000000");
         std::fs::create_dir_all(&stray).unwrap();
