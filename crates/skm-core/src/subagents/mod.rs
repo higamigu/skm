@@ -8,7 +8,7 @@ use toml_edit::DocumentMut;
 /// Bumped whenever any renderer output changes, so the next sync re-renders and re-deploys.
 /// Subagent ledger entries store this version in `LedgerEntry.managed_value_json`; Doctor's
 /// stale-render check and the SubagentAdapter both compare against that marker.
-pub const RENDERER_VERSION: u32 = 1;
+pub const RENDERER_VERSION: u32 = 2;
 
 /// Formats with a renderer implemented in the current release. All five descriptor formats
 /// are implemented; this hook still lets future formats report `unsupported_format` notices
@@ -446,6 +446,35 @@ pub fn opencode_color_hex(raw: &str) -> Option<String> {
         "indigo" => "#4b0082",
         "violet" => "#ee82ee",
         "gold" => "#ffd700",
+        "amber" => "#ffbf00",
+        "emerald" => "#10b981",
+        "sky" => "#0ea5e9",
+        "rose" => "#f43f5e",
+        "slate" => "#64748b",
+        "zinc" => "#71717a",
+        "neutral" => "#737373",
+        "stone" => "#78716c",
+        "fuchsia" => "#ff00ff",
+        "coral" => "#ff7f50",
+        "crimson" => "#dc143c",
+        "lavender" => "#e6e6fa",
+        "mint" => "#98ff98",
+        "peach" => "#ffdab9",
+        "plum" => "#dda0dd",
+        "salmon" => "#fa8072",
+        "turquoise" => "#40e0d0",
+        "bronze" => "#cd7f32",
+        "copper" => "#b87333",
+        "charcoal" => "#36454f",
+        "ivory" => "#fffff0",
+        "beige" => "#f5f5dc",
+        "khaki" => "#f0e68c",
+        "tan" => "#d2b48c",
+        "burgundy" => "#800020",
+        "scarlet" => "#ff2400",
+        "cobalt" => "#0047ab",
+        "lilac" => "#c8a2c8",
+        "mauve" => "#e0b0ff",
         _ => return None,
     };
     Some(hex.to_string())
@@ -770,5 +799,58 @@ mod tests {
                 RENDERER_VERSION
             )
         );
+    }
+
+    #[test]
+    fn opencode_color_hex_maps_amber_and_common_named_colors() {
+        assert_eq!(opencode_color_hex("amber").as_deref(), Some("#ffbf00"));
+        assert_eq!(opencode_color_hex("AMBER").as_deref(), Some("#ffbf00"));
+        for name in [
+            "amber",
+            "emerald",
+            "sky",
+            "rose",
+            "slate",
+            "zinc",
+            "neutral",
+            "stone",
+            "fuchsia",
+            "coral",
+            "crimson",
+            "lavender",
+            "mint",
+            "peach",
+            "plum",
+            "salmon",
+            "turquoise",
+            "bronze",
+            "copper",
+            "charcoal",
+            "ivory",
+            "beige",
+            "khaki",
+            "tan",
+            "burgundy",
+            "scarlet",
+            "cobalt",
+            "lilac",
+            "mauve",
+        ] {
+            let hex = opencode_color_hex(name).unwrap_or_else(|| panic!("missing color {name}"));
+            assert!(
+                hex.starts_with('#')
+                    && hex.len() == 7
+                    && hex[1..].chars().all(|c| c.is_ascii_hexdigit()),
+                "invalid hex for {name}: {hex}"
+            );
+        }
+        assert_eq!(opencode_color_hex("chartreuse"), None);
+        assert_eq!(opencode_color_hex("not-a-color"), None);
+
+        let mut parsed = fixture("colors");
+        parsed.frontmatter.color = Some("amber".into());
+        let rendered = render(&parsed, "db-optimizer", SubagentFormat::OpencodeMd).unwrap();
+        assert!(rendered.files[0].contents.contains("color: \"#ffbf00\""));
+        assert!(rendered.notices.is_empty(), "{:?}", rendered.notices);
     }
 }
