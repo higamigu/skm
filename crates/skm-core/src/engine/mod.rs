@@ -395,6 +395,7 @@ impl Diagnostic {
             "tracked_deployment" => "Deployed skill folder is tracked by Git",
             "store_blob_drift" => "Shared skill store copy was edited",
             "subagent_broken_link" => "Missing or broken subagent link",
+            "subagent_link_mismatch" => "Managed subagent symlink was replaced or retargeted",
             "subagent_copy_drift" => "Managed subagent copy was edited",
             "subagent_stale_render" => "Subagent needs re-rendering",
             "subagent_restriction_dropped" => "Subagent tool restriction could not be expressed",
@@ -503,6 +504,9 @@ impl Diagnostic {
             "subagent_broken_link" => {
                 Some("Run `skm doctor --fix` or `skm sync` to recreate the subagent file.")
             }
+            "subagent_link_mismatch" => Some(
+                "Run `skm doctor --fix` or `skm sync --force` to restore skm's rendered symlink, or edit the source subagent instead.",
+            ),
             "subagent_copy_drift" => Some(
                 "Run `skm sync --force` (or `skm doctor --fix`) to restore skm's rendered subagent, or edit the source subagent instead.",
             ),
@@ -559,6 +563,7 @@ impl DoctorReport {
                         | "copy_drift"
                         | "corrupt_ledger"
                         | "subagent_broken_link"
+                        | "subagent_link_mismatch"
                         | "subagent_copy_drift"
                         | "subagent_stale_render"
                         | "subagent_orphan_ledger"
@@ -3394,8 +3399,22 @@ impl Engine {
                             } else {
                                 SubagentCellStatus::Copied
                             }
+                        } else if l.strategy == DeployedStrategy::Symlink
+                            && !is_link_target(&target)
+                            && std::fs::read(&target)
+                                .map(|bytes| {
+                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
+                                })
+                                .unwrap_or(true)
+                        {
+                            conflicts += 1;
+                            SubagentCellStatus::Conflict
                         } else if l.managed_value_json.as_deref()
                             != Some(RENDERER_VERSION.to_string().as_str())
+                            || (l.strategy == DeployedStrategy::Symlink
+                                && l.store_path.as_ref().is_some_and(|blob| {
+                                    !link_points_to(&target, &blob.join(&file_name))
+                                }))
                         {
                             pending_ops += 1;
                             SubagentCellStatus::Pending
@@ -3434,6 +3453,16 @@ impl Engine {
                             } else {
                                 SubagentCellStatus::Copied
                             }
+                        } else if l.strategy == DeployedStrategy::Symlink
+                            && !is_link_target(&target)
+                            && std::fs::read(&target)
+                                .map(|bytes| {
+                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
+                                })
+                                .unwrap_or(true)
+                        {
+                            conflicts += 1;
+                            SubagentCellStatus::Conflict
                         } else {
                             let wrong_link = !link_points_to(&target, expected_source);
                             if expected_hash != &l.content_hash
@@ -6410,6 +6439,57 @@ impl Engine {
                                 "managed subagent copy for '{}' has local modifications",
                                 original.artifact_id
                             ),
+                            path: Some(target.clone()),
+                            fixed,
+                        });
+                    }
+                } else if original.strategy == DeployedStrategy::Symlink
+                    && let Some(blob) = &original.store_path
+                {
+                    let expected_source = blob.join(&file_name);
+                    if !link_points_to(&target, &expected_source) {
+                        let replaced_by_non_symlink = !is_link_target(&target);
+                        let mut fixed = false;
+                        if fix && expected_source.is_file() {
+                            let supports_symlinks = original.agent_ids.iter().all(|agent_id| {
+                                supports_symlinks_by_subagent
+                                    .get(agent_id)
+                                    .copied()
+                                    .unwrap_or(true)
+                            });
+                            if let Ok(deployed) = deploy_file_target(
+                                &expected_source,
+                                &target,
+                                DeployStrategy::Symlink,
+                                supports_symlinks,
+                                false,
+                            ) {
+                                if let Some(slot) = ledger.entries.iter_mut().find(|entry| {
+                                    entry.scope == *sc
+                                        && entry.workspace_root == expected_ws
+                                        && entry.target_path == target
+                                }) {
+                                    slot.strategy = deployed;
+                                    slot.updated_at = Utc::now();
+                                    ledger_dirty = true;
+                                }
+                                fixed = true;
+                            }
+                        }
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "subagent_link_mismatch".into(),
+                            message: if replaced_by_non_symlink {
+                                format!(
+                                    "managed subagent symlink for '{}' was replaced by a regular file",
+                                    original.artifact_id
+                                )
+                            } else {
+                                format!(
+                                    "managed subagent symlink for '{}' does not point to the rendered blob",
+                                    original.artifact_id
+                                )
+                            },
                             path: Some(target.clone()),
                             fixed,
                         });
@@ -19350,5 +19430,104 @@ link_mode = "snapshot"
             .unwrap();
         assert!(target_shared.is_file());
         assert!(target_local.is_file());
+    }
+
+    #[test]
+    fn doctor_and_sync_detect_symlink_subagent_replaced_by_regular_file() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/agents/reviewer.md");
+
+        // Ensure the ledger entry records Symlink strategy even on Windows without symlink privileges.
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .expect("subagent ledger entry")
+            .strategy = DeployedStrategy::Symlink;
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        // Replace the managed symlink with a regular file containing local edits.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "locally edited regular file").unwrap();
+
+        // Doctor detects the mismatch and marks it fixable.
+        let before = engine.doctor(Some(&ws), false).unwrap();
+        assert!(
+            before.diagnostics.iter().any(|d| {
+                d.code == "subagent_link_mismatch"
+                    && d.severity == DiagnosticSeverity::Warning
+                    && !d.fixed
+            }),
+            "expected subagent_link_mismatch diagnostic, got: {:?}",
+            before.diagnostics
+        );
+        assert!(before.has_fixable_issues());
+
+        // Sync without --force protects local edits with a conflict instead of overwriting silently.
+        let sync_plan = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            sync_plan.plan.ops.iter().any(|op| matches!(
+                op,
+                SyncOp::SkipConflict {
+                    artifact_id,
+                    reason: ConflictReason::LocalEditsDetected,
+                    ..
+                } if artifact_id == "reviewer"
+            )),
+            "expected LocalEditsDetected conflict, got ops: {:?}",
+            sync_plan.plan.ops
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "locally edited regular file"
+        );
+
+        // `doctor --fix` redeploys from the rendered blob and clears the diagnostic.
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            fixed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_link_mismatch" && d.fixed),
+            "expected fixed subagent_link_mismatch, got: {:?}",
+            fixed.diagnostics
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Reviewer")
+        );
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "repaired target should be a symlink on Unix"
+        );
+        assert!(
+            !engine
+                .doctor(Some(&ws), false)
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "subagent_link_mismatch")
+        );
     }
 }

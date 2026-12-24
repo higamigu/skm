@@ -229,7 +229,10 @@ impl ArtifactAdapter for SubagentAdapter {
                         continue;
                     }
 
-                    if existing.strategy == DeployedStrategy::Copy {
+                    let check_local_edits = existing.strategy == DeployedStrategy::Copy
+                        || (existing.strategy == DeployedStrategy::Symlink
+                            && !is_link_target(target_path));
+                    if check_local_edits {
                         let actual_hash = deployed_file_hash(target_path, &rendered.file_name);
                         if actual_hash.as_deref() != Some(existing.content_hash.as_str()) {
                             let force_this = resolution != Some(ConflictResolution::Skip)
