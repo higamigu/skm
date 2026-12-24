@@ -2061,10 +2061,15 @@ fn render_agents_tab(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let title = if area.width >= 48 {
-        " Doctor (j/k select · f repair · r re-run) "
-    } else {
-        " Doctor (j/k · f repair · r) "
+    let has_fixable = app
+        .doctor
+        .as_ref()
+        .is_some_and(skm_core::engine::DoctorReport::has_fixable_issues);
+    let title = match (area.width >= 48, has_fixable) {
+        (true, true) => " Doctor (j/k select · f repair · r re-run) ",
+        (false, true) => " Doctor (j/k · f repair · r) ",
+        (true, false) => " Doctor (j/k select · r re-run) ",
+        (false, false) => " Doctor (j/k · r) ",
     };
     let block = Block::bordered().title(title);
     if let Some(err) = &app.doctor_error {
@@ -2194,6 +2199,12 @@ fn render_doctor_tab(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Span::raw(action),
             ]));
+        }
+        if !d.fixed && !d.is_fixable() {
+            detail_lines.push(Line::from(Span::styled(
+                "Auto-repair: Not auto-fixable",
+                Style::default().fg(Color::DarkGray),
+            )));
         }
         if let Some(path) = &d.path {
             detail_lines.push(Line::from(Span::styled(
@@ -3618,7 +3629,12 @@ fn render_hook_like_preview(
 // Footer + modals
 // ---------------------------------------------------------------------------
 
-fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String {
+fn format_footer_hints(
+    tab: Tab,
+    has_updates: bool,
+    has_fixable_doctor: bool,
+    max_width: usize,
+) -> String {
     let (leading, tail): (&[&str], &[&str]) = match tab {
         Tab::Matrix if has_updates => (
             &[
@@ -3666,10 +3682,11 @@ fn format_footer_hints(tab: Tab, has_updates: bool, max_width: usize) -> String 
             ],
             &["? help", "q quit"],
         ),
-        Tab::Doctor => (
+        Tab::Doctor if has_fixable_doctor => (
             &["j/k select", "f repair", "r re-run"],
             &["? help", "q quit"],
         ),
+        Tab::Doctor => (&["j/k select", "r re-run"], &["? help", "q quit"]),
         Tab::Mcp => (
             &[
                 "+ add",
@@ -3810,6 +3827,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         let hints = format_footer_hints(
             app.tab,
             !app.update_available.is_empty() || !app.update_available_subagents.is_empty(),
+            app.doctor
+                .as_ref()
+                .is_some_and(skm_core::engine::DoctorReport::has_fixable_issues),
             left_w as usize,
         );
         Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)))
@@ -6359,7 +6379,7 @@ mod tests {
                 Tab::Hooks,
                 Tab::Recipes,
             ] {
-                let hints = format_footer_hints(tab, false, width);
+                let hints = format_footer_hints(tab, false, true, width);
                 assert!(
                     display_width(&hints) <= width,
                     "hints exceeded {width} on {tab:?}: {hints:?}"

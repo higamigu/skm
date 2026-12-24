@@ -3796,6 +3796,62 @@ async fn doctor_tab_leads_with_plain_language_findings_and_next_action() {
 }
 
 #[tokio::test]
+async fn doctor_tab_hides_f_repair_and_warns_when_no_fixable_diagnostics() {
+    let env = TuiEnv::all_ignored_except(&["codex"]);
+    std::fs::create_dir_all(env.ws.join(".agents/skills/unmanaged-dup")).unwrap();
+    std::fs::write(
+        env.ws.join(".agents/skills/unmanaged-dup/SKILL.md"),
+        "---\nname: unmanaged-dup\ndescription: Shared\n---\n# Shared\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(env.ws.join(".codex/skills/unmanaged-dup")).unwrap();
+    std::fs::write(
+        env.ws.join(".codex/skills/unmanaged-dup/SKILL.md"),
+        "---\nname: unmanaged-dup\ndescription: Private\n---\n# Private\n",
+    )
+    .unwrap();
+    env.write_manifest("schema_version = 1\n[project]\ngit_mode = \"local_exclude\"\n");
+    skm_core::ledger::OwnershipLedger::default()
+        .save_atomic(&env.paths.ledger_file())
+        .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('4'));
+    assert_eq!(app.tab, Tab::Doctor);
+    press(&mut app, KeyCode::Char('r'));
+    pump(&mut app, &mut worker).await;
+
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains("Code: duplicate_shared_root"),
+        "expected duplicate_shared_root finding:\n{screen}"
+    );
+    assert!(
+        !screen.contains("f repair"),
+        "Doctor tab should hide `f repair` when no findings are auto-fixable:\n{screen}"
+    );
+    assert!(
+        screen.contains("Not auto-fixable"),
+        "selected finding detail should indicate it is not auto-fixable:\n{screen}"
+    );
+
+    press(&mut app, KeyCode::Char('f'));
+    pump(&mut app, &mut worker).await;
+    let screen_after = render_text(&app, 140, 35);
+    assert!(
+        !screen_after.contains("Doctor repaired 0 diagnostic(s)"),
+        "pressing f with no fixable diagnostics should not toast 0 repaired:\n{screen_after}"
+    );
+    assert!(
+        screen_after.contains("No auto-fixable"),
+        "pressing f should explain there are no auto-fixable diagnostics:\n{screen_after}"
+    );
+}
+
+#[tokio::test]
 async fn tiny_terminals_show_minimum_size_guidance_with_dimensions() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_skill("demo-skill", "demo-skill", "Demo", "# Demo");
