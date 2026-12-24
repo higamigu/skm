@@ -6534,7 +6534,7 @@ impl Engine {
         };
         let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
         let pruned = ledger.prune_stale_workspaces();
-        let referenced = ledger.referenced_store_paths();
+        let referenced = self.referenced_store_paths(&ledger);
         let removed_blobs = self.store.garbage_collect(&referenced, dry_run)?;
         if !dry_run {
             self.prune_subagent_render_cache()?;
@@ -6547,6 +6547,36 @@ impl Engine {
             pruned_workspaces: pruned.len(),
             removed_blobs,
         })
+    }
+
+    fn referenced_store_paths(&self, ledger: &OwnershipLedger) -> HashSet<PathBuf> {
+        let mut referenced = ledger.referenced_store_paths();
+        let mut lockfile_paths: HashSet<PathBuf> = HashSet::new();
+        lockfile_paths.insert(self.paths.global_lock_file());
+        lockfile_paths.insert(self.paths.global_local_lock_file());
+        for entry in &ledger.entries {
+            if entry.scope == LedgerScope::Project
+                && let Some(ws) = &entry.workspace_root
+            {
+                lockfile_paths.insert(ws.join("skm.lock"));
+                lockfile_paths.insert(ws.join("skm.local.lock"));
+            }
+        }
+        for lock_path in lockfile_paths {
+            if !lock_path.is_file() {
+                continue;
+            }
+            if let Ok(lockfile) = Lockfile::load(&lock_path) {
+                for subagent in &lockfile.subagents {
+                    let blob = self.store.blob_path_for_hash(&subagent.content_hash);
+                    referenced.insert(blob.clone());
+                    if let Ok(canonical) = blob.canonicalize() {
+                        referenced.insert(canonical);
+                    }
+                }
+            }
+        }
+        referenced
     }
 
     fn prune_subagent_render_cache(&self) -> Result<()> {
@@ -9468,7 +9498,7 @@ impl Engine {
         }
 
         if purge_store {
-            let referenced = ledger.referenced_store_paths();
+            let referenced = self.referenced_store_paths(&ledger);
             let _ = self.store.garbage_collect(&referenced, false)?;
         }
 
@@ -9655,7 +9685,7 @@ impl Engine {
             }
 
             if purge_store {
-                let referenced = ledger.referenced_store_paths();
+                let referenced = self.referenced_store_paths(&ledger);
                 let _ = self.store.garbage_collect(&referenced, false)?;
             }
             return Ok(unlinked);
@@ -19186,5 +19216,139 @@ link_mode = "snapshot"
             .to_string();
         assert!(err.contains("bogus"), "{err}");
         assert!(err.contains("[subagents.demo].agents"), "{err}");
+    }
+
+    #[test]
+    fn gc_keeps_lockfile_referenced_subagent_source_blobs_for_offline_resync() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+
+        // Prepare a bare git upstream repo with two subagents (one shared, one local-only).
+        let work = tmp.path().join("gc-subagents-work");
+        std::fs::create_dir_all(work.join("personas")).unwrap();
+        write_subagent_file(&work.join("personas/git-shared.md"), "Git Shared", "Shared");
+        write_subagent_file(&work.join("personas/git-local.md"), "Git Local", "Local");
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+        let bare = tmp.path().join("gc-subagents-bare.git");
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                bare.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("personas")).unwrap();
+        write_subagent_file(&ws.join("personas/snap.md"), "Snap", "Snapshot local");
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [subagents.git-shared]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"personas/git-shared.md\"\n\
+                 ref = \"main\"\n\
+                 [subagents.snap]\n\
+                 path = \"./personas/snap.md\"\n\
+                 link_mode = \"snapshot\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [subagents.git-local]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"personas/git-local.md\"\n\
+                 ref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        let shared_lock = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        let local_lock = Lockfile::load(&ws.join("skm.local.lock")).unwrap();
+        let git_shared_hash = shared_lock
+            .find_subagent("git-shared")
+            .expect("locked git-shared")
+            .content_hash
+            .clone();
+        let snap_hash = shared_lock
+            .find_subagent("snap")
+            .expect("locked snap")
+            .content_hash
+            .clone();
+        let git_local_hash = local_lock
+            .find_subagent("git-local")
+            .expect("locked git-local")
+            .content_hash
+            .clone();
+
+        let git_shared_blob = engine.store.blob_path_for_hash(&git_shared_hash);
+        let snap_blob = engine.store.blob_path_for_hash(&snap_hash);
+        let git_local_blob = engine.store.blob_path_for_hash(&git_local_hash);
+        assert!(git_shared_blob.join("source.md").is_file());
+        assert!(snap_blob.join("source.md").is_file());
+        assert!(git_local_blob.join("source.md").is_file());
+
+        // Add an unreferenced stray blob to verify gc still removes unused blobs.
+        let stray_blob = paths.store_blobs_dir().join("deadbeef00000000");
+        std::fs::create_dir_all(&stray_blob).unwrap();
+        std::fs::write(stray_blob.join("source.md"), "stray").unwrap();
+
+        let report = engine.gc(false).unwrap();
+        assert!(
+            report.removed_blobs.iter().any(|p| p == &stray_blob),
+            "stray blob should be collected: {:?}",
+            report.removed_blobs
+        );
+        assert!(
+            git_shared_blob.join("source.md").is_file(),
+            "git shared source blob must survive gc"
+        );
+        assert!(
+            snap_blob.join("source.md").is_file(),
+            "snapshot source blob must survive gc"
+        );
+        assert!(
+            git_local_blob.join("source.md").is_file(),
+            "git local source blob must survive gc"
+        );
+
+        // Simulate offline re-sync: delete the upstream bare repo, clear git cache, and delete a deployed target.
+        std::fs::remove_dir_all(&bare).unwrap();
+        if paths.git_cache_dir().exists() {
+            std::fs::remove_dir_all(paths.git_cache_dir()).unwrap();
+        }
+        let target_shared = ws.join(".claude/agents/git-shared.md");
+        std::fs::remove_file(&target_shared).unwrap();
+        let target_local = ws.join(".claude/agents/git-local.md");
+        std::fs::remove_file(&target_local).unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(target_shared.is_file());
+        assert!(target_local.is_file());
     }
 }
