@@ -332,9 +332,10 @@ held in `PlanContext.materialized_subagents`.
 
 - `StatusReport` gains `subagents: Vec<SubagentStatusRow>` with per-agent cells
   (`linked`, `copied`, `pending`, `conflict`, `unsupported`, `off`).
-- Doctor checks: broken link, symlink mismatch (`subagent_link_mismatch` when a
-  managed symlink was replaced by a regular file/directory or retargeted;
-  fixable for files and symlinks), copy drift (fixable by redeploy),
+- Doctor checks: broken link, symlink/target mismatch (`subagent_link_mismatch`
+  when a managed symlink was replaced by a regular file or retargeted — fixable
+  — or when any managed target, symlink or copy, was replaced by a directory —
+  never auto-fixed), copy drift (fixable by redeploy),
   stale render (`RENDERER_VERSION` changed; fixable by sync), `restriction_dropped`
   and other lossy-render notices (warning), invalid source frontmatter (error),
   orphan ledger entries, and unmanaged files in subagent dirs that shadow a
