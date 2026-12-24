@@ -47,7 +47,16 @@ pub enum ToolRestriction {
     Restricted { read_only: bool },
 }
 
-const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"];
+const READ_ONLY_TOOLS: &[&str] = &[
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+    "WebFetch",
+    "WebSearch",
+    "NotebookRead",
+    "TodoRead",
+];
 const OPENCODE_ACTIONS: &[&str] = &[
     "read",
     "glob",
@@ -64,9 +73,9 @@ pub fn analyze_tool_restriction(frontmatter: &SubagentFrontmatter) -> ToolRestri
     match &frontmatter.tools {
         None => ToolRestriction::Unrestricted,
         Some(tools) => {
-            let read_only = !tools
+            let read_only = tools
                 .iter()
-                .any(|tool| WRITE_TOOLS.iter().any(|write_tool| tool == write_tool));
+                .all(|tool| READ_ONLY_TOOLS.iter().any(|ro_tool| tool == ro_tool));
             ToolRestriction::Restricted { read_only }
         }
     }
@@ -616,7 +625,7 @@ mod tests {
                 ("model", &["model_dropped"]),
                 ("body-frontmatter", &[]),
                 ("special-description", &[]),
-                ("unmapped-tool", &[]),
+                ("unmapped-tool", &["restriction_dropped"]),
             ],
         );
     }
@@ -852,5 +861,56 @@ mod tests {
         let rendered = render(&parsed, "db-optimizer", SubagentFormat::OpencodeMd).unwrap();
         assert!(rendered.files[0].contents.contains("color: \"#ffbf00\""));
         assert!(rendered.notices.is_empty(), "{:?}", rendered.notices);
+    }
+
+    #[test]
+    fn analyze_tool_restriction_treats_unknown_and_mcp_tools_as_potentially_writable() {
+        let make_fm = |tools: Option<Vec<&str>>| SubagentFrontmatter {
+            name: "Tester".into(),
+            description: "Tests tool restriction".into(),
+            tools: tools.map(|list| list.into_iter().map(str::to_string).collect()),
+            model: None,
+            color: None,
+            extra: Default::default(),
+        };
+
+        assert_eq!(
+            analyze_tool_restriction(&make_fm(None)),
+            ToolRestriction::Unrestricted
+        );
+        assert_eq!(
+            analyze_tool_restriction(&make_fm(Some(vec![]))),
+            ToolRestriction::Restricted { read_only: true }
+        );
+        assert_eq!(
+            analyze_tool_restriction(&make_fm(Some(vec![
+                "Read",
+                "Glob",
+                "Grep",
+                "LS",
+                "WebFetch",
+                "WebSearch",
+                "NotebookRead",
+                "TodoRead",
+            ]))),
+            ToolRestriction::Restricted { read_only: true }
+        );
+        for non_readonly in [
+            vec!["Read", "Write"],
+            vec!["Read", "Edit"],
+            vec!["Read", "Bash"],
+            vec!["Read", "CustomWidget"],
+            vec!["Read", "mcp__server__write_file"],
+            vec!["mcp__filesystem__read_file"],
+            vec!["Read", "Task"],
+            vec!["Read", "Agent"],
+            vec!["Read", "Skill"],
+        ] {
+            assert_eq!(
+                analyze_tool_restriction(&make_fm(Some(non_readonly.clone()))),
+                ToolRestriction::Restricted { read_only: false },
+                "expected potentially writable for {non_readonly:?}"
+            );
+        }
     }
 }
