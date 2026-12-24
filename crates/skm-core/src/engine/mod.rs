@@ -406,6 +406,7 @@ impl Diagnostic {
             "subagent_orphan_ledger" => "Subagent ledger entry has no manifest entry",
             "subagent_shadowed" => "Unmanaged subagent file shadows a managed ID",
             "subagent_reserved_builtin_name" => "Subagent ID shadows an Antigravity built-in",
+            "agent_override_missing_section" => "User agent override is missing built-in section(s)",
             _ => &self.code,
         }
     }
@@ -536,6 +537,9 @@ impl Diagnostic {
             ),
             "subagent_reserved_builtin_name" => Some(
                 "Rename the subagent ID (for example with `skm subagents add ... --as <id>`) or update the manifest entry so it does not shadow the built-in.",
+            ),
+            "agent_override_missing_section" => Some(
+                "Add the missing section(s) from the built-in agent descriptor to your override file, or remove the override file to use the updated built-in defaults.",
             ),
             _ => None,
         }
@@ -5343,6 +5347,22 @@ impl Engine {
             .into_iter()
             .map(|(desc, _)| (desc.id, desc.skills.supports_symlinks))
             .collect();
+
+        // 1b. Outdated user agent descriptor overrides missing built-in sections (e.g. pre-v0.7.0 [subagents])
+        for item in crate::agents::find_user_overrides_missing_builtin_sections(&self.paths)? {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "agent_override_missing_section".into(),
+                message: format!(
+                    "user agent override '{}' ({}) is missing built-in section(s): {}",
+                    item.agent_id,
+                    item.path.display(),
+                    item.missing_sections.join(", ")
+                ),
+                path: Some(item.path),
+                fixed: false,
+            });
+        }
 
         // 1c. Project deployment targets accidentally tracked in Git
         if let Some(ws) = workspace_root
@@ -20038,5 +20058,85 @@ link_mode = "snapshot"
         assert_eq!(adopted, vec!["demo".to_string()]);
         let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
         assert_eq!(manifest.project.link_mode, Some(LinkMode::SharedRoot));
+    }
+
+    #[test]
+    fn doctor_warns_when_user_agent_override_is_missing_builtin_sections() {
+        let (tmp, paths) = test_env();
+        let user_agents = paths.user_agents_dir();
+        std::fs::create_dir_all(&user_agents).unwrap();
+
+        // Pre-v0.7.0 override for built-in `claude` missing `[subagents]`.
+        let claude_override = user_agents.join("claude.toml");
+        std::fs::write(
+            &claude_override,
+            r#"
+schema_version = 1
+id = "claude"
+name = "Claude Code"
+
+[detect]
+binaries = ["claude"]
+paths = ["~/.claude"]
+
+[skills]
+global_dir = "~/.claude/skills"
+project_dir = ".claude/skills"
+supports_symlinks = true
+
+[mcp]
+global_config = "~/.claude.json"
+project_config = ".mcp.json"
+format = "json"
+key_path = ["mcpServers"]
+
+[hooks]
+global_config = "~/.claude/settings.json"
+project_config = ".claude/settings.json"
+format = "json"
+driver = "claude_settings"
+"#,
+        )
+        .unwrap();
+
+        // Up-to-date override for built-in `codex` seeded from current built-in (no warning).
+        crate::agents::ensure_user_descriptor_file(&paths, "codex").unwrap();
+
+        // Custom agent (not a built-in) without `[subagents]` (no warning).
+        std::fs::write(
+            user_agents.join("my-custom.toml"),
+            r#"
+schema_version = 1
+id = "my-custom"
+name = "My Custom Agent"
+
+[detect]
+paths = ["~/.my-custom"]
+
+[skills]
+global_dir = "~/.my-custom/skills"
+project_dir = ".my-custom/skills"
+supports_symlinks = true
+"#,
+        )
+        .unwrap();
+
+        let _ = tmp;
+        let engine = Engine::open(paths).unwrap();
+        let report = engine.doctor(None, false).unwrap();
+        let missing: Vec<&Diagnostic> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "agent_override_missing_section")
+            .collect();
+        assert_eq!(missing.len(), 1, "expected 1 warning, got: {:?}", missing);
+        let diag = missing[0];
+        assert_eq!(diag.severity, DiagnosticSeverity::Warning);
+        assert!(diag.message.contains("claude"), "{}", diag.message);
+        assert!(diag.message.contains("[subagents]"), "{}", diag.message);
+        assert_eq!(diag.path.as_deref(), Some(claude_override.as_path()));
+        assert!(!diag.fixed);
+        assert!(!diag.is_fixable());
+        assert!(diag.next_action().is_some());
     }
 }
