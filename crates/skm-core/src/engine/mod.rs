@@ -563,11 +563,12 @@ impl DoctorReport {
                         | "copy_drift"
                         | "corrupt_ledger"
                         | "subagent_broken_link"
-                        | "subagent_link_mismatch"
                         | "subagent_copy_drift"
                         | "subagent_stale_render"
                         | "subagent_orphan_ledger"
-                ) || (d.code == "missing_ledger" && d.message.contains("backup exists")))
+                ) || (d.code == "subagent_link_mismatch"
+                    && !d.message.contains("replaced by a directory"))
+                    || (d.code == "missing_ledger" && d.message.contains("backup exists")))
         })
     }
 }
@@ -3379,33 +3380,12 @@ impl Engine {
                 let led = ledger.find_by_target(&target);
                 let cell = match (expected, led, on_disk) {
                     (None, Some(l), true) => {
-                        if is_broken_link(&target) {
-                            conflicts += 1;
-                            SubagentCellStatus::Conflict
-                        } else if l.strategy == DeployedStrategy::Copy {
-                            let drifted = std::fs::read(&target)
-                                .map(|bytes| {
-                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
-                                })
-                                .unwrap_or(true);
-                            if drifted {
-                                conflicts += 1;
-                                SubagentCellStatus::Conflict
-                            } else if l.managed_value_json.as_deref()
-                                != Some(RENDERER_VERSION.to_string().as_str())
-                            {
-                                pending_ops += 1;
-                                SubagentCellStatus::Pending
-                            } else {
-                                SubagentCellStatus::Copied
-                            }
-                        } else if l.strategy == DeployedStrategy::Symlink
-                            && !is_link_target(&target)
-                            && std::fs::read(&target)
-                                .map(|bytes| {
-                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
-                                })
-                                .unwrap_or(true)
+                        if is_broken_link(&target)
+                            || crate::adapters::subagents::subagent_target_edit_state(
+                                &target,
+                                l.strategy,
+                                &l.content_hash,
+                            ) != crate::adapters::subagents::SubagentTargetEditState::Clean
                         {
                             conflicts += 1;
                             SubagentCellStatus::Conflict
@@ -3418,6 +3398,8 @@ impl Engine {
                         {
                             pending_ops += 1;
                             SubagentCellStatus::Pending
+                        } else if l.strategy == DeployedStrategy::Copy {
+                            SubagentCellStatus::Copied
                         } else {
                             SubagentCellStatus::Linked
                         }
@@ -3431,19 +3413,17 @@ impl Engine {
                         SubagentCellStatus::Pending
                     }
                     (Some((expected_hash, expected_source)), Some(l), true) => {
-                        if is_broken_link(&target) {
+                        if is_broken_link(&target)
+                            || crate::adapters::subagents::subagent_target_edit_state(
+                                &target,
+                                l.strategy,
+                                &l.content_hash,
+                            ) != crate::adapters::subagents::SubagentTargetEditState::Clean
+                        {
                             conflicts += 1;
                             SubagentCellStatus::Conflict
                         } else if l.strategy == DeployedStrategy::Copy {
-                            let drifted = std::fs::read(&target)
-                                .map(|bytes| {
-                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
-                                })
-                                .unwrap_or(true);
-                            if drifted {
-                                conflicts += 1;
-                                SubagentCellStatus::Conflict
-                            } else if expected_hash != &l.content_hash
+                            if expected_hash != &l.content_hash
                                 || l.store_path.as_deref() != expected_source.parent()
                                 || l.managed_value_json.as_deref()
                                     != Some(RENDERER_VERSION.to_string().as_str())
@@ -3453,16 +3433,6 @@ impl Engine {
                             } else {
                                 SubagentCellStatus::Copied
                             }
-                        } else if l.strategy == DeployedStrategy::Symlink
-                            && !is_link_target(&target)
-                            && std::fs::read(&target)
-                                .map(|bytes| {
-                                    hash_single_file_entry(&file_name, &bytes) != l.content_hash
-                                })
-                                .unwrap_or(true)
-                        {
-                            conflicts += 1;
-                            SubagentCellStatus::Conflict
                         } else {
                             let wrong_link = !link_points_to(&target, expected_source);
                             if expected_hash != &l.content_hash
@@ -6299,21 +6269,11 @@ impl Engine {
                     let mut fixed = false;
                     let mut drifted = false;
                     if fix {
-                        if original.strategy == DeployedStrategy::Copy
-                            && original.target_path.exists()
-                        {
-                            let file_name = original
-                                .target_path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or_default();
-                            drifted = std::fs::read(&original.target_path)
-                                .map(|bytes| {
-                                    hash_single_file_entry(file_name, &bytes)
-                                        != original.content_hash
-                                })
-                                .unwrap_or(true);
-                        }
+                        drifted = crate::adapters::subagents::subagent_target_edit_state(
+                            &original.target_path,
+                            original.strategy,
+                            &original.content_hash,
+                        ) != crate::adapters::subagents::SubagentTargetEditState::Clean;
                         if !drifted
                             && remove_managed_target(&original.target_path, original.strategy)
                                 .is_ok()
@@ -6448,9 +6408,11 @@ impl Engine {
                 {
                     let expected_source = blob.join(&file_name);
                     if !link_points_to(&target, &expected_source) {
+                        let replaced_by_dir = std::fs::symlink_metadata(&target)
+                            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
                         let replaced_by_non_symlink = !is_link_target(&target);
                         let mut fixed = false;
-                        if fix && expected_source.is_file() {
+                        if fix && !replaced_by_dir && expected_source.is_file() {
                             let supports_symlinks = original.agent_ids.iter().all(|agent_id| {
                                 supports_symlinks_by_subagent
                                     .get(agent_id)
@@ -6479,7 +6441,12 @@ impl Engine {
                         diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: "subagent_link_mismatch".into(),
-                            message: if replaced_by_non_symlink {
+                            message: if replaced_by_dir {
+                                format!(
+                                    "managed subagent symlink for '{}' was replaced by a directory (remove it manually before running `skm sync`)",
+                                    original.artifact_id
+                                )
+                            } else if replaced_by_non_symlink {
                                 format!(
                                     "managed subagent symlink for '{}' was replaced by a regular file",
                                     original.artifact_id
@@ -6614,7 +6581,7 @@ impl Engine {
         };
         let mut ledger = OwnershipLedger::load(&self.paths.ledger_file())?;
         let pruned = ledger.prune_stale_workspaces();
-        let referenced = self.referenced_store_paths(&ledger);
+        let referenced = self.referenced_store_paths(&ledger)?;
         let removed_blobs = self.store.garbage_collect(&referenced, dry_run)?;
         if !dry_run {
             self.prune_subagent_render_cache()?;
@@ -6629,7 +6596,7 @@ impl Engine {
         })
     }
 
-    fn referenced_store_paths(&self, ledger: &OwnershipLedger) -> HashSet<PathBuf> {
+    fn referenced_store_paths(&self, ledger: &OwnershipLedger) -> Result<HashSet<PathBuf>> {
         let mut referenced = ledger.referenced_store_paths();
         let mut lockfile_paths: HashSet<PathBuf> = HashSet::new();
         lockfile_paths.insert(self.paths.global_lock_file());
@@ -6646,17 +6613,16 @@ impl Engine {
             if !lock_path.is_file() {
                 continue;
             }
-            if let Ok(lockfile) = Lockfile::load(&lock_path) {
-                for subagent in &lockfile.subagents {
-                    let blob = self.store.blob_path_for_hash(&subagent.content_hash);
-                    referenced.insert(blob.clone());
-                    if let Ok(canonical) = blob.canonicalize() {
-                        referenced.insert(canonical);
-                    }
+            let lockfile = Lockfile::load(&lock_path)?;
+            for subagent in &lockfile.subagents {
+                let blob = self.store.blob_path_for_hash(&subagent.content_hash);
+                referenced.insert(blob.clone());
+                if let Ok(canonical) = blob.canonicalize() {
+                    referenced.insert(canonical);
                 }
             }
         }
-        referenced
+        Ok(referenced)
     }
 
     fn prune_subagent_render_cache(&self) -> Result<()> {
@@ -9577,8 +9543,7 @@ impl Engine {
             }
         }
 
-        if purge_store {
-            let referenced = self.referenced_store_paths(&ledger);
+        if purge_store && let Ok(referenced) = self.referenced_store_paths(&ledger) {
             let _ = self.store.garbage_collect(&referenced, false)?;
         }
 
@@ -9687,23 +9652,16 @@ impl Engine {
 
         if !force {
             for entry in &matching {
-                if entry.strategy == DeployedStrategy::Copy && entry.target_path.exists() {
-                    let file_name = entry
-                        .target_path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_default();
-                    let drifted = std::fs::read(&entry.target_path)
-                        .map(|bytes| {
-                            hash_single_file_entry(file_name, &bytes) != entry.content_hash
-                        })
-                        .unwrap_or(true);
-                    if drifted {
-                        return Err(SkmError::Other(anyhow::anyhow!(
-                            "managed copy for '{subagent_id}' at {} has local modifications or could not be verified; pass --force to remove anyway",
-                            entry.target_path.display()
-                        )));
-                    }
+                if crate::adapters::subagents::subagent_target_edit_state(
+                    &entry.target_path,
+                    entry.strategy,
+                    &entry.content_hash,
+                ) != crate::adapters::subagents::SubagentTargetEditState::Clean
+                {
+                    return Err(SkmError::Other(anyhow::anyhow!(
+                        "managed subagent '{subagent_id}' at {} has local modifications or could not be verified; pass --force to remove anyway",
+                        entry.target_path.display()
+                    )));
                 }
             }
         }
@@ -9764,8 +9722,7 @@ impl Engine {
                 }
             }
 
-            if purge_store {
-                let referenced = self.referenced_store_paths(&ledger);
+            if purge_store && let Ok(referenced) = self.referenced_store_paths(&ledger) {
                 let _ = self.store.garbage_collect(&referenced, false)?;
             }
             return Ok(unlinked);
@@ -19528,6 +19485,271 @@ link_mode = "snapshot"
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "subagent_link_mismatch")
+        );
+    }
+
+    #[test]
+    fn symlink_subagent_replaced_by_edited_file_is_protected_on_removal_and_status() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/agents/reviewer.md");
+
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .expect("subagent ledger entry")
+            .strategy = DeployedStrategy::Symlink;
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        // Replace managed symlink with a locally edited regular file.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "precious user edits").unwrap();
+
+        // Status reports Conflict for the edited regular file.
+        let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+        let row = status
+            .subagents
+            .iter()
+            .find(|r| r.subagent_id == "reviewer")
+            .unwrap();
+        assert_eq!(row.cells.get("claude"), Some(&SubagentCellStatus::Conflict));
+
+        // `remove_subagent` without --force must refuse and keep the file.
+        let err = engine
+            .remove_subagent(LedgerScope::Project, Some(&ws), "reviewer", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local modifications"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "precious user edits"
+        );
+
+        // Removing from manifest: sync without --force emits SkipConflict and preserves the file.
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+        let sync_res = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            sync_res.plan.ops.iter().any(|op| matches!(
+                op,
+                SyncOp::SkipConflict {
+                    artifact_id,
+                    reason: ConflictReason::LocalEditsDetected,
+                    ..
+                } if artifact_id == "reviewer"
+            )),
+            "expected LocalEditsDetected on removal sync, got: {:?}",
+            sync_res.plan.ops
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "precious user edits"
+        );
+
+        // `doctor --fix` on orphan entry also keeps the locally edited file.
+        let doc = engine.doctor(Some(&ws), true).unwrap();
+        let orphan = doc
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_orphan_ledger")
+            .expect("orphan diagnostic");
+        assert!(!orphan.fixed);
+        assert!(
+            orphan.message.contains("local modifications"),
+            "{}",
+            orphan.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "precious user edits"
+        );
+    }
+
+    #[test]
+    fn doctor_and_status_handle_retargeted_symlink_and_directory_at_subagent_target() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_subagent_file(&ws.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[subagents.reviewer]\npath = \"./personas/reviewer.md\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let target = ws.join(".claude/agents/reviewer.md");
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .expect("subagent ledger entry")
+            .strategy = DeployedStrategy::Symlink;
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        // Case 1: retargeted symlink (Unix) -> status Pending, doctor warning + fixable.
+        #[cfg(unix)]
+        {
+            let decoy = tmp.path().join("decoy.md");
+            std::fs::write(&decoy, "decoy").unwrap();
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink(&decoy, &target).unwrap();
+
+            let status = engine.status(LedgerScope::Project, Some(&ws)).unwrap();
+            let row = status
+                .subagents
+                .iter()
+                .find(|r| r.subagent_id == "reviewer")
+                .unwrap();
+            assert_eq!(row.cells.get("claude"), Some(&SubagentCellStatus::Pending));
+
+            let doc = engine.doctor(Some(&ws), false).unwrap();
+            let diag = doc
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "subagent_link_mismatch")
+                .expect("retargeted symlink diagnostic");
+            assert!(diag.message.contains("does not point"), "{}", diag.message);
+            assert!(doc.has_fixable_issues());
+
+            let fixed = engine.doctor(Some(&ws), true).unwrap();
+            assert!(
+                fixed
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "subagent_link_mismatch" && d.fixed)
+            );
+        }
+
+        // Case 2: target replaced by a directory -> doctor reports directory, not auto-fixed.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "important").unwrap();
+
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        let diag = doc
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_link_mismatch")
+            .expect("directory mismatch diagnostic");
+        assert!(
+            diag.message.contains("replaced by a directory"),
+            "{}",
+            diag.message
+        );
+        assert!(
+            !doc.has_fixable_issues(),
+            "directory replacement must not be marked auto-fixable"
+        );
+
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        let diag = fixed
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "subagent_link_mismatch")
+            .expect("directory mismatch diagnostic after --fix");
+        assert!(!diag.fixed, "doctor --fix must not delete a directory");
+        assert!(target.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn gc_fails_safely_on_corrupt_lockfile_and_purge_store_preserves_global_subagent_source_blobs()
+    {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths.clone()).unwrap();
+
+        // Install a global snapshot subagent + a project snapshot subagent + a removable project skill.
+        let global_src = paths.config_dir.join("personas/global-snap.md");
+        write_subagent_file(&global_src, "Global Snap", "Global snapshot");
+        std::fs::write(
+            paths.global_manifest_file(),
+            "schema_version = 1\n[subagents.global-snap]\npath = \"./personas/global-snap.md\"\nlink_mode = \"snapshot\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Global, None, &SyncOptions::default())
+            .unwrap();
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("skills/temp-skill")).unwrap();
+        std::fs::write(
+            ws.join("skills/temp-skill/SKILL.md"),
+            "---\nname: temp-skill\ndescription: Temp\n---\n# Temp\n",
+        )
+        .unwrap();
+        write_subagent_file(&ws.join("personas/proj-snap.md"), "Proj Snap", "Proj snap");
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n\
+             [skills.temp-skill]\npath = \"./skills/temp-skill\"\n\
+             [subagents.proj-snap]\npath = \"./personas/proj-snap.md\"\nlink_mode = \"snapshot\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        let global_lock = Lockfile::load(&paths.global_lock_file()).unwrap();
+        let global_blob = engine.store.blob_path_for_hash(
+            &global_lock
+                .find_subagent("global-snap")
+                .expect("global lock")
+                .content_hash,
+        );
+        let proj_lock = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        let proj_blob = engine.store.blob_path_for_hash(
+            &proj_lock
+                .find_subagent("proj-snap")
+                .expect("proj lock")
+                .content_hash,
+        );
+
+        // Removing an unrelated skill with purge_store=true must keep both global and project subagent source blobs.
+        engine
+            .remove_skill(LedgerScope::Project, Some(&ws), "temp-skill", false, true)
+            .unwrap();
+        assert!(
+            global_blob.join("source.md").is_file(),
+            "global subagent source blob must survive --purge-store"
+        );
+        assert!(
+            proj_blob.join("source.md").is_file(),
+            "project subagent source blob must survive --purge-store"
+        );
+
+        // Corrupting skm.lock with merge-conflict markers must cause gc to fail safely without deleting blobs.
+        std::fs::write(
+            ws.join("skm.lock"),
+            "<<<<<<< HEAD\nschema_version = 1\n=======\n>>>>>>> branch\n",
+        )
+        .unwrap();
+        assert!(
+            engine.gc(false).is_err(),
+            "gc must fail when an existing lockfile cannot be parsed"
+        );
+        assert!(
+            proj_blob.join("source.md").is_file(),
+            "gc must not delete blobs when a lockfile fails to parse"
         );
     }
 }

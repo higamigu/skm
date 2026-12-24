@@ -8033,13 +8033,20 @@ fn run_uninstall_command(
                 }
             }
             _ => {
-                if entry.strategy == DeployedStrategy::Copy
-                    && !force
-                    && entry.target_path.exists()
-                    && skm_core::store::hash_directory(&entry.target_path)
-                        .map(|actual| actual != entry.content_hash)
-                        .unwrap_or(true)
-                {
+                let has_local_edits = if entry.artifact_kind == ArtifactKind::Subagent {
+                    skm_core::adapters::subagents::subagent_target_edit_state(
+                        &entry.target_path,
+                        entry.strategy,
+                        &entry.content_hash,
+                    ) != skm_core::adapters::subagents::SubagentTargetEditState::Clean
+                } else {
+                    entry.strategy == DeployedStrategy::Copy
+                        && entry.target_path.exists()
+                        && skm_core::store::hash_directory(&entry.target_path)
+                            .map(|actual| actual != entry.content_hash)
+                            .unwrap_or(true)
+                };
+                if !force && has_local_edits {
                     skipped_modified += 1;
                     if dry_run {
                         println!(
