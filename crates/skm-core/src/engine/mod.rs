@@ -6363,6 +6363,22 @@ impl Engine {
                     continue;
                 }
 
+                let replaced_by_dir = std::fs::symlink_metadata(&target)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+                if replaced_by_dir {
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "subagent_link_mismatch".into(),
+                        message: format!(
+                            "managed subagent target for '{}' was replaced by a directory (remove it manually before running `skm sync`)",
+                            original.artifact_id
+                        ),
+                        path: Some(target),
+                        fixed: false,
+                    });
+                    continue;
+                }
+
                 if original.strategy == DeployedStrategy::Copy {
                     let actual = std::fs::read(&target)
                         .ok()
@@ -6408,11 +6424,9 @@ impl Engine {
                 {
                     let expected_source = blob.join(&file_name);
                     if !link_points_to(&target, &expected_source) {
-                        let replaced_by_dir = std::fs::symlink_metadata(&target)
-                            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
                         let replaced_by_non_symlink = !is_link_target(&target);
                         let mut fixed = false;
-                        if fix && !replaced_by_dir && expected_source.is_file() {
+                        if fix && expected_source.is_file() {
                             let supports_symlinks = original.agent_ids.iter().all(|agent_id| {
                                 supports_symlinks_by_subagent
                                     .get(agent_id)
@@ -6441,12 +6455,7 @@ impl Engine {
                         diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: "subagent_link_mismatch".into(),
-                            message: if replaced_by_dir {
-                                format!(
-                                    "managed subagent symlink for '{}' was replaced by a directory (remove it manually before running `skm sync`)",
-                                    original.artifact_id
-                                )
-                            } else if replaced_by_non_symlink {
+                            message: if replaced_by_non_symlink {
                                 format!(
                                     "managed subagent symlink for '{}' was replaced by a regular file",
                                     original.artifact_id
@@ -9543,8 +9552,17 @@ impl Engine {
             }
         }
 
-        if purge_store && let Ok(referenced) = self.referenced_store_paths(&ledger) {
-            let _ = self.store.garbage_collect(&referenced, false)?;
+        if purge_store {
+            match self.referenced_store_paths(&ledger) {
+                Ok(referenced) => {
+                    let _ = self.store.garbage_collect(&referenced, false)?;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: skipped store garbage collection because a lockfile could not be read: {err}"
+                    );
+                }
+            }
         }
 
         Ok(unlinked)
@@ -9650,6 +9668,17 @@ impl Engine {
             return Ok(0);
         }
 
+        for entry in &matching {
+            if std::fs::symlink_metadata(&entry.target_path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                return Err(SkmError::Other(anyhow::anyhow!(
+                    "managed subagent '{subagent_id}' at {} was replaced by a directory; remove it manually before retrying `skm subagents remove`",
+                    entry.target_path.display()
+                )));
+            }
+        }
+
         if !force {
             for entry in &matching {
                 if crate::adapters::subagents::subagent_target_edit_state(
@@ -9722,8 +9751,17 @@ impl Engine {
                 }
             }
 
-            if purge_store && let Ok(referenced) = self.referenced_store_paths(&ledger) {
-                let _ = self.store.garbage_collect(&referenced, false)?;
+            if purge_store {
+                match self.referenced_store_paths(&ledger) {
+                    Ok(referenced) => {
+                        let _ = self.store.garbage_collect(&referenced, false)?;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: skipped store garbage collection because a lockfile could not be read: {err}"
+                        );
+                    }
+                }
             }
             return Ok(unlinked);
         }
@@ -19640,7 +19678,16 @@ link_mode = "snapshot"
             );
         }
 
-        // Case 2: target replaced by a directory -> doctor reports directory, not auto-fixed.
+        // Case 2: target replaced by a directory (including with stale render marker!) -> not auto-fixed.
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .expect("subagent ledger entry")
+            .managed_value_json = Some("1".into());
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
         std::fs::remove_file(&target).unwrap();
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("keep.txt"), "important").unwrap();
@@ -19658,7 +19705,8 @@ link_mode = "snapshot"
         );
         assert!(
             !doc.has_fixable_issues(),
-            "directory replacement must not be marked auto-fixable"
+            "directory replacement must not be marked auto-fixable even with stale render marker: {:?}",
+            doc.diagnostics
         );
 
         let fixed = engine.doctor(Some(&ws), true).unwrap();
@@ -19667,7 +19715,56 @@ link_mode = "snapshot"
             .iter()
             .find(|d| d.code == "subagent_link_mismatch")
             .expect("directory mismatch diagnostic after --fix");
-        assert!(!diag.fixed, "doctor --fix must not delete a directory");
+        assert!(
+            !diag.fixed,
+            "doctor --fix must not delete a directory (symlink + stale render)"
+        );
+        assert!(target.join("keep.txt").is_file());
+
+        // `remove_subagent --force` also refuses to touch a directory before mutating skm.toml.
+        let err = engine
+            .remove_subagent_with_force(
+                LedgerScope::Project,
+                Some(&ws),
+                "reviewer",
+                false,
+                false,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("directory"), "{err}");
+        assert!(
+            Manifest::load(&ws.join("skm.toml"))
+                .unwrap()
+                .subagents
+                .contains_key("reviewer"),
+            "manifest must remain unchanged when remove_subagent refuses a directory"
+        );
+        assert!(target.join("keep.txt").is_file());
+
+        // Case 3: copy-strategy subagent replaced by a directory -> also not auto-deleted by doctor --fix.
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.target_path == target)
+            .expect("subagent ledger entry")
+            .strategy = DeployedStrategy::Copy;
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        let doc = engine.doctor(Some(&ws), false).unwrap();
+        assert!(
+            !doc.has_fixable_issues(),
+            "copy-strategy directory replacement must not be auto-fixable: {:?}",
+            doc.diagnostics
+        );
+        let fixed = engine.doctor(Some(&ws), true).unwrap();
+        assert!(
+            !fixed.diagnostics.iter().any(|d| d.fixed),
+            "doctor --fix must not delete a directory for copy strategy: {:?}",
+            fixed.diagnostics
+        );
         assert!(target.join("keep.txt").is_file());
     }
 
@@ -19750,6 +19847,38 @@ link_mode = "snapshot"
         assert!(
             proj_blob.join("source.md").is_file(),
             "gc must not delete blobs when a lockfile fails to parse"
+        );
+
+        // Removing an unrelated global skill with purge_store=true while a project lockfile is corrupt
+        // must complete the removal while skipping GC (leaving unreferenced stray blobs untouched).
+        let stray = paths.store_blobs_dir().join("cafebabe00000000");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("source.md"), "stray").unwrap();
+        let ws2 = tmp.path().join("ws2");
+        std::fs::create_dir_all(ws2.join("skills/other")).unwrap();
+        std::fs::write(
+            ws2.join("skills/other/SKILL.md"),
+            "---\nname: other\ndescription: Other\n---\n# Other\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[skills.other]\npath = \"./skills/other\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws2), &SyncOptions::default())
+            .unwrap();
+        engine
+            .remove_skill(LedgerScope::Project, Some(&ws2), "other", false, true)
+            .unwrap();
+        assert!(
+            stray.join("source.md").is_file(),
+            "purge_store must skip GC when any lockfile fails to parse"
+        );
+        assert!(
+            proj_blob.join("source.md").is_file(),
+            "project subagent blob must survive purge_store when lockfile is corrupt"
         );
     }
 }
