@@ -9573,10 +9573,10 @@ fn cli_uninstall_removes_clean_copy_subagent_and_preserves_edited_symlink_replac
     let ws = TempDir::new().unwrap();
     let claude_home = env.home_dir.join(".claude");
     std::fs::create_dir_all(&claude_home).unwrap();
-    // Configure deploy.strategy = "copy" for the first subagent, then switch to symlink for the second.
+    // Deploy as copies, then switch edited-link's ledger strategy to Symlink below.
     std::fs::write(
         env.config_dir.join("config.toml"),
-        "schema_version = 1\n[deploy]\nstrategy = \"copy\"\n",
+        "schema_version = 1\n[deploy]\nstrategy = \"copy\"\n[agents.overrides]\npinned = [\"claude\"]\n",
     )
     .unwrap();
     std::fs::create_dir_all(ws.path().join("personas")).unwrap();
