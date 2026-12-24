@@ -9,7 +9,47 @@ use crate::manifest::{GitMode, ResolvedManifest};
 use crate::store::{hash_single_file_entry, validate_skill_id};
 use crate::subagents::{RENDERER_VERSION, is_format_implemented};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// State of a managed subagent deployment with respect to local modifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentTargetEditState {
+    /// Target is a clean managed link/copy, or does not exist on disk.
+    Clean,
+    /// Managed copy or non-symlink replacement has different content than recorded.
+    Modified,
+    /// Managed copy or non-symlink replacement cannot be hashed (e.g., unreadable or directory).
+    Unreadable,
+}
+
+/// Checks whether a managed subagent target has local modifications that should be protected
+/// before overwriting or deleting it. Applies to both `Copy`-strategy targets and
+/// `Symlink`-strategy targets that were replaced by a non-symlink entry.
+pub fn subagent_target_edit_state(
+    target_path: &Path,
+    strategy: DeployedStrategy,
+    expected_hash: &str,
+) -> SubagentTargetEditState {
+    let should_check = match strategy {
+        DeployedStrategy::Copy => std::fs::symlink_metadata(target_path).is_ok(),
+        DeployedStrategy::Symlink => {
+            std::fs::symlink_metadata(target_path).is_ok() && !is_link_target(target_path)
+        }
+        _ => false,
+    };
+    if !should_check {
+        return SubagentTargetEditState::Clean;
+    }
+    let file_name = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    match deployed_file_hash(target_path, file_name) {
+        Some(actual) if actual == expected_hash => SubagentTargetEditState::Clean,
+        Some(_) => SubagentTargetEditState::Modified,
+        None => SubagentTargetEditState::Unreadable,
+    }
+}
 
 /// `SubagentAdapter` plans single-file subagent deployments through the shared engine.
 pub struct SubagentAdapter;
@@ -229,37 +269,36 @@ impl ArtifactAdapter for SubagentAdapter {
                         continue;
                     }
 
-                    let check_local_edits = existing.strategy == DeployedStrategy::Copy
-                        || (existing.strategy == DeployedStrategy::Symlink
-                            && !is_link_target(target_path));
-                    if check_local_edits {
-                        let actual_hash = deployed_file_hash(target_path, &rendered.file_name);
-                        if actual_hash.as_deref() != Some(existing.content_hash.as_str()) {
-                            let force_this = resolution != Some(ConflictResolution::Skip)
-                                && (ctx.force || resolution_forces);
-                            if force_this {
-                                ops.push(SyncOp::Update {
-                                    artifact_id: bucket.artifact_id.clone(),
-                                    agent_ids: bucket.agent_ids.clone(),
-                                    target: target_path.clone(),
-                                    source_dir: rendered.source_file.clone(),
-                                    store_path: Some(rendered.store_blob_path.clone()),
-                                    old_hash: existing.content_hash.clone(),
-                                    new_hash: rendered.content_hash.clone(),
-                                    strategy: ctx.deploy_strategy,
-                                    supports_symlinks: bucket.supports_symlinks,
-                                    force_copy,
-                                });
-                            } else {
-                                ops.push(SyncOp::SkipConflict {
-                                    artifact_id: bucket.artifact_id.clone(),
-                                    agent_ids: bucket.agent_ids.clone(),
-                                    target: target_path.clone(),
-                                    reason: ConflictReason::LocalEditsDetected,
-                                });
-                            }
-                            continue;
+                    let edit_state = subagent_target_edit_state(
+                        target_path,
+                        existing.strategy,
+                        &existing.content_hash,
+                    );
+                    if edit_state != SubagentTargetEditState::Clean {
+                        let force_this = resolution != Some(ConflictResolution::Skip)
+                            && (ctx.force || resolution_forces);
+                        if force_this {
+                            ops.push(SyncOp::Update {
+                                artifact_id: bucket.artifact_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                target: target_path.clone(),
+                                source_dir: rendered.source_file.clone(),
+                                store_path: Some(rendered.store_blob_path.clone()),
+                                old_hash: existing.content_hash.clone(),
+                                new_hash: rendered.content_hash.clone(),
+                                strategy: ctx.deploy_strategy,
+                                supports_symlinks: bucket.supports_symlinks,
+                                force_copy,
+                            });
+                        } else {
+                            ops.push(SyncOp::SkipConflict {
+                                artifact_id: bucket.artifact_id.clone(),
+                                agent_ids: bucket.agent_ids.clone(),
+                                target: target_path.clone(),
+                                reason: ConflictReason::LocalEditsDetected,
+                            });
                         }
+                        continue;
                     }
 
                     let effective_wants_copy = force_copy
@@ -321,25 +360,12 @@ impl ArtifactAdapter for SubagentAdapter {
                     resolution,
                     Some(ConflictResolution::Adopt | ConflictResolution::Replace)
                 );
-                let mut unreadable = false;
-                let drifted =
-                    if entry.strategy == DeployedStrategy::Copy && entry.target_path.exists() {
-                        let file_name = entry
-                            .target_path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or_default();
-                        match deployed_file_hash(&entry.target_path, file_name) {
-                            Some(actual) => actual != entry.content_hash,
-                            None => {
-                                unreadable = true;
-                                true
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                if drifted
+                let edit_state = subagent_target_edit_state(
+                    &entry.target_path,
+                    entry.strategy,
+                    &entry.content_hash,
+                );
+                if edit_state != SubagentTargetEditState::Clean
                     && (resolution == Some(ConflictResolution::Skip)
                         || !(ctx.force || resolution_forces))
                 {
@@ -347,7 +373,7 @@ impl ArtifactAdapter for SubagentAdapter {
                         artifact_id: entry.artifact_id.clone(),
                         agent_ids: entry.agent_ids.clone(),
                         target: entry.target_path.clone(),
-                        reason: if unreadable {
+                        reason: if edit_state == SubagentTargetEditState::Unreadable {
                             ConflictReason::UnreadableManagedCopy
                         } else {
                             ConflictReason::LocalEditsDetected
