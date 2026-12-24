@@ -504,6 +504,72 @@ pub fn load_descriptors(paths: &AppPaths) -> Result<Vec<(AgentDescriptor, bool)>
     Ok(map.into_values().collect())
 }
 
+/// Reports a user descriptor override in `<config>/agents/<id>.toml` that omits one or more
+/// capability sections (`[mcp]`, `[hooks]`, `[subagents]`) present on the built-in descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingBuiltinSections {
+    pub agent_id: String,
+    pub path: PathBuf,
+    pub missing_sections: Vec<&'static str>,
+}
+
+/// Scans `<config>/agents/*.toml` for user overrides of built-in agents that are missing
+/// capability sections defined by the current built-in descriptor (e.g., pre-v0.7.0 overrides
+/// seeded before `[subagents]` existed).
+pub fn find_user_overrides_missing_builtin_sections(
+    paths: &AppPaths,
+) -> Result<Vec<MissingBuiltinSections>> {
+    let user_dir = paths.user_agents_dir();
+    if !user_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut builtins: BTreeMap<String, AgentDescriptor> = BTreeMap::new();
+    for (name, raw) in BUILTIN_DESCRIPTORS {
+        let desc: AgentDescriptor = toml::from_str(raw).map_err(|e| SkmError::Manifest {
+            path: PathBuf::from(format!("builtin:agents/{name}.toml")),
+            message: e.to_string(),
+        })?;
+        builtins.insert(desc.id.clone(), desc);
+    }
+
+    let mut override_paths: Vec<PathBuf> = std::fs::read_dir(&user_dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    override_paths.sort();
+
+    let mut findings = Vec::new();
+    for path in override_paths {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(desc) = toml::from_str::<AgentDescriptor>(&raw) else {
+            continue;
+        };
+        let Some(builtin) = builtins.get(&desc.id) else {
+            continue;
+        };
+        let mut missing_sections = Vec::new();
+        if builtin.mcp.is_some() && desc.mcp.is_none() {
+            missing_sections.push("[mcp]");
+        }
+        if builtin.hooks.is_some() && desc.hooks.is_none() {
+            missing_sections.push("[hooks]");
+        }
+        if builtin.subagents.is_some() && desc.subagents.is_none() {
+            missing_sections.push("[subagents]");
+        }
+        if !missing_sections.is_empty() {
+            findings.push(MissingBuiltinSections {
+                agent_id: desc.id,
+                path,
+                missing_sections,
+            });
+        }
+    }
+    Ok(findings)
+}
+
 /// Ensures `<config>/agents/<id>.toml` exists (seeding built-in raw TOML on first edit)
 /// and returns its path. Existing user overrides are never overwritten.
 pub fn ensure_user_descriptor_file(paths: &AppPaths, agent_id: &str) -> Result<PathBuf> {
