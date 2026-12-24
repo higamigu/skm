@@ -46,8 +46,8 @@ use crate::manifest::{
     AgentSelection, GitMode, HookEvent, HookKind, HookSpec, LocalLinkMode, LockedPreset,
     LockedSkill, LockedSourceKind, LockedSubagent, Lockfile, Manifest, McpServerSpec, McpTransport,
     PresetManifest, PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec,
-    SubagentSpec, init_manifest_file, merged_preset_specs, remove_hook_from_manifest,
-    remove_mcp_from_manifest, remove_recipe_from_manifest, remove_subagent_from_manifest,
+    SubagentSpec, init_manifest_file_with_link_mode, merged_preset_specs,
+    remove_hook_from_manifest, remove_mcp_from_manifest, remove_recipe_from_manifest, remove_subagent_from_manifest,
     resolve_manifest, resolve_manifest_including_disabled, upsert_hook_in_manifest,
     upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook, upsert_skill_in_manifest,
     upsert_subagents_in_manifest,
@@ -395,7 +395,7 @@ impl Diagnostic {
             "tracked_deployment" => "Deployed skill folder is tracked by Git",
             "store_blob_drift" => "Shared skill store copy was edited",
             "subagent_broken_link" => "Missing or broken subagent link",
-            "subagent_link_mismatch" => "Managed subagent symlink was replaced or retargeted",
+            "subagent_link_mismatch" => "Managed subagent target was replaced or retargeted",
             "subagent_copy_drift" => "Managed subagent copy was edited",
             "subagent_stale_render" => "Subagent needs re-rendering",
             "subagent_restriction_dropped" => "Subagent tool restriction could not be expressed",
@@ -504,9 +504,15 @@ impl Diagnostic {
             "subagent_broken_link" => {
                 Some("Run `skm doctor --fix` or `skm sync` to recreate the subagent file.")
             }
-            "subagent_link_mismatch" => Some(
-                "Run `skm doctor --fix` or `skm sync --force` to restore skm's rendered symlink, or edit the source subagent instead.",
-            ),
+            "subagent_link_mismatch" => {
+                if self.message.contains("replaced by a directory") {
+                    Some("Remove the directory manually, then run `skm sync`.")
+                } else {
+                    Some(
+                        "Run `skm doctor --fix` or `skm sync --force` to restore skm's rendered symlink, or edit the source subagent instead.",
+                    )
+                }
+            }
             "subagent_copy_drift" => Some(
                 "Run `skm sync --force` (or `skm doctor --fix`) to restore skm's rendered subagent, or edit the source subagent instead.",
             ),
@@ -534,6 +540,24 @@ impl Diagnostic {
             _ => None,
         }
     }
+
+    /// Returns true if this diagnostic can be auto-repaired by `skm doctor --fix`.
+    pub fn is_fixable(&self) -> bool {
+        !self.fixed
+            && (matches!(
+                self.code.as_str(),
+                "stale_workspace"
+                    | "broken_target"
+                    | "copy_drift"
+                    | "corrupt_ledger"
+                    | "subagent_broken_link"
+                    | "subagent_copy_drift"
+                    | "subagent_stale_render"
+                    | "subagent_orphan_ledger"
+            ) || (self.code == "subagent_link_mismatch"
+                && !self.message.contains("replaced by a directory"))
+                || (self.code == "missing_ledger" && self.message.contains("backup exists")))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,22 +578,7 @@ impl DoctorReport {
 
     /// Returns true if any unfixed diagnostic can be auto-repaired by `skm doctor --fix`.
     pub fn has_fixable_issues(&self) -> bool {
-        self.diagnostics.iter().any(|d| {
-            !d.fixed
-                && (matches!(
-                    d.code.as_str(),
-                    "stale_workspace"
-                        | "broken_target"
-                        | "copy_drift"
-                        | "corrupt_ledger"
-                        | "subagent_broken_link"
-                        | "subagent_copy_drift"
-                        | "subagent_stale_render"
-                        | "subagent_orphan_ledger"
-                ) || (d.code == "subagent_link_mismatch"
-                    && !d.message.contains("replaced by a directory"))
-                    || (d.code == "missing_ledger" && d.message.contains("backup exists")))
-        })
+        self.diagnostics.iter().any(Diagnostic::is_fixable)
     }
 }
 
@@ -5541,21 +5550,50 @@ impl Engine {
                     if std::fs::symlink_metadata(&dup).is_ok() {
                         // In isolated mode, skm intentionally projects skills into both the shared root
                         // (for shared_root_only agents such as agy) and each agent's private dir.
-                        // Do not warn when both paths are skm-managed projections of the same skill.
-                        let managed_isolated_projection = agent
+                        // Also exempt managed private projections whose local source lives directly in
+                        // the shared root (e.g. `path = "./.agents/skills/<id>"`).
+                        let target_is_priv = agent
                             .target_skills_dir(LedgerScope::Project, Some(ws), effective_link_mode)
-                            .is_some_and(|dir| dir == priv_dir)
+                            .is_some_and(|dir| dir == priv_dir);
+                        let dup_entry = ledger.find_by_target(&dup).filter(|d| {
+                            d.artifact_kind == ArtifactKind::Skill && d.artifact_id == sid
+                        });
+                        let managed_isolated_projection = target_is_priv
                             && ledger
                                 .find_by_target(&shared_entry)
-                                .zip(ledger.find_by_target(&dup))
+                                .zip(dup_entry)
                                 .is_some_and(|(s, d)| {
                                     s.artifact_kind == ArtifactKind::Skill
-                                        && d.artifact_kind == ArtifactKind::Skill
                                         && s.artifact_id == sid
-                                        && d.artifact_id == sid
                                         && s.content_hash == d.content_hash
                                 });
-                        if managed_isolated_projection {
+                        let managed_projection_of_shared_source =
+                            target_is_priv && dup_entry.is_some_and(|d| {
+                                if link_points_to(&dup, &shared_entry) {
+                                    return true;
+                                }
+                                let declared_path = local_m
+                                    .as_ref()
+                                    .and_then(|l| l.skills.get(&sid))
+                                    .and_then(|s| s.path.as_deref())
+                                    .or_else(|| {
+                                        proj_m.skills.get(&sid).and_then(|s| s.path.as_deref())
+                                    });
+                                let source_matches_shared = declared_path.is_some_and(|raw| {
+                                    let resolved = resolve_local_path(ws, raw);
+                                    match (resolved.canonicalize(), shared_entry.canonicalize()) {
+                                        (Ok(a), Ok(b)) => a == b,
+                                        _ => {
+                                            normalize_lexical_path(&resolved)
+                                                == normalize_lexical_path(&shared_entry)
+                                        }
+                                    }
+                                });
+                                source_matches_shared
+                                    && hash_directory(&shared_entry).ok().as_deref()
+                                        == Some(d.content_hash.as_str())
+                            });
+                        if managed_isolated_projection || managed_projection_of_shared_source {
                             continue;
                         }
                         diagnostics.push(Diagnostic {
@@ -6688,16 +6726,21 @@ impl Engine {
         }
         let mut declared_skill_ids: Vec<String> = declared_set.iter().cloned().collect();
         declared_skill_ids.sort();
-        // `skm init` writes `link_mode = "isolated"` into a new manifest, so preview must
-        // use that instead of the global deploy default; an existing manifest/local override wins.
+        // `skm init` defaults to `link_mode = "shared_root"` when `.agents/skills` is tracked in
+        // Git and `"isolated"` otherwise; an existing manifest/local override wins.
+        let default_init_link_mode = if is_shared_root_tracked_in_git(workspace_root) {
+            LinkMode::SharedRoot
+        } else {
+            LinkMode::Isolated
+        };
         let effective_link_mode = if manifest_exists || local_manifest_exists {
             resolved.project.link_mode.unwrap_or(if manifest_exists {
                 self.config.deploy.link_mode
             } else {
-                LinkMode::Isolated
+                default_init_link_mode
             })
         } else {
-            LinkMode::Isolated
+            default_init_link_mode
         };
 
         let agents = probe_agents(&self.paths, &self.config, Some(workspace_root))?;
@@ -6896,7 +6939,17 @@ impl Engine {
             }
             None => {
                 if !manifest_path.exists() {
-                    init_manifest_file(&manifest_path, git_mode, true)?;
+                    let init_link_mode = if is_shared_root_tracked_in_git(workspace_root) {
+                        LinkMode::SharedRoot
+                    } else {
+                        LinkMode::Isolated
+                    };
+                    init_manifest_file_with_link_mode(
+                        &manifest_path,
+                        git_mode,
+                        init_link_mode,
+                        true,
+                    )?;
                 }
                 return Ok(Vec::new());
             }
@@ -6936,7 +6989,12 @@ impl Engine {
             validate_skill_id(&skill.skill_id)?;
         }
         if !manifest_path.exists() {
-            init_manifest_file(&manifest_path, git_mode, true)?;
+            let init_link_mode = if is_shared_root_tracked_in_git(workspace_root) {
+                LinkMode::SharedRoot
+            } else {
+                LinkMode::Isolated
+            };
+            init_manifest_file_with_link_mode(&manifest_path, git_mode, init_link_mode, true)?;
         }
         let link_mode = if mode == "import" {
             LocalLinkMode::Snapshot
@@ -10567,6 +10625,19 @@ fn resolve_local_path(base_dir: &Path, raw: &str) -> PathBuf {
     } else {
         base_dir.join(expanded)
     }
+}
+
+fn is_shared_root_tracked_in_git(workspace_root: &Path) -> bool {
+    if crate::config::find_git_root(workspace_root).is_none() {
+        return false;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["ls-files", "--", ".agents/skills"])
+        .output()
+        .map(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+        .unwrap_or(false)
 }
 
 fn compute_desired_exclude_entries(
@@ -19705,6 +19776,16 @@ link_mode = "snapshot"
             "{}",
             diag.message
         );
+        assert_eq!(
+            diag.plain_title(),
+            "Managed subagent target was replaced or retargeted"
+        );
+        assert!(
+            diag.next_action()
+                .is_some_and(|a| a.contains("Remove the directory manually")),
+            "{:?}",
+            diag.next_action()
+        );
         assert!(
             !doc.has_fixable_issues(),
             "directory replacement must not be marked auto-fixable even with stale render marker: {:?}",
@@ -19882,5 +19963,80 @@ link_mode = "snapshot"
             proj_blob.join("source.md").is_file(),
             "project subagent blob must survive purge_store when lockfile is corrupt"
         );
+    }
+
+    #[test]
+    fn doctor_does_not_warn_duplicate_shared_root_for_local_skill_sourced_from_shared_root() {
+        let (tmp, paths) = test_env();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"codex\"]\nignored = [\"agy\", \"claude\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".agents/skills/demo")).unwrap();
+        std::fs::write(
+            ws.join(".agents/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Local shared-root skill\n---\n# Demo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n\
+             [project]\n\
+             git_mode = \"local_exclude\"\n\
+             link_mode = \"isolated\"\n\
+             [skills.demo]\n\
+             path = \"./.agents/skills/demo\"\n\
+             link_mode = \"direct\"\n\
+             agents = \"all\"\n",
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(ws.join(".codex/skills/demo/SKILL.md").is_file());
+
+        let report = engine.doctor(Some(&ws), false).unwrap();
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "duplicate_shared_root"),
+            "unexpected duplicate_shared_root for managed projection of .agents/skills source: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn init_project_sets_shared_root_link_mode_when_agents_skills_is_tracked_in_git() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("tracked-shared-root");
+        std::fs::create_dir_all(ws.join(".agents/skills/demo")).unwrap();
+        std::fs::write(
+            ws.join(".agents/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Tracked shared-root skill\n---\n# Demo\n",
+        )
+        .unwrap();
+        crate::git::run_git(&["init", "-b", "main"], Some(&ws), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&ws),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&ws), &[]).unwrap();
+        crate::git::run_git(&["add", ".agents/skills/demo/SKILL.md"], Some(&ws), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "track shared root skill"], Some(&ws), &[]).unwrap();
+
+        let adopted = engine
+            .init_project(&ws, GitMode::LocalExclude, Some("adopt"))
+            .unwrap();
+        assert_eq!(adopted, vec!["demo".to_string()]);
+        let manifest = Manifest::load(&ws.join("skm.toml")).unwrap();
+        assert_eq!(manifest.project.link_mode, Some(LinkMode::SharedRoot));
     }
 }

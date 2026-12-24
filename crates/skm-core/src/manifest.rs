@@ -1363,11 +1363,24 @@ fn default_generated_by() -> String {
 // ---------------------------------------------------------------------------
 
 pub fn init_manifest_file(path: &Path, git_mode: GitMode, is_project: bool) -> Result<()> {
+    init_manifest_file_with_link_mode(path, git_mode, LinkMode::Isolated, is_project)
+}
+
+pub fn init_manifest_file_with_link_mode(
+    path: &Path,
+    git_mode: GitMode,
+    link_mode: LinkMode,
+    is_project: bool,
+) -> Result<()> {
     let contents = if is_project {
         let gm = match git_mode {
             GitMode::LocalExclude => "local_exclude",
             GitMode::Gitignore => "gitignore",
             GitMode::Vendored => "vendored",
+        };
+        let lm = match link_mode {
+            LinkMode::Isolated => "isolated",
+            LinkMode::SharedRoot => "shared_root",
         };
         format!(
             "schema_version = 1\n\
@@ -1381,7 +1394,7 @@ pub fn init_manifest_file(path: &Path, git_mode: GitMode, is_project: bool) -> R
              # Where project skills are deployed:\n\
              #   isolated    = each agent's own skills folder (default)\n\
              #   shared_root = shared .agents/skills folder for agents that support it\n\
-             link_mode = \"isolated\"\n\
+             link_mode = \"{lm}\"\n\
              \n\
              [skills]\n"
         )

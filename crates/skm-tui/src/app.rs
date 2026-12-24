@@ -1192,6 +1192,16 @@ impl App {
         if self.fixing_doctor {
             return;
         }
+        if self
+            .doctor
+            .as_ref()
+            .is_some_and(|report| !report.has_fixable_issues())
+        {
+            self.toast_info(
+                "No auto-fixable diagnostics — follow the selected finding's next step.",
+            );
+            return;
+        }
         let id = self.next_id();
         self.doctor_fix_request = Some(id);
         self.fixing_doctor = true;
