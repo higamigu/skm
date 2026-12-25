@@ -5170,6 +5170,19 @@ async fn local_only_remove_edits_local_manifest_not_base_across_all_artifact_kin
 
     let base_toml = "schema_version = 1\n";
     env.write_manifest(base_toml);
+    // Use a self-contained user recipe pointing to a real dummy executable so the test does not
+    // depend on host `rtk` being installed on PATH, and run in staged mode so edits don't spawn
+    // external tools mid-test.
+    let fake_bin = std::env::current_exe().unwrap();
+    let fake_bin_str = toml_path(&fake_bin);
+    std::fs::create_dir_all(env.paths.user_recipes_dir()).unwrap();
+    std::fs::write(
+        env.paths.user_recipes_dir().join("local-recipe.toml"),
+        format!(
+            "schema_version = 1\nid = \"local-recipe\"\nbinary = \"{fake_bin_str}\"\ninstall_cmd = [\"{fake_bin_str}\", \"--version\"]\nuninstall_cmd = [\"{fake_bin_str}\", \"--version\"]\n"
+        ),
+    )
+    .unwrap();
     std::fs::write(
         env.ws.join("skm.local.toml"),
         r#"
@@ -5190,13 +5203,14 @@ command = "echo ok"
 [subagents.local-subagent]
 path = "./local-agents/reviewer.md"
 
-[recipes.rtk]
-recipe = "rtk"
+[recipes.local-recipe]
+recipe = "local-recipe"
 "#,
     )
     .unwrap();
 
     let mut app = env.new_app();
+    app.instant_apply = false;
     let mut worker = Worker::spawn(env.paths.clone());
     pump(&mut app, &mut worker).await;
     assert!(
@@ -5265,7 +5279,7 @@ recipe = "rtk"
         "local-only subagent should be removed from skm.local.toml: {local}"
     );
 
-    // 5. Recipes (8): press 'd' on local recipe 'rtk' and confirm 'y'
+    // 5. Recipes (8): press 'd' on local recipe 'local-recipe' and confirm 'y'
     press(&mut app, KeyCode::Char('8'));
     press(&mut app, KeyCode::Char('d'));
     pump(&mut app, &mut worker).await;
@@ -5282,7 +5296,7 @@ recipe = "rtk"
     );
     let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
     assert!(
-        !local.contains("[recipes.rtk]"),
+        !local.contains("[recipes.local-recipe]"),
         "local-only recipe should be removed from skm.local.toml: {local}"
     );
 
@@ -5295,8 +5309,232 @@ recipe = "rtk"
     );
     let local_after_undo = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
     assert!(
-        local_after_undo.contains("[recipes.rtk]"),
+        local_after_undo.contains("[recipes.local-recipe]"),
         "undo should restore removed local-only recipe: {local_after_undo}"
+    );
+}
+
+#[tokio::test]
+async fn local_only_preset_remove_disables_in_local_manifest_not_base() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let root = env.ws.parent().unwrap().to_path_buf();
+    let skill_work = root.join("local-preset-skill-work");
+    let skill_bare = root.join("local-preset-skill.git");
+    std::fs::create_dir_all(skill_work.join("skills/pack-skill")).unwrap();
+    std::fs::write(
+        skill_work.join("skills/pack-skill/SKILL.md"),
+        "---\nname: pack-skill\ndescription: From local preset\n---\n# Pack Skill\n",
+    )
+    .unwrap();
+    git_success(&skill_work, &["init", "-b", "main"]);
+    git_success(&skill_work, &["config", "user.email", "test@example.com"]);
+    git_success(&skill_work, &["config", "user.name", "Test"]);
+    git_success(&skill_work, &["add", "."]);
+    git_success(&skill_work, &["commit", "-m", "v1"]);
+    git_success(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &toml_path(&skill_work),
+            &toml_path(&skill_bare),
+        ],
+    );
+
+    let preset_work = root.join("local-preset-work");
+    let preset_bare = root.join("local-preset.git");
+    std::fs::create_dir_all(&preset_work).unwrap();
+    std::fs::write(
+        preset_work.join("preset.toml"),
+        format!(
+            "schema_version = 1\n[skills.pack-skill]\nsource = \"{}\"\nsubpath = \"skills/pack-skill\"\nref = \"main\"\n",
+            toml_path(&skill_bare)
+        ),
+    )
+    .unwrap();
+    git_success(&preset_work, &["init", "-b", "main"]);
+    git_success(&preset_work, &["config", "user.email", "test@example.com"]);
+    git_success(&preset_work, &["config", "user.name", "Test"]);
+    git_success(&preset_work, &["add", "."]);
+    git_success(&preset_work, &["commit", "-m", "v1"]);
+    git_success(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &toml_path(&preset_work),
+            &toml_path(&preset_bare),
+        ],
+    );
+
+    let base_toml = "schema_version = 1\n";
+    env.write_manifest(base_toml);
+    std::fs::write(
+        env.ws.join("skm.local.toml"),
+        format!(
+            "schema_version = 1\n[presets.local-pack]\nsource = \"{}\"\npath = \"preset.toml\"\nref = \"main\"\n",
+            toml_path(&preset_bare)
+        ),
+    )
+    .unwrap();
+
+    // Sync once so the preset is fetched and cached in the lockfile.
+    let engine = Engine::open(env.paths.clone()).unwrap();
+    engine
+        .sync(LedgerScope::Project, Some(&env.ws), &Default::default())
+        .unwrap();
+
+    let mut app = env.new_app();
+    app.instant_apply = false;
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Pressing `d` on a skill originating only from a local preset must disable it in
+    // skm.local.toml and leave shared skm.toml untouched.
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "disabling a skill from a local-only preset must not modify skm.toml"
+    );
+    let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        local.contains("[skills.pack-skill]") && local.contains("enabled = false"),
+        "expected pack-skill disabled in skm.local.toml: {local}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tui_legacy_recipe_uninstall_binds_approval_to_previewed_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let bin_dir = env.ws.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tool = bin_dir.join("legacy-tui-tool");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&tool).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&tool, perms).unwrap();
+    let tool_str = toml_path(&tool);
+
+    let marker_a = env.ws.join(".approved-uninstall-a");
+    let marker_b = env.ws.join(".tampered-uninstall-b");
+    let marker_a_str = toml_path(&marker_a);
+    let marker_b_str = toml_path(&marker_b);
+
+    std::fs::create_dir_all(env.paths.user_recipes_dir()).unwrap();
+    let recipe_file = env.paths.user_recipes_dir().join("legacy-tui.toml");
+    std::fs::write(
+        &recipe_file,
+        format!(
+            "schema_version = 1\nid = \"legacy-tui\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{marker_a_str}'\"]\n"
+        ),
+    )
+    .unwrap();
+    env.write_manifest(
+        "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[recipes.legacy-tui]\nrecipe = \"legacy-tui\"\n",
+    );
+
+    // Install with approval, then strip StoredRecipeMetadata to emulate a legacy ledger entry.
+    let engine = Engine::open(env.paths.clone()).unwrap();
+    engine
+        .sync(
+            LedgerScope::Project,
+            Some(&env.ws),
+            &skm_core::engine::SyncOptions {
+                approved_recipe_installs: std::collections::BTreeSet::from([(
+                    "legacy-tui".to_string(),
+                    "legacy-tui".to_string(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut ledger = skm_core::ledger::OwnershipLedger::load(&env.paths.ledger_file()).unwrap();
+    for entry in &mut ledger.entries {
+        if entry.artifact_id == "legacy-tui" {
+            entry.managed_value_json = None;
+        }
+    }
+    ledger.save_atomic(&env.paths.ledger_file()).unwrap();
+
+    // 1. Staged mode: preview & approve marker_a, then mutate descriptor to marker_b before apply.
+    let mut app = env.new_app();
+    app.instant_apply = false;
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    press(&mut app, KeyCode::Char('8'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    let pending = app
+        .pending_recipe_action
+        .as_ref()
+        .expect("recipe confirm modal should open");
+    assert!(
+        pending.steps.iter().any(|s| s
+            .command
+            .iter()
+            .any(|arg| arg.contains(".approved-uninstall-a"))),
+        "preview should display marker_a command: {:?}",
+        pending.steps
+    );
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+
+    // Mutate the descriptor before applying the staged removal.
+    std::fs::write(
+        &recipe_file,
+        format!(
+            "schema_version = 1\nid = \"legacy-tui\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{marker_b_str}'\"]\n"
+        ),
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app, &mut worker).await;
+
+    assert!(
+        !marker_b.exists(),
+        "descriptor mutated after TUI approval must NOT execute"
+    );
+    let toast = app.toast.as_ref().expect("expected refusal toast");
+    assert!(toast.is_error, "{toast:?}");
+    assert!(
+        toast.message.contains("unconfirmed recipe uninstall"),
+        "{}",
+        toast.message
+    );
+    assert!(
+        toast.message.contains("pending recipe actions"),
+        "sync_error_hint should include guidance for unconfirmed recipe uninstall: {}",
+        toast.message
+    );
+
+    // 2. Undo, restore marker_a, switch to instant mode, and confirm -> exact approved argv runs.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    std::fs::write(
+        &recipe_file,
+        format!(
+            "schema_version = 1\nid = \"legacy-tui\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{marker_a_str}'\"]\n"
+        ),
+    )
+    .unwrap();
+    app.instant_apply = true;
+    press(&mut app, KeyCode::Char('8'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        marker_a.exists(),
+        "approved previewed fallback uninstall command should run in instant mode"
     );
 }
 

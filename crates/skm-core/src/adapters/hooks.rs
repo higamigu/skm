@@ -55,6 +55,66 @@ pub fn recipe_target_path(
     }
 }
 
+/// Resolves `(recipe_id, binary, uninstall_cmd, touches)` for uninstalling a deployed recipe
+/// ledger entry.
+///
+/// Always prefers `StoredRecipeMetadata` captured in the ledger at install time. When metadata
+/// is absent or lacks `uninstall_cmd` / `touches` (for example legacy entries), falls back to
+/// the probed recipe descriptor matching `recipe_id`. Shared between removal previews and sync
+/// planning so the command shown to the user is always the exact command that sync runs.
+pub fn resolve_ledger_recipe_uninstall(
+    entry: &crate::ledger::LedgerEntry,
+    scope: LedgerScope,
+    recipes: &[crate::recipes::ResolvedRecipe],
+) -> (String, String, Vec<String>, Vec<String>) {
+    let meta: Option<StoredRecipeMetadata> = entry
+        .managed_value_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let recipe_id = meta
+        .as_ref()
+        .map(|m| m.recipe_id.clone())
+        .unwrap_or_else(|| entry.artifact_id.clone());
+    let desc = recipes
+        .iter()
+        .find(|r| r.descriptor.id == recipe_id)
+        .map(|r| &r.descriptor);
+    let binary = meta
+        .as_ref()
+        .map(|m| m.binary.clone())
+        .or_else(|| desc.map(|d| d.binary.clone()))
+        .unwrap_or_else(|| recipe_id.clone());
+    let uninstall_cmd = meta
+        .as_ref()
+        .map(|m| m.uninstall_cmd.clone())
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            desc.map(|d| {
+                if entry.agent_ids.len() == 1 {
+                    d.uninstall_command_for_agent(scope, &entry.agent_ids[0])
+                } else {
+                    d.uninstall_command_for(scope)
+                }
+            })
+        })
+        .unwrap_or_default();
+    let touches = meta
+        .as_ref()
+        .map(|m| m.touches.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            desc.map(|d| {
+                if entry.agent_ids.len() == 1 {
+                    d.touches_for_agent(scope, &entry.agent_ids[0])
+                } else {
+                    d.touches_for(scope)
+                }
+            })
+        })
+        .unwrap_or_default();
+    (recipe_id, binary, uninstall_cmd, touches)
+}
+
 pub fn recipe_managed_key(hook_id: &str) -> String {
     format!("recipe:{hook_id}")
 }
@@ -1084,20 +1144,8 @@ impl ArtifactAdapter for HookAdapter {
                         .managed_value_json
                         .as_deref()
                         .and_then(|raw| serde_json::from_str(raw).ok());
-                    let recipe_id = meta
-                        .as_ref()
-                        .map(|m| m.recipe_id.clone())
-                        .unwrap_or_else(|| entry.artifact_id.clone());
-                    let binary = meta
-                        .as_ref()
-                        .map(|m| m.binary.clone())
-                        .or_else(|| {
-                            ctx.recipes
-                                .iter()
-                                .find(|r| r.descriptor.id == recipe_id)
-                                .map(|r| r.descriptor.binary.clone())
-                        })
-                        .unwrap_or_else(|| recipe_id.clone());
+                    let (recipe_id, binary, resolved_uninstall_cmd, touches) =
+                        resolve_ledger_recipe_uninstall(entry, ctx.scope, &ctx.recipes);
                     // When upgrading an older single-key recipe entry (`recipe:<id>`) to per-agent
                     // keys while the hook is still enabled, drop the legacy ledger key without
                     // running an uninstall command that would undo the new per-agent install.
@@ -1106,44 +1154,8 @@ impl ArtifactAdapter for HookAdapter {
                     let uninstall_cmd = if migrating_legacy_key {
                         Vec::new()
                     } else {
-                        meta.as_ref()
-                            .map(|m| m.uninstall_cmd.clone())
-                            .filter(|c| !c.is_empty())
-                            .or_else(|| {
-                                ctx.recipes
-                                    .iter()
-                                    .find(|r| r.descriptor.id == recipe_id)
-                                    .map(|r| {
-                                        if entry.agent_ids.len() == 1 {
-                                            r.descriptor.uninstall_command_for_agent(
-                                                ctx.scope,
-                                                &entry.agent_ids[0],
-                                            )
-                                        } else {
-                                            r.descriptor.uninstall_command_for(ctx.scope)
-                                        }
-                                    })
-                            })
-                            .unwrap_or_default()
+                        resolved_uninstall_cmd
                     };
-                    let touches = meta
-                        .as_ref()
-                        .map(|m| m.touches.clone())
-                        .filter(|t| !t.is_empty())
-                        .or_else(|| {
-                            ctx.recipes
-                                .iter()
-                                .find(|r| r.descriptor.id == recipe_id)
-                                .map(|r| {
-                                    if entry.agent_ids.len() == 1 {
-                                        r.descriptor
-                                            .touches_for_agent(ctx.scope, &entry.agent_ids[0])
-                                    } else {
-                                        r.descriptor.touches_for(ctx.scope)
-                                    }
-                                })
-                        })
-                        .unwrap_or_default();
                     let working_dir = meta.and_then(|m| m.working_dir).or_else(|| {
                         if ctx.scope == LedgerScope::Project {
                             ctx.workspace_root.clone()
