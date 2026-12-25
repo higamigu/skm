@@ -231,6 +231,27 @@ fn cleanup_stale_old_binary(current: &Path) {
 #[cfg(not(windows))]
 fn cleanup_stale_old_binary(_current: &Path) {}
 
+fn cleanup_stale_staging_dirs(current: &Path) {
+    let Some(install_dir) = current.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".skm-self-update-") {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 async fn fetch_latest_version(
     client: &reqwest::Client,
     repo: &str,
@@ -320,18 +341,36 @@ fn sha256_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn create_self_update_staging_dir(install_exe: &Path) -> Result<tempfile::TempDir> {
+struct SelfUpdateStagingDir {
+    dir: tempfile::TempDir,
+    in_install_dir: bool,
+}
+
+impl SelfUpdateStagingDir {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn create_self_update_staging_dir(install_exe: &Path) -> Result<SelfUpdateStagingDir> {
     if let Some(install_dir) = install_exe.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = tempfile::Builder::new()
             .prefix(".skm-self-update-")
             .tempdir_in(install_dir)
     {
-        return Ok(dir);
+        return Ok(SelfUpdateStagingDir {
+            dir,
+            in_install_dir: true,
+        });
     }
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix("skm-self-update-")
         .tempdir()
-        .map_err(SkmError::Io)
+        .map_err(SkmError::Io)?;
+    Ok(SelfUpdateStagingDir {
+        dir,
+        in_install_dir: false,
+    })
 }
 
 fn is_space_or_quota_io_error(err: &std::io::Error) -> bool {
@@ -341,7 +380,22 @@ fn is_space_or_quota_io_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(28 | 69 | 112 | 122))
 }
 
-fn format_extract_failure(archive: &Path, dest: &Path, raw_detail: &str) -> String {
+fn space_recovery_hint(dest: &Path, in_install_dir: bool) -> String {
+    if in_install_dir {
+        let install_dir = dest.parent().unwrap_or(dest);
+        format!("free space in {}", install_dir.display())
+    } else {
+        let env_var = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+        format!("free space or set {env_var} to a directory with room")
+    }
+}
+
+fn format_extract_failure(
+    archive: &Path,
+    dest: &Path,
+    in_install_dir: bool,
+    raw_detail: &str,
+) -> String {
     let detail = raw_detail.trim();
     let lower = detail.to_ascii_lowercase();
     let looks_like_space_error = lower.contains("wrote only")
@@ -350,9 +404,9 @@ fn format_extract_failure(archive: &Path, dest: &Path, raw_detail: &str) -> Stri
         || lower.contains("not enough space")
         || lower.contains("insufficient disk space");
     if looks_like_space_error {
-        let env_var = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+        let hint = space_recovery_hint(dest, in_install_dir);
         format!(
-            "failed to extract {}: no space left or disk quota exceeded in {} (free space or set {env_var} to a directory with room). Details: {detail}",
+            "failed to extract {}: no space left or disk quota exceeded in {} ({hint}). Details: {detail}",
             archive.display(),
             dest.display()
         )
@@ -363,7 +417,7 @@ fn format_extract_failure(archive: &Path, dest: &Path, raw_detail: &str) -> Stri
     }
 }
 
-fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+fn extract_archive(archive: &Path, dest: &Path, in_install_dir: bool) -> Result<()> {
     #[cfg(windows)]
     {
         let script = format!(
@@ -384,7 +438,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
             };
             return Err(SkmError::Other(anyhow::anyhow!(
                 "{}",
-                format_extract_failure(archive, dest, &detail)
+                format_extract_failure(archive, dest, in_install_dir, &detail)
             )));
         }
         Ok(())
@@ -407,7 +461,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
             };
             return Err(SkmError::Other(anyhow::anyhow!(
                 "{}",
-                format_extract_failure(archive, dest, &detail)
+                format_extract_failure(archive, dest, in_install_dir, &detail)
             )));
         }
         Ok(())
@@ -577,6 +631,7 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
     let current_exe = std::env::current_exe()?;
     let resolved_exe = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
     cleanup_stale_old_binary(&resolved_exe);
+    cleanup_stale_staging_dirs(&resolved_exe);
     if let Some(manager) = package_manager_hint(&resolved_exe) {
         let resolved_note = if resolved_exe != current_exe {
             format!(" (resolves to {})", display_path(&resolved_exe))
@@ -617,9 +672,9 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         .map_err(|e| SkmError::Other(anyhow::anyhow!("failed to read {asset}: {e}")))?;
     if let Err(err) = std::fs::write(&archive, &bytes) {
         if is_space_or_quota_io_error(&err) {
-            let env_var = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+            let hint = space_recovery_hint(tmp.path(), tmp.in_install_dir);
             return Err(SkmError::Other(anyhow::anyhow!(
-                "failed to write downloaded archive {}: no space left or disk quota exceeded in {} (free space or set {env_var} to a directory with room): {err}",
+                "failed to write downloaded archive {}: no space left or disk quota exceeded in {} ({hint}): {err}",
                 archive.display(),
                 tmp.path().display()
             )));
@@ -665,7 +720,7 @@ pub async fn run_self_update(check: bool, version: Option<String>) -> Result<i32
         Some(&format!("refs/tags/v{target_version}")),
     )?;
 
-    extract_archive(&archive, tmp.path())?;
+    extract_archive(&archive, tmp.path(), tmp.in_install_dir)?;
     let binary_name = if cfg!(windows) { "skm.exe" } else { "skm" };
     let new_bin = tmp.path().join(binary_name);
     if !new_bin.is_file() {
@@ -908,6 +963,7 @@ mod tests {
         std::fs::write(&exe, b"existing").unwrap();
 
         let staged = create_self_update_staging_dir(&exe).unwrap();
+        assert!(staged.in_install_dir);
         assert_eq!(
             staged.path().parent().and_then(|p| p.canonicalize().ok()),
             install_dir.path().canonicalize().ok(),
@@ -926,18 +982,47 @@ mod tests {
         // When the install parent directory does not exist / cannot be written, fall back to temp dir.
         let missing_exe = install_dir.path().join("does-not-exist/nested/skm");
         let fallback = create_self_update_staging_dir(&missing_exe).unwrap();
+        assert!(!fallback.in_install_dir);
         assert!(fallback.path().is_dir());
         assert_ne!(fallback.path().parent(), missing_exe.parent());
     }
 
     #[test]
-    fn format_extract_failure_explains_quota_and_disk_full_errors() {
-        let archive = Path::new("/tmp/skm-self-update-123/skm.tar.gz");
-        let dest = Path::new("/tmp/skm-self-update-123");
+    fn cleanup_stale_staging_dirs_removes_leftover_staging_dirs_only() {
+        let install_dir = tempfile::TempDir::new().unwrap();
+        let exe = install_dir
+            .path()
+            .join(if cfg!(windows) { "skm.exe" } else { "skm" });
+        std::fs::write(&exe, b"existing").unwrap();
 
+        let stale = install_dir.path().join(".skm-self-update-stale123");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("partial.tar.gz"), b"partial").unwrap();
+
+        let keep_dir = install_dir.path().join("other-dir");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        let keep_file = install_dir.path().join(".skm-self-update-file");
+        std::fs::write(&keep_file, b"not-a-dir").unwrap();
+
+        cleanup_stale_staging_dirs(&exe);
+
+        assert!(!stale.exists(), "stale staging dir should be removed");
+        assert!(keep_dir.is_dir(), "unrelated dir should stay");
+        assert!(keep_file.is_file(), "non-directory file should stay");
+        assert!(exe.is_file(), "installed binary should stay");
+    }
+
+    #[test]
+    fn format_extract_failure_explains_quota_and_disk_full_errors() {
+        let expected_env = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+
+        // Temp-dir fallback should suggest freeing space or setting TMPDIR/TEMP.
+        let temp_dest = Path::new("/tmp/skm-self-update-123");
+        let temp_archive = temp_dest.join("skm.tar.gz");
         let quota_msg = format_extract_failure(
-            archive,
-            dest,
+            &temp_archive,
+            temp_dest,
+            false,
             "tar: skm: Wrote only 2560 of 10240 bytes\ntar: Exiting with failure status due to previous errors\n",
         );
         assert!(
@@ -948,15 +1033,34 @@ mod tests {
             quota_msg.to_ascii_lowercase().contains("quota"),
             "{quota_msg}"
         );
-        let expected_env = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
         assert!(quota_msg.contains(expected_env), "{quota_msg}");
         assert!(quota_msg.contains("Wrote only 2560"), "{quota_msg}");
 
-        let generic_msg = format_extract_failure(archive, dest, "gzip: stdin: not in gzip format");
-        assert!(
-            generic_msg.contains("not in gzip format"),
-            "{generic_msg}"
+        // Install-dir staging should advise freeing space in the install dir, not TMPDIR/TEMP.
+        let install_dest = Path::new("/home/user/.local/bin/.skm-self-update-123");
+        let install_archive = install_dest.join("skm.tar.gz");
+        let install_msg = format_extract_failure(
+            &install_archive,
+            install_dest,
+            true,
+            "tar: skm: Wrote only 2560 of 10240 bytes",
         );
+        assert!(
+            install_msg.contains("/home/user/.local/bin"),
+            "{install_msg}"
+        );
+        assert!(
+            !install_msg.contains(expected_env),
+            "install-dir staging error must not give useless {expected_env} advice: {install_msg}"
+        );
+
+        let generic_msg = format_extract_failure(
+            &temp_archive,
+            temp_dest,
+            false,
+            "gzip: stdin: not in gzip format",
+        );
+        assert!(generic_msg.contains("not in gzip format"), "{generic_msg}");
         assert!(
             !generic_msg.to_ascii_lowercase().contains("quota"),
             "generic failure should not blame disk quota: {generic_msg}"
@@ -979,7 +1083,7 @@ mod tests {
         });
         std::fs::write(&bad_archive, b"not a valid archive").unwrap();
 
-        let err = extract_archive(&bad_archive, staging.path())
+        let err = extract_archive(&bad_archive, staging.path(), staging.in_install_dir)
             .unwrap_err()
             .to_string();
         assert!(err.contains("failed to extract"), "{err}");
