@@ -4113,15 +4113,7 @@ async fn run_sync_command(
                             return Ok(0);
                         }
                         if yes || (interactive && !preview.steps.is_empty()) {
-                            for step in &preview.steps {
-                                if !step.command.is_empty() {
-                                    confirmed_uninstalls.push((
-                                        id.clone(),
-                                        preview.recipe_id.clone(),
-                                        step.command.clone(),
-                                    ));
-                                }
-                            }
+                            confirmed_uninstalls.extend(preview.uninstall_approvals(&id));
                         }
                     }
                     if let Err(err) = engine.remove_hook(scope, ws, &id, local) {
@@ -4368,15 +4360,7 @@ async fn run_sync_command(
                             return Ok(0);
                         }
                         if yes || (interactive && !preview.steps.is_empty()) {
-                            for step in &preview.steps {
-                                if !step.command.is_empty() {
-                                    confirmed_uninstalls.push((
-                                        id.clone(),
-                                        preview.recipe_id.clone(),
-                                        step.command.clone(),
-                                    ));
-                                }
-                            }
+                            confirmed_uninstalls.extend(preview.uninstall_approvals(&id));
                         }
                     }
                     if let Err(err) = engine.remove_recipe(scope, ws, &id, local) {

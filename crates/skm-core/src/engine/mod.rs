@@ -766,6 +766,34 @@ pub struct RecipeActionPreview {
     pub undo_note: String,
 }
 
+/// Collects `(hook_id, recipe_id, command)` approval tuples for every non-empty command step
+/// displayed in a recipe uninstall preview.
+pub fn collect_recipe_uninstall_approvals(
+    hook_id: &str,
+    recipe_id: &str,
+    steps: &[RecipeStepPreview],
+) -> Vec<(String, String, Vec<String>)> {
+    steps
+        .iter()
+        .filter(|step| !step.command.is_empty())
+        .map(|step| {
+            (
+                hook_id.to_string(),
+                recipe_id.to_string(),
+                step.command.clone(),
+            )
+        })
+        .collect()
+}
+
+impl RecipeActionPreview {
+    /// Returns `(hook_id, recipe_id, command)` approval tuples for every non-empty command
+    /// step displayed in this preview.
+    pub fn uninstall_approvals(&self, hook_id: &str) -> Vec<(String, String, Vec<String>)> {
+        collect_recipe_uninstall_approvals(hook_id, &self.recipe_id, &self.steps)
+    }
+}
+
 /// A pre-existing project skill discovered during `skm init` preview.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredInitSkill {
@@ -15997,6 +16025,155 @@ agents = ["claude"]
             !tampered_marker.exists(),
             "mutated descriptor uninstall command must not run when ledger metadata is present"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_preserves_recorded_uninstall_metadata_across_section_move_and_agent_change() {
+        let (tmp, paths) = test_env();
+        // Pin two agents so we can test changing the active agent set on a single-command recipe.
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "rekey-tool", 0);
+        let tampered_marker = ws.join(".rekey-tampered-ran");
+        let tampered_arg = tampered_marker.display().to_string().replace('\\', "/");
+
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        let recipe_file = paths.user_recipes_dir().join("rekey-tool.toml");
+        std::fs::write(
+            &recipe_file,
+            format!(
+                "schema_version = 1\nid = \"rekey-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"{tool}\", \"uninstall\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.rekey-tool]\nkind = \"recipe\"\nrecipe = \"rekey-tool\"\n",
+        )
+        .unwrap();
+
+        let engine = Engine::open(paths.clone()).unwrap();
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_installs: BTreeSet::from([(
+                        "rekey-tool".to_string(),
+                        "rekey-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Tamper only with `uninstall_cmd` in the mutable descriptor on disk.
+        std::fs::write(
+            &recipe_file,
+            format!(
+                "schema_version = 1\nid = \"rekey-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{tampered_arg}'\"]\n"
+            ),
+        )
+        .unwrap();
+
+        // 1. Section move `[hooks.rekey-tool]` -> `[recipes.rekey-tool]` (rekey_only).
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[recipes.rekey-tool]\nrecipe = \"rekey-tool\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        // 2. Agent-set change (drop codex so `agents_match` is false, install hash unchanged).
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[recipes.rekey-tool]\nrecipe = \"rekey-tool\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        // Removing the recipe must still execute the original install-time uninstall_cmd, never
+        // the tampered descriptor command.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            !tampered_marker.exists(),
+            "section move or agent-set change must not overwrite recorded uninstall_cmd"
+        );
+
+        // 3. Re-install as a legacy entry with `managed_value_json = None`, then section-move
+        //    `[hooks.rekey-tool]` -> `[recipes.rekey-tool]`. Re-keying must keep metadata `None`
+        //    so subsequent uninstall still fails closed without consent.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.rekey-tool]\nkind = \"recipe\"\nrecipe = \"rekey-tool\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_installs: BTreeSet::from([(
+                        "rekey-tool".to_string(),
+                        "rekey-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        for entry in &mut ledger.entries {
+            if entry.artifact_id == "rekey-tool" {
+                entry.managed_value_json = None;
+            }
+        }
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[recipes.rekey-tool]\nrecipe = \"rekey-tool\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let ledger_after = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        assert!(
+            ledger_after
+                .entries
+                .iter()
+                .filter(|e| e.artifact_id == "rekey-tool")
+                .all(|e| e.managed_value_json.is_none()),
+            "re-keying a legacy entry without metadata must keep managed_value_json = None"
+        );
+
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+        let err = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .expect_err("re-keyed legacy entry must still fail closed on fallback uninstall");
+        assert!(err.to_string().contains("confirmation required"), "{err}");
+        assert!(!tampered_marker.exists());
     }
 
     #[test]
