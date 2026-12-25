@@ -82,6 +82,24 @@ pub struct ParsedSource {
     pub subpath: Option<String>,
 }
 
+/// Bounded added lines extracted from a `git diff -U0` along with each line's 1-based line
+/// number in the new file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffAddedLines {
+    pub text: String,
+    pub line_numbers: Vec<usize>,
+}
+
+fn parse_hunk_new_start(header: &str) -> Option<usize> {
+    let after_open = header.strip_prefix("@@ ")?;
+    let range_part = after_open.split(" @@").next()?;
+    let plus_part = range_part
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix('+'))?;
+    let start_str = plus_part.split(',').next()?;
+    start_str.parse::<usize>().ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
     pub mode: String,
@@ -379,6 +397,11 @@ pub fn parse_source_shorthand(raw: &str) -> ParsedSource {
         .strip_prefix("https://github.com/")
         .or_else(|| trimmed.strip_prefix("http://github.com/"))
     {
+        let rest = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(rest)
+            .trim_end_matches('/');
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() >= 4
             && is_valid_repo_segment(parts[0])
@@ -415,26 +438,32 @@ pub fn parse_source_shorthand(raw: &str) -> ParsedSource {
     if let Some(rest) = trimmed
         .strip_prefix("https://gitlab.com/")
         .or_else(|| trimmed.strip_prefix("http://gitlab.com/"))
-        && let Some((repo_part, tail)) = rest.split_once("/-/")
     {
-        let tail_parts: Vec<&str> = tail.split('/').collect();
-        if tail_parts.len() >= 2
-            && matches!(tail_parts[0], "tree" | "blob")
-            && !tail_parts[1].is_empty()
-            && repo_part.split('/').all(is_valid_repo_segment)
-        {
-            let repo_clean = repo_part.trim_end_matches(".git");
-            let ref_name = tail_parts[1].to_string();
-            let subpath = if tail_parts.len() > 2 {
-                clean_tree_subpath(&tail_parts[2..].join("/"), tail_parts[0] == "blob")
-            } else {
-                None
-            };
-            return ParsedSource {
-                source: format!("gitlab:{repo_clean}"),
-                ref_name: Some(ref_name),
-                subpath,
-            };
+        let rest = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(rest)
+            .trim_end_matches('/');
+        if let Some((repo_part, tail)) = rest.split_once("/-/") {
+            let tail_parts: Vec<&str> = tail.split('/').collect();
+            if tail_parts.len() >= 2
+                && matches!(tail_parts[0], "tree" | "blob")
+                && !tail_parts[1].is_empty()
+                && repo_part.split('/').all(is_valid_repo_segment)
+            {
+                let repo_clean = repo_part.trim_end_matches(".git");
+                let ref_name = tail_parts[1].to_string();
+                let subpath = if tail_parts.len() > 2 {
+                    clean_tree_subpath(&tail_parts[2..].join("/"), tail_parts[0] == "blob")
+                } else {
+                    None
+                };
+                return ParsedSource {
+                    source: format!("gitlab:{repo_clean}"),
+                    ref_name: Some(ref_name),
+                    subpath,
+                };
+            }
         }
     }
 
@@ -1357,8 +1386,9 @@ impl GitClient {
         Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
     }
 
-    /// Reads up to `max_bytes` of added lines from `git diff -U0 <old> <new> -- <file_path>`.
-    /// Used to inspect additions inside oversized modified scripts.
+    /// Reads up to `max_bytes` of added lines from `git diff -U0 <old> <new> -- <file_path>`,
+    /// returning the joined text and each line's 1-based line number in the new file.
+    /// Used to inspect additions inside oversized modified scripts with bounded memory.
     pub fn read_diff_added_lines_at_commit(
         &self,
         canonical_url: &str,
@@ -1366,7 +1396,7 @@ impl GitClient {
         new_commit: &str,
         file_path: &str,
         max_bytes: usize,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<DiffAddedLines>> {
         validate_git_ref(old_commit)?;
         validate_git_ref(new_commit)?;
         let clean = validate_subpath(file_path)?;
@@ -1387,15 +1417,15 @@ impl GitClient {
         }
 
         use std::io::{BufRead, BufReader};
-        use std::process::Stdio;
         let auth_env = self.github_auth_env(&bare_dir, canonical_url);
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .args(["-c", "core.quotePath=false"])
+            .args(["-c", "core.quotePath=false", "--literal-pathspecs"])
             .arg("--git-dir")
             .arg(&bare_dir)
             .args([
                 "diff",
+                "--text",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -1415,27 +1445,105 @@ impl GitClient {
             .spawn()
             .map_err(|e| map_git_spawn_error(e, None, "diff -U0"))?;
         let mut added = String::new();
+        let mut line_numbers = Vec::new();
         let mut hit_limit = false;
         if let Some(stdout) = child.stdout.take() {
             let mut reader = BufReader::new(stdout);
+            let line_cap = max_bytes.saturating_add(64).max(1024);
+            let max_stdout_bytes = max_bytes.saturating_mul(64).max(4 * 1024 * 1024);
+            let mut total_read = 0usize;
             let mut raw_line = Vec::new();
-            while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
-                let line = String::from_utf8_lossy(&raw_line);
-                if let Some(rest) = line.strip_prefix('+')
-                    && !line.starts_with("+++")
-                {
-                    if added.len() + rest.len() > max_bytes {
-                        let remain = max_bytes.saturating_sub(added.len());
-                        if remain > 0 {
-                            let cut = rest.floor_char_boundary(remain);
-                            added.push_str(&rest[..cut]);
-                        }
-                        hit_limit = true;
-                        break;
-                    }
-                    added.push_str(rest);
+            let mut in_hunk = false;
+            let mut current_new_line = 0usize;
+
+            loop {
+                if total_read >= max_stdout_bytes {
+                    hit_limit = true;
+                    break;
                 }
                 raw_line.clear();
+                let n = (&mut reader)
+                    .take(line_cap as u64)
+                    .read_until(b'\n', &mut raw_line)
+                    .unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                total_read = total_read.saturating_add(n);
+                let truncated_line = n == line_cap && !raw_line.ends_with(b"\n");
+
+                let line = String::from_utf8_lossy(&raw_line);
+                if line.starts_with("diff --git ") {
+                    in_hunk = false;
+                } else if line.starts_with("@@ ") {
+                    if let Some(start) = parse_hunk_new_start(&line) {
+                        current_new_line = start;
+                        in_hunk = true;
+                    } else {
+                        in_hunk = false;
+                    }
+                } else if in_hunk {
+                    if let Some(rest) = line.strip_prefix('+') {
+                        if added.len() >= max_bytes {
+                            hit_limit = true;
+                            break;
+                        }
+                        if !added.is_empty() && !added.ends_with('\n') {
+                            added.push('\n');
+                        }
+                        if added.len() + rest.len() > max_bytes {
+                            let remain = max_bytes.saturating_sub(added.len());
+                            if remain > 0 {
+                                let cut = rest.floor_char_boundary(remain);
+                                if cut > 0 {
+                                    added.push_str(&rest[..cut]);
+                                    line_numbers.push(current_new_line);
+                                }
+                            }
+                            hit_limit = true;
+                            break;
+                        }
+                        added.push_str(rest);
+                        line_numbers.push(current_new_line);
+                        current_new_line = current_new_line.saturating_add(1);
+                        if truncated_line {
+                            hit_limit = true;
+                            break;
+                        }
+                    } else if line.starts_with(' ') {
+                        current_new_line = current_new_line.saturating_add(1);
+                    } else if !line.starts_with('-') && !line.starts_with('\\') {
+                        in_hunk = false;
+                    }
+                }
+
+                // Drain the remainder of an overlong non-added line without allocating.
+                if truncated_line {
+                    loop {
+                        if total_read >= max_stdout_bytes {
+                            hit_limit = true;
+                            break;
+                        }
+                        let Ok(buf) = reader.fill_buf() else {
+                            break;
+                        };
+                        if buf.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                            let consume = pos + 1;
+                            reader.consume(consume);
+                            total_read = total_read.saturating_add(consume);
+                            break;
+                        }
+                        let consume = buf.len();
+                        reader.consume(consume);
+                        total_read = total_read.saturating_add(consume);
+                    }
+                    if hit_limit {
+                        break;
+                    }
+                }
             }
         }
         if hit_limit {
@@ -1449,7 +1557,10 @@ impl GitClient {
                 return Ok(None);
             }
         }
-        Ok((!added.is_empty()).then_some(added))
+        Ok((!added.is_empty()).then_some(DiffAddedLines {
+            text: added,
+            line_numbers,
+        }))
     }
 
     /// Lists tree entries (mode, type, byte size, unquoted path) under `subpath` (or repo root)
@@ -1558,6 +1669,7 @@ impl GitClient {
                 "cache repo missing for {canonical_url}"
             )));
         }
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .arg("--git-dir")
@@ -1571,6 +1683,9 @@ impl GitClient {
                 old_commit,
                 new_commit,
             ]);
+        for (key, value) in &auth_env {
+            cmd.env(key, value);
+        }
         if let Some(sub) = subpath
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != ".")
@@ -2722,6 +2837,149 @@ mod tests {
             parse_source_shorthand("./skills/local").source,
             "./skills/local"
         );
+    }
+
+    #[test]
+    fn parse_source_shorthand_strips_query_and_fragment_from_web_urls() {
+        assert_eq!(
+            parse_source_shorthand(
+                "https://github.com/org/repo/blob/v2/skills/demo/SKILL.md?plain=1#L10"
+            ),
+            ParsedSource {
+                source: "github:org/repo".into(),
+                ref_name: Some("v2".into()),
+                subpath: Some("skills/demo".into()),
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand(
+                "https://github.com/org/repo/tree/main/skills/demo?tab=files#top"
+            ),
+            ParsedSource {
+                source: "github:org/repo".into(),
+                ref_name: Some("main".into()),
+                subpath: Some("skills/demo".into()),
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand("https://github.com/org/repo?tab=readme-ov-file#install"),
+            ParsedSource {
+                source: "github:org/repo".into(),
+                ref_name: None,
+                subpath: None,
+            }
+        );
+        assert_eq!(
+            parse_source_shorthand(
+                "https://gitlab.com/org/repo/-/blob/main/skills/deploy/SKILL.md?ref_type=heads#L5"
+            ),
+            ParsedSource {
+                source: "gitlab:org/repo".into(),
+                ref_name: Some("main".into()),
+                subpath: Some("skills/deploy".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn read_diff_added_lines_preserves_double_plus_and_glob_filenames() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(work.join("scripts")).unwrap();
+        let target = work.join("scripts/[v1].py");
+        let mut content = String::new();
+        for i in 1..=50 {
+            content.push_str(&format!("# line {i}\n"));
+        }
+        std::fs::write(&target, &content).unwrap();
+
+        run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        run_git(&["add", "."], Some(&work), &[]).unwrap();
+        run_git(&["commit", "-m", "v1"], Some(&work), &[]).unwrap();
+        let old_sha = run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        content.push_str("++count # ~/.kube/config\n");
+        content.push_str("open('~/.netrc')\n");
+        std::fs::write(&target, &content).unwrap();
+        run_git(&["add", "."], Some(&work), &[]).unwrap();
+        run_git(&["commit", "-m", "v2"], Some(&work), &[]).unwrap();
+        let new_sha = run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let bare = tmp.path().join("remote.git");
+        run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                bare.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        let git = GitClient::new(tmp.path().join("cache"));
+        let canonical = GitClient::normalize_source_url(&bare.to_string_lossy());
+        git.ensure_commit(&canonical, Some("main"), None, true)
+            .unwrap();
+        let _ = git.ensure_commit(&canonical, Some("main"), Some(&old_sha), false);
+
+        let added = git
+            .read_diff_added_lines_at_commit(
+                &canonical,
+                &old_sha,
+                &new_sha,
+                "scripts/[v1].py",
+                64 * 1024,
+            )
+            .unwrap()
+            .expect("expected added lines for literal path with brackets");
+        assert!(
+            added.text.contains("++count # ~/.kube/config"),
+            "added line starting with ++ must not be dropped: {:?}",
+            added.text
+        );
+        assert!(added.text.contains("open('~/.netrc')"), "{:?}", added.text);
+        assert_eq!(added.line_numbers, vec![51, 52]);
+
+        // Verify --text handles binary-classified files and max_bytes bounds single huge lines.
+        let mut binary_content = b"header\0binary\n".to_vec();
+        binary_content.extend_from_slice(&vec![b'x'; 2000]);
+        binary_content.push(b'\n');
+        std::fs::write(&target, &binary_content).unwrap();
+        run_git(&["add", "."], Some(&work), &[]).unwrap();
+        run_git(&["commit", "-m", "v3"], Some(&work), &[]).unwrap();
+        let v3_sha = run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git(
+            &["push", bare.to_string_lossy().as_ref(), "main"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        git.ensure_commit(&canonical, Some("main"), None, true)
+            .unwrap();
+
+        let capped = git
+            .read_diff_added_lines_at_commit(&canonical, &new_sha, &v3_sha, "scripts/[v1].py", 128)
+            .unwrap()
+            .expect("expected added lines even when file contains NUL bytes");
+        assert!(capped.text.len() <= 128, "len={}", capped.text.len());
+        assert!(capped.text.contains("header"), "{:?}", capped.text);
     }
 
     fn count_pack_files(bare_dir: &Path) -> usize {
