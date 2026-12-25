@@ -6,6 +6,9 @@ pub const MAX_PREVIEW_LINES: usize = 24;
 pub const MAX_PREVIEW_CHARS: usize = 2000;
 pub const MAX_RISK_FINDINGS: usize = 20;
 pub const MAX_SCRIPT_FINDINGS: usize = 5;
+pub const MAX_MD_BYTES: u64 = 512 * 1024;
+pub const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
+pub const MAX_SCRIPTS_TO_SCAN: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
