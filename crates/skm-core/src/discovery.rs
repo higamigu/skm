@@ -777,7 +777,23 @@ pub fn discover_skills_git(
     canonical_url: &str,
     commit: &str,
 ) -> Result<Vec<DiscoveredSkill>> {
+    discover_skills_git_in_subpath(git, canonical_url, commit, None)
+}
+
+/// Like [`discover_skills_git`], scoped to an optional repository subpath before deduplication.
+/// Returns an error if `subpath` does not exist anywhere in the commit tree.
+pub fn discover_skills_git_in_subpath(
+    git: &GitClient,
+    canonical_url: &str,
+    commit: &str,
+    subpath: Option<&str>,
+) -> Result<Vec<DiscoveredSkill>> {
     crate::git::validate_git_ref(commit)?;
+    let scoped_subpath = subpath
+        .map(str::trim)
+        .map(|s| s.trim_start_matches("./").trim_matches('/'))
+        .filter(|s| !s.is_empty() && *s != ".");
+    let scoped_prefix = scoped_subpath.map(|sp| format!("{sp}/"));
     let bare_dir = git.cache_repo_path(canonical_url);
     let bare_str = bare_dir.to_string_lossy().into_owned();
     let raw_tree = crate::git::run_git(
@@ -794,6 +810,7 @@ pub fn discover_skills_git(
         &[],
     )?;
 
+    let mut subpath_exists = scoped_subpath.is_none();
     let mut skill_paths = Vec::new();
     let mut rel_dirs = Vec::new();
     let mut blob_oids = Vec::new();
@@ -804,6 +821,16 @@ pub fn discover_skills_git(
         let Some((meta, path)) = entry.split_once('\t') else {
             continue;
         };
+        if let Some(sp) = scoped_subpath {
+            let matches_scope = path == sp
+                || scoped_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| path.starts_with(prefix));
+            if !matches_scope {
+                continue;
+            }
+            subpath_exists = true;
+        }
         let mut parts = meta.split(' ');
         let mode = parts.next().unwrap_or("");
         let _kind = parts.next();
@@ -816,6 +843,15 @@ pub fn discover_skills_git(
             continue;
         }
         let rel_dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if let Some(sp) = scoped_subpath {
+            let dir_matches = rel_dir == sp
+                || scoped_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| rel_dir.starts_with(prefix));
+            if !dir_matches {
+                continue;
+            }
+        }
         if rel_dir
             .split('/')
             .any(|component| SKIPPED_SCAN_DIRS.contains(&component))
@@ -825,6 +861,14 @@ pub fn discover_skills_git(
         skill_paths.push(path.to_string());
         rel_dirs.push(rel_dir.to_string());
         blob_oids.push(oid.to_string());
+    }
+
+    if let Some(sp) = scoped_subpath
+        && !subpath_exists
+    {
+        return Err(SkmError::InvalidArgument(format!(
+            "subpath '{sp}' not found in repository {canonical_url}"
+        )));
     }
 
     // Partial (treeless/blobless) caches can prefetch just the SKILL.md blobs in one request,
