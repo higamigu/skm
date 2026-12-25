@@ -573,16 +573,23 @@ fn scan_skill_text_into(file: &str, text: &str, out: &mut BoundedFindings) {
     }
 }
 
-/// Scans a single text file (`SKILL.md` or supporting script) for security risk signals.
-/// Scans every line so low-severity padding cannot hide higher-severity findings.
-pub fn scan_skill_text(file: &str, text: &str) -> Vec<RiskFinding> {
+/// Scans a single text file (`SKILL.md` or supporting script) for security risk signals,
+/// returning `(findings, dropped_count)` where `dropped_count` tracks findings beyond the
+/// per-severity cap.
+pub fn scan_skill_text_with_dropped(file: &str, text: &str) -> (Vec<RiskFinding>, usize) {
     let mut bounded = BoundedFindings::default();
     scan_skill_text_into(file, text, &mut bounded);
-    let (mut findings, _) = bounded.into_vec();
+    let (mut findings, dropped) = bounded.into_vec();
     findings.sort_by(|a, b| {
         (a.severity, a.category, &a.file, a.line).cmp(&(b.severity, b.category, &b.file, b.line))
     });
-    findings
+    (findings, dropped)
+}
+
+/// Scans a single text file (`SKILL.md` or supporting script) for security risk signals.
+/// Scans every line so low-severity padding cannot hide higher-severity findings.
+pub fn scan_skill_text(file: &str, text: &str) -> Vec<RiskFinding> {
+    scan_skill_text_with_dropped(file, text).0
 }
 
 /// Sorts findings by severity (High -> Medium -> Info) and category, then truncates to
