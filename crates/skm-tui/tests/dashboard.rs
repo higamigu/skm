@@ -709,11 +709,13 @@ async fn public_index_set_event_uses_effective_state_and_warns() {
     let env = TuiEnv::all_ignored_except(&["claude"]);
     env.write_manifest("schema_version = 1\n");
     let mut app = env.new_app();
+    app.discover.public_index_request = Some(1);
     app.handle_event(Event::PublicIndexSet {
         request_id: 1,
         enabled: true,
         result: Ok(false),
     });
+    assert!(app.discover.public_index_configured);
     assert!(!app.discover.public_index_enabled);
     let toast = app.toast.as_ref().expect("expected warning toast");
     assert!(toast.is_error);
@@ -5293,5 +5295,150 @@ recipe = "rtk"
     assert!(
         local_after_undo.contains("[recipes.rtk]"),
         "undo should restore removed local-only recipe: {local_after_undo}"
+    );
+}
+
+#[tokio::test]
+async fn discover_ctrl_g_toggles_stored_flag_even_when_no_community_source_enabled() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+
+    let mut cfg = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    cfg.registries.enable_public = true;
+    for src in &mut cfg.registries.sources {
+        src.enabled = false;
+    }
+    cfg.save(&env.paths).unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Stored flag is true, but effective state is false because no community source is enabled.
+    assert!(!app.discover.public_index_enabled);
+
+    press(&mut app, KeyCode::Char('2'));
+    let screen = render_text(&app, 140, 35);
+    assert!(
+        screen.contains("public community index (skills.sh): disabled"),
+        "{screen}"
+    );
+
+    // First Ctrl+G must clear the stored enable_public flag to false (not re-send true).
+    ctrl(&mut app, 'g');
+    pump(&mut app, &mut worker).await;
+
+    let saved = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    assert!(
+        !saved.registries.enable_public,
+        "Ctrl+G must flip stored enable_public from true to false even when effective state is false"
+    );
+    let toast = app.toast.as_ref().expect("expected info toast");
+    assert!(
+        !toast.is_error,
+        "expected info toast, got: {}",
+        toast.message
+    );
+    assert!(toast.message.contains("disabled"), "{}", toast.message);
+
+    // Second Ctrl+G sets stored enable_public back to true and warns that no community source is enabled.
+    ctrl(&mut app, 'g');
+    pump(&mut app, &mut worker).await;
+    let saved = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    assert!(saved.registries.enable_public);
+    assert!(!app.discover.public_index_enabled);
+    let toast = app.toast.as_ref().expect("expected warning toast");
+    assert!(toast.is_error);
+    assert!(
+        toast.message.contains("no community source"),
+        "{}",
+        toast.message
+    );
+}
+
+#[tokio::test]
+async fn discover_public_index_refresh_path_and_stale_reply_ignored() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_manifest("schema_version = 1\n");
+
+    let mut cfg = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    cfg.registries.enable_public = false;
+    cfg.save(&env.paths).unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    assert!(!app.discover.public_index_enabled);
+
+    // Externally update config.toml (stored enable_public=true, no enabled community source, plus a static team catalog)
+    // and verify a TUI refresh picks up the updated registry config.
+    let mut updated = skm_core::config::GlobalConfig::load(&env.paths).unwrap();
+    updated.registries.enable_public = true;
+    for src in &mut updated.registries.sources {
+        src.enabled = false;
+    }
+    updated
+        .registries
+        .sources
+        .push(skm_core::config::RegistrySourceConfig {
+            id: "acme-catalog".into(),
+            provider: "static_git".into(),
+            url: "https://github.com/acme/catalog".into(),
+            ref_name: None,
+            enabled: true,
+        });
+    updated.save(&env.paths).unwrap();
+
+    press(&mut app, KeyCode::Char('r'));
+    pump(&mut app, &mut worker).await;
+    assert!(!app.discover.public_index_enabled);
+    assert_eq!(app.discover.team_catalogs, vec!["acme-catalog".to_string()]);
+
+    // Now switch to Discover and press Ctrl+G twice without pumping to generate two request IDs.
+    press(&mut app, KeyCode::Char('2'));
+    ctrl(&mut app, 'g');
+    let cmds1 = app.take_commands();
+    let (req1, req1_enabled) = cmds1
+        .iter()
+        .find_map(|c| match c {
+            Command::SetPublicIndex {
+                request_id,
+                enabled,
+            } => Some((*request_id, *enabled)),
+            _ => None,
+        })
+        .expect("first Ctrl+G should emit SetPublicIndex");
+    assert!(
+        !req1_enabled,
+        "after refresh loaded enable_public=true, Ctrl+G should request false"
+    );
+
+    ctrl(&mut app, 'g');
+    let cmds2 = app.take_commands();
+    let req2 = cmds2
+        .iter()
+        .find_map(|c| match c {
+            Command::SetPublicIndex { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("second Ctrl+G should emit SetPublicIndex");
+    assert_ne!(req1, req2);
+
+    // Deliver the latest reply (req2), then a stale reply (req1) out of order.
+    app.handle_event(Event::PublicIndexSet {
+        request_id: req2,
+        enabled: true,
+        result: Ok(true),
+    });
+    assert!(app.discover.public_index_enabled);
+
+    app.handle_event(Event::PublicIndexSet {
+        request_id: req1,
+        enabled: false,
+        result: Ok(false),
+    });
+    assert!(
+        app.discover.public_index_enabled,
+        "stale PublicIndexSet reply (req1) must be ignored after newer req2"
     );
 }
