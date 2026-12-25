@@ -1412,8 +1412,8 @@ pub fn init_manifest_file_with_link_mode(
              #   vendored      = real copies committed to the repository\n\
              git_mode = \"{gm}\"\n\
              # Where project skills are deployed:\n\
-             #   isolated    = each agent's own skills folder (default)\n\
-             #   shared_root = shared .agents/skills folder for agents that support it\n\
+             #   isolated    = each agent's own skills folder (default when .agents/skills is not tracked)\n\
+             #   shared_root = shared .agents/skills folder for agents that support it (default when .agents/skills is tracked in Git)\n\
              link_mode = \"{lm}\"\n\
              \n\
              [skills]\n"
