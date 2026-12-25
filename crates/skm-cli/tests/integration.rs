@@ -9610,12 +9610,13 @@ fn cli_uninstall_removes_clean_copy_subagent_and_preserves_edited_symlink_replac
     assert!(edited_target.is_file());
 
     // Mark edited-link as Symlink in the ledger and replace it with a locally edited regular file.
+    // Match by artifact_id because macOS canonicalizes `/var/...` temp paths to `/private/var/...`.
     let ledger_path = env.data_dir.join("state.json");
     let mut ledger = skm_core::ledger::OwnershipLedger::load(&ledger_path).unwrap();
     ledger
         .entries
         .iter_mut()
-        .find(|e| e.target_path == edited_target)
+        .find(|e| e.artifact_id == "edited-link")
         .expect("edited-link ledger entry")
         .strategy = skm_core::ledger::DeployedStrategy::Symlink;
     ledger.save_atomic(&ledger_path).unwrap();
