@@ -3359,17 +3359,54 @@ impl App {
         self.manifest_path_for_entry(|m| m.subagents.contains_key(subagent_id))
     }
 
-    fn recipe_manifest_path(
+    /// Resolves `(manifest_path, remove_via_disable)` for the TUI `d` remove action.
+    ///
+    /// - Entries defined only in `skm.local.toml` (not in `skm.toml` and not from a preset) are
+    ///   removed directly from `skm.local.toml` so the shared `skm.toml` stays untouched.
+    /// - Entries originating only from a preset defined in `skm.local.toml` are disabled in
+    ///   `skm.local.toml`.
+    /// - Entries in `skm.toml` (or from a shared preset) continue to edit `skm.toml`.
+    fn resolve_remove_target(
         &self,
-        recipe_id: &str,
-        artifact_kind: ArtifactKind,
-    ) -> Option<PathBuf> {
-        match artifact_kind {
-            ArtifactKind::Recipe => {
-                self.manifest_path_for_entry(|m| m.recipes.contains_key(recipe_id))
-            }
-            _ => self.hook_manifest_path(recipe_id),
+        base_path: &Path,
+        base_manifest: &Manifest,
+        in_base: bool,
+        from_preset: Option<&str>,
+        local_override: bool,
+        in_local_manifest: impl Fn(&Manifest) -> bool,
+    ) -> (PathBuf, bool) {
+        let local_path = self.local_manifest_path();
+        let local_manifest = local_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| Manifest::load(p).ok());
+        let in_local = local_manifest.as_ref().is_some_and(&in_local_manifest);
+
+        if !in_base
+            && from_preset.is_none()
+            && in_local
+            && let Some(local) = local_path
+        {
+            return (local, false);
         }
+        if !in_base
+            && let Some(preset_id) = from_preset
+            && !base_manifest.presets.contains_key(preset_id)
+            && local_manifest
+                .as_ref()
+                .is_some_and(|m| m.presets.contains_key(preset_id))
+            && let Some(local) = local_path
+        {
+            return (local, true);
+        }
+        let remove_via_disable = !(in_base && from_preset.is_none() && !local_override);
+        (base_path.to_path_buf(), remove_via_disable)
+    }
+
+    fn manifest_display_name(path: &Path) -> &str {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("skm.toml")
     }
 
     fn manifest_lock(&self, path: &Path) -> skm_core::error::Result<StateLock> {
@@ -3526,21 +3563,29 @@ impl App {
             }
         };
         let in_base = base_manifest.skills.contains_key(&row.skill_id);
-        let from_preset = detail
-            .as_ref()
-            .and_then(|d| d.from_preset.as_ref())
-            .is_some();
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
+        let (target_path, remove_via_disable) = self.resolve_remove_target(
+            &path,
+            &base_manifest,
+            in_base,
+            from_preset,
+            local_override,
+            |m| m.skills.contains_key(&row.skill_id),
+        );
 
-        self.push_undo_snapshot(&path);
-        let result = if in_base && !from_preset && !local_override {
-            remove_skill_from_manifest(&path, &row.skill_id).map(|_| ())
+        self.push_undo_snapshot(&target_path);
+        let result = if !remove_via_disable {
+            remove_skill_from_manifest(&target_path, &row.skill_id).map(|_| ())
         } else {
-            set_skill_enabled_in_manifest(&path, &row.skill_id, false)
+            set_skill_enabled_in_manifest(&target_path, &row.skill_id, false)
         };
         if let Err(e) = result {
             self.undo_stack.pop();
-            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            self.toast_error(format!(
+                "Failed to update {}: {e}",
+                Self::manifest_display_name(&target_path)
+            ));
             return;
         }
         if self.selected_skill > 0 && self.filtered_skill_rows().len() <= self.selected_skill {
@@ -4730,7 +4775,10 @@ impl App {
                 };
                 if let Err(e) = res {
                     self.undo_stack.pop();
-                    self.toast_error(format!("Failed to update skm.toml: {e}"));
+                    self.toast_error(format!(
+                        "Failed to update {}: {e}",
+                        Self::manifest_display_name(&pending.manifest_path)
+                    ));
                     return;
                 }
                 if self.instant_apply {
@@ -5785,20 +5833,28 @@ impl App {
             }
         };
         let in_base = base_manifest.mcp.contains_key(&row.mcp_id);
-        let from_preset = detail
-            .as_ref()
-            .and_then(|d| d.from_preset.as_ref())
-            .is_some();
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        self.push_undo_snapshot(&path);
-        let result = if in_base && !from_preset && !local_override {
-            remove_mcp_from_manifest(&path, &row.mcp_id).map(|_| ())
+        let (target_path, remove_via_disable) = self.resolve_remove_target(
+            &path,
+            &base_manifest,
+            in_base,
+            from_preset,
+            local_override,
+            |m| m.mcp.contains_key(&row.mcp_id),
+        );
+        self.push_undo_snapshot(&target_path);
+        let result = if !remove_via_disable {
+            remove_mcp_from_manifest(&target_path, &row.mcp_id).map(|_| ())
         } else {
-            set_mcp_enabled_in_manifest(&path, &row.mcp_id, false)
+            set_mcp_enabled_in_manifest(&target_path, &row.mcp_id, false)
         };
         if let Err(e) = result {
             self.undo_stack.pop();
-            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            self.toast_error(format!(
+                "Failed to update {}: {e}",
+                Self::manifest_display_name(&target_path)
+            ));
             return;
         }
         self.after_manifest_edit();
@@ -6095,20 +6151,28 @@ impl App {
             }
         };
         let in_base = base_manifest.subagents.contains_key(&row.subagent_id);
-        let from_preset = detail
-            .as_ref()
-            .and_then(|d| d.from_preset.as_ref())
-            .is_some();
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        self.push_undo_snapshot(&path);
-        let result = if in_base && !from_preset && !local_override {
-            remove_subagent_from_manifest(&path, &row.subagent_id).map(|_| ())
+        let (target_path, remove_via_disable) = self.resolve_remove_target(
+            &path,
+            &base_manifest,
+            in_base,
+            from_preset,
+            local_override,
+            |m| m.subagents.contains_key(&row.subagent_id),
+        );
+        self.push_undo_snapshot(&target_path);
+        let result = if !remove_via_disable {
+            remove_subagent_from_manifest(&target_path, &row.subagent_id).map(|_| ())
         } else {
-            set_subagent_enabled_in_manifest(&path, &row.subagent_id, false)
+            set_subagent_enabled_in_manifest(&target_path, &row.subagent_id, false)
         };
         if let Err(e) = result {
             self.undo_stack.pop();
-            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            self.toast_error(format!(
+                "Failed to update {}: {e}",
+                Self::manifest_display_name(&target_path)
+            ));
             return;
         }
         if self.selected_subagent > 0
@@ -6179,10 +6243,7 @@ impl App {
                 return;
             }
         };
-        let from_preset = detail
-            .as_ref()
-            .and_then(|d| d.from_preset.as_ref())
-            .is_some();
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
         let use_recipes_section = row.artifact_kind == ArtifactKind::Recipe;
         let in_base = if use_recipes_section {
@@ -6190,13 +6251,23 @@ impl App {
         } else {
             base_manifest.hooks.contains_key(&row.hook_id)
         };
-        let remove_via_disable = !(in_base && !from_preset && !local_override);
+        let (target_path, remove_via_disable) = self.resolve_remove_target(
+            &path,
+            &base_manifest,
+            in_base,
+            from_preset,
+            local_override,
+            |m| {
+                if use_recipes_section {
+                    m.recipes.contains_key(&row.hook_id)
+                } else {
+                    m.hooks.contains_key(&row.hook_id)
+                }
+            },
+        );
         let recipe_id = row.recipe_id.clone().unwrap_or_else(|| row.hook_id.clone());
-        let path = self
-            .recipe_manifest_path(&row.hook_id, row.artifact_kind)
-            .unwrap_or(path);
         self.request_preview_recipe_action(
-            path,
+            target_path,
             row.hook_id.clone(),
             recipe_id,
             skm_core::engine::plan::RecipeAction::Uninstall,
@@ -6364,16 +6435,20 @@ impl App {
             }
         };
         let in_base = base_manifest.hooks.contains_key(&row.hook_id);
-        let from_preset = detail
-            .as_ref()
-            .and_then(|d| d.from_preset.as_ref())
-            .is_some();
+        let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        let remove_via_disable = !(in_base && !from_preset && !local_override);
+        let (target_path, remove_via_disable) = self.resolve_remove_target(
+            &path,
+            &base_manifest,
+            in_base,
+            from_preset,
+            local_override,
+            |m| m.hooks.contains_key(&row.hook_id),
+        );
         if row.kind == HookKind::Recipe {
             let recipe_id = row.recipe_id.clone().unwrap_or_else(|| row.hook_id.clone());
             self.request_preview_recipe_action(
-                path,
+                target_path,
                 row.hook_id.clone(),
                 recipe_id,
                 skm_core::engine::plan::RecipeAction::Uninstall,
@@ -6382,15 +6457,18 @@ impl App {
             );
             return;
         }
-        self.push_undo_snapshot(&path);
+        self.push_undo_snapshot(&target_path);
         let result = if !remove_via_disable {
-            remove_hook_from_manifest(&path, &row.hook_id).map(|_| ())
+            remove_hook_from_manifest(&target_path, &row.hook_id).map(|_| ())
         } else {
-            set_hook_enabled_in_manifest(&path, &row.hook_id, false)
+            set_hook_enabled_in_manifest(&target_path, &row.hook_id, false)
         };
         if let Err(e) = result {
             self.undo_stack.pop();
-            self.toast_error(format!("Failed to update skm.toml: {e}"));
+            self.toast_error(format!(
+                "Failed to update {}: {e}",
+                Self::manifest_display_name(&target_path)
+            ));
             return;
         }
         self.after_manifest_edit();
