@@ -4799,15 +4799,13 @@ impl App {
                     ));
                     return;
                 }
-                for step in &pending.steps {
-                    if !step.command.is_empty() {
-                        self.confirmed_recipe_uninstalls.insert((
-                            pending.hook_id.clone(),
-                            pending.recipe_id.clone(),
-                            step.command.clone(),
-                        ));
-                    }
-                }
+                self.confirmed_recipe_uninstalls.extend(
+                    skm_core::engine::collect_recipe_uninstall_approvals(
+                        &pending.hook_id,
+                        &pending.recipe_id,
+                        &pending.steps,
+                    ),
+                );
                 if self.instant_apply {
                     self.toast_info(format!("Disabling recipe '{}'…", pending.hook_id));
                 } else {
