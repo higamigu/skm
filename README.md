@@ -580,7 +580,7 @@ Notes:
 
 ## Agents & paths
 
-Built-in agent descriptors live in [`agents/`](agents/) and are embedded into the binary. Override a built-in or define a custom agent by dropping `<config>/agents/<id>.toml` (see [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md) for the descriptor schema).
+Built-in agent descriptors live in [`agents/`](agents/) and are embedded into the binary. Override a built-in or define a custom agent by dropping `<config>/agents/<id>.toml` (see [`docs/DESIGN-rev1.md`](docs/DESIGN-rev1.md) for the descriptor schema). If a built-in override deliberately omits `[mcp]`, `[hooks]`, or `[subagents]`, set `disabled_sections = ["subagents"]` (or `"mcp"`, `"hooks"`) at the top of the file before the first `[table]` header so `skm doctor` does not warn about the missing section.
 
 To add subagent support to a custom agent, add a `[subagents]` table to its descriptor (omit it and skm treats the agent as unsupported for subagents). `format` is one of `claude_md`, `cursor_md`, `opencode_md`, `codex_toml`, or `agy_md`; `supports_symlinks = false` forces managed copies; `env_home` and user overrides work the same way as `[skills]` directories, except that an `env_home` override resolves to a fixed `agents` subfolder under that home (for example `$CODEX_HOME/agents`, `$CLAUDE_CONFIG_DIR/agents`, or `$AGY_HOME/agents`) rather than reusing `global_dir`:
 
