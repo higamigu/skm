@@ -21,7 +21,7 @@ use crate::agents::{AgentState, ResolvedAgent, SubagentFormat, load_descriptors,
 use crate::config::{AppPaths, DeployStrategy, GlobalConfig, LinkMode};
 use crate::discovery::{
     DiscoveredSubagent, SkippedSubagent, discover_skills, discover_skills_following_symlinks,
-    discover_skills_git, discover_subagents_git_scoped_with_skipped,
+    discover_skills_git_in_subpath, discover_subagents_git_scoped_with_skipped,
     discover_subagents_git_with_skipped, discover_subagents_with_skipped, parse_skill_md,
     parse_skill_md_str, parse_subagent_md, parse_subagent_md_str, slugify_skill_name,
 };
@@ -7141,23 +7141,18 @@ impl Engine {
         let checkout = self
             .git
             .ensure_commit(effective_source, effective_ref, None, true)?;
-        let mut discovered = discover_skills_git(
+        let discovered = discover_skills_git_in_subpath(
             &self.git,
             &checkout.canonical_url,
             &checkout.resolved_commit,
+            parsed.subpath.as_deref(),
         )?;
-        if let Some(url_subpath) = parsed.subpath.as_deref() {
-            let prefix = format!("{url_subpath}/");
-            let narrowed: Vec<_> = discovered
-                .iter()
-                .filter(|d| d.rel_subpath == url_subpath || d.rel_subpath.starts_with(&prefix))
-                .cloned()
-                .collect();
-            if !narrowed.is_empty() {
-                discovered = narrowed;
-            }
-        }
         if discovered.is_empty() {
+            if let Some(sp) = parsed.subpath.as_deref() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "no SKILL.md found under '{sp}' in repository {effective_source}"
+                )));
+            }
             return Err(SkmError::InvalidArgument(format!(
                 "no SKILL.md found in repository {effective_source}"
             )));
@@ -7221,23 +7216,12 @@ impl Engine {
             let checkout = self
                 .git
                 .ensure_commit(effective_source, effective_ref, None, true)?;
-            let mut all = discover_skills_git(
+            discover_skills_git_in_subpath(
                 &self.git,
                 &checkout.canonical_url,
                 &checkout.resolved_commit,
-            )?;
-            if let Some(url_subpath) = parsed.subpath.as_deref() {
-                let prefix = format!("{url_subpath}/");
-                let narrowed: Vec<_> = all
-                    .iter()
-                    .filter(|d| d.rel_subpath == url_subpath || d.rel_subpath.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                if !narrowed.is_empty() {
-                    all = narrowed;
-                }
-            }
-            all
+                parsed.subpath.as_deref(),
+            )?
         };
         Ok(discovered
             .into_iter()
@@ -20590,5 +20574,116 @@ supports_symlinks = true
             is_git_ignored("apps/[slug]/.claude/skills/demo"),
             "deployed skill under apps/[slug]/ must be git-ignored:\n{exclude_glob}"
         );
+    }
+
+    #[test]
+    fn skill_add_url_subpath_scopes_before_dedupe_and_errors_on_non_matching_subpath() {
+        let (tmp, paths) = test_env();
+        let engine = Engine::open(paths).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("skm.toml"), "schema_version = 1\n").unwrap();
+
+        let work = tmp.path().join("subpath-skills-work");
+        std::fs::create_dir_all(work.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(work.join(".claude/skills/demo")).unwrap();
+        std::fs::write(
+            work.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Canonical root copy\n---\n# Root\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join(".claude/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Hidden claude copy\n---\n# Hidden\n",
+        )
+        .unwrap();
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+
+        let bare = tmp.path().join("subpath-skills-bare.git");
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                bare.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        // Seed the git cache for a synthetic GitHub URL backed by the local bare repo so
+        // `plan_add_source` and `discover_source` exercise real GitHub URL subpath parsing offline.
+        let canonical_url = GitClient::normalize_source_url("github:acme/skills-pack");
+        let cache_dir = engine.git.cache_repo_path(&canonical_url);
+        std::fs::create_dir_all(cache_dir.parent().unwrap()).unwrap();
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                bare.to_string_lossy().as_ref(),
+                cache_dir.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        // 1. Requesting `.claude/skills` must return `.claude/skills/demo` even though a
+        //    non-hidden duplicate `skills/demo` exists elsewhere in the repo.
+        let scoped_url = "https://github.com/acme/skills-pack/tree/main/.claude/skills";
+        let discovered = engine.discover_source(&ws, scoped_url, None).unwrap();
+        assert_eq!(discovered.len(), 1, "{discovered:?}");
+        assert_eq!(discovered[0].rel_subpath, ".claude/skills/demo");
+        assert_eq!(
+            discovered[0].description.as_deref(),
+            Some("Hidden claude copy")
+        );
+
+        let plan = engine
+            .plan_add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: scoped_url,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(
+            plan.entries[0].1.subpath.as_deref(),
+            Some(".claude/skills/demo")
+        );
+
+        // 2. Requesting a non-matching subpath must error instead of falling back to the whole repo.
+        let missing_url = "https://github.com/acme/skills-pack/tree/main/does/not/exist";
+        let err = engine
+            .plan_add_source(
+                LedgerScope::Project,
+                Some(&ws),
+                &AddSourceOptions {
+                    source: missing_url,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does/not/exist"), "{err}");
+
+        let err = engine
+            .discover_source(&ws, missing_url, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does/not/exist"), "{err}");
     }
 }
