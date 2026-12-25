@@ -277,6 +277,8 @@ pub struct DiscoverState {
     pub preview_request: Option<u64>,
     pub preview_last_move: Option<Instant>,
     pub public_index_enabled: bool,
+    pub public_index_configured: bool,
+    pub public_index_request: Option<u64>,
     pub team_catalogs: Vec<String>,
     pub presets: Vec<String>,
 }
@@ -307,6 +309,8 @@ impl Default for DiscoverState {
             preview_request: None,
             preview_last_move: None,
             public_index_enabled: false,
+            public_index_configured: false,
+            public_index_request: None,
             team_catalogs: Vec::new(),
             presets: Vec::new(),
         }
@@ -852,19 +856,6 @@ impl App {
             doctor_fix_request: None,
             override_request: None,
         };
-        app.discover.public_index_enabled =
-            skm_core::registry::public_index_effective(&config.registries);
-        app.discover.team_catalogs = config
-            .registries
-            .sources
-            .iter()
-            .filter(|source| {
-                source.enabled
-                    && skm_core::registry::classify_provider_kind(source)
-                        == skm_core::registry::RegistryProviderKind::Static
-            })
-            .map(|source| source.id.clone())
-            .collect();
         app.refresh_discover_presets();
         app.request_refresh();
         app
@@ -872,6 +863,7 @@ impl App {
 
     fn refresh_discover_presets(&mut self) {
         if let Ok(config) = GlobalConfig::load(&self.paths) {
+            self.discover.public_index_configured = config.registries.enable_public;
             self.discover.public_index_enabled =
                 skm_core::registry::public_index_effective(&config.registries);
             self.discover.team_catalogs = config
@@ -1852,23 +1844,31 @@ impl App {
                 Err(e) => self.toast_error(e),
             },
             Event::PublicIndexSet {
-                enabled, result, ..
-            } => match result {
-                Ok(effective) => {
-                    self.discover.public_index_enabled = effective;
-                    if enabled && !effective {
-                        self.toast_error(
-                            "Public index enabled, but no community source is enabled — run `skm registry enable community`".to_string(),
-                        );
-                    } else {
-                        self.toast_info(format!(
-                            "Public community index {}.",
-                            if effective { "enabled" } else { "disabled" }
-                        ));
-                    }
+                request_id,
+                enabled,
+                result,
+            } => {
+                if self.discover.public_index_request != Some(request_id) {
+                    return;
                 }
-                Err(e) => self.toast_error(format!("Registry update failed: {e}")),
-            },
+                match result {
+                    Ok(effective) => {
+                        self.discover.public_index_configured = enabled;
+                        self.discover.public_index_enabled = effective;
+                        if enabled && !effective {
+                            self.toast_error(
+                                "Public index enabled, but no community source is enabled — run `skm registry enable community`".to_string(),
+                            );
+                        } else {
+                            self.toast_info(format!(
+                                "Public community index {}.",
+                                if effective { "enabled" } else { "disabled" }
+                            ));
+                        }
+                    }
+                    Err(e) => self.toast_error(format!("Registry update failed: {e}")),
+                }
+            }
             Event::RegistrySearched {
                 request_id,
                 query,
@@ -5534,9 +5534,10 @@ impl App {
             }
             KeyCode::Char('g') if ctrl && !alt => {
                 let id = self.next_id();
+                self.discover.public_index_request = Some(id);
                 self.commands.push_back(Command::SetPublicIndex {
                     request_id: id,
-                    enabled: !self.discover.public_index_enabled,
+                    enabled: !self.discover.public_index_configured,
                 });
             }
             _ => {
