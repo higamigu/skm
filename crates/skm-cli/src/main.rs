@@ -7745,7 +7745,7 @@ impl UninstallDirKind {
         match self {
             Self::Config => &[],
             Self::Data => &[],
-            Self::Cache => &["git", "registries"],
+            Self::Cache => &["git", "registries", "subagent-renders"],
         }
     }
 }
@@ -10337,6 +10337,22 @@ mod tests {
 
         std::fs::create_dir_all(paths.cache_dir.join("git")).unwrap();
         assert!(validate_uninstall_dirs_impl(&paths, &overridden(UninstallDirKind::Cache)).is_ok());
+
+        // An overridden cache dir holding only `subagent-renders/` is also recognized as skm-owned.
+        let subagent_cache_paths = AppPaths {
+            config_dir: tmp.path().join("config-sub"),
+            data_dir: tmp.path().join("data-sub"),
+            cache_dir: tmp.path().join("cache-sub"),
+        };
+        std::fs::create_dir_all(subagent_cache_paths.cache_dir.join("subagent-renders")).unwrap();
+        assert!(
+            validate_uninstall_dirs_impl(
+                &subagent_cache_paths,
+                &overridden(UninstallDirKind::Cache)
+            )
+            .is_ok(),
+            "cache dir with only subagent-renders/ must be recognized as skm-owned"
+        );
 
         // An empty overridden directory has nothing to lose and is safe to remove.
         let empty = tempfile::TempDir::new().unwrap();
