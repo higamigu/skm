@@ -2236,6 +2236,17 @@ fn run_git_inner(
 // Worktree-safe `.git/info/exclude` & `.gitignore` fenced block manager
 // ---------------------------------------------------------------------------
 
+/// Resolves the Git working tree root containing `workspace_root` (worktree & submodule safe).
+pub fn resolve_git_worktree_root(workspace_root: &Path) -> Option<PathBuf> {
+    if let Ok(raw) = run_git(&["rev-parse", "--show-toplevel"], Some(workspace_root), &[]) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    crate::config::find_git_root(workspace_root)
+}
+
 /// Resolves the target ignore/exclude file for a workspace (worktree & submodule safe).
 pub fn resolve_git_exclude_file(
     workspace_root: &Path,
