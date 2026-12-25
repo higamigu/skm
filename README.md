@@ -619,7 +619,7 @@ Override OS defaults with environment variables:
 | `SKM_CACHE_DIR` | Shared Git cache, registry catalog/search caches, and subagent render cache (`subagent-renders/`) |
 | `XDG_CONFIG_HOME` | Respected for config discovery on macOS when `SKM_CONFIG_DIR` is unset |
 
-Overridden `SKM_*_DIR` directories must be empty or look skm-owned before `skm uninstall` will recursively remove them: an `.skm-owned` marker, a config manifest/lock (`skm.toml`, `skm.local.toml`, `skm.lock`, `skm.local.lock`), a data ledger (`state.json`, `state.json.bak`), or a cache subdirectory (`git/`, `registries/`). Pass `--keep-files` to leave all skm directories in place.
+Overridden `SKM_*_DIR` directories must be empty or look skm-owned before `skm uninstall` will recursively remove them: an `.skm-owned` marker, a config manifest/lock (`skm.toml`, `skm.local.toml`, `skm.lock`, `skm.local.lock`), a data ledger (`state.json`, `state.json.bak`), or a cache subdirectory (`git/`, `registries/`, `subagent-renders/`). Pass `--keep-files` to leave all skm directories in place.
 
 Layout summary:
 
