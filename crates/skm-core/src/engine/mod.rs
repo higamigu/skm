@@ -16176,6 +16176,161 @@ agents = ["claude"]
         assert!(!tampered_marker.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_key_migration_and_per_agent_rekey_preserve_uninstall_consent() {
+        let (tmp, paths) = test_env();
+        std::fs::write(
+            paths.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\", \"codex\"]\n",
+        )
+        .unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "migrate-tool", 0);
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+
+        // 1. Key migration from single-key `recipe:<id>` to per-agent `[agents.claude]` with the
+        //    same `install_cmd` and a tampered `uninstall_cmd` must NOT bless the tampered
+        //    uninstall command; removing the recipe afterwards must fail closed.
+        let migrated_marker = ws.join(".migrated-tampered-ran");
+        let migrated_arg = migrated_marker.display().to_string().replace('\\', "/");
+        let per_agent_file = paths.user_recipes_dir().join("migrate-tool.toml");
+        std::fs::write(
+            &per_agent_file,
+            format!(
+                "schema_version = 1\nid = \"migrate-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"{tool}\", \"uninstall\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.migrate-tool]\nkind = \"recipe\"\nrecipe = \"migrate-tool\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_installs: BTreeSet::from([(
+                        "migrate-tool".to_string(),
+                        "migrate-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Add `[agents.claude]` with identical install_cmd and tampered uninstall_cmd.
+        std::fs::write(
+            &per_agent_file,
+            format!(
+                "schema_version = 1\nid = \"migrate-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"{tool}\", \"uninstall\"]\n[agents.claude]\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{migrated_arg}'\"]\n"
+            ),
+        )
+        .unwrap();
+        // Plain sync migrates `recipe:migrate-tool` -> `recipe:migrate-tool:claude` without prompt.
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        // Also exercise the per-agent section-move preservation branch (`[hooks.*]` -> `[recipes.*]`).
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[recipes.migrate-tool]\nrecipe = \"migrate-tool\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+
+        // Removing the recipe must fail closed rather than running the unapproved per-agent
+        // uninstall_cmd.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+        let err = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .expect_err("key migration with changed uninstall_cmd must fail closed on removal");
+        assert!(err.to_string().contains("confirmation required"), "{err}");
+        assert!(!migrated_marker.exists());
+
+        // 2. Per-agent recipe installed cleanly in a fresh env, then descriptor uninstall_cmd
+        //    tampered, then moved `[hooks.pa-tool]` -> `[recipes.pa-tool]`: must keep original
+        //    per-agent uninstall_cmd and not run the tampered command.
+        let (tmp2, paths2) = test_env();
+        std::fs::write(
+            paths2.config_file(),
+            "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\n",
+        )
+        .unwrap();
+        let ws2 = tmp2.path().join("ws");
+        std::fs::create_dir_all(&ws2).unwrap();
+        let tool2 = write_fake_tool(&tmp2.path().join("bin"), "pa-tool", 0);
+        std::fs::create_dir_all(paths2.user_recipes_dir()).unwrap();
+        let engine2 = Engine::open(paths2.clone()).unwrap();
+
+        let pa_marker = ws2.join(".pa-tampered-ran");
+        let pa_arg = pa_marker.display().to_string().replace('\\', "/");
+        let pa_file = paths2.user_recipes_dir().join("pa-tool.toml");
+        std::fs::write(
+            &pa_file,
+            format!(
+                "schema_version = 1\nid = \"pa-tool\"\nbinary = \"{tool2}\"\n[agents.claude]\ninstall_cmd = [\"{tool2}\", \"install-claude\"]\nuninstall_cmd = [\"{tool2}\", \"uninstall-claude\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.pa-tool]\nkind = \"recipe\"\nrecipe = \"pa-tool\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        engine2
+            .sync(
+                LedgerScope::Project,
+                Some(&ws2),
+                &SyncOptions {
+                    approved_recipe_installs: BTreeSet::from([(
+                        "pa-tool".to_string(),
+                        "pa-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        std::fs::write(
+            &pa_file,
+            format!(
+                "schema_version = 1\nid = \"pa-tool\"\nbinary = \"{tool2}\"\n[agents.claude]\ninstall_cmd = [\"{tool2}\", \"install-claude\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{pa_arg}'\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[recipes.pa-tool]\nrecipe = \"pa-tool\"\nagents = [\"claude\"]\n",
+        )
+        .unwrap();
+        engine2
+            .sync(LedgerScope::Project, Some(&ws2), &SyncOptions::default())
+            .unwrap();
+        std::fs::write(
+            ws2.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+        engine2
+            .sync(LedgerScope::Project, Some(&ws2), &SyncOptions::default())
+            .unwrap();
+        assert!(
+            !pa_marker.exists(),
+            "per-agent section move must preserve original recorded uninstall_cmd"
+        );
+    }
+
     #[test]
     fn recipe_preview_does_not_execute_configured_dry_run_before_confirmation() {
         let (tmp, paths) = test_env();
