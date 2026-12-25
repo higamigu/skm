@@ -4623,6 +4623,7 @@ agents = ["claude"]
             workspace_root: Some(env.ws.clone()),
             resolutions: BTreeMap::new(),
             approved_recipe_installs: BTreeSet::new(),
+            approved_recipe_uninstalls: BTreeSet::new(),
         })
         .await;
     let event = tokio::time::timeout(Duration::from_secs(15), worker.recv())
@@ -4656,6 +4657,7 @@ agents = ["claude"]
                 "pendingtool".to_string(),
                 "pendingtool".to_string(),
             )]),
+            approved_recipe_uninstalls: BTreeSet::new(),
         })
         .await;
     let event = tokio::time::timeout(Duration::from_secs(15), worker.recv())

@@ -657,6 +657,7 @@ pub struct App {
     /// awaiting the matching sync apply. Core sync only accepts a pair when the fresh plan
     /// still contains that exact recipe install op.
     confirmed_recipe_installs: BTreeSet<(String, String)>,
+    confirmed_recipe_uninstalls: BTreeSet<(String, String)>,
     pub mcp_add: Option<McpAddForm>,
     pub hook_add: Option<HookAddForm>,
     pub init_preview: Option<InitProjectPreview>,
@@ -793,6 +794,7 @@ impl App {
             pending_update_review: None,
             pending_recipe_action: None,
             confirmed_recipe_installs: BTreeSet::new(),
+            confirmed_recipe_uninstalls: BTreeSet::new(),
             mcp_add: None,
             hook_add: None,
             init_preview: None,
@@ -954,6 +956,7 @@ impl App {
             workspace_root: self.workspace_root.clone(),
             resolutions,
             approved_recipe_installs: std::mem::take(&mut self.confirmed_recipe_installs),
+            approved_recipe_uninstalls: std::mem::take(&mut self.confirmed_recipe_uninstalls),
         });
     }
 
@@ -1424,6 +1427,7 @@ impl App {
     pub fn apply_refresh(&mut self, payload: RefreshPayload) {
         if self.scope != payload.scope {
             self.confirmed_recipe_installs.clear();
+            self.confirmed_recipe_uninstalls.clear();
             self.details.clear();
             self.mcp_details.clear();
             self.hook_details.clear();
@@ -1800,6 +1804,7 @@ impl App {
                         self.init_preview_error = None;
                         self.workspace_root = Some(outcome.workspace_root);
                         self.confirmed_recipe_installs.clear();
+                        self.confirmed_recipe_uninstalls.clear();
                         self.apply_refresh(outcome.refresh);
                         self.tab = Tab::Matrix;
                         if outcome.adopted.is_empty() {
@@ -3600,6 +3605,7 @@ impl App {
             return;
         };
         self.confirmed_recipe_installs.clear();
+        self.confirmed_recipe_uninstalls.clear();
         let entry = self.undo_stack.remove(pos);
         let _lock = match self.manifest_lock(&entry.path) {
             Ok(lock) => lock,
@@ -3778,6 +3784,7 @@ impl App {
             LedgerScope::Project => LedgerScope::Global,
         };
         self.confirmed_recipe_installs.clear();
+        self.confirmed_recipe_uninstalls.clear();
         self.selected_skill = 0;
         self.selected_agent = 0;
         self.selected_mcp = 0;
@@ -4781,6 +4788,8 @@ impl App {
                     ));
                     return;
                 }
+                self.confirmed_recipe_uninstalls
+                    .insert((pending.hook_id.clone(), pending.recipe_id.clone()));
                 if self.instant_apply {
                     self.toast_info(format!("Disabling recipe '{}'…", pending.hook_id));
                 } else {

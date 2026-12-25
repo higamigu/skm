@@ -2744,6 +2744,7 @@ async fn run_sync_command(
                 conflict_resolutions: Default::default(),
                 trust_recipes,
                 approved_recipe_installs: Default::default(),
+                approved_recipe_uninstalls: Default::default(),
             };
 
             let mut reports = Vec::new();
@@ -4103,12 +4104,15 @@ async fn run_sync_command(
                         return Ok(0);
                     };
                     let ws = ws.as_deref();
+                    let mut confirmed_uninstall = None;
                     if !no_sync
                         && let Some(preview) = engine.preview_hook_recipe_removal(scope, ws, &id)?
-                        && !confirm_recipe_action(&preview, interactive, yes)?
                     {
-                        println!("Cancelled removing hook recipe '{id}'.");
-                        return Ok(0);
+                        if !confirm_recipe_action(&preview, interactive, yes)? {
+                            println!("Cancelled removing hook recipe '{id}'.");
+                            return Ok(0);
+                        }
+                        confirmed_uninstall = Some((id.clone(), preview.recipe_id));
                     }
                     if let Err(err) = engine.remove_hook(scope, ws, &id, local) {
                         return Err(enrich_global_scope_miss(
@@ -4132,6 +4136,9 @@ async fn run_sync_command(
                     );
                     if !no_sync {
                         let mut sync_opts = SyncOptions::default();
+                        if let Some(pair) = confirmed_uninstall {
+                            sync_opts.approved_recipe_uninstalls.insert(pair);
+                        }
                         if !confirm_new_recipe_installs(
                             &engine,
                             scope,
@@ -4342,12 +4349,15 @@ async fn run_sync_command(
                         return Ok(0);
                     };
                     let ws = ws.as_deref();
+                    let mut confirmed_uninstall = None;
                     if !no_sync
                         && let Some(preview) = engine.preview_recipe_removal(scope, ws, &id)?
-                        && !confirm_recipe_action(&preview, interactive, yes)?
                     {
-                        println!("Cancelled removing recipe '{id}'.");
-                        return Ok(0);
+                        if !confirm_recipe_action(&preview, interactive, yes)? {
+                            println!("Cancelled removing recipe '{id}'.");
+                            return Ok(0);
+                        }
+                        confirmed_uninstall = Some((id.clone(), preview.recipe_id));
                     }
                     if let Err(err) = engine.remove_recipe(scope, ws, &id, local) {
                         return Err(enrich_global_scope_miss(
@@ -4371,6 +4381,9 @@ async fn run_sync_command(
                     );
                     if !no_sync {
                         let mut sync_opts = SyncOptions::default();
+                        if let Some(pair) = confirmed_uninstall {
+                            sync_opts.approved_recipe_uninstalls.insert(pair);
+                        }
                         if !confirm_new_recipe_installs(
                             &engine,
                             scope,
@@ -6621,13 +6634,14 @@ fn confirm_new_recipe_installs(
     plan_opts.force_fetch = false;
     let plan_report = engine.sync(scope, workspace_root, &plan_opts)?;
     let ledger = OwnershipLedger::load(&engine.paths.ledger_file())?;
-    let mut pending_hooks = Vec::new();
+    let mut pending_installs = Vec::new();
+    let mut pending_uninstalls = Vec::new();
     let mut previews = Vec::new();
     for op in &plan_report.plan.ops {
         let SyncOp::RunHookRecipe {
             hook_id,
             recipe_id,
-            action: RecipeAction::Install,
+            action,
             binary,
             command,
             agent_ids,
@@ -6639,14 +6653,7 @@ fn confirm_new_recipe_installs(
         else {
             continue;
         };
-        if command.is_empty()
-            || opts
-                .approved_recipe_installs
-                .iter()
-                .any(|(approved_hook, approved_recipe)| {
-                    approved_hook == hook_id && approved_recipe == recipe_id
-                })
-        {
+        if command.is_empty() {
             continue;
         }
         let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
@@ -6656,57 +6663,108 @@ fn confirm_new_recipe_installs(
                 entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
             })
             .collect();
-        let legacy_hash = skm_core::adapters::hooks::recipe_content_hash_parts(
-            recipe_id, binary, command, scope, None,
-        );
-        if skm_core::engine::recipe_install_is_recorded(
-            &entries,
-            hook_id,
-            managed_key.as_deref(),
-            agent_ids,
-            content_hash,
-            &legacy_hash,
-        ) {
-            continue;
+        match action {
+            RecipeAction::Install => {
+                if opts
+                    .approved_recipe_installs
+                    .iter()
+                    .any(|(approved_hook, approved_recipe)| {
+                        approved_hook == hook_id && approved_recipe == recipe_id
+                    })
+                {
+                    continue;
+                }
+                let legacy_hash = skm_core::adapters::hooks::recipe_content_hash_parts(
+                    recipe_id, binary, command, scope, None,
+                );
+                if skm_core::engine::recipe_install_is_recorded(
+                    &entries,
+                    hook_id,
+                    managed_key.as_deref(),
+                    agent_ids,
+                    content_hash,
+                    &legacy_hash,
+                ) {
+                    continue;
+                }
+                pending_installs.push((hook_id.clone(), recipe_id.clone()));
+                let mut preview = skm_core::engine::RecipeActionPreview {
+                    recipe_id: recipe_id.clone(),
+                    display_name: recipe_id.clone(),
+                    binary: binary.clone(),
+                    action: RecipeAction::Install,
+                    scope,
+                    steps: vec![skm_core::engine::RecipeStepPreview {
+                        agent_ids: agent_ids.clone(),
+                        command: command.clone(),
+                        touches: touches.clone(),
+                    }],
+                    touches: touches.clone(),
+                    category: None,
+                    provides: Vec::new(),
+                    dry_run_output: None,
+                    undo_note: "Note: this external program edits agent config directly. Removing the recipe later (or pressing `u` in TUI Instant mode) runs its uninstall command, which may not revert manual edits.".to_string(),
+                };
+                if !yes
+                    && let Ok(rich) = engine.preview_recipe_action(
+                        scope,
+                        workspace_root,
+                        recipe_id,
+                        RecipeAction::Install,
+                    )
+                {
+                    preview.display_name = rich.display_name;
+                    preview.category = rich.category;
+                    preview.provides = rich.provides;
+                    preview.dry_run_output = rich.dry_run_output;
+                }
+                previews.push(preview);
+            }
+            RecipeAction::Uninstall => {
+                if opts
+                    .approved_recipe_uninstalls
+                    .iter()
+                    .any(|(approved_hook, approved_recipe)| {
+                        approved_hook == hook_id && approved_recipe == recipe_id
+                    })
+                {
+                    continue;
+                }
+                if skm_core::engine::recipe_uninstall_is_recorded(
+                    &entries,
+                    hook_id,
+                    managed_key.as_deref(),
+                    command,
+                ) {
+                    continue;
+                }
+                pending_uninstalls.push((hook_id.clone(), recipe_id.clone()));
+                previews.push(skm_core::engine::RecipeActionPreview {
+                    recipe_id: recipe_id.clone(),
+                    display_name: recipe_id.clone(),
+                    binary: binary.clone(),
+                    action: RecipeAction::Uninstall,
+                    scope,
+                    steps: vec![skm_core::engine::RecipeStepPreview {
+                        agent_ids: agent_ids.clone(),
+                        command: command.clone(),
+                        touches: touches.clone(),
+                    }],
+                    touches: touches.clone(),
+                    category: None,
+                    provides: Vec::new(),
+                    dry_run_output: None,
+                    undo_note: "Note: this uninstall command was not recorded in the ledger at install time and comes from the current recipe descriptor.".to_string(),
+                });
+            }
         }
-        pending_hooks.push((hook_id.clone(), recipe_id.clone()));
-        let mut preview = skm_core::engine::RecipeActionPreview {
-            recipe_id: recipe_id.clone(),
-            display_name: recipe_id.clone(),
-            binary: binary.clone(),
-            action: RecipeAction::Install,
-            scope,
-            steps: vec![skm_core::engine::RecipeStepPreview {
-                agent_ids: agent_ids.clone(),
-                command: command.clone(),
-                touches: touches.clone(),
-            }],
-            touches: touches.clone(),
-            category: None,
-            provides: Vec::new(),
-            dry_run_output: None,
-            undo_note: "Note: this external program edits agent config directly. Removing the recipe later (or pressing `u` in TUI Instant mode) runs its uninstall command, which may not revert manual edits.".to_string(),
-        };
-        if !yes
-            && let Ok(rich) = engine.preview_recipe_action(
-                scope,
-                workspace_root,
-                recipe_id,
-                RecipeAction::Install,
-            )
-        {
-            preview.display_name = rich.display_name;
-            preview.category = rich.category;
-            preview.provides = rich.provides;
-            preview.dry_run_output = rich.dry_run_output;
-        }
-        previews.push(preview);
     }
     if previews.is_empty() {
         return Ok(true);
     }
     if yes {
-        opts.approved_recipe_installs.extend(pending_hooks);
+        opts.approved_recipe_installs.extend(pending_installs);
+        opts.approved_recipe_uninstalls.extend(pending_uninstalls);
         return Ok(true);
     }
     let ansi = Ansi::stderr();
@@ -6714,19 +6772,32 @@ fn confirm_new_recipe_installs(
         eprint!("{}", format_recipe_action_preview(preview, &ansi));
         eprintln!();
     }
+    let (err_noun, prompt_noun) = match (pending_installs.is_empty(), pending_uninstalls.is_empty())
+    {
+        (false, true) => (
+            "newly configured or changed recipe install(s)",
+            "recipe install(s)",
+        ),
+        (true, false) => (
+            "unconfirmed fallback recipe uninstall(s)",
+            "recipe uninstall(s)",
+        ),
+        _ => ("unconfirmed recipe action(s)", "recipe action(s)"),
+    };
     if !interactive || json {
         return Err(SkmError::InvalidArgument(format!(
-            "confirmation required before sync runs {} newly configured or changed recipe install(s); review the preview above and re-run with `--yes` to allow them (if an earlier command already wrote your manifest, run `skm sync --yes` to apply it)",
+            "confirmation required before sync runs {} {err_noun}; review the preview above and re-run with `--yes` to allow them (if an earlier command already wrote your manifest, run `skm sync --yes` to apply it)",
             previews.len()
         )));
     }
-    eprint!("Run {} external recipe install(s)? [y/N]: ", previews.len());
+    eprint!("Run {} external {prompt_noun}? [y/N]: ", previews.len());
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     let answer = line.trim().to_ascii_lowercase();
     if answer == "y" || answer == "yes" {
-        opts.approved_recipe_installs.extend(pending_hooks);
+        opts.approved_recipe_installs.extend(pending_installs);
+        opts.approved_recipe_uninstalls.extend(pending_uninstalls);
         Ok(true)
     } else {
         Ok(false)
