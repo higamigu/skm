@@ -5145,3 +5145,153 @@ agents = ["claude"]
     let deployed = std::fs::read_to_string(env.ws.join(".claude/agents/reviewer.md")).unwrap();
     assert!(deployed.contains("# Reviewer v2"), "{deployed}");
 }
+
+#[tokio::test]
+async fn local_only_remove_edits_local_manifest_not_base_across_all_artifact_kinds() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    let skill_dir = env.ws.join("local-skills/demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: local-skill\ndescription: Local only skill\n---\n# Local Skill\n",
+    )
+    .unwrap();
+    let subagent_file = env.ws.join("local-agents/reviewer.md");
+    std::fs::create_dir_all(subagent_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &subagent_file,
+        "---\nname: Local Reviewer\ndescription: Local only subagent\n---\n# Local Reviewer\n",
+    )
+    .unwrap();
+
+    let base_toml = "schema_version = 1\n";
+    env.write_manifest(base_toml);
+    std::fs::write(
+        env.ws.join("skm.local.toml"),
+        r#"
+schema_version = 1
+
+[skills.local-skill]
+path = "./local-skills/demo"
+
+[mcp.local-mcp]
+command = "npx"
+args = ["-y", "demo-mcp"]
+
+[hooks.local-hook]
+kind = "command"
+event = "pre_tool_use"
+command = "echo ok"
+
+[subagents.local-subagent]
+path = "./local-agents/reviewer.md"
+
+[recipes.rtk]
+recipe = "rtk"
+"#,
+    )
+    .unwrap();
+
+    let mut app = env.new_app();
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+    assert!(
+        app.plan_error.is_none(),
+        "unexpected plan_error: {:?}",
+        app.plan_error
+    );
+
+    // 1. Matrix (Skills): press 'd' on local-skill
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "removing a local-only skill must not touch skm.toml"
+    );
+    let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        !local.contains("[skills.local-skill]"),
+        "local-only skill should be removed from skm.local.toml: {local}"
+    );
+
+    // 2. MCP (5): press 'd' on local-mcp
+    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "removing a local-only MCP server must not touch skm.toml"
+    );
+    let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        !local.contains("[mcp.local-mcp]"),
+        "local-only MCP server should be removed from skm.local.toml: {local}"
+    );
+
+    // 3. Hooks (6): press 'd' on local-hook
+    press(&mut app, KeyCode::Char('6'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "removing a local-only hook must not touch skm.toml"
+    );
+    let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        !local.contains("[hooks.local-hook]"),
+        "local-only hook should be removed from skm.local.toml: {local}"
+    );
+
+    // 4. Subagents (7): press 'd' on local-subagent
+    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "removing a local-only subagent must not touch skm.toml"
+    );
+    let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        !local.contains("[subagents.local-subagent]"),
+        "local-only subagent should be removed from skm.local.toml: {local}"
+    );
+
+    // 5. Recipes (8): press 'd' on local recipe 'rtk' and confirm 'y'
+    press(&mut app, KeyCode::Char('8'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+    assert!(
+        app.pending_recipe_action.is_some(),
+        "removing local recipe should open recipe uninstall confirmation"
+    );
+    press(&mut app, KeyCode::Char('y'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "removing a local-only recipe must not touch skm.toml"
+    );
+    let local = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        !local.contains("[recipes.rtk]"),
+        "local-only recipe should be removed from skm.local.toml: {local}"
+    );
+
+    // Undo restores the local-only recipe in skm.local.toml while keeping skm.toml untouched.
+    press(&mut app, KeyCode::Char('u'));
+    pump(&mut app, &mut worker).await;
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml
+    );
+    let local_after_undo = std::fs::read_to_string(env.ws.join("skm.local.toml")).unwrap();
+    assert!(
+        local_after_undo.contains("[recipes.rtk]"),
+        "undo should restore removed local-only recipe: {local_after_undo}"
+    );
+}
