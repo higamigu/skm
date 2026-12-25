@@ -1840,13 +1840,15 @@ impl Engine {
             }
         }
 
-        // Prune lockfile entries removed from manifest, keeping local-origin skills separate.
+        // Prune lockfile entries removed from manifest, keeping local-origin skills separate
+        // and preserving shared-layer entries that are only disabled in skm.local.toml.
         let before_len = lockfile.skills.len();
         lockfile.skills.retain(|s| {
-            resolved
-                .skills
-                .get(&s.id)
-                .is_some_and(|e| !e.is_local_origin || e.has_shared_origin)
+            resolved.shared_skill_ids.contains(&s.id)
+                || resolved
+                    .skills
+                    .get(&s.id)
+                    .is_some_and(|e| !e.is_local_origin || e.has_shared_origin)
         });
         if lockfile.skills.len() != before_len {
             lock_dirty = true;
@@ -2393,10 +2395,11 @@ impl Engine {
 
         let before_len = lockfile.subagents.len();
         lockfile.subagents.retain(|s| {
-            resolved
-                .subagents
-                .get(&s.id)
-                .is_some_and(|e| !e.is_local_origin || e.has_shared_origin)
+            resolved.shared_subagent_ids.contains(&s.id)
+                || resolved
+                    .subagents
+                    .get(&s.id)
+                    .is_some_and(|e| !e.is_local_origin || e.has_shared_origin)
         });
         if lockfile.subagents.len() != before_len {
             lock_dirty = true;
@@ -20138,5 +20141,150 @@ supports_symlinks = true
         assert!(!diag.fixed);
         assert!(!diag.is_fixable());
         assert!(diag.next_action().is_some());
+    }
+
+    #[test]
+    fn sync_preserves_shared_lock_entries_when_shared_or_preset_entries_are_disabled_locally() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths).unwrap();
+
+        let work = tmp.path().join("lock-preserve-work");
+        std::fs::create_dir_all(work.join("skills/shared-skill")).unwrap();
+        std::fs::create_dir_all(work.join("skills/preset-skill")).unwrap();
+        std::fs::create_dir_all(work.join("personas")).unwrap();
+        std::fs::write(
+            work.join("skills/shared-skill/SKILL.md"),
+            "---\nname: shared-skill\ndescription: Shared\n---\n# Shared\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("skills/preset-skill/SKILL.md"),
+            "---\nname: preset-skill\ndescription: Preset\n---\n# Preset\n",
+        )
+        .unwrap();
+        write_subagent_file(&work.join("personas/shared-sub.md"), "Shared Sub", "Shared");
+        write_subagent_file(&work.join("personas/preset-sub.md"), "Preset Sub", "Preset");
+
+        let bare = tmp.path().join("lock-preserve-bare.git");
+        let bare_arg = bare.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            work.join("preset.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [skills.preset-skill]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"skills/preset-skill\"\n\
+                 ref = \"main\"\n\
+                 [subagents.preset-sub]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"personas/preset-sub.md\"\n\
+                 ref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        crate::git::run_git(&["init", "-b", "main"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "init"], Some(&work), &[]).unwrap();
+        crate::git::run_git(
+            &[
+                "clone",
+                "--bare",
+                work.to_string_lossy().as_ref(),
+                bare.to_string_lossy().as_ref(),
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [presets.team]\n\
+                 source = \"{bare_arg}\"\n\
+                 path = \"preset.toml\"\n\
+                 ref = \"main\"\n\
+                 [skills.shared-skill]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"skills/shared-skill\"\n\
+                 ref = \"main\"\n\
+                 [subagents.shared-sub]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"personas/shared-sub.md\"\n\
+                 ref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let lock_before = std::fs::read_to_string(ws.join("skm.lock")).unwrap();
+        let parsed_before = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        assert!(parsed_before.find_skill("shared-skill").is_some());
+        assert!(parsed_before.find_skill("preset-skill").is_some());
+        assert!(parsed_before.find_subagent("shared-sub").is_some());
+        assert!(parsed_before.find_subagent("preset-sub").is_some());
+
+        // Disable all four locally via skm.local.toml.
+        std::fs::write(
+            ws.join("skm.local.toml"),
+            "schema_version = 1\n\
+             [skills.shared-skill]\nenabled = false\n\
+             [skills.preset-skill]\nenabled = false\n\
+             [subagents.shared-sub]\nenabled = false\n\
+             [subagents.preset-sub]\nenabled = false\n",
+        )
+        .unwrap();
+
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        assert!(!ws.join(".claude/skills/shared-skill").exists());
+        assert!(!ws.join(".claude/skills/preset-skill").exists());
+        assert!(!ws.join(".claude/agents/shared-sub.md").exists());
+        assert!(!ws.join(".claude/agents/preset-sub.md").exists());
+
+        let lock_after = std::fs::read_to_string(ws.join("skm.lock")).unwrap();
+        assert_eq!(
+            lock_after, lock_before,
+            "locally disabling shared/preset entries must not prune shared skm.lock"
+        );
+
+        // Removing shared-skill from skm.toml itself MUST still prune it from skm.lock.
+        std::fs::write(
+            ws.join("skm.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [presets.team]\n\
+                 source = \"{bare_arg}\"\n\
+                 path = \"preset.toml\"\n\
+                 ref = \"main\"\n\
+                 [subagents.shared-sub]\n\
+                 source = \"{bare_arg}\"\n\
+                 subpath = \"personas/shared-sub.md\"\n\
+                 ref = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .unwrap();
+        let parsed_pruned = Lockfile::load(&ws.join("skm.lock")).unwrap();
+        assert!(parsed_pruned.find_skill("shared-skill").is_none());
+        assert!(parsed_pruned.find_skill("preset-skill").is_some());
+        assert!(parsed_pruned.find_subagent("shared-sub").is_some());
+        assert!(parsed_pruned.find_subagent("preset-sub").is_some());
     }
 }
