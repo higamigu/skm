@@ -676,15 +676,25 @@ impl ArtifactAdapter for HookAdapter {
             };
 
             if desc.uses_per_agent_commands() {
-                let has_legacy_key = ledger
-                    .find_by_target_and_key(&target, &recipe_managed_key(hook_id))
-                    .is_some();
+                let legacy_key = recipe_managed_key(hook_id);
+                let legacy_existing =
+                    ledger
+                        .find_by_target_and_key(&target, &legacy_key)
+                        .or_else(|| {
+                            ledger.entries.iter().find(|e| {
+                                e.target_path == target
+                                    && e.strategy == DeployedStrategy::Recipe
+                                    && e.artifact_id == *hook_id
+                                    && e.managed_key.is_none()
+                            })
+                        });
+                let has_legacy_key = legacy_existing.is_some();
                 if !supported_agents.is_empty() {
                     per_agent_recipe_hooks.insert(hook_id.clone());
                 } else if has_legacy_key && !all_supported_agents.is_empty() {
                     // An agent filter excludes every supported agent: keep the legacy
                     // install until an unfiltered sync migrates it.
-                    desired_recipe_keys.insert((target.clone(), recipe_managed_key(hook_id)));
+                    desired_recipe_keys.insert((target.clone(), legacy_key.clone()));
                 }
                 // Emit one RunHookRecipe per supported active agent so each agent runs
                 // its own flags (e.g. `--opencode`, `--agent cursor`, `--codex`) and is
@@ -724,11 +734,40 @@ impl ArtifactAdapter for HookAdapter {
                     if needs_run {
                         // Re-record uninstall metadata only when the install itself is new or
                         // changed; re-keying an unchanged install must keep existing metadata
-                        // (including `None` for legacy entries) so descriptor edits cannot
-                        // bypass uninstall consent.
+                        // (including `None` for legacy entries), and migrating from a matching
+                        // single-key entry must not silently bless a new/different uninstall_cmd.
+                        let legacy_hash = recipe_content_hash_parts(
+                            &desc.id,
+                            &desc.binary,
+                            &install_cmd,
+                            ctx.scope,
+                            None,
+                        );
+                        let migrated_from_legacy = existing.is_none()
+                            && legacy_existing.is_some_and(|e| {
+                                e.content_hash == legacy_hash
+                                    && (e.agent_ids.is_empty()
+                                        || e.agent_ids.iter().any(|a| a == agent_id))
+                            });
                         let recorded_meta = match existing {
                             Some(e) if e.content_hash == content_hash => {
                                 e.managed_value_json.clone()
+                            }
+                            None if migrated_from_legacy => {
+                                let prev_cmd = legacy_existing
+                                    .and_then(|e| e.managed_value_json.as_deref())
+                                    .and_then(|raw| {
+                                        serde_json::from_str::<StoredRecipeMetadata>(raw).ok()
+                                    })
+                                    .map(|m| m.uninstall_cmd)
+                                    .filter(|c| !c.is_empty());
+                                if prev_cmd.as_deref() == Some(meta.uninstall_cmd.as_slice()) {
+                                    Some(meta_json)
+                                } else {
+                                    let mut sanitized = meta;
+                                    sanitized.uninstall_cmd.clear();
+                                    Some(serde_json::to_string(&sanitized).unwrap_or_default())
+                                }
                             }
                             _ => Some(meta_json),
                         };
