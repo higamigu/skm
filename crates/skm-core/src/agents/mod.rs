@@ -223,6 +223,10 @@ pub struct AgentDescriptor {
     pub hooks: Option<AgentHooksConfig>,
     #[serde(default)]
     pub subagents: Option<AgentSubagentsConfig>,
+    /// Built-in capability sections (`"mcp"`, `"hooks"`, `"subagents"`) deliberately omitted
+    /// in a user override so `skm doctor` does not warn about them.
+    #[serde(default)]
+    pub disabled_sections: Vec<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -549,14 +553,22 @@ pub fn find_user_overrides_missing_builtin_sections(
         let Some(builtin) = builtins.get(&desc.id) else {
             continue;
         };
+        let is_disabled = |section: &str| {
+            desc.disabled_sections.iter().any(|entry| {
+                entry
+                    .trim()
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .eq_ignore_ascii_case(section)
+            })
+        };
         let mut missing_sections = Vec::new();
-        if builtin.mcp.is_some() && desc.mcp.is_none() {
+        if builtin.mcp.is_some() && desc.mcp.is_none() && !is_disabled("mcp") {
             missing_sections.push("[mcp]");
         }
-        if builtin.hooks.is_some() && desc.hooks.is_none() {
+        if builtin.hooks.is_some() && desc.hooks.is_none() && !is_disabled("hooks") {
             missing_sections.push("[hooks]");
         }
-        if builtin.subagents.is_some() && desc.subagents.is_none() {
+        if builtin.subagents.is_some() && desc.subagents.is_none() && !is_disabled("subagents") {
             missing_sections.push("[subagents]");
         }
         if !missing_sections.is_empty() {
