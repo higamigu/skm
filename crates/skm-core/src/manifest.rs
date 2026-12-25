@@ -626,6 +626,14 @@ pub struct ResolvedManifest {
     pub hooks: BTreeMap<String, ResolvedHookEntry>,
     pub recipes: BTreeMap<String, ResolvedRecipeEntry>,
     pub presets: BTreeMap<String, PresetSpec>,
+    /// Skill IDs declared and enabled in shared layers (base `skm.toml` or shared presets),
+    /// retained even when locally disabled in `skm.local.toml` so shared `skm.lock` entries
+    /// are not pruned.
+    pub shared_skill_ids: HashSet<String>,
+    /// Subagent IDs declared and enabled in shared layers (base `skm.toml` or shared presets),
+    /// retained even when locally disabled in `skm.local.toml` so shared `skm.lock` entries
+    /// are not pruned.
+    pub shared_subagent_ids: HashSet<String>,
 }
 
 /// Applies Revision 1 precedence rules:
@@ -702,6 +710,11 @@ fn resolve_manifest_with_disabled(
     for (skill_id, spec) in &base.skills {
         apply_skill_overlay(&mut merged, skill_id, spec, false);
     }
+    let shared_skill_ids: HashSet<String> = merged
+        .iter()
+        .filter(|(_, entry)| entry.has_shared_origin && entry.spec.enabled.unwrap_or(true))
+        .map(|(id, _)| id.clone())
+        .collect();
 
     // 3. Apply skm.local.toml skills (override or add)
     let mut project = base.project.clone();
@@ -759,6 +772,11 @@ fn resolve_manifest_with_disabled(
     for (subagent_id, spec) in &base.subagents {
         apply_subagent_overlay(&mut merged_subagents, subagent_id, spec, false);
     }
+    let shared_subagent_ids: HashSet<String> = merged_subagents
+        .iter()
+        .filter(|(_, entry)| entry.has_shared_origin && entry.spec.enabled.unwrap_or(true))
+        .map(|(id, _)| id.clone())
+        .collect();
     if let Some(local_m) = local {
         for (subagent_id, spec) in &local_m.subagents {
             apply_subagent_overlay(&mut merged_subagents, subagent_id, spec, true);
@@ -854,6 +872,8 @@ fn resolve_manifest_with_disabled(
         hooks: merged_hooks,
         recipes: merged_recipes,
         presets: merged_preset_specs(base, local),
+        shared_skill_ids,
+        shared_subagent_ids,
     })
 }
 
