@@ -95,10 +95,11 @@ pub struct SyncOptions {
     /// during this sync invocation. Without recorded ledger consent, any other recipe install
     /// fails closed.
     pub approved_recipe_installs: BTreeSet<(String, String)>,
-    /// `(hook_id, recipe_id)` pairs explicitly approved to run a fallback external uninstall
-    /// command loaded from the current recipe descriptor when the ledger entry did not record
-    /// `uninstall_cmd` at install time.
-    pub approved_recipe_uninstalls: BTreeSet<(String, String)>,
+    /// `(hook_id, recipe_id, command)` triples explicitly approved to run a fallback external
+    /// uninstall command loaded from the current recipe descriptor when the ledger entry did not
+    /// record `uninstall_cmd` at install time. Binding to the exact argv guarantees the command
+    /// approved in the preview matches the command executed by sync.
+    pub approved_recipe_uninstalls: BTreeSet<(String, String, Vec<String>)>,
 }
 
 /// True when the ledger entry for this recipe uninstall already records the exact
@@ -2748,8 +2749,10 @@ impl Engine {
                     }
                     RecipeAction::Uninstall => {
                         if opts.approved_recipe_uninstalls.iter().any(
-                            |(approved_hook, approved_recipe)| {
-                                approved_hook == hook_id && approved_recipe == recipe_id
+                            |(approved_hook, approved_recipe, approved_cmd)| {
+                                approved_hook == hook_id
+                                    && approved_recipe == recipe_id
+                                    && approved_cmd == command
                             },
                         ) {
                             continue;
@@ -5185,7 +5188,7 @@ impl Engine {
         workspace_root: Option<&Path>,
         hook_id: &str,
     ) -> Result<Option<RecipeActionPreview>> {
-        use crate::adapters::hooks::{StoredRecipeMetadata, resolve_recipe_for_hook};
+        use crate::adapters::hooks::{resolve_ledger_recipe_uninstall, resolve_recipe_for_hook};
 
         let (resolved, _, _) = self.load_and_resolve_manifest(scope, workspace_root, false)?;
         let recipe_section_entry = resolved.recipes.get(hook_id);
@@ -5232,51 +5235,18 @@ impl Engine {
             .unwrap_or_else(|| recipe_id.clone());
 
         for entry in &deployed_entries {
-            let meta: Option<StoredRecipeMetadata> = entry
-                .managed_value_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok());
-            if let Some(m) = &meta {
-                recipe_id = m.recipe_id.clone();
-                binary = m.binary.clone();
-            }
-            let desc_match = resolved_desc.as_ref().or_else(|| {
-                probed_recipes
-                    .iter()
-                    .find(|r| r.descriptor.id == recipe_id)
-                    .map(|r| &r.descriptor)
-            });
-            if let Some(d) = desc_match {
+            let (entry_recipe_id, entry_binary, cmd, touches) =
+                resolve_ledger_recipe_uninstall(entry, scope, &probed_recipes);
+            recipe_id = entry_recipe_id;
+            binary = entry_binary;
+            if let Some(d) = probed_recipes
+                .iter()
+                .find(|r| r.descriptor.id == recipe_id)
+                .map(|r| &r.descriptor)
+                .or(resolved_desc.as_ref())
+            {
                 display_name = d.display_name().to_string();
             }
-            let cmd = meta
-                .as_ref()
-                .map(|m| m.uninstall_cmd.clone())
-                .filter(|c| !c.is_empty())
-                .or_else(|| {
-                    desc_match.map(|d| {
-                        if entry.agent_ids.len() == 1 {
-                            d.uninstall_command_for_agent(scope, &entry.agent_ids[0])
-                        } else {
-                            d.uninstall_command_for(scope)
-                        }
-                    })
-                })
-                .unwrap_or_default();
-            let touches = meta
-                .as_ref()
-                .map(|m| m.touches.clone())
-                .filter(|t| !t.is_empty())
-                .or_else(|| {
-                    desc_match.map(|d| {
-                        if entry.agent_ids.len() == 1 {
-                            d.touches_for_agent(scope, &entry.agent_ids[0])
-                        } else {
-                            d.touches_for(scope)
-                        }
-                    })
-                })
-                .unwrap_or_default();
             for t in &touches {
                 all_touches.insert(t.clone());
             }
@@ -15917,7 +15887,34 @@ agents = ["claude"]
             "mutable descriptor fallback uninstall command must not execute without consent"
         );
 
-        // 3. Explicit uninstall approval allows running the reviewed fallback uninstall command.
+        // 3. Approval bound to a different argv must still fail closed (e.g., if descriptor changed
+        //    after preview).
+        let wrong_cmd_err = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_uninstalls: BTreeSet::from([(
+                        "legacy-tool".to_string(),
+                        "legacy-tool".to_string(),
+                        vec![tool.to_string(), "uninstall".to_string()],
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .expect_err("approval for a different argv must not allow the mutated command");
+        assert!(
+            wrong_cmd_err.to_string().contains("confirmation required"),
+            "{wrong_cmd_err}"
+        );
+        assert!(!tampered_marker.exists());
+
+        // 4. Explicit approval matching the exact argv allows running the reviewed fallback command.
+        let expected_cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("touch '{tampered_arg}'"),
+        ];
         let report = engine
             .sync(
                 LedgerScope::Project,
@@ -15926,6 +15923,7 @@ agents = ["claude"]
                     approved_recipe_uninstalls: BTreeSet::from([(
                         "legacy-tool".to_string(),
                         "legacy-tool".to_string(),
+                        expected_cmd,
                     )]),
                     ..Default::default()
                 },
@@ -21522,6 +21520,26 @@ supports_symlinks = true
             unchanged_notice.summary.contains("unchanged script"),
             "unchanged oversized script should say 'unchanged script': {}",
             unchanged_notice.summary
+        );
+
+        // v3 appends 35 risky lines to the oversized script; verify omitted finding count tracks
+        // findings dropped by the per-severity cap inside scan_skill_text_with_dropped.
+        for i in 0..35 {
+            big_script.push_str(&format!("sudo rm -rf /tmp/demo-{i}\n"));
+        }
+        std::fs::write(work.join("skills/big/scripts/modified_big.py"), &big_script).unwrap();
+        crate::git::run_git(&["add", "."], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["commit", "-m", "v3"], Some(&work), &[]).unwrap();
+        crate::git::run_git(&["push", bare_arg.as_str(), "main"], Some(&work), &[]).unwrap();
+
+        let diffs_v3 = engine
+            .preview_updates(LedgerScope::Project, Some(&ws), Some("big"))
+            .unwrap();
+        assert_eq!(diffs_v3.len(), 1);
+        assert!(
+            diffs_v3[0].risks_truncated >= 15,
+            "expected omitted findings from 35 added sudo lines to propagate into risks_truncated, got {}",
+            diffs_v3[0].risks_truncated
         );
     }
 

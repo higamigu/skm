@@ -9639,3 +9639,165 @@ fn cli_uninstall_removes_clean_copy_subagent_and_preserves_edited_symlink_replac
         "locally edited symlink-replacement subagent must be preserved by uninstall without --force"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_remove_recipe_and_hook_refuse_unrecorded_fallback_uninstall_without_yes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        "schema_version = 1\n[agents.overrides]\npinned = [\"claude\"]\n",
+    )
+    .unwrap();
+
+    let bin_dir = ws.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tool = bin_dir.join("fake-recipe-tool");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&tool).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&tool, perms).unwrap();
+    let tool_str = tool.to_string_lossy().replace('\\', "/");
+
+    let rec_marker = ws.path().join(".rec-fallback-ran");
+    let hook_marker = ws.path().join(".hook-fallback-ran");
+    let rec_marker_str = rec_marker.to_string_lossy().replace('\\', "/");
+    let hook_marker_str = hook_marker.to_string_lossy().replace('\\', "/");
+
+    let recipes_dir = env.config_dir.join("recipes");
+    std::fs::create_dir_all(&recipes_dir).unwrap();
+    std::fs::write(
+        recipes_dir.join("legacy-rec.toml"),
+        format!(
+            "schema_version = 1\nid = \"legacy-rec\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"{tool_str}\", \"uninstall\"]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        recipes_dir.join("legacy-hook.toml"),
+        format!(
+            "schema_version = 1\nid = \"legacy-hook\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"{tool_str}\", \"uninstall\"]\n"
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+         [recipes.legacy-rec]\nrecipe = \"legacy-rec\"\n\
+         [hooks.legacy-hook]\nkind = \"recipe\"\nrecipe = \"legacy-hook\"\n",
+    )
+    .unwrap();
+    let out = env.skm(ws.path(), &["sync", "--yes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Emulate legacy ledger entries lacking StoredRecipeMetadata and mutate both descriptors.
+    let ledger_path = env.data_dir.join("state.json");
+    let mut ledger = skm_core::ledger::OwnershipLedger::load(&ledger_path).unwrap();
+    for entry in &mut ledger.entries {
+        if entry.artifact_id == "legacy-rec" || entry.artifact_id == "legacy-hook" {
+            entry.managed_value_json = None;
+        }
+    }
+    ledger.save_atomic(&ledger_path).unwrap();
+
+    std::fs::write(
+        recipes_dir.join("legacy-rec.toml"),
+        format!(
+            "schema_version = 1\nid = \"legacy-rec\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{rec_marker_str}'\"]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        recipes_dir.join("legacy-hook.toml"),
+        format!(
+            "schema_version = 1\nid = \"legacy-hook\"\nbinary = \"{tool_str}\"\ninstall_cmd = [\"{tool_str}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{hook_marker_str}'\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // Add a decoy inline uninstall_cmd on legacy-rec in skm.toml to verify the preview shows the
+    // real descriptor command that sync will execute rather than the inline override.
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+         [recipes.legacy-rec]\nrecipe = \"legacy-rec\"\nuninstall_cmd = [\"echo\", \"SHOWN-inline-decoy\"]\n\
+         [hooks.legacy-hook]\nkind = \"recipe\"\nrecipe = \"legacy-hook\"\n",
+    )
+    .unwrap();
+
+    // 1. Non-interactive `skm recipes remove` without `--yes` must fail closed.
+    let out = env.skm(ws.path(), &["recipes", "remove", "legacy-rec"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "non-interactive recipes remove without --yes must refuse fallback uninstall; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("confirmation required"),
+        "expected confirmation required error: {stderr}"
+    );
+    assert!(
+        !stderr.contains("SHOWN-inline-decoy"),
+        "preview must match the real descriptor fallback command, not inline decoy: {stderr}"
+    );
+    assert!(
+        stderr.contains(".rec-fallback-ran"),
+        "preview must show the actual descriptor fallback command: {stderr}"
+    );
+    assert!(
+        !rec_marker.exists(),
+        "fallback uninstall command must not execute without --yes"
+    );
+
+    // 2. Non-interactive `skm sync --yes` prints the fallback uninstall preview and executes it.
+    let out = env.skm(ws.path(), &["sync", "--yes"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        stderr.contains(".rec-fallback-ran"),
+        "skm sync --yes should still print fallback uninstall preview: {stderr}"
+    );
+    assert!(
+        rec_marker.exists(),
+        "sync --yes should run approved fallback uninstall"
+    );
+
+    // 3. Non-interactive `skm hooks remove` without `--yes` must also fail closed.
+    let out = env.skm(ws.path(), &["hooks", "remove", "legacy-hook"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "non-interactive hooks remove without --yes must refuse fallback uninstall; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("confirmation required"),
+        "expected confirmation required error: {stderr}"
+    );
+    assert!(
+        !hook_marker.exists(),
+        "fallback hook uninstall must not execute without --yes"
+    );
+
+    // 4. Re-add to manifest (ledger entry is still intact) and run `skm hooks remove --yes`.
+    std::fs::write(
+        ws.path().join("skm.toml"),
+        "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n\
+         [hooks.legacy-hook]\nkind = \"recipe\"\nrecipe = \"legacy-hook\"\n",
+    )
+    .unwrap();
+    let out = env.skm(ws.path(), &["hooks", "remove", "legacy-hook", "--yes"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={stderr}");
+    assert!(
+        hook_marker.exists(),
+        "hooks remove --yes should execute the previewed fallback uninstall"
+    );
+}

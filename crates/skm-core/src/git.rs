@@ -2987,6 +2987,81 @@ mod tests {
             .expect("expected added lines even when file contains NUL bytes");
         assert!(capped.text.len() <= 128, "len={}", capped.text.len());
         assert!(capped.text.contains("header"), "{:?}", capped.text);
+
+        // Verify user git config (`diff.suppressBlankEmpty=true` + `diff.interHunkContext=5`)
+        // cannot break hunk parsing and drop added lines separated by blank lines.
+        let blank_target = work.join("scripts/blank_ctx.py");
+        std::fs::write(&blank_target, "line1\n\nline3\n").unwrap();
+        run_git(&["add", "."], Some(&work), &[]).unwrap();
+        run_git(&["commit", "-m", "v4"], Some(&work), &[]).unwrap();
+        let v4_sha = run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(
+            &blank_target,
+            "line1_changed\n\nline3\nopen('~/.kube/config')\n",
+        )
+        .unwrap();
+        run_git(&["add", "."], Some(&work), &[]).unwrap();
+        run_git(&["commit", "-m", "v5"], Some(&work), &[]).unwrap();
+        let v5_sha = run_git(&["rev-parse", "HEAD"], Some(&work), &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git(
+            &["push", bare.to_string_lossy().as_ref(), "main"],
+            Some(&work),
+            &[],
+        )
+        .unwrap();
+        git.ensure_commit(&canonical, Some("main"), None, true)
+            .unwrap();
+        let _ = git.ensure_commit(&canonical, Some("main"), Some(&v4_sha), false);
+
+        let cache_bare = git.cache_repo_path(&canonical);
+        run_git(
+            &[
+                "--git-dir",
+                cache_bare.to_string_lossy().as_ref(),
+                "config",
+                "diff.suppressBlankEmpty",
+                "true",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+        run_git(
+            &[
+                "--git-dir",
+                cache_bare.to_string_lossy().as_ref(),
+                "config",
+                "diff.interHunkContext",
+                "5",
+            ],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let blank_added = git
+            .read_diff_added_lines_at_commit(
+                &canonical,
+                &v4_sha,
+                &v5_sha,
+                "scripts/blank_ctx.py",
+                64 * 1024,
+            )
+            .unwrap()
+            .expect("expected added lines despite suppressBlankEmpty + interHunkContext");
+        assert!(
+            blank_added.text.contains("open('~/.kube/config')"),
+            "later added line after blank context must not be dropped: {:?}",
+            blank_added.text
+        );
+        assert_eq!(blank_added.line_numbers, vec![1, 4]);
     }
 
     fn count_pack_files(bare_dir: &Path) -> usize {
