@@ -231,13 +231,20 @@ fn cleanup_stale_old_binary(current: &Path) {
 #[cfg(not(windows))]
 fn cleanup_stale_old_binary(_current: &Path) {}
 
+const STALE_STAGING_DIR_MAX_AGE: Duration = Duration::from_secs(3600);
+
 fn cleanup_stale_staging_dirs(current: &Path) {
+    cleanup_stale_staging_dirs_with_max_age(current, STALE_STAGING_DIR_MAX_AGE);
+}
+
+fn cleanup_stale_staging_dirs_with_max_age(current: &Path, max_age: Duration) {
     let Some(install_dir) = current.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(install_dir) else {
         return;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -246,7 +253,17 @@ fn cleanup_stale_staging_dirs(current: &Path) {
         if !name_str.starts_with(".skm-self-update-") {
             continue;
         }
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let is_stale = max_age.is_zero()
+            || entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= max_age);
+        if is_stale {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -1004,7 +1021,15 @@ mod tests {
         let keep_file = install_dir.path().join(".skm-self-update-file");
         std::fs::write(&keep_file, b"not-a-dir").unwrap();
 
+        // Fresh staging dir (e.g. a concurrent `skm self-update`) must not be removed yet.
         cleanup_stale_staging_dirs(&exe);
+        assert!(
+            stale.is_dir(),
+            "fresh staging dir must be kept to avoid disrupting a concurrent self-update"
+        );
+
+        // Once older than the staleness threshold, cleanup removes only stale staging dirs.
+        cleanup_stale_staging_dirs_with_max_age(&exe, Duration::ZERO);
 
         assert!(!stale.exists(), "stale staging dir should be removed");
         assert!(keep_dir.is_dir(), "unrelated dir should stay");

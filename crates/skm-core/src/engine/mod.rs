@@ -4312,6 +4312,7 @@ impl Engine {
             let mut skill_md_diff_truncated = false;
             let mut local_diff_error: Option<String> = None;
             let mut extra_findings: Vec<RiskFinding> = Vec::new();
+            let mut extra_dropped_findings = 0usize;
             let mut supporting_files = Vec::new();
             let mut scanned_scripts: Vec<(String, String)> = Vec::new();
             let mut skill_md_new_raw = None;
@@ -4588,9 +4589,12 @@ impl Engine {
                                 MAX_SCRIPT_BYTES as usize,
                             )
                         {
-                            for mut finding in
-                                crate::security::scan_skill_text(&rel, &diff_added.text)
-                            {
+                            let (findings, dropped) = crate::security::scan_skill_text_with_dropped(
+                                &rel,
+                                &diff_added.text,
+                            );
+                            extra_dropped_findings += dropped;
+                            for mut finding in findings {
                                 finding.line = finding.line.and_then(|n| {
                                     diff_added.line_numbers.get(n.saturating_sub(1)).copied()
                                 });
@@ -4670,12 +4674,13 @@ impl Engine {
                 file_changes.truncate(MAX_FILE_CHANGES);
             }
 
-            let (risks, risks_truncated) = scan_skill_contents_with_extra(
+            let (risks, base_risks_truncated) = scan_skill_contents_with_extra(
                 skill_md_new_raw.as_deref(),
                 &supporting_files,
                 &scanned_scripts,
                 extra_findings,
             );
+            let risks_truncated = base_risks_truncated + extra_dropped_findings;
 
             let recovery_note = match current.as_deref() {
                 Some(old) => {

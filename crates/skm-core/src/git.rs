@@ -1420,7 +1420,13 @@ impl GitClient {
         let auth_env = self.github_auth_env(&bare_dir, canonical_url);
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .args(["-c", "core.quotePath=false", "--literal-pathspecs"])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.suppressBlankEmpty=false",
+                "--literal-pathspecs",
+            ])
             .arg("--git-dir")
             .arg(&bare_dir)
             .args([
@@ -1429,6 +1435,7 @@ impl GitClient {
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--inter-hunk-context=0",
                 "-U0",
                 old_commit,
                 new_commit,
