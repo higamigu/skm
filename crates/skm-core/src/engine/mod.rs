@@ -47,10 +47,10 @@ use crate::manifest::{
     LockedSkill, LockedSourceKind, LockedSubagent, Lockfile, Manifest, McpServerSpec, McpTransport,
     PresetManifest, PresetSpec, RecipeSpec, ResolvedHookEntry, ResolvedManifest, SkillSpec,
     SubagentSpec, init_manifest_file_with_link_mode, merged_preset_specs,
-    remove_hook_from_manifest, remove_mcp_from_manifest, remove_recipe_from_manifest, remove_subagent_from_manifest,
-    resolve_manifest, resolve_manifest_including_disabled, upsert_hook_in_manifest,
-    upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook, upsert_skill_in_manifest,
-    upsert_subagents_in_manifest,
+    remove_hook_from_manifest, remove_mcp_from_manifest, remove_recipe_from_manifest,
+    remove_subagent_from_manifest, resolve_manifest, resolve_manifest_including_disabled,
+    upsert_hook_in_manifest, upsert_mcp_in_manifest, upsert_recipe_migrating_legacy_hook,
+    upsert_skill_in_manifest, upsert_subagents_in_manifest,
 };
 use crate::recipes::{
     ResolvedRecipe, check_recipe_health_for_agents, probe_recipes, run_recipe_command,
@@ -406,7 +406,9 @@ impl Diagnostic {
             "subagent_orphan_ledger" => "Subagent ledger entry has no manifest entry",
             "subagent_shadowed" => "Unmanaged subagent file shadows a managed ID",
             "subagent_reserved_builtin_name" => "Subagent ID shadows an Antigravity built-in",
-            "agent_override_missing_section" => "User agent override is missing built-in section(s)",
+            "agent_override_missing_section" => {
+                "User agent override is missing built-in section(s)"
+            }
             _ => &self.code,
         }
     }
@@ -2630,7 +2632,8 @@ impl Engine {
                     env_file_entries.insert(rel);
                 }
             }
-            let entries = compute_desired_exclude_entries(ws, &ledger, &ops, &env_file_entries);
+            let entries =
+                compute_desired_exclude_entries(ws, git_mode, &ledger, &ops, &env_file_entries);
             let workspace_key = workspace_fence_key(ws);
             if fenced_exclude_needs_update(&exclude_file, &workspace_key, &entries)? {
                 ops.push(SyncOp::UpdateGitExclude {
@@ -5590,8 +5593,8 @@ impl Engine {
                                         && s.artifact_id == sid
                                         && s.content_hash == d.content_hash
                                 });
-                        let managed_projection_of_shared_source =
-                            target_is_priv && dup_entry.is_some_and(|d| {
+                        let managed_projection_of_shared_source = target_is_priv
+                            && dup_entry.is_some_and(|d| {
                                 if link_points_to(&dup, &shared_entry) {
                                     return true;
                                 }
@@ -9627,7 +9630,13 @@ impl Engine {
                         }
                     }
                 }
-                let entries = compute_desired_exclude_entries(ws, &ledger, &[], &env_file_entries);
+                let entries = compute_desired_exclude_entries(
+                    ws,
+                    manifest.project.git_mode,
+                    &ledger,
+                    &[],
+                    &env_file_entries,
+                );
                 let _ =
                     write_fenced_exclude_block(&exclude_file, &workspace_fence_key(ws), &entries);
             }
@@ -9824,8 +9833,13 @@ impl Engine {
                             }
                         }
                     }
-                    let entries =
-                        compute_desired_exclude_entries(ws, &ledger, &[], &env_file_entries);
+                    let entries = compute_desired_exclude_entries(
+                        ws,
+                        manifest.project.git_mode,
+                        &ledger,
+                        &[],
+                        &env_file_entries,
+                    );
                     let _ = write_fenced_exclude_block(
                         &exclude_file,
                         &workspace_fence_key(ws),
@@ -10665,6 +10679,7 @@ fn is_shared_root_tracked_in_git(workspace_root: &Path) -> bool {
 
 fn compute_desired_exclude_entries(
     workspace_root: &Path,
+    git_mode: GitMode,
     ledger: &OwnershipLedger,
     ops: &[SyncOp],
     extra_entries: &BTreeSet<String>,
@@ -10689,7 +10704,7 @@ fn compute_desired_exclude_entries(
         }
     }
 
-    let mut entries: Vec<String> = targets
+    let mut raw_entries: Vec<String> = targets
         .into_iter()
         .filter_map(|p| {
             p.strip_prefix(workspace_root)
@@ -10697,17 +10712,52 @@ fn compute_desired_exclude_entries(
                 .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         })
         .collect();
-    entries.extend(extra_entries.iter().cloned());
+    raw_entries.extend(extra_entries.iter().cloned());
 
-    if !entries.is_empty() || workspace_root.join("skm.local.toml").exists() {
-        entries.push("skm.local.toml".to_string());
-        entries.push("skm.local.lock".to_string());
+    if !raw_entries.is_empty() || workspace_root.join("skm.local.toml").exists() {
+        raw_entries.push("skm.local.toml".to_string());
+        raw_entries.push("skm.local.lock".to_string());
     }
     if workspace_root.join("skm.local.lock").exists()
-        && !entries.iter().any(|e| e == "skm.local.lock")
+        && !raw_entries.iter().any(|e| e == "skm.local.lock")
     {
-        entries.push("skm.local.lock".to_string());
+        raw_entries.push("skm.local.lock".to_string());
     }
+
+    // `.git/info/exclude` patterns are always resolved relative to the Git repository root,
+    // while `workspace_root/.gitignore` patterns are resolved relative to `workspace_root`.
+    // Anchor every pattern with a leading `/` so patterns only match this workspace.
+    let repo_prefix: Option<String> = if git_mode == GitMode::LocalExclude {
+        crate::git::resolve_git_worktree_root(workspace_root).and_then(|repo_root| {
+            let ws_canon = workspace_root
+                .canonicalize()
+                .unwrap_or_else(|_| normalize_lexical_path(workspace_root));
+            let repo_canon = repo_root
+                .canonicalize()
+                .unwrap_or_else(|_| normalize_lexical_path(&repo_root));
+            ws_canon
+                .strip_prefix(&repo_canon)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|rel| !rel.is_empty() && rel != ".")
+        })
+    } else {
+        None
+    };
+
+    let mut entries: Vec<String> = raw_entries
+        .into_iter()
+        .filter_map(|entry| {
+            let trimmed = entry.trim_start_matches("./").trim_start_matches('/');
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(match &repo_prefix {
+                Some(prefix) => format!("/{prefix}/{trimmed}"),
+                None => format!("/{trimmed}"),
+            })
+        })
+        .collect();
     entries.sort();
     entries.dedup();
     entries
@@ -20286,5 +20336,132 @@ supports_symlinks = true
         assert!(parsed_pruned.find_skill("preset-skill").is_some());
         assert!(parsed_pruned.find_subagent("shared-sub").is_some());
         assert!(parsed_pruned.find_subagent("preset-sub").is_some());
+    }
+
+    #[test]
+    fn git_exclude_and_gitignore_entries_match_deployed_targets_in_repo_subfolder() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _) = setup_subagent_env(tmp.path(), &["claude"], false);
+        let engine = Engine::open(paths).unwrap();
+
+        let repo = tmp.path().join("monorepo");
+        let pkg = repo.join("pkg");
+        std::fs::create_dir_all(pkg.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(pkg.join("personas")).unwrap();
+        std::fs::write(
+            pkg.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo\n---\n# Demo\n",
+        )
+        .unwrap();
+        write_subagent_file(&pkg.join("personas/reviewer.md"), "Reviewer", "Reviews");
+        std::fs::write(pkg.join(".env.local"), "API_KEY=secret\n").unwrap();
+        std::fs::write(pkg.join("skm.local.toml"), "schema_version = 1\n").unwrap();
+        std::fs::write(repo.join("skm.local.toml"), "schema_version = 1\n").unwrap();
+
+        crate::git::run_git(&["init", "-b", "main"], Some(&repo), &[]).unwrap();
+        crate::git::run_git(
+            &["config", "user.email", "test@example.com"],
+            Some(&repo),
+            &[],
+        )
+        .unwrap();
+        crate::git::run_git(&["config", "user.name", "Test"], Some(&repo), &[]).unwrap();
+
+        let is_git_ignored = |rel: &str| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["check-ignore", "-q", "--", rel])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+
+        // Case A: git_mode = "local_exclude" in repo subfolder `pkg/`
+        std::fs::write(
+            pkg.join("skm.toml"),
+            "schema_version = 1\n\
+             [project]\ngit_mode = \"local_exclude\"\n\
+             [skills.demo]\npath = \"./skills/demo\"\n\
+             [subagents.reviewer]\npath = \"./personas/reviewer.md\"\n\
+             [mcp.demo-mcp]\ntransport = \"stdio\"\ncommand = \"echo\"\nenv_file = \".env.local\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&pkg), &SyncOptions::default())
+            .unwrap();
+
+        let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        for expected in [
+            "/pkg/.claude/skills/demo",
+            "/pkg/.claude/agents/reviewer.md",
+            "/pkg/.env.local",
+            "/pkg/skm.local.toml",
+            "/pkg/skm.local.lock",
+        ] {
+            assert!(
+                exclude.lines().any(|l| l == expected),
+                "expected exact exclude entry '{expected}', got:\n{exclude}"
+            );
+        }
+        assert!(
+            is_git_ignored("pkg/.claude/skills/demo"),
+            "deployed skill in subfolder must be git-ignored:\n{exclude}"
+        );
+        assert!(
+            is_git_ignored("pkg/.claude/agents/reviewer.md"),
+            "deployed subagent in subfolder must be git-ignored:\n{exclude}"
+        );
+        assert!(
+            is_git_ignored("pkg/.env.local"),
+            "env_file in subfolder must be git-ignored:\n{exclude}"
+        );
+        assert!(
+            is_git_ignored("pkg/skm.local.toml"),
+            "skm.local.toml in subfolder must be git-ignored:\n{exclude}"
+        );
+        assert!(
+            !is_git_ignored("skm.local.toml"),
+            "root skm.local.toml outside pkg/ must not be ignored by pkg/'s exclude block:\n{exclude}"
+        );
+
+        // Case B: git_mode = "gitignore" in repo subfolder `pkg/`
+        std::fs::write(repo.join(".git/info/exclude"), "").unwrap();
+        std::fs::create_dir_all(pkg.join("nested")).unwrap();
+        std::fs::write(pkg.join("nested/skm.local.toml"), "schema_version = 1\n").unwrap();
+        std::fs::write(
+            pkg.join("skm.toml"),
+            "schema_version = 1\n\
+             [project]\ngit_mode = \"gitignore\"\n\
+             [skills.demo]\npath = \"./skills/demo\"\n\
+             [subagents.reviewer]\npath = \"./personas/reviewer.md\"\n\
+             [mcp.demo-mcp]\ntransport = \"stdio\"\ncommand = \"echo\"\nenv_file = \".env.local\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(LedgerScope::Project, Some(&pkg), &SyncOptions::default())
+            .unwrap();
+
+        let gitignore = std::fs::read_to_string(pkg.join(".gitignore")).unwrap();
+        for expected in [
+            "/.claude/skills/demo",
+            "/.claude/agents/reviewer.md",
+            "/.env.local",
+            "/skm.local.toml",
+            "/skm.local.lock",
+        ] {
+            assert!(
+                gitignore.lines().any(|l| l == expected),
+                "expected exact gitignore entry '{expected}', got:\n{gitignore}"
+            );
+        }
+        assert!(is_git_ignored("pkg/.claude/skills/demo"));
+        assert!(is_git_ignored("pkg/.claude/agents/reviewer.md"));
+        assert!(is_git_ignored("pkg/.env.local"));
+        assert!(is_git_ignored("pkg/skm.local.toml"));
+        assert!(
+            !is_git_ignored("pkg/nested/skm.local.toml"),
+            "nested/skm.local.toml must not be ignored by anchored /skm.local.toml:\n{gitignore}"
+        );
     }
 }
