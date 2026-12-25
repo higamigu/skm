@@ -722,6 +722,16 @@ impl ArtifactAdapter for HookAdapter {
                         e.artifact_kind != artifact_kind && e.content_hash == content_hash
                     });
                     if needs_run {
+                        // Re-record uninstall metadata only when the install itself is new or
+                        // changed; re-keying an unchanged install must keep existing metadata
+                        // (including `None` for legacy entries) so descriptor edits cannot
+                        // bypass uninstall consent.
+                        let recorded_meta = match existing {
+                            Some(e) if e.content_hash == content_hash => {
+                                e.managed_value_json.clone()
+                            }
+                            _ => Some(meta_json),
+                        };
                         ops.push(SyncOp::RunHookRecipe {
                             artifact_kind,
                             hook_id: hook_id.clone(),
@@ -733,7 +743,7 @@ impl ArtifactAdapter for HookAdapter {
                             agent_ids: vec![agent_id.clone()],
                             content_hash,
                             managed_key: Some(mkey),
-                            uninstall_metadata_json: Some(meta_json),
+                            uninstall_metadata_json: recorded_meta,
                             hook_status_message: desc
                                 .agents
                                 .get(agent_id)
@@ -798,6 +808,13 @@ impl ArtifactAdapter for HookAdapter {
                         && agents_match
                 });
                 if needs_run {
+                    // Re-record uninstall metadata only when the install itself is new or
+                    // changed; section moves or agent-set updates for an unchanged install must
+                    // preserve existing metadata (including `None` for legacy entries).
+                    let recorded_meta = match existing {
+                        Some(e) if e.content_hash == content_hash => e.managed_value_json.clone(),
+                        _ => Some(meta_json),
+                    };
                     ops.push(SyncOp::RunHookRecipe {
                         artifact_kind,
                         hook_id: hook_id.clone(),
@@ -809,7 +826,7 @@ impl ArtifactAdapter for HookAdapter {
                         agent_ids: all_supported_agents,
                         content_hash,
                         managed_key: Some(mkey),
-                        uninstall_metadata_json: Some(meta_json),
+                        uninstall_metadata_json: recorded_meta,
                         hook_status_message: None,
                         hook_command_prefix: None,
                         touches,

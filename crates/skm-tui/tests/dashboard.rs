@@ -5407,6 +5407,45 @@ async fn local_only_preset_remove_disables_in_local_manifest_not_base() {
     );
 }
 
+#[tokio::test]
+async fn remove_aborts_with_error_when_local_manifest_is_unreadable() {
+    let env = TuiEnv::all_ignored_except(&["claude"]);
+    env.write_skill(
+        "skills/demo",
+        "demo",
+        "Shared demo skill",
+        "# Shared Demo\n",
+    );
+    let base_toml = "schema_version = 1\n[skills.demo]\npath = \"./skills/demo\"\n";
+    env.write_manifest(base_toml);
+
+    let mut app = env.new_app();
+    app.instant_apply = false;
+    let mut worker = Worker::spawn(env.paths.clone());
+    pump(&mut app, &mut worker).await;
+
+    // Corrupt skm.local.toml after initial load; pressing `d` must report the parse error and
+    // leave skm.toml untouched rather than silently falling back to editing skm.toml.
+    std::fs::write(env.ws.join("skm.local.toml"), "[skills.broken\n").unwrap();
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('d'));
+    pump(&mut app, &mut worker).await;
+
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("skm.toml")).unwrap(),
+        base_toml,
+        "unreadable skm.local.toml must abort remove without modifying skm.toml"
+    );
+    let toast = app.toast.as_ref().expect("expected error toast");
+    assert!(toast.is_error, "{toast:?}");
+    assert!(
+        toast.message.contains("skm.local.toml"),
+        "toast should name skm.local.toml: {}",
+        toast.message
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn tui_legacy_recipe_uninstall_binds_approval_to_previewed_command() {
