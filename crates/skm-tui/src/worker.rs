@@ -260,7 +260,7 @@ pub enum Command {
         workspace_root: Option<PathBuf>,
         resolutions: BTreeMap<ConflictKey, ConflictResolution>,
         approved_recipe_installs: BTreeSet<(String, String)>,
-        approved_recipe_uninstalls: BTreeSet<(String, String)>,
+        approved_recipe_uninstalls: BTreeSet<(String, String, Vec<String>)>,
     },
     CheckUpdates {
         request_id: u64,
@@ -648,7 +648,9 @@ where
 }
 
 fn sync_error_hint(message: String, manifest_saved: bool) -> String {
-    if !message.contains("unconfirmed recipe install") {
+    if !message.contains("unconfirmed recipe install")
+        && !message.contains("unconfirmed recipe uninstall")
+    {
         return message;
     }
     if manifest_saved {
@@ -656,7 +658,7 @@ fn sync_error_hint(message: String, manifest_saved: bool) -> String {
             "{message}. The manifest change was saved, but sync was not run; run `skm sync --yes` when ready."
         )
     } else {
-        format!("{message}. Run `skm sync --yes` after reviewing pending recipe installs.")
+        format!("{message}. Run `skm sync --yes` after reviewing pending recipe actions.")
     }
 }
 

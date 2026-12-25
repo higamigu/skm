@@ -4104,7 +4104,7 @@ async fn run_sync_command(
                         return Ok(0);
                     };
                     let ws = ws.as_deref();
-                    let mut confirmed_uninstall = None;
+                    let mut confirmed_uninstalls = Vec::new();
                     if !no_sync
                         && let Some(preview) = engine.preview_hook_recipe_removal(scope, ws, &id)?
                     {
@@ -4112,7 +4112,17 @@ async fn run_sync_command(
                             println!("Cancelled removing hook recipe '{id}'.");
                             return Ok(0);
                         }
-                        confirmed_uninstall = Some((id.clone(), preview.recipe_id));
+                        if yes || (interactive && !preview.steps.is_empty()) {
+                            for step in &preview.steps {
+                                if !step.command.is_empty() {
+                                    confirmed_uninstalls.push((
+                                        id.clone(),
+                                        preview.recipe_id.clone(),
+                                        step.command.clone(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     if let Err(err) = engine.remove_hook(scope, ws, &id, local) {
                         return Err(enrich_global_scope_miss(
@@ -4136,9 +4146,9 @@ async fn run_sync_command(
                     );
                     if !no_sync {
                         let mut sync_opts = SyncOptions::default();
-                        if let Some(pair) = confirmed_uninstall {
-                            sync_opts.approved_recipe_uninstalls.insert(pair);
-                        }
+                        sync_opts
+                            .approved_recipe_uninstalls
+                            .extend(confirmed_uninstalls);
                         if !confirm_new_recipe_installs(
                             &engine,
                             scope,
@@ -4349,7 +4359,7 @@ async fn run_sync_command(
                         return Ok(0);
                     };
                     let ws = ws.as_deref();
-                    let mut confirmed_uninstall = None;
+                    let mut confirmed_uninstalls = Vec::new();
                     if !no_sync
                         && let Some(preview) = engine.preview_recipe_removal(scope, ws, &id)?
                     {
@@ -4357,7 +4367,17 @@ async fn run_sync_command(
                             println!("Cancelled removing recipe '{id}'.");
                             return Ok(0);
                         }
-                        confirmed_uninstall = Some((id.clone(), preview.recipe_id));
+                        if yes || (interactive && !preview.steps.is_empty()) {
+                            for step in &preview.steps {
+                                if !step.command.is_empty() {
+                                    confirmed_uninstalls.push((
+                                        id.clone(),
+                                        preview.recipe_id.clone(),
+                                        step.command.clone(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     if let Err(err) = engine.remove_recipe(scope, ws, &id, local) {
                         return Err(enrich_global_scope_miss(
@@ -4381,9 +4401,9 @@ async fn run_sync_command(
                     );
                     if !no_sync {
                         let mut sync_opts = SyncOptions::default();
-                        if let Some(pair) = confirmed_uninstall {
-                            sync_opts.approved_recipe_uninstalls.insert(pair);
-                        }
+                        sync_opts
+                            .approved_recipe_uninstalls
+                            .extend(confirmed_uninstalls);
                         if !confirm_new_recipe_installs(
                             &engine,
                             scope,
@@ -6721,13 +6741,13 @@ fn confirm_new_recipe_installs(
                 previews.push(preview);
             }
             RecipeAction::Uninstall => {
-                if opts
-                    .approved_recipe_uninstalls
-                    .iter()
-                    .any(|(approved_hook, approved_recipe)| {
-                        approved_hook == hook_id && approved_recipe == recipe_id
-                    })
-                {
+                if opts.approved_recipe_uninstalls.iter().any(
+                    |(approved_hook, approved_recipe, approved_cmd)| {
+                        approved_hook == hook_id
+                            && approved_recipe == recipe_id
+                            && approved_cmd == command
+                    },
+                ) {
                     continue;
                 }
                 if skm_core::engine::recipe_uninstall_is_recorded(
@@ -6738,7 +6758,7 @@ fn confirm_new_recipe_installs(
                 ) {
                     continue;
                 }
-                pending_uninstalls.push((hook_id.clone(), recipe_id.clone()));
+                pending_uninstalls.push((hook_id.clone(), recipe_id.clone(), command.clone()));
                 previews.push(skm_core::engine::RecipeActionPreview {
                     recipe_id: recipe_id.clone(),
                     display_name: recipe_id.clone(),
@@ -6762,12 +6782,18 @@ fn confirm_new_recipe_installs(
     if previews.is_empty() {
         return Ok(true);
     }
+    let ansi = Ansi::stderr();
     if yes {
+        for preview in &previews {
+            if preview.action == RecipeAction::Uninstall {
+                eprint!("{}", format_recipe_action_preview(preview, &ansi));
+                eprintln!();
+            }
+        }
         opts.approved_recipe_installs.extend(pending_installs);
         opts.approved_recipe_uninstalls.extend(pending_uninstalls);
         return Ok(true);
     }
-    let ansi = Ansi::stderr();
     for preview in &previews {
         eprint!("{}", format_recipe_action_preview(preview, &ansi));
         eprintln!();

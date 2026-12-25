@@ -657,7 +657,7 @@ pub struct App {
     /// awaiting the matching sync apply. Core sync only accepts a pair when the fresh plan
     /// still contains that exact recipe install op.
     confirmed_recipe_installs: BTreeSet<(String, String)>,
-    confirmed_recipe_uninstalls: BTreeSet<(String, String)>,
+    confirmed_recipe_uninstalls: BTreeSet<(String, String, Vec<String>)>,
     pub mcp_add: Option<McpAddForm>,
     pub hook_add: Option<HookAddForm>,
     pub init_preview: Option<InitProjectPreview>,
@@ -1871,7 +1871,10 @@ impl App {
                             ));
                         }
                     }
-                    Err(e) => self.toast_error(format!("Registry update failed: {e}")),
+                    Err(e) => {
+                        self.toast_error(format!("Registry update failed: {e}"));
+                        self.refresh_discover_presets();
+                    }
                 }
             }
             Event::RegistrySearched {
@@ -3379,12 +3382,14 @@ impl App {
         from_preset: Option<&str>,
         local_override: bool,
         in_local_manifest: impl Fn(&Manifest) -> bool,
-    ) -> (PathBuf, bool) {
+    ) -> Result<(PathBuf, bool), String> {
         let local_path = self.local_manifest_path();
-        let local_manifest = local_path
-            .as_ref()
-            .filter(|p| p.is_file())
-            .and_then(|p| Manifest::load(p).ok());
+        let local_manifest = match local_path.as_ref().filter(|p| p.is_file()) {
+            Some(path) => Some(Manifest::load(path).map_err(|e| {
+                format!("Failed to read {}: {e}", Self::manifest_display_name(path))
+            })?),
+            None => None,
+        };
         let in_local = local_manifest.as_ref().is_some_and(&in_local_manifest);
 
         if !in_base
@@ -3392,7 +3397,7 @@ impl App {
             && in_local
             && let Some(local) = local_path
         {
-            return (local, false);
+            return Ok((local, false));
         }
         if !in_base
             && let Some(preset_id) = from_preset
@@ -3402,10 +3407,10 @@ impl App {
                 .is_some_and(|m| m.presets.contains_key(preset_id))
             && let Some(local) = local_path
         {
-            return (local, true);
+            return Ok((local, true));
         }
         let remove_via_disable = !(in_base && from_preset.is_none() && !local_override);
-        (base_path.to_path_buf(), remove_via_disable)
+        Ok((base_path.to_path_buf(), remove_via_disable))
     }
 
     fn manifest_display_name(path: &Path) -> &str {
@@ -3570,14 +3575,20 @@ impl App {
         let in_base = base_manifest.skills.contains_key(&row.skill_id);
         let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        let (target_path, remove_via_disable) = self.resolve_remove_target(
+        let (target_path, remove_via_disable) = match self.resolve_remove_target(
             &path,
             &base_manifest,
             in_base,
             from_preset,
             local_override,
             |m| m.skills.contains_key(&row.skill_id),
-        );
+        ) {
+            Ok(target) => target,
+            Err(e) => {
+                self.toast_error(e);
+                return;
+            }
+        };
 
         self.push_undo_snapshot(&target_path);
         let result = if !remove_via_disable {
@@ -4788,8 +4799,15 @@ impl App {
                     ));
                     return;
                 }
-                self.confirmed_recipe_uninstalls
-                    .insert((pending.hook_id.clone(), pending.recipe_id.clone()));
+                for step in &pending.steps {
+                    if !step.command.is_empty() {
+                        self.confirmed_recipe_uninstalls.insert((
+                            pending.hook_id.clone(),
+                            pending.recipe_id.clone(),
+                            step.command.clone(),
+                        ));
+                    }
+                }
                 if self.instant_apply {
                     self.toast_info(format!("Disabling recipe '{}'…", pending.hook_id));
                 } else {
@@ -5845,14 +5863,20 @@ impl App {
         let in_base = base_manifest.mcp.contains_key(&row.mcp_id);
         let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        let (target_path, remove_via_disable) = self.resolve_remove_target(
+        let (target_path, remove_via_disable) = match self.resolve_remove_target(
             &path,
             &base_manifest,
             in_base,
             from_preset,
             local_override,
             |m| m.mcp.contains_key(&row.mcp_id),
-        );
+        ) {
+            Ok(target) => target,
+            Err(e) => {
+                self.toast_error(e);
+                return;
+            }
+        };
         self.push_undo_snapshot(&target_path);
         let result = if !remove_via_disable {
             remove_mcp_from_manifest(&target_path, &row.mcp_id).map(|_| ())
@@ -6163,14 +6187,20 @@ impl App {
         let in_base = base_manifest.subagents.contains_key(&row.subagent_id);
         let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        let (target_path, remove_via_disable) = self.resolve_remove_target(
+        let (target_path, remove_via_disable) = match self.resolve_remove_target(
             &path,
             &base_manifest,
             in_base,
             from_preset,
             local_override,
             |m| m.subagents.contains_key(&row.subagent_id),
-        );
+        ) {
+            Ok(target) => target,
+            Err(e) => {
+                self.toast_error(e);
+                return;
+            }
+        };
         self.push_undo_snapshot(&target_path);
         let result = if !remove_via_disable {
             remove_subagent_from_manifest(&target_path, &row.subagent_id).map(|_| ())
@@ -6261,7 +6291,7 @@ impl App {
         } else {
             base_manifest.hooks.contains_key(&row.hook_id)
         };
-        let (target_path, remove_via_disable) = self.resolve_remove_target(
+        let (target_path, remove_via_disable) = match self.resolve_remove_target(
             &path,
             &base_manifest,
             in_base,
@@ -6274,7 +6304,13 @@ impl App {
                     m.hooks.contains_key(&row.hook_id)
                 }
             },
-        );
+        ) {
+            Ok(target) => target,
+            Err(e) => {
+                self.toast_error(e);
+                return;
+            }
+        };
         let recipe_id = row.recipe_id.clone().unwrap_or_else(|| row.hook_id.clone());
         self.request_preview_recipe_action(
             target_path,
@@ -6447,14 +6483,20 @@ impl App {
         let in_base = base_manifest.hooks.contains_key(&row.hook_id);
         let from_preset = detail.as_ref().and_then(|d| d.from_preset.as_deref());
         let local_override = detail.as_ref().is_some_and(|d| d.is_local_override);
-        let (target_path, remove_via_disable) = self.resolve_remove_target(
+        let (target_path, remove_via_disable) = match self.resolve_remove_target(
             &path,
             &base_manifest,
             in_base,
             from_preset,
             local_override,
             |m| m.hooks.contains_key(&row.hook_id),
-        );
+        ) {
+            Ok(target) => target,
+            Err(e) => {
+                self.toast_error(e);
+                return;
+            }
+        };
         if row.kind == HookKind::Recipe {
             let recipe_id = row.recipe_id.clone().unwrap_or_else(|| row.hook_id.clone());
             self.request_preview_recipe_action(
