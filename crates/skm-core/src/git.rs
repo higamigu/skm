@@ -1296,6 +1296,162 @@ impl GitClient {
         Ok(out)
     }
 
+    /// Reads at most `max_bytes` from `commit:path` via `git cat-file blob`, stopping early
+    /// so oversized scripts are partially inspectable without buffering huge blobs in memory.
+    pub fn read_file_prefix_at_commit_best_effort(
+        &self,
+        canonical_url: &str,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+        validate_git_ref(commit)?;
+        if path.contains('\n') || path.contains('\r') || path.contains('\0') {
+            return Err(SkmError::UnsafePath {
+                value: path.to_string(),
+                reason: "git file path contains control characters".into(),
+            });
+        }
+
+        use std::io::Read;
+        use std::process::Stdio;
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args(["cat-file", "blob", &format!("{commit}:{path}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in &auth_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| map_git_spawn_error(e, None, "cat-file blob"))?;
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
+            let _ = limited.read_to_end(&mut buf);
+        }
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let status = child
+            .wait()
+            .map_err(|e| SkmError::Git(format!("failed to wait on git cat-file blob: {e}")))?;
+        if !status.success() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    /// Reads up to `max_bytes` of added lines from `git diff -U0 <old> <new> -- <file_path>`.
+    /// Used to inspect additions inside oversized modified scripts.
+    pub fn read_diff_added_lines_at_commit(
+        &self,
+        canonical_url: &str,
+        old_commit: &str,
+        new_commit: &str,
+        file_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        validate_git_ref(old_commit)?;
+        validate_git_ref(new_commit)?;
+        let clean = validate_subpath(file_path)?;
+        let rel_slash = clean
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_slash.is_empty() {
+            return Ok(None);
+        }
+
+        let bare_dir = self.cache_repo_path(canonical_url);
+        if !bare_dir.exists() {
+            return Err(SkmError::Git(format!(
+                "cache repo missing for {canonical_url}"
+            )));
+        }
+
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let auth_env = self.github_auth_env(&bare_dir, canonical_url);
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.quotePath=false"])
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args([
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-U0",
+                old_commit,
+                new_commit,
+                "--",
+                &rel_slash,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in &auth_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| map_git_spawn_error(e, None, "diff -U0"))?;
+        let mut added = String::new();
+        let mut hit_limit = false;
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(stdout);
+            let mut raw_line = Vec::new();
+            while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
+                let line = String::from_utf8_lossy(&raw_line);
+                if let Some(rest) = line.strip_prefix('+')
+                    && !line.starts_with("+++")
+                {
+                    if added.len() + rest.len() > max_bytes {
+                        let remain = max_bytes.saturating_sub(added.len());
+                        if remain > 0 {
+                            let cut = rest.floor_char_boundary(remain);
+                            added.push_str(&rest[..cut]);
+                        }
+                        hit_limit = true;
+                        break;
+                    }
+                    added.push_str(rest);
+                }
+                raw_line.clear();
+            }
+        }
+        if hit_limit {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else {
+            let status = child
+                .wait()
+                .map_err(|e| SkmError::Git(format!("failed to wait on git diff -U0: {e}")))?;
+            if !status.success() {
+                return Ok(None);
+            }
+        }
+        Ok((!added.is_empty()).then_some(added))
+    }
+
     /// Lists tree entries (mode, type, byte size, unquoted path) under `subpath` (or repo root)
     /// at `commit` using `git ls-tree -r -z --long --full-tree`.
     pub fn list_tree_entries(
