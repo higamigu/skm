@@ -541,7 +541,7 @@ impl Diagnostic {
                 "Rename the subagent ID (for example with `skm subagents add ... --as <id>`) or update the manifest entry so it does not shadow the built-in.",
             ),
             "agent_override_missing_section" => Some(
-                "Add the missing section(s) from the built-in agent descriptor to your override file, or remove the override file to use the updated built-in defaults.",
+                "Add the missing section(s) from the built-in agent descriptor, remove the override file to use updated built-in defaults, or set `disabled_sections = [\"subagents\"]` if omitted intentionally.",
             ),
             _ => None,
         }
@@ -5576,50 +5576,58 @@ impl Engine {
                     if std::fs::symlink_metadata(&dup).is_ok() {
                         // In isolated mode, skm intentionally projects skills into both the shared root
                         // (for shared_root_only agents such as agy) and each agent's private dir.
-                        // Also exempt managed private projections whose local source lives directly in
-                        // the shared root (e.g. `path = "./.agents/skills/<id>"`).
+                        // Also exempt managed projections when either path is the local skill's own
+                        // declared source (`path = "./.agents/skills/<id>"` projected privately, or
+                        // `path = "./.codex/skills/<id>"` projected into `.agents/skills/<id>` under
+                        // `shared_root`).
                         let target_is_priv = agent
                             .target_skills_dir(LedgerScope::Project, Some(ws), effective_link_mode)
                             .is_some_and(|dir| dir == priv_dir);
+                        let shared_ledger_entry =
+                            ledger.find_by_target(&shared_entry).filter(|s| {
+                                s.artifact_kind == ArtifactKind::Skill && s.artifact_id == sid
+                            });
                         let dup_entry = ledger.find_by_target(&dup).filter(|d| {
                             d.artifact_kind == ArtifactKind::Skill && d.artifact_id == sid
                         });
+                        let declared_local_source = local_m
+                            .as_ref()
+                            .and_then(|l| l.skills.get(&sid))
+                            .and_then(|s| s.path.as_deref())
+                            .or_else(|| proj_m.skills.get(&sid).and_then(|s| s.path.as_deref()))
+                            .map(|raw| resolve_local_path(ws, raw));
+                        let path_matches =
+                            |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+                                (Ok(ca), Ok(cb)) => ca == cb,
+                                _ => normalize_lexical_path(a) == normalize_lexical_path(b),
+                            };
                         let managed_isolated_projection = target_is_priv
-                            && ledger
-                                .find_by_target(&shared_entry)
+                            && shared_ledger_entry
                                 .zip(dup_entry)
-                                .is_some_and(|(s, d)| {
-                                    s.artifact_kind == ArtifactKind::Skill
-                                        && s.artifact_id == sid
-                                        && s.content_hash == d.content_hash
-                                });
+                                .is_some_and(|(s, d)| s.content_hash == d.content_hash);
                         let managed_projection_of_shared_source = target_is_priv
                             && dup_entry.is_some_and(|d| {
                                 if link_points_to(&dup, &shared_entry) {
                                     return true;
                                 }
-                                let declared_path = local_m
-                                    .as_ref()
-                                    .and_then(|l| l.skills.get(&sid))
-                                    .and_then(|s| s.path.as_deref())
-                                    .or_else(|| {
-                                        proj_m.skills.get(&sid).and_then(|s| s.path.as_deref())
-                                    });
-                                let source_matches_shared = declared_path.is_some_and(|raw| {
-                                    let resolved = resolve_local_path(ws, raw);
-                                    match (resolved.canonicalize(), shared_entry.canonicalize()) {
-                                        (Ok(a), Ok(b)) => a == b,
-                                        _ => {
-                                            normalize_lexical_path(&resolved)
-                                                == normalize_lexical_path(&shared_entry)
-                                        }
-                                    }
-                                });
-                                source_matches_shared
+                                declared_local_source
+                                    .as_deref()
+                                    .is_some_and(|src| path_matches(src, &shared_entry))
                                     && hash_directory(&shared_entry).ok().as_deref()
                                         == Some(d.content_hash.as_str())
                             });
-                        if managed_isolated_projection || managed_projection_of_shared_source {
+                        let managed_shared_projection_of_private_source = declared_local_source
+                            .as_deref()
+                            .is_some_and(|src| path_matches(src, &dup))
+                            && shared_ledger_entry.is_some_and(|s| {
+                                link_points_to(&shared_entry, &dup)
+                                    || hash_directory(&dup).ok().as_deref()
+                                        == Some(s.content_hash.as_str())
+                            });
+                        if managed_isolated_projection
+                            || managed_projection_of_shared_source
+                            || managed_shared_projection_of_private_source
+                        {
                             continue;
                         }
                         diagnostics.push(Diagnostic {
@@ -6754,19 +6762,15 @@ impl Engine {
         declared_skill_ids.sort();
         // `skm init` defaults to `link_mode = "shared_root"` when `.agents/skills` is tracked in
         // Git and `"isolated"` otherwise; an existing manifest/local override wins.
-        let default_init_link_mode = if is_shared_root_tracked_in_git(workspace_root) {
-            LinkMode::SharedRoot
-        } else {
-            LinkMode::Isolated
-        };
+        let init_link_mode = default_init_link_mode(workspace_root);
         let effective_link_mode = if manifest_exists || local_manifest_exists {
             resolved.project.link_mode.unwrap_or(if manifest_exists {
                 self.config.deploy.link_mode
             } else {
-                default_init_link_mode
+                init_link_mode
             })
         } else {
-            default_init_link_mode
+            init_link_mode
         };
 
         let agents = probe_agents(&self.paths, &self.config, Some(workspace_root))?;
@@ -6965,15 +6969,10 @@ impl Engine {
             }
             None => {
                 if !manifest_path.exists() {
-                    let init_link_mode = if is_shared_root_tracked_in_git(workspace_root) {
-                        LinkMode::SharedRoot
-                    } else {
-                        LinkMode::Isolated
-                    };
                     init_manifest_file_with_link_mode(
                         &manifest_path,
                         git_mode,
-                        init_link_mode,
+                        default_init_link_mode(workspace_root),
                         true,
                     )?;
                 }
@@ -7015,12 +7014,12 @@ impl Engine {
             validate_skill_id(&skill.skill_id)?;
         }
         if !manifest_path.exists() {
-            let init_link_mode = if is_shared_root_tracked_in_git(workspace_root) {
-                LinkMode::SharedRoot
-            } else {
-                LinkMode::Isolated
-            };
-            init_manifest_file_with_link_mode(&manifest_path, git_mode, init_link_mode, true)?;
+            init_manifest_file_with_link_mode(
+                &manifest_path,
+                git_mode,
+                default_init_link_mode(workspace_root),
+                true,
+            )?;
         }
         let link_mode = if mode == "import" {
             LocalLinkMode::Snapshot
@@ -10664,6 +10663,14 @@ fn resolve_local_path(base_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
+fn default_init_link_mode(workspace_root: &Path) -> LinkMode {
+    if is_shared_root_tracked_in_git(workspace_root) {
+        LinkMode::SharedRoot
+    } else {
+        LinkMode::Isolated
+    }
+}
+
 fn is_shared_root_tracked_in_git(workspace_root: &Path) -> bool {
     if crate::config::find_git_root(workspace_root).is_none() {
         return false;
@@ -10752,15 +10759,29 @@ fn compute_desired_exclude_entries(
             if trimmed.is_empty() {
                 return None;
             }
+            let escaped_trimmed = escape_git_glob(trimmed);
             Some(match &repo_prefix {
-                Some(prefix) => format!("/{prefix}/{trimmed}"),
-                None => format!("/{trimmed}"),
+                Some(prefix) => format!("/{}/{escaped_trimmed}", escape_git_glob(prefix)),
+                None => format!("/{escaped_trimmed}"),
             })
         })
         .collect();
     entries.sort();
     entries.dedup();
     entries
+}
+
+/// Escapes Git gitignore/exclude glob metacharacters (`\`, `*`, `?`, `[`, `]`) so literal
+/// workspace/file paths containing brackets or wildcards match verbatim.
+fn escape_git_glob(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Helper exposed for tests/CLI to safely clean an existing path.
@@ -20114,6 +20135,66 @@ link_mode = "snapshot"
     }
 
     #[test]
+    fn init_adopt_and_doctor_handle_mixed_shared_and_private_sources_without_false_positive() {
+        for git_mode in [GitMode::LocalExclude, GitMode::Vendored] {
+            let (tmp, paths) = test_env();
+            std::fs::write(
+                paths.config_file(),
+                "schema_version = 1\n[agents.overrides]\npinned = [\"codex\", \"claude\"]\nignored = [\"agy\", \"claude-desktop\", \"cline\", \"copilot\", \"cursor\", \"gemini\", \"grok\", \"opencode\", \"pi\", \"roo\", \"windsurf\", \"zed\"]\n",
+            )
+            .unwrap();
+            let engine = Engine::open(paths).unwrap();
+            let ws = tmp.path().join("mixed-adopt");
+            std::fs::create_dir_all(ws.join(".agents/skills/demo")).unwrap();
+            std::fs::write(
+                ws.join(".agents/skills/demo/SKILL.md"),
+                "---\nname: demo\ndescription: Tracked shared-root skill\n---\n# Demo\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(ws.join(".codex/skills/foo")).unwrap();
+            std::fs::write(
+                ws.join(".codex/skills/foo/SKILL.md"),
+                "---\nname: foo\ndescription: Agent-private skill\n---\n# Foo\n",
+            )
+            .unwrap();
+            crate::git::run_git(&["init", "-b", "main"], Some(&ws), &[]).unwrap();
+            crate::git::run_git(
+                &["config", "user.email", "test@example.com"],
+                Some(&ws),
+                &[],
+            )
+            .unwrap();
+            crate::git::run_git(&["config", "user.name", "Test"], Some(&ws), &[]).unwrap();
+            crate::git::run_git(&["add", ".agents/skills/demo/SKILL.md"], Some(&ws), &[]).unwrap();
+            crate::git::run_git(&["commit", "-m", "track shared root"], Some(&ws), &[]).unwrap();
+
+            let mut adopted = engine.init_project(&ws, git_mode, Some("adopt")).unwrap();
+            adopted.sort();
+            assert_eq!(adopted, vec!["demo".to_string(), "foo".to_string()]);
+            assert_eq!(
+                Manifest::load(&ws.join("skm.toml"))
+                    .unwrap()
+                    .project
+                    .link_mode,
+                Some(LinkMode::SharedRoot)
+            );
+
+            engine
+                .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+                .unwrap();
+            let report = engine.doctor(Some(&ws), false).unwrap();
+            assert!(
+                !report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "duplicate_shared_root"),
+                "unexpected duplicate_shared_root in {git_mode:?} mode: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+
+    #[test]
     fn doctor_warns_when_user_agent_override_is_missing_builtin_sections() {
         let (tmp, paths) = test_env();
         let user_agents = paths.user_agents_dir();
@@ -20191,6 +20272,20 @@ supports_symlinks = true
         assert!(!diag.fixed);
         assert!(!diag.is_fixable());
         assert!(diag.next_action().is_some());
+
+        // Opting out explicitly via `disabled_sections` silences the warning.
+        let mut updated = std::fs::read_to_string(&claude_override).unwrap();
+        updated.insert_str(0, "disabled_sections = [\"subagents\"]\n");
+        std::fs::write(&claude_override, updated).unwrap();
+        let report_after = engine.doctor(None, false).unwrap();
+        assert!(
+            !report_after
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "agent_override_missing_section"),
+            "disabled_sections opt-out should silence warning: {:?}",
+            report_after.diagnostics
+        );
     }
 
     #[test]
@@ -20462,6 +20557,38 @@ supports_symlinks = true
         assert!(
             !is_git_ignored("pkg/nested/skm.local.toml"),
             "nested/skm.local.toml must not be ignored by anchored /skm.local.toml:\n{gitignore}"
+        );
+
+        // Case C: subfolder path containing Git glob characters (`apps/[slug]/`)
+        let glob_pkg = repo.join("apps/[slug]");
+        std::fs::create_dir_all(glob_pkg.join("skills/demo")).unwrap();
+        std::fs::write(
+            glob_pkg.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo\n---\n# Demo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            glob_pkg.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"local_exclude\"\n[skills.demo]\npath = \"./skills/demo\"\n",
+        )
+        .unwrap();
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&glob_pkg),
+                &SyncOptions::default(),
+            )
+            .unwrap();
+        let exclude_glob = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude_glob
+                .lines()
+                .any(|l| l == r"/apps/\[slug\]/.claude/skills/demo"),
+            "expected escaped glob prefix in exclude, got:\n{exclude_glob}"
+        );
+        assert!(
+            is_git_ignored("apps/[slug]/.claude/skills/demo"),
+            "deployed skill under apps/[slug]/ must be git-ignored:\n{exclude_glob}"
         );
     }
 }

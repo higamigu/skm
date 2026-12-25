@@ -385,7 +385,7 @@ schema_version = 1
 
 [project]
 git_mode = "local_exclude"   # local_exclude | gitignore | vendored
-link_mode = "isolated"       # isolated | shared_root
+link_mode = "isolated"       # isolated (default) | shared_root (default when .agents/skills is tracked in Git)
 
 [presets.team-core]
 source = "github:org/agent-kit"
