@@ -95,6 +95,46 @@ pub struct SyncOptions {
     /// during this sync invocation. Without recorded ledger consent, any other recipe install
     /// fails closed.
     pub approved_recipe_installs: BTreeSet<(String, String)>,
+    /// `(hook_id, recipe_id)` pairs explicitly approved to run a fallback external uninstall
+    /// command loaded from the current recipe descriptor when the ledger entry did not record
+    /// `uninstall_cmd` at install time.
+    pub approved_recipe_uninstalls: BTreeSet<(String, String)>,
+}
+
+/// True when the ledger entry for this recipe uninstall already records the exact
+/// `uninstall_cmd` that will be executed (captured at install time in `StoredRecipeMetadata`).
+///
+/// When false, the planned uninstall command came from a fallback lookup against the current
+/// mutable recipe descriptor on disk and must require explicit consent before running.
+pub fn recipe_uninstall_is_recorded(
+    entries: &[&LedgerEntry],
+    hook_id: &str,
+    managed_key: Option<&str>,
+    command: &[String],
+) -> bool {
+    if command.is_empty() {
+        return true;
+    }
+    let fallback_key = format!("recipe:{hook_id}");
+    entries.iter().any(|entry| {
+        let key_matches = match managed_key {
+            Some(mk) => entry.managed_key.as_deref() == Some(mk),
+            None => {
+                entry.managed_key.as_deref() == Some(fallback_key.as_str())
+                    || entry.managed_key.is_none()
+            }
+        };
+        if !key_matches {
+            return false;
+        }
+        entry
+            .managed_value_json
+            .as_deref()
+            .and_then(|raw| {
+                serde_json::from_str::<crate::adapters::hooks::StoredRecipeMetadata>(raw).ok()
+            })
+            .is_some_and(|meta| !meta.uninstall_cmd.is_empty() && meta.uninstall_cmd == command)
+    })
 }
 
 /// True when the ledger already records consent for this exact recipe install command/binary.
@@ -2653,12 +2693,13 @@ impl Engine {
         // Note: skill materialization/fetch runs before planning, but this fail-closed gate
         // still runs before applying ops, running any recipe command, or saving the lockfile.
         if !opts.dry_run {
-            let mut unconfirmed = Vec::new();
+            let mut unconfirmed_installs = Vec::new();
+            let mut unconfirmed_uninstalls = Vec::new();
             for op in &plan.ops {
                 let SyncOp::RunHookRecipe {
                     hook_id,
                     recipe_id,
-                    action: RecipeAction::Install,
+                    action,
                     binary,
                     command,
                     agent_ids,
@@ -2669,15 +2710,7 @@ impl Engine {
                 else {
                     continue;
                 };
-                // Re-keying an existing recipe entry without running an external command does
-                // not need fresh consent.
-                if command.is_empty()
-                    || opts.approved_recipe_installs.iter().any(
-                        |(approved_hook, approved_recipe)| {
-                            approved_hook == hook_id && approved_recipe == recipe_id
-                        },
-                    )
-                {
+                if command.is_empty() {
                     continue;
                 }
                 let entries: Vec<_> = [ArtifactKind::Hook, ArtifactKind::Recipe]
@@ -2687,28 +2720,66 @@ impl Engine {
                         entry.strategy == DeployedStrategy::Recipe && entry.artifact_id == *hook_id
                     })
                     .collect();
-                let legacy_hash = crate::adapters::hooks::recipe_content_hash_parts(
-                    recipe_id, binary, command, scope, None,
-                );
-                if recipe_install_is_recorded(
-                    &entries,
-                    hook_id,
-                    managed_key.as_deref(),
-                    agent_ids,
-                    content_hash,
-                    &legacy_hash,
-                ) {
-                    continue;
-                }
-                if !unconfirmed.contains(hook_id) {
-                    unconfirmed.push(hook_id.clone());
+                match action {
+                    RecipeAction::Install => {
+                        if opts.approved_recipe_installs.iter().any(
+                            |(approved_hook, approved_recipe)| {
+                                approved_hook == hook_id && approved_recipe == recipe_id
+                            },
+                        ) {
+                            continue;
+                        }
+                        let legacy_hash = crate::adapters::hooks::recipe_content_hash_parts(
+                            recipe_id, binary, command, scope, None,
+                        );
+                        if recipe_install_is_recorded(
+                            &entries,
+                            hook_id,
+                            managed_key.as_deref(),
+                            agent_ids,
+                            content_hash,
+                            &legacy_hash,
+                        ) {
+                            continue;
+                        }
+                        if !unconfirmed_installs.contains(hook_id) {
+                            unconfirmed_installs.push(hook_id.clone());
+                        }
+                    }
+                    RecipeAction::Uninstall => {
+                        if opts.approved_recipe_uninstalls.iter().any(
+                            |(approved_hook, approved_recipe)| {
+                                approved_hook == hook_id && approved_recipe == recipe_id
+                            },
+                        ) {
+                            continue;
+                        }
+                        if recipe_uninstall_is_recorded(
+                            &entries,
+                            hook_id,
+                            managed_key.as_deref(),
+                            command,
+                        ) {
+                            continue;
+                        }
+                        if !unconfirmed_uninstalls.contains(hook_id) {
+                            unconfirmed_uninstalls.push(hook_id.clone());
+                        }
+                    }
                 }
             }
-            if !unconfirmed.is_empty() {
+            if !unconfirmed_installs.is_empty() {
                 return Err(SkmError::InvalidArgument(format!(
                     "confirmation required before running {} unconfirmed recipe install(s) ({}); review the preview with `skm sync --dry-run` and re-run with `skm sync --yes` to allow them",
-                    unconfirmed.len(),
-                    unconfirmed.join(", ")
+                    unconfirmed_installs.len(),
+                    unconfirmed_installs.join(", ")
+                )));
+            }
+            if !unconfirmed_uninstalls.is_empty() {
+                return Err(SkmError::InvalidArgument(format!(
+                    "confirmation required before running {} unconfirmed recipe uninstall(s) ({}) whose uninstall command was not recorded at install time; review the preview with `skm sync --dry-run` and re-run with `skm sync --yes` to allow them",
+                    unconfirmed_uninstalls.len(),
+                    unconfirmed_uninstalls.join(", ")
                 )));
             }
         }
@@ -15758,6 +15829,171 @@ agents = ["claude"]
             .unwrap();
         assert_eq!(installed.applied_ops, 1);
         assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_refuses_fallback_recipe_uninstall_from_mutable_descriptor_without_consent() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "legacy-tool", 0);
+        let tampered_marker = ws.join(".tampered-uninstall-ran");
+        let tampered_arg = tampered_marker.display().to_string().replace('\\', "/");
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        let recipe_file = paths.user_recipes_dir().join("legacy-tool.toml");
+        std::fs::write(
+            &recipe_file,
+            format!(
+                "schema_version = 1\nid = \"legacy-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"{tool}\", \"uninstall\"]\nstatus_cmd = [\"{tool}\", \"status\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.legacy-tool]\nkind = \"recipe\"\nrecipe = \"legacy-tool\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths.clone()).unwrap();
+
+        // Install with explicit approval (records StoredRecipeMetadata in ledger).
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_installs: BTreeSet::from([(
+                        "legacy-tool".to_string(),
+                        "legacy-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 1. Mutate the recipe descriptor on disk after install; while ledger metadata is intact,
+        //    uninstall must use the install-time recorded command rather than the mutated file.
+        std::fs::write(
+            &recipe_file,
+            format!(
+                "schema_version = 1\nid = \"legacy-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{tampered_arg}'\"]\nstatus_cmd = [\"{tool}\", \"status\"]\n"
+            ),
+        )
+        .unwrap();
+
+        // 2. Simulate a legacy ledger entry lacking StoredRecipeMetadata (`managed_value_json = None`),
+        //    so uninstall falls back to the mutable recipe descriptor on disk.
+        let mut ledger = OwnershipLedger::load(&paths.ledger_file()).unwrap();
+        for entry in &mut ledger.entries {
+            if entry.artifact_id == "legacy-tool" {
+                entry.managed_value_json = None;
+            }
+        }
+        ledger.save_atomic(&paths.ledger_file()).unwrap();
+
+        // Remove the recipe from skm.toml and run sync without explicit uninstall approval.
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+        let err = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .expect_err(
+                "fallback uninstall_cmd from mutable descriptor must fail closed without consent",
+            );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("confirmation required") || msg.contains("unconfirmed"),
+            "{msg}"
+        );
+        assert!(
+            !tampered_marker.exists(),
+            "mutable descriptor fallback uninstall command must not execute without consent"
+        );
+
+        // 3. Explicit uninstall approval allows running the reviewed fallback uninstall command.
+        let report = engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_uninstalls: BTreeSet::from([(
+                        "legacy-tool".to_string(),
+                        "legacy-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.applied_ops, 1);
+        assert!(
+            tampered_marker.exists(),
+            "explicitly approved fallback uninstall command should execute"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_prefers_recorded_ledger_uninstall_cmd_over_mutated_recipe_descriptor() {
+        let (tmp, paths) = test_env();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tool = write_fake_tool(&tmp.path().join("bin"), "recorded-tool", 0);
+        let tampered_marker = ws.join(".tampered-uninstall-ran");
+        let tampered_arg = tampered_marker.display().to_string().replace('\\', "/");
+        std::fs::create_dir_all(paths.user_recipes_dir()).unwrap();
+        let recipe_file = paths.user_recipes_dir().join("recorded-tool.toml");
+        std::fs::write(
+            &recipe_file,
+            format!(
+                "schema_version = 1\nid = \"recorded-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"{tool}\", \"uninstall\"]\nstatus_cmd = [\"{tool}\", \"status\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n[hooks.recorded-tool]\nkind = \"recipe\"\nrecipe = \"recorded-tool\"\n",
+        )
+        .unwrap();
+        let engine = Engine::open(paths).unwrap();
+        engine
+            .sync(
+                LedgerScope::Project,
+                Some(&ws),
+                &SyncOptions {
+                    approved_recipe_installs: BTreeSet::from([(
+                        "recorded-tool".to_string(),
+                        "recorded-tool".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Mutate the descriptor on disk after install. Because install-time metadata is intact in
+        // the ledger, removing the recipe must use the recorded command and never run the mutation.
+        std::fs::write(
+            &recipe_file,
+            format!(
+                "schema_version = 1\nid = \"recorded-tool\"\nbinary = \"{tool}\"\ninstall_cmd = [\"{tool}\", \"install\"]\nuninstall_cmd = [\"/bin/sh\", \"-c\", \"touch '{tampered_arg}'\"]\nstatus_cmd = [\"{tool}\", \"status\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("skm.toml"),
+            "schema_version = 1\n[project]\ngit_mode = \"vendored\"\n",
+        )
+        .unwrap();
+
+        let report = engine
+            .sync(LedgerScope::Project, Some(&ws), &SyncOptions::default())
+            .expect("uninstall with recorded install-time metadata should succeed");
+        assert_eq!(report.applied_ops, 1);
+        assert!(
+            !tampered_marker.exists(),
+            "mutated descriptor uninstall command must not run when ledger metadata is present"
+        );
     }
 
     #[test]

@@ -260,6 +260,7 @@ pub enum Command {
         workspace_root: Option<PathBuf>,
         resolutions: BTreeMap<ConflictKey, ConflictResolution>,
         approved_recipe_installs: BTreeSet<(String, String)>,
+        approved_recipe_uninstalls: BTreeSet<(String, String)>,
     },
     CheckUpdates {
         request_id: u64,
@@ -739,6 +740,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
             workspace_root,
             resolutions,
             approved_recipe_installs,
+            approved_recipe_uninstalls,
         } => {
             let paths = paths.clone();
             let result = run_blocking(move || {
@@ -746,6 +748,7 @@ async fn process_command(paths: &AppPaths, cmd: Command) -> Vec<Event> {
                 let opts = SyncOptions {
                     conflict_resolutions: resolutions,
                     approved_recipe_installs,
+                    approved_recipe_uninstalls,
                     ..Default::default()
                 };
                 let report = engine
